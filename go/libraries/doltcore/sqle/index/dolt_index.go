@@ -1351,14 +1351,15 @@ func (di *doltIndex) prollyRangesFromSqlRanges(ctx context.Context, ns tree.Node
 				if err != nil {
 					return nil, err
 				}
-				nv, _ := di.trimRangeCutValue(j, v)
+				// a trimmed lower bound must be inclusive, since the full value may sort after its prefix
+				nv, trimmed := di.trimRangeCutValue(j, v)
 				if err = tree.PutField(ctx, ns, tb, j, nv); err != nil {
 					return nil, err
 				}
 				bound := expr.LowerBound.TypeAsLowerBound()
 				fields[j].Lo = prolly.Bound{
 					Binding:   true,
-					Inclusive: bound == sql.Closed,
+					Inclusive: bound == sql.Closed || trimmed,
 				}
 			} else {
 				fields[j].Lo = prolly.Bound{}
@@ -1440,6 +1441,13 @@ func (di *doltIndex) prollyRangesFromSqlRanges(ctx context.Context, ns tree.Node
 			Tup:                    tup,
 			SkipRangeMatchCallback: skipRangeMatchCallback,
 			IsContiguous:           isContiguous,
+		}
+	}
+	if (len(di.prefixLengths) > 0 || di.hasCellEncodedField()) && len(pranges) > 1 {
+		// Ranges that GMS made disjoint can share keys once their bounds are cut to prefixes or spatial cells.
+		pranges, err = prolly.MergeIntersectingRanges(ctx, pranges)
+		if err != nil {
+			return nil, err
 		}
 	}
 	// GMS orders ranges by value, which is not the physical order of an index with descending or NULLS LAST columns
