@@ -699,6 +699,10 @@ var MergeScripts = []queries.ScriptTest{
 				ExpectedErrStr: "error: Please specify a branch to merge",
 			},
 			{
+				Query:          "CALL DOLT_MERGE('--squash', '--no-ff')",
+				ExpectedErrStr: "error: Flags '--squash' and '--no-ff' cannot be used together",
+			},
+			{
 				Query:          "CALL DOLT_MERGE('--abort')",
 				ExpectedErrStr: "fatal: There is no merge to abort",
 			},

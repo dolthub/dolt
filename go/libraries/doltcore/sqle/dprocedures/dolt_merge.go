@@ -114,10 +114,6 @@ func doDoltMerge(ctx *sql.Context, args []string) (string, int, int, string, err
 		return "", noConflictsOrViolations, threeWayMerge, "", err
 	}
 
-	if apr.NArg() == 0 && !apr.Contains(cli.AbortParam) {
-		return "", noConflictsOrViolations, threeWayMerge, "", errors.New("error: Please specify a branch to merge")
-	}
-
 	if apr.ContainsAll(cli.SquashParam, cli.NoFFParam) {
 		return "", noConflictsOrViolations, threeWayMerge, "", fmt.Errorf("error: Flags '--%s' and '--%s' cannot be used together", cli.SquashParam, cli.NoFFParam)
 	}
@@ -126,6 +122,10 @@ func doDoltMerge(ctx *sql.Context, args []string) (string, int, int, string, err
 	}
 	if apr.ContainsAll(cli.FFOnlyParam, cli.SquashParam) {
 		return "", noConflictsOrViolations, threeWayMerge, "", fmt.Errorf("error: Flags '--%s' and '--%s' cannot be used together", cli.FFOnlyParam, cli.SquashParam)
+	}
+
+	if apr.NArg() == 0 && !apr.Contains(cli.AbortParam) {
+		return "", noConflictsOrViolations, threeWayMerge, "", errors.New("error: Please specify a branch to merge")
 	}
 
 	ws, err := sess.WorkingSet(ctx, dbName)
