@@ -676,6 +676,35 @@ var MergeScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "CALL DOLT_MERGE without a branch name",
+		SetUpScript: []string{
+			"CREATE TABLE test (pk int primary key)",
+			"CALL DOLT_COMMIT('-A', '-m', 'Step 1');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "CALL DOLT_MERGE()",
+				ExpectedErrStr: "error: Please specify a branch to merge",
+			},
+			{
+				Query:          "CALL DOLT_MERGE('-m', 'msg')",
+				ExpectedErrStr: "error: Please specify a branch to merge",
+			},
+			{
+				Query:          "CALL DOLT_MERGE('--no-ff')",
+				ExpectedErrStr: "error: Please specify a branch to merge",
+			},
+			{
+				Query:          "CALL DOLT_MERGE('--squash')",
+				ExpectedErrStr: "error: Please specify a branch to merge",
+			},
+			{
+				Query:          "CALL DOLT_MERGE('--abort')",
+				ExpectedErrStr: "fatal: There is no merge to abort",
+			},
+		},
+	},
+	{
 		Name: "CALL DOLT_MERGE no-ff correctly works with autocommit off",
 		SetUpScript: []string{
 			"CREATE TABLE test (pk int primary key)",
