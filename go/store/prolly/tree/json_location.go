@@ -300,7 +300,7 @@ func IsJsonKeyPrefix(path, prefix []byte) bool {
 	return bytes.HasPrefix(path, prefix) && (path[len(prefix)] == beginArrayKey || path[len(prefix)] == beginObjectKey)
 }
 
-// CompareJsonDiffKeys compares two keys produced by JsonDiffer (a sequence of path elements, with no leading type byte)
+// CompareJsonDiffKeys compares two keys produced by JsonDiffer (a leading type byte followed by a sequence of path elements)
 // in the order that JsonDiffer emits them: element by element, rather than byte by byte. A plain byte comparison
 // disagrees with the emission order when one object key is a prefix of another, because the 0xFF separator that follows
 // the shorter key sorts after any UTF-8 byte: "$.a.q" is emitted before "$.ab", but bytes.Compare orders it after.

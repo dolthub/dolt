@@ -16,6 +16,7 @@ package tree
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -272,5 +273,96 @@ func runTest(t *testing.T, test JsonDiffTest) {
 			actual := actualDiffs[i]
 			require.True(t, diffsEqual(expected, actual), fmt.Sprintf("Expected: %v\nActual: %v", expected, actual))
 		}
+	}
+}
+
+func TestCompareJsonDiffKeys(t *testing.T) {
+	// path builds a diff key from a sequence of object keys (string) and array indexes (int).
+	path := func(elements ...interface{}) []byte {
+		key := jsonLocationKey{byte(startOfValue)}
+		for _, element := range elements {
+			switch e := element.(type) {
+			case string:
+				key = key.appendObjectKeyString(e)
+			case int:
+				key = key.appendArrayIndex(e)
+			}
+		}
+		return key
+	}
+
+	// Each path must sort strictly before all of the paths that follow it.
+	ordered := [][]byte{
+		path(),
+		path("a"),
+		path("a", 1),
+		path("a", 2),
+		path("a", 10),
+		path("a", 240),
+		path("a", 241),
+		path("a", 300),
+		path("a", 3000),
+		path("a", 70000),
+		path("a", "q"),
+		path("a", "q", 0),
+		path("a1"),
+		path("ab"),
+		path("ab", "a"),
+		path("b"),
+	}
+	for i, left := range ordered {
+		for j, right := range ordered {
+			assert.Equal(t, cmp.Compare(i, j), CompareJsonDiffKeys(left, right), "comparing %v and %v", left, right)
+		}
+	}
+}
+
+func TestJsonDiffEmitsKeysInComparatorOrder(t *testing.T) {
+	ctx := context.Background()
+	ns := NewTestNodeStore()
+
+	array := func(value int) types.JsonArray {
+		result := make(types.JsonArray, 300)
+		for i := range result {
+			result[i] = float64(value)
+		}
+		return result
+	}
+	document := func(value int) types.JsonObject {
+		return types.JsonObject{
+			"a":   types.JsonObject{"b": float64(value), "q": array(value)},
+			"a1":  float64(value),
+			"ab":  float64(value),
+			"abc": types.JsonObject{"a": float64(value)},
+			"b":   float64(value),
+		}
+	}
+	from, to := document(1), document(2)
+
+	indexed, err := NewIndexedJsonDiffer(ctx,
+		newIndexedJsonDocumentFromValue(t, ctx, ns, from),
+		newIndexedJsonDocumentFromValue(t, ctx, ns, to))
+	require.NoError(t, err)
+	inMemory, err := NewJsonDiffer(ctx, types.JSONDocument{Val: from}, types.JSONDocument{Val: to})
+	require.NoError(t, err)
+
+	for name, differ := range map[string]JsonDiffer{"indexed": indexed, "in memory": inMemory} {
+		t.Run(name, func(t *testing.T) {
+			var previous []byte
+			count := 0
+			for {
+				diff, err := differ.Next(ctx)
+				if err == io.EOF {
+					break
+				}
+				require.NoError(t, err)
+				if previous != nil {
+					require.Negative(t, CompareJsonDiffKeys(previous, diff.Key), "%v was emitted before %v", previous, diff.Key)
+				}
+				previous = bytes.Clone(diff.Key)
+				count++
+			}
+			require.Equal(t, 305, count)
+		})
 	}
 }
