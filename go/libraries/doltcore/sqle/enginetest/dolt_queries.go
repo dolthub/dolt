@@ -530,6 +530,44 @@ var DoltScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "dolt_status errors on irreconcilable dolt_ignore patterns",
+		SetUpScript: []string{
+			"INSERT INTO dolt_ignore VALUES ('*_ignore', true), ('commit_*', false);",
+			"CREATE TABLE commit_ignore (pk int primary key);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "SELECT * FROM dolt_status;",
+				ExpectedErrStr: "the table commit_ignore matches conflicting patterns in dolt_ignore:\nignored:     *_ignore\nnot ignored: commit_*",
+			},
+			{
+				// dolt_status_ignored reports a table matched by conflicting patterns as not ignored
+				Query:    "SELECT table_name, staged, status, ignored FROM dolt_status_ignored WHERE table_name = 'commit_ignore';",
+				Expected: []sql.Row{{"commit_ignore", byte(0), "new table", false}},
+			},
+		},
+	},
+	{
+		Name: "dolt_status shows tracked tables that match dolt_ignore patterns",
+		SetUpScript: []string{
+			"INSERT INTO dolt_ignore VALUES ('scratch_*', true);",
+			"CREATE TABLE scratch_one (pk int primary key);",
+			"CALL DOLT_ADD('--force', 'scratch_one');",
+			"CALL DOLT_COMMIT('-m', 'track scratch_one');",
+			"INSERT INTO scratch_one VALUES (1);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT table_name, staged, status FROM dolt_status WHERE table_name = 'scratch_one';",
+				Expected: []sql.Row{{"scratch_one", byte(0), "modified"}},
+			},
+			{
+				Query:    "SELECT table_name, staged, status, ignored FROM dolt_status_ignored WHERE table_name = 'scratch_one';",
+				Expected: []sql.Row{{"scratch_one", byte(0), "modified", false}},
+			},
+		},
+	},
+	{
 		Name: "dolt_status reports AUTO_INCREMENT value changes",
 		// See https://github.com/dolthub/dolt/issues/11145
 		SetUpScript: []string{
@@ -1067,6 +1105,34 @@ var DoltScripts = []queries.ScriptTest{
 				Query: "select a1.* from a as of @second_commit a1 " +
 					"left join a as of @second_commit a2 on a1.pk = a2.pk where a2.pk is null order by 1",
 				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
+		Name: "left outer merge join with a single matching right row per key and non-merge filter (https://github.com/dolthub/doltgresql/issues/3939)",
+		SetUpScript: []string{
+			"create table r (id varchar(4) primary key, grp varchar(4) not null, key(grp))",
+			"create table l (id varchar(4) primary key, k varchar(4), m varchar(4) not null, st varchar(10) not null, key(k), key(m))",
+			"insert into r values ('0a','01'),('14','01'),('1e','02')",
+			"insert into l values ('a1','0a','02','active'),('a2','0a','01','active'),('b1','14','01','active'),('b2','1e','02','active'),('b3','1e','02','removed'),('b4',null,'02','active'),('b5','14','09','active'),('b6','1e','09','active')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: "select /*+ JOIN_ORDER(f, s) MERGE_JOIN(f, s) */ f.id, s.id from l f " +
+					"left join r s on s.id = f.k and s.grp = f.m where f.st = 'active' and f.k is not null order by 1",
+				Expected: []sql.Row{
+					{"a1", nil},
+					{"a2", "0a"},
+					{"b1", "14"},
+					{"b2", "1e"},
+					{"b5", nil},
+					{"b6", nil},
+				},
+			},
+			{
+				Query: "select /*+ JOIN_ORDER(f, s) MERGE_JOIN(f, s) */ f.id from l f " +
+					"left join r s on s.id = f.k and s.grp = f.m where f.st = 'active' and f.k is not null and s.id is null order by 1",
+				Expected: []sql.Row{{"a1"}, {"b5"}, {"b6"}},
 			},
 		},
 	},
