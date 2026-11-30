@@ -76,6 +76,27 @@ func twoBranchSetup(seed, onMain, onOther []string) []string {
 
 var MergeScripts = []queries.ScriptTest{
 	{
+		Name: "dolt_merge with flags but no branch name returns an error",
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "CALL DOLT_MERGE();",
+				ExpectedErrStr: "error: Please specify a branch to merge",
+			},
+			{
+				Query:          "CALL DOLT_MERGE('-m', 'msg');",
+				ExpectedErrStr: "error: Please specify a branch to merge",
+			},
+			{
+				Query:          "CALL DOLT_MERGE('-m', '-m');",
+				ExpectedErrStr: "error: Please specify a branch to merge",
+			},
+			{
+				Query:          "CALL DOLT_MERGE('--no-ff');",
+				ExpectedErrStr: "error: Please specify a branch to merge",
+			},
+		},
+	},
+	{
 		// main sets row 1's a to 4 and other sets its b to 6, each valid. Merged, g = a + b is 10, which duplicates row
 		// 2's g in the unique index on it, so the merge records a violation.
 		Name:    "merge whose generated value violates a unique key only once computed",
