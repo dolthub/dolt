@@ -133,6 +133,9 @@ type Controller struct {
 	replicationClients []*replicationServiceClient
 	authDbReplicas     []*authDbReplica
 	commithooks        []*commithook
+	// commitHooksStarted is set by RunCommitHooks. Until then, newly
+	// registered hooks are left for RunCommitHooks to start.
+	commitHooksStarted bool
 
 	priv ed25519.PrivateKey
 	pub  ed25519.PublicKey
@@ -348,13 +351,20 @@ func (c *Controller) SetSqlContextFactory(ctxF SqlContextFactory) {
 	c.sqlCtxFactory = ctxF
 }
 
-// RunCommitHooks starts replicating the databases which existed at startup.
+// RunCommitHooks starts replicating the databases registered so far, and
+// any database created later starts replicating when it is registered.
 // Call it only once the cluster remotesapi server is listening: a standby
 // authenticates our replication requests by fetching our JWKS from it.
 func (c *Controller) RunCommitHooks(bt *sql.BackgroundThreads) error {
 	if c == nil {
 		return nil
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.commitHooksStarted {
+		return nil
+	}
+	c.commitHooksStarted = true
 	for _, hook := range c.commithooks {
 		err := hook.Run(bt, c.sqlCtxFactory)
 		if err != nil {
@@ -732,10 +742,17 @@ func (c *Controller) roleAndEpoch() (Role, int) {
 	return c.role, c.epoch
 }
 
-func (c *Controller) registerCommitHook(hook *commithook) {
+// registerCommitHook adds a hook for a newly created database. If
+// replication has already started, it starts the hook; otherwise
+// RunCommitHooks will.
+func (c *Controller) registerCommitHook(hook *commithook, bt *sql.BackgroundThreads) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.commithooks = append(c.commithooks, hook)
+	if !c.commitHooksStarted {
+		return nil
+	}
+	return hook.Run(bt, c.sqlCtxFactory)
 }
 
 func (c *Controller) GetClusterStatus() []clusterdb.ReplicaStatus {
