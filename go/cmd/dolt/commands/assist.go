@@ -43,6 +43,7 @@ import (
 const (
 	providerOpenAi     = "openai"
 	providerOrcaRouter = "orcarouter"
+	providerCustom     = "custom"
 	openAiApiBase      = "https://api.openai.com/v1"
 	orcaRouterApiBase  = "https://api.orcarouter.ai/v1"
 	openAiDefaultModel = "gpt-5.6-terra"
@@ -53,15 +54,78 @@ var assistDocs = cli.CommandDocumentationContent{
 	ShortDesc: "Assists with dolt commands and queries.",
 	LongDesc: `Assists with dolt commands and queries. Can run dolt commands or SQL queries on your behalf based on your questions or instructions, as well as answer questions about your database.
 
-Powered by a chat API. An API key is required. By default the assistant uses OpenAI's chat API, so set the OPENAI_API_KEY environment variable. To use OrcaRouter instead, pass --provider orcarouter and set the ORCAROUTER_API_KEY environment variable. OrcaRouter is an OpenAI-compatible AI gateway that routes to many models from a single endpoint (https://www.orcarouter.ai).
+Powered by a chat API. By default the assistant uses OpenAI's chat API, so set the OPENAI_API_KEY environment variable. To use OrcaRouter instead, pass --provider orcarouter and set the ORCAROUTER_API_KEY environment variable. OrcaRouter is an OpenAI-compatible AI gateway that routes to many models from a single endpoint (https://www.orcarouter.ai).
+
+To use any other OpenAI-compatible chat completions API (for example a hosted inference service, or a local server such as Ollama, vLLM or LM Studio), pass --provider custom along with --api-base and --model. The API key for a custom provider is read from the DOLT_ASSIST_API_KEY environment variable; if it is not set, requests are sent without an Authorization header.
+
+--api-base can also be used with the openai and orcarouter providers to send requests through a proxy or a compatible gateway.
 `,
 	Synopsis: []string{
-		"[--debug] [--model {{.LessThan}}modelId{{.GreaterThan}}] [--provider {{.LessThan}}provider{{.GreaterThan}}]",
+		"[--debug] [--model {{.LessThan}}modelId{{.GreaterThan}}] [--provider {{.LessThan}}provider{{.GreaterThan}}] [--api-base {{.LessThan}}url{{.GreaterThan}}]",
 	},
 }
 
 type Assist struct {
 	messages []string
+}
+
+// assistProvider is the chat API endpoint configuration that dolt assist talks to.
+type assistProvider struct {
+	// name is shown to the user in the welcome banner and the data-sharing disclaimer.
+	name string
+	// apiBaseUrl is the base of an OpenAI-compatible API; "/chat/completions" is appended to it.
+	apiBaseUrl string
+	// apiKey is sent as a bearer token. It may be empty for a custom provider, in which case no
+	// Authorization header is sent.
+	apiKey string
+	model  string
+}
+
+// resolveAssistProvider determines the chat API endpoint, credentials and model from the command's
+// arguments and the environment.
+func resolveAssistProvider(apr *argparser.ArgParseResults, lookupEnv func(string) (string, bool)) (assistProvider, error) {
+	provider := apr.GetValueOrDefault("provider", providerOpenAi)
+	apiBase, hasApiBase := apr.GetValue("api-base")
+	apiBase = strings.TrimRight(strings.TrimSpace(apiBase), "/")
+	if hasApiBase && apiBase == "" {
+		return assistProvider{}, fmt.Errorf("--api-base must not be empty")
+	}
+
+	var p assistProvider
+	var apiKeyEnv string
+	switch provider {
+	case providerOpenAi:
+		apiKeyEnv, p.apiBaseUrl, p.model, p.name = dconfig.EnvOpenAiKey, openAiApiBase, openAiDefaultModel, "OpenAI"
+	case providerOrcaRouter:
+		apiKeyEnv, p.apiBaseUrl, p.model, p.name = dconfig.EnvOrcaRouterKey, orcaRouterApiBase, orcaRouterModel, "OrcaRouter"
+	case providerCustom:
+		if !hasApiBase {
+			return assistProvider{}, fmt.Errorf("--provider %s requires --api-base, the base URL of an OpenAI-compatible API (e.g. https://api.example.com/v1)", providerCustom)
+		}
+		if _, ok := apr.GetValue("model"); !ok {
+			return assistProvider{}, fmt.Errorf("--provider %s requires --model", providerCustom)
+		}
+		p.apiBaseUrl, p.name = apiBase, apiBase
+		// The key is optional: local OpenAI-compatible servers often don't need one.
+		p.apiKey, _ = lookupEnv(dconfig.EnvDoltAssistApiKey)
+	default:
+		return assistProvider{}, fmt.Errorf("unknown provider %q. Supported providers are %q, %q and %q",
+			provider, providerOpenAi, providerOrcaRouter, providerCustom)
+	}
+
+	if provider != providerCustom {
+		apiKey, ok := lookupEnv(apiKeyEnv)
+		if !ok {
+			return assistProvider{}, fmt.Errorf("could not find %s API key. Please set the %s environment variable", p.name, apiKeyEnv)
+		}
+		p.apiKey = apiKey
+		if hasApiBase {
+			p.apiBaseUrl = apiBase
+		}
+	}
+
+	p.model = apr.GetValueOrDefault("model", p.model)
+	return p, nil
 }
 
 var _ cli.Command = &Assist{}
@@ -82,39 +146,27 @@ func (a *Assist) Exec(ctx context.Context, commandStr string, args []string, dEn
 	a.messages = make([]string, 0)
 
 	ap := a.ArgParser()
-	helpPr, _ := cli.HelpAndUsagePrinters(cli.CommandDocsForCommandString(commandStr, addDocs, ap))
+	helpPr, _ := cli.HelpAndUsagePrinters(cli.CommandDocsForCommandString(commandStr, assistDocs, ap))
 	apr := cli.ParseArgsOrDie(ap, args, helpPr)
 
-	provider := apr.GetValueOrDefault("provider", providerOpenAi)
-
-	var apiKeyEnv, apiBaseUrl, defaultModel, providerName string
-	switch provider {
-	case providerOpenAi:
-		apiKeyEnv, apiBaseUrl, defaultModel, providerName = dconfig.EnvOpenAiKey, openAiApiBase, openAiDefaultModel, "OpenAI"
-	case providerOrcaRouter:
-		apiKeyEnv, apiBaseUrl, defaultModel, providerName = dconfig.EnvOrcaRouterKey, orcaRouterApiBase, orcaRouterModel, "OrcaRouter"
-	default:
-		cli.PrintErrf("Unknown provider %q. Supported providers are %q and %q.\n", provider, providerOpenAi, providerOrcaRouter)
+	provider, err := resolveAssistProvider(apr, os.LookupEnv)
+	if err != nil {
+		cli.PrintErrf("error: %s\n", err.Error())
 		return 1
 	}
 
-	apiKey, ok := os.LookupEnv(apiKeyEnv)
-	if !ok {
-		cli.PrintErrf("Could not find %s API key. Please set the %s environment variable.\n", providerName, apiKeyEnv)
-		return 1
-	}
-
-	model := apr.GetValueOrDefault("model", defaultModel)
 	debug := apr.Contains("debug")
 
 	sqlEng, dbName, err := engine.NewSqlEngineForEnv(ctx, dEnv)
 	if err != nil {
+		cli.PrintErrf("error: %s\n", err.Error())
 		return 1
 	}
 	defer sqlEng.Close()
 
 	sqlCtx, err := sqlEng.NewLocalContext(ctx)
 	if err != nil {
+		cli.PrintErrf("error: %s\n", err.Error())
 		return 1
 	}
 	defer sql.SessionEnd(sqlCtx.Session)
@@ -124,20 +176,24 @@ func (a *Assist) Exec(ctx context.Context, commandStr string, args []string, dEn
 
 	a.messages, err = getInitialPrompt(sqlCtx, sqlEng, dEnv)
 	if err != nil {
+		cli.PrintErrf("error: %s\n", err.Error())
 		return 1
 	}
 
 	scanner := bufio.NewScanner(cli.InStream)
-	cli.Println("# Welcome to the Dolt Assistant, powered by ChatGPT.\n# Type your question or command, or exit to quit.")
+	cli.Println(fmt.Sprintf("# Welcome to the Dolt Assistant, powered by %s.\n# Type your question or command, or exit to quit.", provider.name))
 	cli.Println("")
 
-	if !agreeToTerms(scanner, providerName) {
+	if !agreeToTerms(scanner, provider.name) {
 		return 0
 	}
 
 	cli.Print("> ")
 
-	scanner.Scan()
+	// Stop at end of input rather than sending empty queries to the chat API in a loop.
+	if !scanner.Scan() {
+		return 0
+	}
 	input := strings.TrimSpace(scanner.Text())
 	if input == "exit" {
 		return 0
@@ -149,7 +205,9 @@ func (a *Assist) Exec(ctx context.Context, commandStr string, args []string, dEn
 		// Prompt for user input if the last response was terminal
 		if !cont {
 			cli.Print("\n> ")
-			scanner.Scan()
+			if !scanner.Scan() {
+				return 0
+			}
 			input := strings.TrimSpace(scanner.Text())
 			if input == "exit" {
 				return 0
@@ -158,8 +216,9 @@ func (a *Assist) Exec(ctx context.Context, commandStr string, args []string, dEn
 			query = input
 		}
 
-		response, err := a.queryGpt(ctx, apiKey, apiBaseUrl, model, query, debug)
+		response, err := a.queryGpt(ctx, provider.apiKey, provider.apiBaseUrl, provider.model, query, debug)
 		if err != nil {
+			cli.PrintErrf("error: %s\n", err.Error())
 			return 1
 		}
 
@@ -407,7 +466,9 @@ func (a *Assist) queryGpt(ctx context.Context, apiKey, apiBaseUrl, modelId, quer
 	}
 
 	req.Header.Add("Content-Type", `application/json`)
-	req.Header.Add("Authorization", "Bearer "+apiKey)
+	if apiKey != "" {
+		req.Header.Add("Authorization", "Bearer "+apiKey)
+	}
 
 	respChan := make(chan string)
 	errChan := make(chan error)
@@ -419,10 +480,16 @@ func (a *Assist) queryGpt(ctx context.Context, apiKey, apiBaseUrl, modelId, quer
 			errChan <- err
 			return
 		}
+		defer response.Body.Close()
 
 		body, err := io.ReadAll(response.Body)
 		if err != nil {
 			errChan <- err
+			return
+		}
+
+		if response.StatusCode < 200 || response.StatusCode > 299 {
+			errChan <- fmt.Errorf("chat API request to %s failed with status %s: %s", url, response.Status, strings.TrimSpace(string(body)))
 			return
 		}
 
@@ -645,8 +712,13 @@ func (a Assist) ArgParser() *argparser.ArgParser {
 		"The ID of the chat model to use for the assistant. Defaults to gpt-5.6-terra for OpenAI. "+
 			"See https://platform.openai.com/docs/models/overview for a full list of OpenAI models.")
 	ap.SupportsString("provider", "p", "provider",
-		"The chat API provider to use. One of \"openai\" (default) or \"orcarouter\". When set to \"orcarouter\", "+
-			"the ORCAROUTER_API_KEY environment variable must be set and the default model is orcarouter/auto.")
+		"The chat API provider to use. One of \"openai\" (default), \"orcarouter\" or \"custom\". When set to \"orcarouter\", "+
+			"the ORCAROUTER_API_KEY environment variable must be set and the default model is orcarouter/auto. When set to "+
+			"\"custom\", --api-base and --model are required and the API key is read from the optional DOLT_ASSIST_API_KEY "+
+			"environment variable.")
+	ap.SupportsString("api-base", "", "url",
+		"The base URL of an OpenAI-compatible chat API, e.g. https://api.example.com/v1. \"/chat/completions\" is "+
+			"appended to it. Required with --provider custom; overrides the default URL for other providers.")
 	ap.SupportsFlag("debug", "d", "log API requests to and from the assistant")
 	return ap
 }
