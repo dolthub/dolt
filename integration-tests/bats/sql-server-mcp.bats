@@ -189,6 +189,9 @@ EOF
   # --mcp-database without --mcp-port should fail
   run dolt sql-server --host 0.0.0.0 --port="$SQL_PORT" --socket "dolt.$SQL_PORT.sock" --mcp-database somedb
   [ $status -ne 0 ]
+  # --mcp-host without --mcp-port should fail
+  run dolt sql-server --host 0.0.0.0 --port="$SQL_PORT" --socket "dolt.$SQL_PORT.sock" --mcp-host 127.0.0.1
+  [ $status -ne 0 ]
 }
 
 @test "sql-server-mcp: restart with same --mcp-port succeeds after stop" {
@@ -253,4 +256,45 @@ EOF
   [ $status -eq 0 ]
   run grep -E "information_schema|mysql|repo1" "$OUT_CALL"
   [ $status -eq 0 ]
+}
+
+@test "sql-server-mcp: MCP binds localhost by default, even when SQL binds all interfaces" {
+  cd repo1
+  PORT=$( definePORT )
+  MCP_PORT=$( definePORT )
+  dolt sql-server --host 0.0.0.0 --port="$PORT" --socket "dolt.$PORT.sock" --mcp-port "$MCP_PORT" --mcp-user root > log.txt 2>&1 &
+  SERVER_PID=$!
+  wait_for_connection $PORT 8500
+  run wait_for_mcp_port "$MCP_PORT" 8500
+  [ $status -eq 0 ]
+
+  run cat log.txt
+  log_output_has "MCP server with Config HP=[^|]*127\.0\.0\.1:$MCP_PORT[^0-9]"
+  log_output_has "SQL_HP=[^|]*127\.0\.0\.1:$PORT[^0-9]"
+}
+
+@test "sql-server-mcp: --mcp-host sets the MCP bind address" {
+  cd repo1
+  PORT=$( definePORT )
+  MCP_PORT=$( definePORT )
+  dolt sql-server --port="$PORT" --socket "dolt.$PORT.sock" --mcp-host 0.0.0.0 --mcp-port "$MCP_PORT" --mcp-user root > log.txt 2>&1 &
+  SERVER_PID=$!
+  wait_for_connection $PORT 8500
+  run wait_for_mcp_port "$MCP_PORT" 8500
+  [ $status -eq 0 ]
+
+  run cat log.txt
+  log_output_has "MCP server with Config HP=[^|]*(0\.0\.0\.0|\[::\]):$MCP_PORT[^0-9]"
+}
+
+@test "sql-server-mcp: enabling MCP does not change the root account's host" {
+  cd repo1
+  MCP_PORT=$( definePORT )
+  start_sql_server_with_args --host 0.0.0.0 --mcp-port "$MCP_PORT" --mcp-user root
+  run wait_for_mcp_port "$MCP_PORT" 8500
+  [ $status -eq 0 ]
+
+  run dolt sql -r csv -q "SELECT host FROM mysql.user WHERE user = 'root'"
+  [ $status -eq 0 ]
+  [ "${lines[1]}" = "localhost" ]
 }

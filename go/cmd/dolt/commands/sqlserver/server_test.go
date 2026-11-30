@@ -702,6 +702,7 @@ listener:
 
 # mcp_server:
   # port: 7007
+  # host: localhost
   # user: root
   # password: ""
   # database: ""

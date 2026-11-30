@@ -16,14 +16,17 @@ package sqlserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"strconv"
+	"time"
 
+	mcpserver "github.com/mark3labs/mcp-go/server"
 	"github.com/sirupsen/logrus"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
-	"golang.org/x/sync/errgroup"
 
 	pkgmcp "github.com/dolthub/dolt-mcp/mcp/pkg"
 	mcpdb "github.com/dolthub/dolt-mcp/mcp/pkg/db"
@@ -34,6 +37,7 @@ import (
 // MCPConfig encapsulates MCP-specific configuration for the sql-server
 type MCPConfig struct {
 	Port     *int
+	Host     string
 	User     *string
 	Password *string
 	Database *string
@@ -100,108 +104,107 @@ func zapToLogrusLevel(l zapcore.Level) logrus.Level {
 	}
 }
 
-// mcpInit validates and reserves the MCP port
-func mcpInit(cfg *Config) func(context.Context) error {
-	return func(context.Context) error {
-		addr := net.JoinHostPort("0.0.0.0", strconv.Itoa(*cfg.MCP.Port))
-		l, err := net.Listen("tcp", addr)
-		if err != nil {
-			return err
-		}
-		_ = l.Close()
-		return nil
+// mcpSQLHost returns the host the MCP server dials to reach the SQL listener: the
+// listener's own host, or loopback when the listener binds a wildcard address.
+func mcpSQLHost(sqlHost string) string {
+	if sqlHost == "" {
+		return "127.0.0.1"
+	}
+	if ip := net.ParseIP(sqlHost); ip != nil && ip.IsUnspecified() {
+		return "127.0.0.1"
+	}
+	return sqlHost
+}
+
+// mcpService serves the MCP HTTP server alongside sql-server.
+type mcpService struct {
+	cfg  *Config
+	lgr  *logrus.Logger
+	lis  net.Listener
+	srv  *http.Server
+	done chan struct{}
+}
+
+// Init builds the MCP server and binds its listener on the configured host and port.
+func (s *mcpService) Init(context.Context) error {
+	cfg := s.cfg
+	if cfg.MCP.User == nil || *cfg.MCP.User == "" {
+		return errors.New("MCP user not defined")
+	}
+
+	// Logger for MCP (prefix and level inherited from logrus)
+	logger := newZapFromLogrusWithPrefix(s.lgr, "[dolt-mcp] ")
+
+	password := ""
+	if cfg.MCP.Password != nil {
+		password = *cfg.MCP.Password
+	}
+	dbName := ""
+	if cfg.MCP.Database != nil {
+		dbName = *cfg.MCP.Database
+	}
+	dbConf := mcpdb.Config{
+		Host:         mcpSQLHost(cfg.ServerConfig.Host()),
+		Port:         cfg.ServerConfig.Port(),
+		User:         *cfg.MCP.User,
+		Password:     password,
+		DatabaseName: dbName,
+	}
+
+	// The library's HTTP server only listens on ":<port>", so we use it to build the
+	// MCP server and its tools, and serve that from our own listener.
+	mcpSrv, err := pkgmcp.NewMCPHTTPServer(
+		logger,
+		dbConf,
+		*cfg.MCP.Port,
+		nil, // jwkClaimsMap
+		"",  // jwkUrl
+		nil, // tlsConfig
+		toolsets.WithToolSet(&toolsets.PrimitiveToolSetV1{}),
+	)
+	if err != nil {
+		return fmt.Errorf("failed to create Dolt MCP HTTP server: %w", err)
+	}
+	s.srv = &http.Server{
+		Handler: mcpserver.NewStreamableHTTPServer(mcpSrv.MCP(), mcpserver.WithLogger(pkgmcp.NewZapUtilLogger(logger))),
+	}
+
+	addr := net.JoinHostPort(cfg.MCP.Host, strconv.Itoa(*cfg.MCP.Port))
+	s.lis, err = net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	s.done = make(chan struct{})
+
+	// HP is the MCP HTTP bind host:port; SQL_HP is the SQL server host:port used by MCP.
+	s.lgr.Infof("Starting Dolt MCP server with Config HP=\"%s\"|SQL_HP=\"%s\"|U=\"%s\"|DB=\"%s\"",
+		s.lis.Addr(), net.JoinHostPort(dbConf.Host, strconv.Itoa(dbConf.Port)), dbConf.User, dbName)
+	return nil
+}
+
+func (s *mcpService) Run(context.Context) {
+	defer close(s.done)
+	s.lgr.Infof("Dolt MCP server ready. Accepting connections.")
+	if err := s.srv.Serve(s.lis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		s.lgr.WithField("component", "dolt-mcp").Errorf("error serving Dolt MCP server: %v", err)
 	}
 }
 
-// mcpRun starts the MCP HTTP server and wires lifecycle to errgroup
-func mcpRun(cfg *Config, lgr *logrus.Logger, cancelPtr *context.CancelFunc, groupPtr **errgroup.Group) func(context.Context) {
-	return func(ctx context.Context) {
-		// Logger for MCP (prefix and level inherited from logrus)
-		logger := newZapFromLogrusWithPrefix(lgr, "[dolt-mcp] ")
-
-		if cfg.MCP.User == nil || *cfg.MCP.User == "" {
-			lgr.WithField("component", "dolt-mcp").Error("MCP user not defined")
-			return
-		}
-
-		// Build DB config
-		password := ""
-		if cfg.MCP.Password != nil {
-			password = *cfg.MCP.Password
-		}
-		dbName := ""
-		if cfg.MCP.Database != nil {
-			dbName = *cfg.MCP.Database
-		}
-		dbConf := mcpdb.Config{
-			Host:         "127.0.0.1",
-			Port:         cfg.ServerConfig.Port(),
-			User:         *cfg.MCP.User,
-			Password:     password,
-			DatabaseName: dbName,
-		}
-
-		// Announce MCP startup using a concise config string similar to the main server
-		// HP is the MCP HTTP bind host:port; SQL_HP is the SQL server host:port used by MCP.
-		mcpBindHost := "0.0.0.0"
-		confInfo := fmt.Sprintf("HP=\"%s:%d\"|SQL_HP=\"%s:%d\"|U=\"%s\"|DB=\"%s\"", mcpBindHost, *cfg.MCP.Port, dbConf.Host, dbConf.Port, *cfg.MCP.User, dbName)
-		lgr.Infof("Starting Dolt MCP server with Config %s", confInfo)
-
-		srv, err := pkgmcp.NewMCPHTTPServer(
-			logger,
-			dbConf,
-			*cfg.MCP.Port,
-			nil, // jwkClaimsMap
-			"",  // jwkUrl
-			nil, // tlsConfig
-			toolsets.WithToolSet(&toolsets.PrimitiveToolSetV1{}),
-		)
-		if err != nil {
-			lgr.WithField("component", "dolt-mcp").Errorf("failed to start Dolt MCP HTTP server: %v", err)
-			return
-		}
-
-		runCtx, cancel := context.WithCancel(ctx)
-		*cancelPtr = cancel
-		g, gctx := errgroup.WithContext(runCtx)
-		g.Go(func() error {
-			// Log readiness from the parent logger so it appears in Dolt output
-			lgr.Infof("Dolt MCP server ready. Accepting connections.")
-			srv.ListenAndServe(gctx)
-			return nil
-		})
-		*groupPtr = g
+func (s *mcpService) Stop(rs svcs.RunState) error {
+	if rs == svcs.RunNotInvoked {
+		return s.lis.Close()
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := s.srv.Shutdown(ctx)
+	<-s.done
+	return err
 }
 
-// mcpStop gracefully stops the MCP server by cancelling context and waiting for the errgroup
-func mcpStop(cancelPtr *context.CancelFunc, groupPtr **errgroup.Group) func(svcs.RunState) error {
-	return func(rs svcs.RunState) error {
-		if rs == svcs.RunNotInvoked {
-			return nil
-		}
-		if *cancelPtr != nil {
-			(*cancelPtr)()
-		}
-		if *groupPtr != nil {
-			return (*groupPtr).Wait()
-		}
-		return nil
-	}
-}
-
-// registerMCPService wires the MCP service into the controller using helper funcs
+// registerMCPService wires the MCP service into the controller.
 func registerMCPService(controller *svcs.Controller, cfg *Config, lgr *logrus.Logger) {
 	if cfg.MCP == nil || cfg.MCP.Port == nil || *cfg.MCP.Port <= 0 {
 		return
 	}
-	var cancel context.CancelFunc
-	var group *errgroup.Group
-
-	svc := &svcs.AnonService{
-		InitF: mcpInit(cfg),
-		RunF:  mcpRun(cfg, lgr, &cancel, &group),
-		StopF: mcpStop(&cancel, &group),
-	}
-	_ = controller.Register(svc)
+	_ = controller.Register(&mcpService{cfg: cfg, lgr: lgr})
 }

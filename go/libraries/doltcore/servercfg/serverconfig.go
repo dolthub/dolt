@@ -74,6 +74,7 @@ const (
 	DefaultMetricsHost               = ""
 	DefaultMetricsPort               = -1
 	DefaultMCPPort                   = 7007
+	DefaultMCPHost                   = "localhost"
 	DefaultAllowCleartextPasswords   = false
 	DefaultMySQLUnixSocketFilePath   = "/tmp/mysql.sock"
 	DefaultMaxLoggedQueryLen         = 0
@@ -235,6 +236,8 @@ type ServerConfig interface {
 	RemotesapiReadOnly() *bool
 	// MCPPort returns the port for the MCP HTTP server if configured.
 	MCPPort() *int
+	// MCPHost returns the host the MCP HTTP server binds to if configured.
+	MCPHost() *string
 	// MCPUser returns the SQL user MCP should connect as if configured.
 	MCPUser() *string
 	// MCPPassword returns the SQL password MCP should use if configured.
