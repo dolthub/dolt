@@ -61,7 +61,8 @@ jobs:
                 echo "skipping enginetests for -race"
               fi
             else
-              go test -vet=off -timeout 45m "${file_arr[$i]}"
+              # Non-ubuntu jobs already run without -race, so include non-race tests here.
+              DOLT_TEST_RUN_NON_RACE_TESTS=true go test -vet=off -timeout 45m "${file_arr[$i]}"
             fi
             succeeded=$(echo "$?")
             if [ "$succeeded" -ne 0 ]; then
@@ -73,15 +74,11 @@ jobs:
           MATRIX_OS: ${{ matrix.os }}
           MSYS2_LOCATION: ${{ steps.toolchain.outputs.msys2-location }}
   noracetest:
-    name: Go tests - no race
+    name: Go tests - no race (ubuntu-22.04)
     defaults:
       run:
         shell: bash
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ macos-latest, ubuntu-22.04, windows-latest ]
+    runs-on: ubuntu-22.04
     steps:
       - name: Check deferred CI
         uses: $/.github/actions/check-deferred-ci
@@ -89,16 +86,10 @@ jobs:
           timezone: ${{ vars.CI_TIMEZONE || 'America/Los_Angeles' }}
       - uses: actions/checkout@v6
       - name: Set up Go toolchain
-        id: toolchain
         uses: ./.github/actions/setup-go-toolchain
       - name: Test All
         working-directory: ./go
         run: |
-          if [ "$MATRIX_OS" == 'windows-latest' ]; then
-            export PATH=$(cygpath -u "$MSYS2_LOCATION"/ucrt64/bin):"$PATH"
-          fi
           go test -vet=off -timeout 30m ./libraries/doltcore/sqle/integration_test
         env:
-          MATRIX_OS: ${{ matrix.os }}
           DOLT_TEST_RUN_NON_RACE_TESTS: "true"
-          MSYS2_LOCATION: ${{ steps.toolchain.outputs.msys2-location }}
