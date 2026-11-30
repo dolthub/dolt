@@ -180,6 +180,131 @@ func TestInitRepo(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// TestFailedInitCleanup checks that failed initialization preserves the original directory and can be retried.
+func TestFailedInitCleanup(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		name := "fresh directory"
+		if existing {
+			name = "existing configuration and cache"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir, home := t.TempDir(), t.TempDir()
+			doltDir := filepath.Join(dir, dbfactory.DoltDir)
+			configPath := filepath.Join(doltDir, configFile)
+			cachePath := filepath.Join(doltDir, dbfactory.GitRemoteCacheDirName, "cached")
+			const configData = `{"user.name":"original"}`
+			if existing {
+				require.NoError(t, os.MkdirAll(filepath.Dir(cachePath), 0755))
+				require.NoError(t, os.Mkdir(filepath.Join(doltDir, TmpDirName), 0755))
+				require.NoError(t, os.WriteFile(configPath, []byte(configData), 0600))
+				require.NoError(t, os.WriteFile(cachePath, []byte("cache"), 0600))
+			}
+
+			dEnv := createFileTestEnv(t, dir, home)
+			defer dEnv.Close()
+			err := dEnv.InitRepo(context.Background(), types.Format_DOLT, "", "user@example.com", DefaultInitBranch)
+			require.ErrorContains(t, err, "empty author name")
+			if existing {
+				data, err := os.ReadFile(configPath)
+				require.NoError(t, err)
+				assert.Equal(t, configData, string(data))
+				data, err = os.ReadFile(cachePath)
+				require.NoError(t, err)
+				assert.Equal(t, "cache", string(data))
+				assert.DirExists(t, filepath.Join(doltDir, TmpDirName))
+			} else {
+				require.NoDirExists(t, doltDir)
+			}
+
+			retry := createFileTestEnv(t, dir, home)
+			defer retry.Close()
+			require.NoError(t, retry.InitRepo(context.Background(), types.Format_DOLT, "user", "user@example.com", DefaultInitBranch))
+		})
+	}
+}
+
+// TestInitRejectsInvalidDestination verifies a failed preflight leaves the destination alone.
+func TestInitRejectsInvalidDestination(t *testing.T) {
+	t.Run("existing repository and local configuration", func(t *testing.T) {
+		dEnv, fs := createTestEnv(true, true)
+		state, err := fs.ReadFile(getRepoStateFile())
+		require.NoError(t, err)
+		err = dEnv.InitRepo(context.Background(), types.Format_DOLT, "user", "user@example.com", DefaultInitBranch)
+		require.ErrorIs(t, err, ErrCannotCreateDoltDirAlreadyExists)
+		after, err := fs.ReadFile(getRepoStateFile())
+		require.NoError(t, err)
+		require.Equal(t, state, after)
+		require.True(t, dEnv.HasDoltDataDir())
+	})
+
+	t.Run("missing working directory", func(t *testing.T) {
+		dEnv, fs := createTestEnv(false, false)
+		require.NoError(t, fs.Delete(workingDir, false))
+		err := dEnv.InitRepo(context.Background(), types.Format_DOLT, "user", "user@example.com", DefaultInitBranch)
+		require.ErrorIs(t, err, ErrCannotCreateDirDoesNotExist)
+		exists, _ := fs.Exists(workingDir)
+		require.False(t, exists)
+	})
+}
+
+// TestInitPreservesDoltDirSymlink checks both occupied and dangling .dolt links.
+func TestInitPreservesDoltDirSymlink(t *testing.T) {
+	for _, targetExists := range []bool{true, false} {
+		name := "dangling"
+		if targetExists {
+			name = "occupied"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir, home := t.TempDir(), t.TempDir()
+			target := filepath.Join(t.TempDir(), "target")
+			dataDir := filepath.Join(target, dbfactory.DataDir)
+			marker := filepath.Join(dataDir, "existing")
+			if targetExists {
+				require.NoError(t, os.MkdirAll(dataDir, 0755))
+				require.NoError(t, os.WriteFile(marker, []byte("preserve me"), 0600))
+			}
+
+			link := filepath.Join(dir, dbfactory.DoltDir)
+			if err := os.Symlink(target, link); err != nil {
+				t.Skipf("creating a directory symlink requires filesystem support: %v", err)
+			}
+			dEnv := createFileTestEnv(t, dir, home)
+			defer dEnv.Close()
+			err := dEnv.InitRepo(context.Background(), types.Format_DOLT, "", "user@example.com", DefaultInitBranch)
+			require.Error(t, err)
+			if targetExists {
+				require.ErrorIs(t, err, ErrCannotCreateDoltDirAlreadyExists)
+			}
+			gotTarget, err := os.Readlink(link)
+			require.NoError(t, err)
+			require.Equal(t, target, gotTarget)
+			if targetExists {
+				data, err := os.ReadFile(marker)
+				require.NoError(t, err)
+				assert.Equal(t, "preserve me", string(data))
+			}
+		})
+	}
+}
+
+// TestInitPreservesDanglingConfig verifies a config symlink survives even when its target is missing.
+func TestInitPreservesDanglingConfig(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, dbfactory.DoltDir), 0755))
+	link, target := filepath.Join(dir, getLocalConfigPath()), filepath.Join(dir, "missing")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("creating a symlink requires filesystem support: %v", err)
+	}
+
+	dEnv := createFileTestEnv(t, dir, t.TempDir())
+	defer dEnv.Close()
+	err := dEnv.InitRepo(context.Background(), types.Format_DOLT, "user", "user@example.com", DefaultInitBranch)
+	require.ErrorIs(t, err, ErrCannotCreateDoltDirAlreadyExists)
+	gotTarget, err := os.Readlink(link)
+	require.NoError(t, err)
+	assert.Equal(t, target, gotTarget)
+}
+
 // TestMigrateWorkingSet tests migrating a repo with the old RepoState fields to a new one
 func TestMigrateWorkingSet(t *testing.T) {
 	t.Skip("This fails under race on ubuntu / mac")
