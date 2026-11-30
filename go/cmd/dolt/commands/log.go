@@ -126,8 +126,8 @@ func (cmd LogCmd) logWithLoggerFunc(ctx context.Context, commandStr string, args
 	return handleErrAndExit(logCommits(apr, logRows, queryist.Queryist, queryist.Context, refs))
 }
 
-// logRefs is the HEAD hash and every branch, remote branch and tag, read with one query and used both to
-// classify arguments and to decorate the output.
+// logRefs is the HEAD hash and every branch, remote branch and tag, read with one query. They are used to tell
+// revision arguments from table arguments, and to print the ref names next to the commits they point to.
 type logRefs struct {
 	headHash string
 	// Each map is keyed by commit hash.
@@ -180,8 +180,9 @@ func (refs *logRefs) branchHashes() []string {
 	return hashes
 }
 
-// collectRevisions returns the leading positional arguments that are revisions, and the index of the first table
-// argument. Without a -- separator, the revisions end at the first argument that does not resolve to a commit.
+// collectRevisions returns the leading positional arguments that are revisions, and the index of the first argument
+// that is not a revision. Without a -- separator, the revisions end at the first argument that does not resolve to
+// a commit.
 func collectRevisions(apr *argparser.ArgParseResults, queryist cli.Queryist, sqlCtx *sql.Context, refs *logRefs) ([]string, int, error) {
 	if apr.PositionalArgsSeparatorIndex >= 0 {
 		return uniqueStrings(apr.Args[:apr.PositionalArgsSeparatorIndex]), apr.PositionalArgsSeparatorIndex, nil
@@ -246,8 +247,9 @@ func uniqueStrings(strs []string) []string {
 	return unique
 }
 
-// collectTables returns the table arguments. Unless they follow a -- separator, each one must exist in one of
-// |revisions|, or in HEAD when there are none, or on any branch when --all is given.
+// collectTables returns the positional arguments from |startIndex| on as table names. Tables after a -- separator
+// are not checked. Otherwise each table must exist in at least one of the searched commits: |revisions|, or HEAD if
+// there are none. With --all, HEAD and every branch are searched as well.
 func collectTables(apr *argparser.ArgParseResults, queryist cli.Queryist, sqlCtx *sql.Context, refs *logRefs, revisions []string, startIndex int) ([]string, error) {
 	tableNames := apr.Args[startIndex:]
 	if apr.PositionalArgsSeparatorIndex >= 0 {
