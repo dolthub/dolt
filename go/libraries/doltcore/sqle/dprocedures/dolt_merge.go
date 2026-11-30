@@ -114,7 +114,7 @@ func doDoltMerge(ctx *sql.Context, args []string) (string, int, int, string, err
 		return "", noConflictsOrViolations, threeWayMerge, "", err
 	}
 
-	if len(args) == 0 {
+	if apr.NArg() == 0 && !apr.Contains(cli.AbortParam) {
 		return "", noConflictsOrViolations, threeWayMerge, "", errors.New("error: Please specify a branch to merge")
 	}
 
