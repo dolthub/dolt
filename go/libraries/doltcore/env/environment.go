@@ -150,12 +150,15 @@ func CloseIncompleteDatabase(dEnv *DoltEnv) error {
 		return err
 	}
 
-	// Close before evicting, and evict without closing: the DoltDB and the cache entry share one
-	// datas.Database, so letting the cache close it as well would double-close the store.
+	return errors.Join(dEnv.closeIncompleteStore(absPath), dbfactory.CloseGitRemotesUnderRoot(absPath))
+}
+
+// closeIncompleteStore releases the destination database and its cache entry before removing its files.
+func (dEnv *DoltEnv) closeIncompleteStore(dir string) error {
+	// The DoltDB and the cache entry share a datas.Database. Close it only once.
 	closeErr := dEnv.Close()
-	cacheErr := dbfactory.DeleteFromSingletonCache(dbfactory.SingletonCacheKeyForDatabaseDir(absPath), false)
-	gitErr := dbfactory.CloseGitRemotesUnderRoot(absPath)
-	return errors.Join(closeErr, cacheErr, gitErr)
+	cacheErr := dbfactory.DeleteFromSingletonCache(dbfactory.SingletonCacheKeyForDatabaseDir(dir), false)
+	return errors.Join(closeErr, cacheErr)
 }
 
 // IncompleteEnv returns a DoltEnv that is incomplete. There are cases where we want to know that the structure
@@ -510,23 +513,70 @@ func (dEnv *DoltEnv) InitRepoWithTime(ctx context.Context, nbf *types.NomsBinFor
 }
 
 func (dEnv *DoltEnv) InitRepoWithCommitMetaGenerator(ctx context.Context, nbf *types.NomsBinFormat, branchName string, commitMeta datas.CommitMetaGenerator) error {
+	cleanup, err := dEnv.prepareInitCleanup()
+	if err != nil {
+		return err
+	}
 	doltDir, err := dEnv.createDirectories(".")
-
 	if err != nil {
 		return err
 	}
 
 	err = dEnv.configureRepo(doltDir)
-
 	if err == nil {
 		err = dEnv.InitDBAndRepoStateWithCommitMetaGenerator(ctx, nbf, branchName, commitMeta)
+		if err != nil && dEnv.doltDB != nil {
+			_ = dEnv.closeIncompleteStore(filepath.Dir(doltDir))
+		}
 	}
-
 	if err != nil {
-		dEnv.bestEffortDeleteAll(dbfactory.DoltDir)
+		cleanup()
+	}
+	return err
+}
+
+// prepareInitCleanup checks the destination and records which files predate init.
+// Call the returned cleanup only if init fails after directory creation succeeds.
+func (dEnv *DoltEnv) prepareInitCleanup() (func(), error) {
+	hadDoltDir, isDir := dEnv.FS.Exists(dbfactory.DoltDir)
+	hadConfig, configIsDir := dEnv.FS.Exists(getLocalConfigPath())
+	if isDir {
+		// A recursive walk skips the target of a .dolt symlink. Check its immediate entries before
+		// writing to it or registering any of its contents for cleanup.
+		var occupied bool
+		err := dEnv.FS.Iter(dbfactory.DoltDir, false, func(path string, _ int64, isDir bool) bool {
+			switch filepath.Base(path) {
+			case TmpDirName, dbfactory.GitRemoteCacheDirName:
+				if isDir {
+					return false
+				}
+			case configFile:
+				if hadConfig && !configIsDir {
+					return false
+				}
+			}
+			occupied = true
+			return true
+		})
+		if err != nil {
+			return nil, err
+		}
+		if occupied {
+			return nil, fmt.Errorf("%w: .dolt directory already exists at '.'", ErrCannotCreateDoltDirAlreadyExists)
+		}
 	}
 
-	return err
+	return func() {
+		_ = dEnv.FS.Delete(dbfactory.DoltDataDir, true)
+		_ = dEnv.FS.Delete(filepath.Join(dbfactory.DoltDir, tempTablesDir), true)
+		_ = dEnv.FS.DeleteFile(getRepoStateFile())
+		if !hadConfig {
+			_ = dEnv.FS.DeleteFile(getLocalConfigPath())
+		}
+		if !hadDoltDir {
+			_ = dEnv.FS.Delete(dbfactory.DoltDir, false)
+		}
+	}, nil
 }
 
 func (dEnv *DoltEnv) InitRepoWithNoData(ctx context.Context, nbf *types.NomsBinFormat) error {
