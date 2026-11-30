@@ -179,6 +179,10 @@ func (s *mcpService) Init(context.Context) error {
 	// HP is the MCP HTTP bind host:port; SQL_HP is the SQL server host:port used by MCP.
 	s.lgr.Infof("Starting Dolt MCP server with Config HP=\"%s\"|SQL_HP=\"%s\"|U=\"%s\"|DB=\"%s\"",
 		s.lis.Addr(), net.JoinHostPort(dbConf.Host, strconv.Itoa(dbConf.Port)), dbConf.User, dbName)
+	s.lgr.Warnf("The MCP server's HTTP endpoint on %s is unauthenticated.", s.lis.Addr())
+	s.lgr.Warnf("Anyone who can make requests to it can use the MCP tools with the privileges of SQL user '%s'.", dbConf.User)
+	s.lgr.Warn("mcp_server is intended for local access to a database on this machine, not for deployments.")
+	s.lgr.Warn("For authenticated access, run the standalone dolt-mcp-server instead: https://github.com/dolthub/dolt-mcp")
 	return nil
 }
 

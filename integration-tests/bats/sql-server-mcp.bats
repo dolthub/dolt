@@ -271,6 +271,8 @@ EOF
   run cat log.txt
   log_output_has "MCP server with Config HP=[^|]*127\.0\.0\.1:$MCP_PORT[^0-9]"
   log_output_has "SQL_HP=[^|]*127\.0\.0\.1:$PORT[^0-9]"
+  log_output_has "level=warning msg=\"The MCP server's HTTP endpoint on 127\.0\.0\.1:$MCP_PORT is unauthenticated\.\""
+  log_output_has "level=warning msg=\"For authenticated access, run the standalone dolt-mcp-server instead"
 }
 
 @test "sql-server-mcp: --mcp-host sets the MCP bind address" {
