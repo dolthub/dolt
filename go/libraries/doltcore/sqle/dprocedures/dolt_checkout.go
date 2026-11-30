@@ -352,7 +352,9 @@ func checkoutRemoteBranch(
 		if err = checkCanCreateBranch(ctx, branchName, false); err != nil {
 			return "", err
 		}
-		err = actions.CreateBranchWithStartPt(ctx, dbData, branchName, remoteRef.String(), false, rsc)
+		err = branch_control.UpdateBranches(ctx, []string{branchName}, nil, branchExists(ctx, dbData.Ddb), func() error {
+			return actions.CreateBranchWithStartPt(ctx, dbData, branchName, remoteRef.String(), false, rsc)
+		})
 		if err != nil {
 			return "", err
 		}
@@ -455,7 +457,9 @@ func checkoutNewBranch(
 	if err = checkCanCreateBranch(ctx, newBranchName, createBranchForcibly); err != nil {
 		return "", "", err
 	}
-	err = actions.CreateBranchWithStartPt(ctx, dbData, newBranchName, startPt, createBranchForcibly, rsc)
+	err = branch_control.UpdateBranches(ctx, []string{newBranchName}, nil, branchExists(ctx, dbData.Ddb), func() error {
+		return actions.CreateBranchWithStartPt(ctx, dbData, newBranchName, startPt, createBranchForcibly, rsc)
+	})
 	if err != nil {
 		return "", "", err
 	}

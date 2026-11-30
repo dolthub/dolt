@@ -169,14 +169,16 @@ func renameBranch(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *argpar
 	}
 	activeSessionBranch := headRef.GetPath()
 
-	err = actions.RenameBranch(ctx, dbData, oldBranchName, newBranchName, force, rsc)
-	if err != nil {
-		if existsErr := actions.BranchExistsError(err); existsErr != nil {
-			return existsErr
+	err = branch_control.UpdateBranches(ctx, []string{newBranchName}, []string{oldBranchName}, branchExists(ctx, dbData.Ddb), func() error {
+		err := actions.RenameBranch(ctx, dbData, oldBranchName, newBranchName, force, rsc)
+		if err != nil {
+			if existsErr := actions.BranchExistsError(err); existsErr != nil {
+				return existsErr
+			}
+			return err
 		}
-		return err
-	}
-	err = branch_control.AddAdminForContext(ctx, newBranchName)
+		return branch_control.AddAdminForContext(ctx, newBranchName)
+	})
 	if err != nil {
 		return err
 	}
@@ -280,11 +282,17 @@ func deleteBranches(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *argp
 		}
 
 		remote := apr.Contains(cli.RemoteParam)
+		var deleted []string
+		if !remote {
+			deleted = []string{branchName}
+		}
 
-		err = actions.DeleteBranch(ctx, dbData, branchName, actions.DeleteOptions{
-			Force:  force,
-			Remote: remote,
-		}, rsc)
+		err = branch_control.UpdateBranches(ctx, nil, deleted, branchExists(ctx, dbData.Ddb), func() error {
+			return actions.DeleteBranch(ctx, dbData, branchName, actions.DeleteOptions{
+				Force:  force,
+				Remote: remote,
+			}, rsc)
+		})
 		if err != nil {
 			return err
 		}
@@ -462,10 +470,15 @@ func createNewBranch(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *arg
 	if err != nil {
 		return err
 	}
+	created, exists := []string{branchName}, branchExists(ctx, dbData.Ddb)
 	if apr.Contains(cli.OrphanFlag) {
-		return createOrphanBranch(ctx, dbData, branchName, startPt, apr.Contains(cli.ForceFlag), rsc)
+		return branch_control.UpdateBranches(ctx, created, nil, exists, func() error {
+			return createOrphanBranch(ctx, dbData, branchName, startPt, apr.Contains(cli.ForceFlag), rsc)
+		})
 	}
-	err = actions.CreateBranchWithStartPt(ctx, dbData, branchName, startPt, apr.Contains(cli.ForceFlag), rsc)
+	err = branch_control.UpdateBranches(ctx, created, nil, exists, func() error {
+		return actions.CreateBranchWithStartPt(ctx, dbData, branchName, startPt, apr.Contains(cli.ForceFlag), rsc)
+	})
 	if err != nil {
 		return err
 	}
@@ -552,26 +565,33 @@ func copyABranch(ctx *sql.Context, dbData env.DbData[*sql.Context], srcBr string
 	if err := checkCanCreateBranch(ctx, destBr, force); err != nil {
 		return err
 	}
-	err := actions.CopyBranchOnDB(ctx, dbData.Ddb, srcBr, destBr, force, rsc)
-	if err != nil {
-		if err == doltdb.ErrBranchNotFound {
-			return fmt.Errorf("fatal: A branch named '%s' not found", srcBr)
-		} else if existsErr := actions.BranchExistsError(err); existsErr != nil {
-			return existsErr
-		} else if err == doltdb.ErrInvBranchName {
-			return fmt.Errorf("fatal: '%s' is not a valid branch name.", destBr)
-		} else {
-			return fmt.Errorf("fatal: Unexpected error copying branch from '%s' to '%s'", srcBr, destBr)
+	return branch_control.UpdateBranches(ctx, []string{destBr}, nil, branchExists(ctx, dbData.Ddb), func() error {
+		err := actions.CopyBranchOnDB(ctx, dbData.Ddb, srcBr, destBr, force, rsc)
+		if err != nil {
+			if err == doltdb.ErrBranchNotFound {
+				return fmt.Errorf("fatal: A branch named '%s' not found", srcBr)
+			} else if existsErr := actions.BranchExistsError(err); existsErr != nil {
+				return existsErr
+			} else if err == doltdb.ErrInvBranchName {
+				return fmt.Errorf("fatal: '%s' is not a valid branch name.", destBr)
+			} else {
+				return fmt.Errorf("fatal: Unexpected error copying branch from '%s' to '%s'", srcBr, destBr)
+			}
 		}
-	}
-
-	if giveAdminPrivs {
-		if err = branch_control.AddAdminForContext(ctx, destBr); err != nil {
-			return err
+		if giveAdminPrivs {
+			return branch_control.AddAdminForContext(ctx, destBr)
 		}
-	}
+		return nil
+	})
+}
 
-	return nil
+// branchExists returns a function that reports whether |ddb| has a branch with a name, ignoring case as branch control
+// does.
+func branchExists(ctx *sql.Context, ddb *doltdb.DoltDB) func(string) (bool, error) {
+	return func(name string) (bool, error) {
+		_, ok, err := ddb.HasBranch(ctx, name)
+		return ok, err
+	}
 }
 
 // validateTracking takes in a full remote path, like `origin/main`, or a branch like 'main' and verifies that it's a valid upstream.

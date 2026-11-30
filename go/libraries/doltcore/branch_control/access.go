@@ -188,24 +188,7 @@ func (tbl *Access) insertDefaultRow() {
 // existing entries with the new permissions. Requires external synchronization handling, therefore manually manage the
 // RWMutex.
 func (tbl *Access) Insert(database string, branch string, user string, host string, perms Permissions) {
-	// Database, Branch, and Host are case-insensitive, while User is case-sensitive
-	database = strings.ToLower(FoldExpression(database))
-	branch = strings.ToLower(FoldExpression(branch))
-	user = FoldExpression(user)
-	host = strings.ToLower(FoldExpression(host))
-	// Each expression is capped at 2¹⁶-1 values, so we truncate to 2¹⁶-2 and add the any-match character at the end if it's over
-	if len(database) > math.MaxUint16 {
-		database = string(append([]byte(database[:math.MaxUint16-1]), byte('%')))
-	}
-	if len(branch) > math.MaxUint16 {
-		branch = string(append([]byte(branch[:math.MaxUint16-1]), byte('%')))
-	}
-	if len(user) > math.MaxUint16 {
-		user = string(append([]byte(user[:math.MaxUint16-1]), byte('%')))
-	}
-	if len(host) > math.MaxUint16 {
-		host = string(append([]byte(host[:math.MaxUint16-1]), byte('%')))
-	}
+	database, branch, user, host = foldRow(database, branch, user, host)
 	// Add the insertion entry to the binlog
 	tbl.binlog.Insert(database, branch, user, host, uint64(perms))
 	// Add to the rows and grab the insertion index
@@ -246,6 +229,42 @@ func (tbl *Access) Insert(database string, branch string, user string, host stri
 // is important to ensure that the expressions are valid before deletion. Folds all strings that are given. Requires
 // external synchronization handling, therefore manually manage the RWMutex.
 func (tbl *Access) Delete(database string, branch string, user string, host string) {
+	database, branch, user, host = foldRow(database, branch, user, host)
+	// Remove the entry from the root node
+	removedIndex, success := tbl.Root.Remove(database, branch, user, host)
+	// Add the deletion entry to the binlog only if we had something to delete
+	if success {
+		tbl.binlog.Delete(database, branch, user, host, uint64(Permissions_None))
+	}
+	// Remove from the rows
+	if removedIndex != math.MaxUint32 {
+		tbl.freeRows = append(tbl.freeRows, removedIndex)
+	}
+}
+
+// deleteBranchAdminRows removes the admin rows whose database and branch expressions are exactly |database| and
+// |branch|, after folding, whatever their user and host. Returns whether any rows were removed. Requires external
+// synchronization handling, therefore manually manage the RWMutex.
+func (tbl *Access) deleteBranchAdminRows(database string, branch string) bool {
+	database, branch, _, _ = foldRow(database, branch, "", "")
+	var rows []AccessRow
+	for iter := tbl.Iter(); ; {
+		row, ok := iter.Next()
+		if !ok {
+			break
+		}
+		if row.Database == database && row.Branch == branch && row.Permissions.Consolidate() == Permissions_Admin {
+			rows = append(rows, row)
+		}
+	}
+	for _, row := range rows {
+		tbl.Delete(row.Database, row.Branch, row.User, row.Host)
+	}
+	return len(rows) > 0
+}
+
+// foldRow folds the expressions of a row as they are stored in the table.
+func foldRow(database string, branch string, user string, host string) (string, string, string, string) {
 	// Database, Branch, and Host are case-insensitive, while User is case-sensitive
 	database = strings.ToLower(FoldExpression(database))
 	branch = strings.ToLower(FoldExpression(branch))
@@ -264,16 +283,7 @@ func (tbl *Access) Delete(database string, branch string, user string, host stri
 	if len(host) > math.MaxUint16 {
 		host = string(append([]byte(host[:math.MaxUint16-1]), byte('%')))
 	}
-	// Remove the entry from the root node
-	removedIndex, success := tbl.Root.Remove(database, branch, user, host)
-	// Add the deletion entry to the binlog only if we had something to delete
-	if success {
-		tbl.binlog.Delete(database, branch, user, host, uint64(Permissions_None))
-	}
-	// Remove from the rows
-	if removedIndex != math.MaxUint32 {
-		tbl.freeRows = append(tbl.freeRows, removedIndex)
-	}
+	return database, branch, user, host
 }
 
 // Iter returns an iterator that goes over all valid rows. The iterator does not acquire a read lock, therefore this

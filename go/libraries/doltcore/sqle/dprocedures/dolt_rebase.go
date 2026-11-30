@@ -337,7 +337,9 @@ func startRebase(ctx *sql.Context, upstreamPoint string, commitBecomesEmptyHandl
 	// happens with a detached HEAD, but Dolt doesn't support that, we use a temporary branch.
 	rebaseWorkingBranch := doltdb.RebaseWorkingBranchPrefix + rebaseBranch
 	var rsc doltdb.ReplicationStatusController
-	err = actions.CreateBranchWithStartPt(ctx, dbData, rebaseWorkingBranch, upstreamPoint, false, &rsc)
+	err = branch_control.UpdateBranches(ctx, []string{rebaseWorkingBranch}, nil, branchExists(ctx, dbData.Ddb), func() error {
+		return actions.CreateBranchWithStartPt(ctx, dbData, rebaseWorkingBranch, upstreamPoint, false, &rsc)
+	})
 	if err != nil {
 		return err
 	}
@@ -506,10 +508,12 @@ func abortRebase(ctx *sql.Context) error {
 	if err != nil {
 		return err
 	}
-	err = actions.DeleteBranch(ctx, dbData, headRef.GetPath(), actions.DeleteOptions{
-		Force:                      true,
-		AllowDeletingCurrentBranch: true,
-	}, &rsc)
+	err = branch_control.UpdateBranches(ctx, nil, []string{headRef.GetPath()}, branchExists(ctx, dbData.Ddb), func() error {
+		return actions.DeleteBranch(ctx, dbData, headRef.GetPath(), actions.DeleteOptions{
+			Force:                      true,
+			AllowDeletingCurrentBranch: true,
+		}, &rsc)
+	})
 	if err != nil {
 		return err
 	}
@@ -856,9 +860,11 @@ func continueRebase(ctx *sql.Context) rebaseResult {
 		return newRebaseError(fmt.Errorf("unable to lookup dbdata"))
 	}
 
-	err = actions.DeleteBranch(ctx, dbData, rebaseWorkingBranch, actions.DeleteOptions{
-		Force: true,
-	}, nil)
+	err = branch_control.UpdateBranches(ctx, nil, []string{rebaseWorkingBranch}, branchExists(ctx, dbData.Ddb), func() error {
+		return actions.DeleteBranch(ctx, dbData, rebaseWorkingBranch, actions.DeleteOptions{
+			Force: true,
+		}, nil)
+	})
 	if err != nil {
 		return newRebaseError(err)
 	}
