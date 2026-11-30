@@ -151,6 +151,9 @@ func newStatusIgnoredItr(ctx *sql.Context, st *StatusIgnoredTable) (*StatusIgnor
 	return &StatusIgnoredItr{rows: rows}, nil
 }
 
+// IgnoredNewTables is exported for tests.
+var IgnoredNewTables = ignoredNewTables
+
 // ignoredNewTables returns the names, as shown in the status tables, of the unstaged new tables
 // that dolt_ignore ignores. Each table is matched against the patterns of its own schema, by its
 // name without the schema, so schema-qualified tables (as in Doltgres) match the same patterns as
