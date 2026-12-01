@@ -67,6 +67,7 @@ type DiffTableFunction struct {
 	includeCols      map[string]struct{}
 	sqlSch           sql.Schema
 	showSkinny       bool
+	alignmentCache   *dtables.AlignmentCache
 }
 
 // CollationCoercibility implements the interface sql.CollationCoercible.
@@ -126,7 +127,8 @@ func (dtf *DiffTableFunction) GetIndexes(ctx *sql.Context) ([]sql.Index, error) 
 	// - It's a covering index (virtual columns exempted)
 	// - It exists on both commits and has the same schema
 	if dtf.tableDelta.ToTable != nil && dtf.tableDelta.FromTable != nil &&
-		dtf.tableDelta.ToSch != nil && dtf.tableDelta.FromSch != nil {
+		dtf.tableDelta.ToSch != nil && dtf.tableDelta.FromSch != nil &&
+		schema.EqualPrimaryKeyEncoding(dtf.tableDelta.FromSch, dtf.tableDelta.ToSch) {
 		for _, toIdx := range dtf.tableDelta.ToSch.Indexes().AllIndexes() {
 			fromIdx := dtf.tableDelta.FromSch.Indexes().GetByName(toIdx.Name())
 			if fromIdx == nil {
@@ -179,7 +181,8 @@ func (dtf *DiffTableFunction) Partitions(*sql.Context) (sql.PartitionIter, error
 // NewInstance creates a new instance of TableFunction interface
 func (dtf *DiffTableFunction) NewInstance(ctx *sql.Context, database sql.Database, expressions []sql.Expression) (sql.Node, error) {
 	newInstance := &DiffTableFunction{
-		database: database,
+		database:       database,
+		alignmentCache: &dtables.AlignmentCache{},
 	}
 
 	node, err := newInstance.WithExpressions(ctx, expressions...)
@@ -350,7 +353,7 @@ func (dtf *DiffTableFunction) RowIter(ctx *sql.Context, _ sql.Row) (sql.RowIter,
 		dtf.toRefDetails.refStr, dtf.fromRefDetails.refStr,
 		dtf.toRefDetails.commitTime, dtf.fromRefDetails.commitTime,
 		toSchema, fromSchema,
-		nil)
+		nil, nil).WithAlignmentCache(dtf.alignmentCache)
 
 	return dtables.NewDiffPartitionRowIter(dp, ddb), nil
 }
@@ -752,12 +755,19 @@ func (dtf *DiffTableFunction) lookupPrimaryIndexPartition(ctx *sql.Context, look
 	}
 
 	toSchema, fromSchema := dtf.getSchemas()
+	// Primary diff indexes (to/from) are exposed even across primary key
+	// changes, so pass the lookup side's schema so newProllyDiffIter validates
+	// ranges against the aligned key.
+	rangeSch := fromSchema
+	if lookup.Index.ID() == "commits_to" {
+		rangeSch = toSchema
+	}
 	partition := dtables.NewDiffPartition(
 		dtf.tableDelta.ToTable, dtf.tableDelta.FromTable,
 		dtf.toRefDetails.refStr, dtf.fromRefDetails.refStr,
 		dtf.toRefDetails.commitTime, dtf.fromRefDetails.commitTime,
 		toSchema, fromSchema,
-		prollyRanges)
+		prollyRanges, rangeSch).WithAlignmentCache(dtf.alignmentCache)
 	return dtables.NewSliceOfPartitionsItr([]sql.Partition{partition}), nil
 }
 

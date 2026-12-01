@@ -25,9 +25,9 @@ import (
 	"github.com/dolthub/dolt/go/store/val"
 )
 
-// ProllyRowConverter can be used to convert key, value val.Tuple's from |inSchema|
-// to |outSchema|. Columns are matched based on names and primary key
-// membership. The output of the conversion process is a sql.Row.
+// ProllyRowConverter converts key and value [val.Tuple] values from |inSchema|
+// to |outSchema|. Columns match by tag or name, as rowPlacements describes,
+// whether or not they are in the primary key. The output is a [sql.Row].
 type ProllyRowConverter struct {
 	inSchema         schema.Schema
 	outSchema        schema.Schema
@@ -41,44 +41,19 @@ type ProllyRowConverter struct {
 	nonPkTargetTypes []sql.Type
 }
 
+// NewProllyRowConverter returns a ProllyRowConverter that converts |inSch| rows
+// into |outSch| rows.
+//
+// A diff uses it to render each side in its target schema.
 func NewProllyRowConverter(ctx *sql.Context, inSch, outSch schema.Schema, warnFn rowconv.WarnFunction, ns tree.NodeStore) (ProllyRowConverter, error) {
-	keyProj, valProj, err := schema.MapSchemaBasedOnTagAndName(inSch, outSch)
-	if err != nil {
-		return ProllyRowConverter{}, err
-	}
+	return newProllyRowConverter(ctx, inSch, outSch, nil, warnFn, ns)
+}
 
-	pkTargetTypes := make([]sql.Type, inSch.GetPKCols().Size())
-	nonPkTargetTypes := make([]sql.Type, inSch.GetNonPKCols().Size())
+func newProllyRowConverter(ctx *sql.Context, inSch, outSch schema.Schema, demotedPKs map[uint64]bool, warnFn rowconv.WarnFunction, ns tree.NodeStore) (ProllyRowConverter, error) {
+	keyProj, valProj := rowPlacements(inSch, outSch, demotedPKs)
 
-	// Populate pkTargetTypes and nonPkTargetTypes with non-nil sql.Type if we need to do a type conversion
-	for i, j := range keyProj {
-		if j == -1 {
-			continue
-		}
-		inColType := inSch.GetPKCols().GetByIndex(i).TypeInfo.ToSqlType()
-		outColType := outSch.GetPKCols().GetByIndex(j).TypeInfo.ToSqlType()
-		if !inColType.Equals(outColType) {
-			pkTargetTypes[i] = outColType
-		}
-		// translate tuple offset to row placement
-		t := outSch.GetPKCols().GetByIndex(j).Tag
-		keyProj[i] = outSch.GetAllCols().TagToIdx[t]
-	}
-
-	for i, j := range valProj {
-		if j == -1 {
-			continue
-		}
-		inColType := inSch.GetNonPKCols().GetByIndex(i).TypeInfo.ToSqlType()
-		outColType := outSch.GetNonPKCols().GetByIndex(j).TypeInfo.ToSqlType()
-		if !inColType.Equals(outColType) {
-			nonPkTargetTypes[i] = outColType
-		}
-
-		// translate tuple offset to row placement
-		t := outSch.GetNonPKCols().GetByIndex(j).Tag
-		valProj[i] = outSch.GetAllCols().TagToIdx[t]
-	}
+	pkTargetTypes := targetTypes(inSch.GetPKCols(), outSch, keyProj)
+	nonPkTargetTypes := targetTypes(inSch.GetNonPKCols(), outSch, valProj)
 
 	if len(valProj) != 0 && schema.IsKeyless(inSch) {
 		// Adjust for cardinality
@@ -99,6 +74,110 @@ func NewProllyRowConverter(ctx *sql.Context, inSch, outSch schema.Schema, warnFn
 		warnFn:           warnFn,
 		ns:               ns,
 	}, nil
+}
+
+// rowPlacements returns where each key and value column of inSch goes in
+// outSch, or -1 when a column is dropped or virtual.
+//
+// Key columns match by tag first, then case-insensitively by name (targetTypes
+// converts compatible types). Value columns match by exact name first, falling
+// back to tag only for primary key columns demoted by rekeying.
+func rowPlacements(inSch, outSch schema.Schema, demotedPKs map[uint64]bool) (val.OrdinalMapping, val.OrdinalMapping) {
+	if inSch.GetAllCols().Size() == 0 {
+		// The table is added or dropped on this side, and outSch may be nil.
+		return val.OrdinalMapping{}, val.OrdinalMapping{}
+	}
+	outCols := outSch.GetAllCols()
+	keyCols := inSch.GetPKCols().GetColumns()
+	keyProj := make(val.OrdinalMapping, len(keyCols))
+	for i, col := range keyCols {
+		j, ok := outCols.TagToIdx[col.Tag]
+		if !ok {
+			out, isNamed := outCols.GetByNameCaseInsensitive(col.Name)
+			if !isNamed {
+				// The column is not in outSch, so it has no place there.
+				j = -1
+			} else {
+				j = outCols.TagToIdx[out.Tag]
+			}
+		}
+		keyProj[i] = j
+	}
+
+	claimed := make(map[int]bool, len(keyProj))
+	for _, j := range keyProj {
+		if j != -1 {
+			claimed[j] = true
+		}
+	}
+
+	valCols := inSch.GetNonPKCols().GetColumns()
+	valProj := make(val.OrdinalMapping, len(valCols))
+	for i, col := range valCols {
+		valProj[i] = -1
+		if col.Virtual {
+			continue
+		}
+		if out, ok := outCols.GetByName(col.Name); ok {
+			cand := outCols.TagToIdx[out.Tag]
+			if !claimed[cand] {
+				valProj[i] = cand
+				claimed[cand] = true
+			}
+		}
+	}
+	// Fall back to tag matching for demoted primary key columns whose name is
+	// absent from outSch (for example, a primary key column that was renamed
+	// and moved out of the primary key in the same commit).
+	if len(demotedPKs) > 0 {
+		for i, col := range valCols {
+			if valProj[i] != -1 || col.Virtual || !demotedPKs[col.Tag] {
+				continue
+			}
+			if _, hasName := outCols.GetByName(col.Name); hasName {
+				continue
+			}
+			if cand, ok := outCols.TagToIdx[col.Tag]; ok && !claimed[cand] {
+				valProj[i] = cand
+				claimed[cand] = true
+			}
+		}
+	}
+	return keyProj, valProj
+}
+
+// targetTypes returns the target SQL type for each column in inCols whose
+// type differs from its destination in outSch (at proj), or nil otherwise.
+func targetTypes(inCols *schema.ColCollection, outSch schema.Schema, proj val.OrdinalMapping) []sql.Type {
+	out := make([]sql.Type, len(proj))
+	for i, j := range proj {
+		if j == -1 {
+			continue
+		}
+		inColType := inCols.GetByIndex(i).TypeInfo.ToSqlType()
+		outColType := outSch.GetAllCols().GetByIndex(j).TypeInfo.ToSqlType()
+		if !inColType.Equals(outColType) {
+			out[i] = outColType
+		}
+	}
+	return out
+}
+
+func demotedPKTags(origSch, alignedSch schema.Schema) map[uint64]bool {
+	if origSch == alignedSch || schema.IsEmpty(origSch) {
+		return nil
+	}
+	var demoted map[uint64]bool
+	alignedPKs := alignedSch.GetPKCols()
+	for _, col := range origSch.GetPKCols().GetColumns() {
+		if _, ok := alignedPKs.TagToIdx[col.Tag]; !ok {
+			if demoted == nil {
+				demoted = make(map[uint64]bool)
+			}
+			demoted[col.Tag] = true
+		}
+	}
+	return demoted
 }
 
 // PutConverted converts the |key| and |value| val.Tuple from |inSchema| to |outSchema|
