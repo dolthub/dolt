@@ -178,3 +178,33 @@ EOF2
   run nc -z localhost "$MCP_PORT_YAML"
   [ $status -ne 0 ]
 }
+
+@test "sql-server-mcp-config: mcp_server.host sets the MCP bind address" {
+  cd repo1
+
+  SQL_PORT=$( definePORT )
+  MCP_PORT=$( definePORT )
+
+  cat > config.yml <<EOF2
+listener:
+  port: ${SQL_PORT}
+
+mcp_server:
+  host: 0.0.0.0
+  port: ${MCP_PORT}
+  user: root
+EOF2
+
+  if [ "$IS_WINDOWS" == true ]; then
+    PORT=$SQL_PORT dolt sql-server --config ./config.yml > log.txt 2>&1 &
+  else
+    PORT=$SQL_PORT dolt sql-server --config ./config.yml --socket "dolt.$SQL_PORT.sock" > log.txt 2>&1 &
+  fi
+  SERVER_PID=$!
+
+  run wait_for_mcp_port "$MCP_PORT" 8500
+  [ $status -eq 0 ]
+
+  run cat log.txt
+  log_output_has "MCP server with Config HP=[^|]*(0\.0\.0\.0|\[::\]):$MCP_PORT[^0-9]"
+}

@@ -44,6 +44,7 @@ RemotesapiConfig servercfg.RemotesapiYAMLConfig 0.0.0 remotesapi,omitempty
 -ReadOnly_ *bool 1.30.5 read_only,omitempty
 MCPServer *servercfg.MCPServerYAMLConfig 1.58.7 mcp_server,omitempty
 -Port *int 0.0.0 port,omitempty
+-Host *string TBD host,omitempty
 -User *string 0.0.0 user,omitempty
 -Password *string 0.0.0 password,omitempty
 -Database *string 0.0.0 database,omitempty
