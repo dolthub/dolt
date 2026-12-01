@@ -242,15 +242,13 @@ func MakeDiffTableIndex(tableName string, prefix string, sch schema.Schema, incl
 	}
 }
 
-// MakeDiffTableIndexes creates the "to" and "from" primary key indexes for a diff table. |toNS| and |fromNS| are the
-// NodeStores of the "to" and "from" table rows, respectively.
-func MakeDiffTableIndexes(tbl string, toSchema, fromSchema schema.Schema, toNS, fromNS tree.NodeStore, includeCommits bool) (indexes []sql.Index) {
+func MakeDiffTableIndexes(tbl string, toSchema, fromSchema schema.Schema, ns tree.NodeStore, includeCommits bool) (indexes []sql.Index) {
 	indexes = make([]sql.Index, 0)
 	if toSchema != nil {
-		indexes = append(indexes, MakeDiffTableIndex(tbl, "to", toSchema, includeCommits, toNS))
+		indexes = append(indexes, MakeDiffTableIndex(tbl, "to", toSchema, includeCommits, ns))
 	}
 	if fromSchema != nil {
-		indexes = append(indexes, MakeDiffTableIndex(tbl, "from", fromSchema, includeCommits, fromNS))
+		indexes = append(indexes, MakeDiffTableIndex(tbl, "from", fromSchema, includeCommits, ns))
 	}
 	return indexes
 }
