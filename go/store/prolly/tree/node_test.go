@@ -212,6 +212,7 @@ func TestSamples(t *testing.T) {
 }
 
 func TestCompareCollatedChunkDiffer(t *testing.T) {
+	// https://github.com/dolthub/dolt/issues/12342
 	ctx := context.Background()
 	utf8Default := sql.Collation_utf8mb4_0900_ai_ci
 
@@ -280,6 +281,48 @@ func TestCompareCollatedChunkDiffer(t *testing.T) {
 			collation: utf8Default,
 			want:      -1,
 		},
+		{
+			name:      "ignorable zero width space interior",
+			l:         "b\u200bob",
+			r:         "bob",
+			collation: sql.Collation_utf8mb4_unicode_ci,
+			want:      0,
+		},
+		{
+			name:      "ignorable zero width space trailing",
+			l:         "bob",
+			r:         "bob\u200b",
+			collation: sql.Collation_utf8mb4_unicode_ci,
+			want:      0,
+		},
+		{
+			name:      "consecutive ignorable runes across chunk boundaries",
+			l:         "\u200b\u200béob",
+			r:         "eob",
+			collation: sql.Collation_utf8mb4_unicode_ci,
+			want:      0,
+		},
+		{
+			name:      "general_ci does not skip zero width space",
+			l:         "b\u200bob",
+			r:         "bob",
+			collation: sql.Collation_utf8mb4_general_ci,
+			want:      1,
+		},
+		{
+			name:      "invalid utf8 byte maps to replacement rune",
+			l:         "b\xff\u200bob",
+			r:         "b\ufffdob",
+			collation: sql.Collation_utf8mb4_unicode_ci,
+			want:      0,
+		},
+		{
+			name:      "invalid utf8 byte ordering is transitive",
+			l:         "a\xffz",
+			r:         "a\xfeb",
+			collation: sql.Collation_utf8mb4_unicode_ci,
+			want:      1,
+		},
 	}
 
 	for _, c := range cases {
@@ -322,4 +365,83 @@ func (d *fakeChunkDiffer) Next(_ context.Context) ([]byte, []byte, error) {
 		return nil, nil, io.EOF
 	}
 	return l, r, nil
+}
+
+// writeRecordingNodeStore records the hash of every Node written through it.
+type writeRecordingNodeStore struct {
+	NodeStore
+	written hash.HashSet
+}
+
+func (ns writeRecordingNodeStore) Write(ctx context.Context, nd *Node) (hash.Hash, error) {
+	h, err := ns.NodeStore.Write(ctx, nd)
+	if err == nil {
+		ns.written.Insert(h)
+	}
+	return h, err
+}
+
+// TestWalkNodesSkipsKeyAddresses checks that WalkNodes and WalkAddresses only
+// descend into the child refs of internal nodes, not into addresses embedded
+// in their keys.
+func TestWalkNodesSkipsKeyAddresses(t *testing.T) {
+	ctx := context.Background()
+	ns := writeRecordingNodeStore{NodeStore: NewTestNodeStore(), written: hash.NewHashSet()}
+
+	kd := val.NewTupleDescriptor(
+		val.Type{Enc: val.Int64Enc},
+		val.Type{Enc: val.CommitAddrEnc},
+	)
+	vd := val.NewTupleDescriptor(val.Type{Enc: val.Int64Enc, Nullable: true})
+	// |missing| is not present in the store.
+	missing := hash.Of([]byte("x"))
+
+	chkr, err := newEmptyChunker(ctx, ns, message.NewProllyMapSerializer(kd, vd, ns.Pool()))
+	require.NoError(t, err)
+	kb := val.NewTupleBuilder(kd, ns)
+	vb := val.NewTupleBuilder(vd, ns)
+	for i := 0; i < 20_000; i++ {
+		kb.PutInt64(0, int64(i))
+		kb.PutCommitAddr(1, missing)
+		k, err := kb.Build(ctx, sharedPool)
+		require.NoError(t, err)
+		vb.PutInt64(0, int64(i))
+		v, err := vb.Build(ctx, sharedPool)
+		require.NoError(t, err)
+		require.NoError(t, chkr.AddPair(ctx, Item(k), Item(v)))
+	}
+	root, err := chkr.Done(ctx)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, root.Level(), 2)
+
+	// The root's message yields its key-embedded addresses alongside its child refs.
+	msgAddrs := 0
+	require.NoError(t, walkAddresses(ctx, root, func(context.Context, hash.Hash) error {
+		msgAddrs++
+		return nil
+	}))
+	require.Greater(t, msgAddrs, root.Count())
+
+	visited := hash.NewHashSet()
+	require.NoError(t, WalkNodes(ctx, root, ns, func(_ context.Context, nd *Node) error {
+		require.False(t, visited.Has(nd.HashOf()))
+		visited.Insert(nd.HashOf())
+		return nil
+	}))
+	assert.Equal(t, ns.written.Size(), visited.Size())
+	for h := range ns.written {
+		assert.True(t, visited.Has(h))
+	}
+
+	addrs := hash.NewHashSet()
+	require.NoError(t, WalkAddresses(ctx, root, ns, func(_ context.Context, addr hash.Hash) error {
+		addrs.Insert(addr)
+		return nil
+	}))
+	assert.True(t, addrs.Has(missing))
+	for h := range visited {
+		if h != root.HashOf() {
+			assert.True(t, addrs.Has(h))
+		}
+	}
 }

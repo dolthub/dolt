@@ -109,6 +109,27 @@ var MergeScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "dolt_merge with flags but no branch name returns an error",
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "CALL DOLT_MERGE();",
+				ExpectedErrStr: "error: Please specify a branch to merge",
+			},
+			{
+				Query:          "CALL DOLT_MERGE('-m', 'msg');",
+				ExpectedErrStr: "error: Please specify a branch to merge",
+			},
+			{
+				Query:          "CALL DOLT_MERGE('-m', '-m');",
+				ExpectedErrStr: "error: Please specify a branch to merge",
+			},
+			{
+				Query:          "CALL DOLT_MERGE('--no-ff');",
+				ExpectedErrStr: "error: Please specify a branch to merge",
+			},
+		},
+	},
+	{
 		// main sets row 1's a to 4 and other sets its b to 6, each valid. Merged, g = a + b is 10, which duplicates row
 		// 2's g in the unique index on it, so the merge records a violation.
 		Name:    "merge whose generated value violates a unique key only once computed",
@@ -3371,6 +3392,30 @@ var MergeScripts = []queries.ScriptTest{
 			},
 		},
 	},
+	// https://github.com/dolthub/dolt/issues/7031
+	{
+		Name: "Test conflict deletion after column drops",
+		SetUpScript: []string{
+			"SET dolt_allow_commit_conflicts=1",
+			"CALL dolt_checkout('-b','old')",
+			"CREATE TABLE conflict_drop(a INT PRIMARY KEY,b INT,c INT)",
+			"CALL dolt_commit('-Am','table')",
+			"CALL dolt_checkout('-b','new')",
+			"ALTER TABLE conflict_drop DROP COLUMN c",
+			"INSERT INTO conflict_drop VALUES(1,5)",
+			"CALL dolt_commit('-am','new')",
+			"CALL dolt_checkout('old')",
+			"INSERT INTO conflict_drop VALUES(1,2,3)",
+			"CALL dolt_commit('-am','old')",
+			"CALL dolt_merge('new')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{Query: "SELECT COUNT(*) FROM dolt_conflicts_conflict_drop", Expected: []sql.Row{{int64(1)}}},
+			{Query: "DELETE FROM dolt_conflicts_conflict_drop", Expected: []sql.Row{{types.NewOkResult(1)}}},
+			{Query: "SELECT * FROM conflict_drop", Expected: []sql.Row{{int32(1), int32(2)}}},
+			{Query: "SELECT COUNT(*) FROM dolt_conflicts_conflict_drop", Expected: []sql.Row{{int64(0)}}},
+		},
+	},
 	{
 		Name: "resolving a modified/modified row still checks nullness constraint",
 		SetUpScript: []string{
@@ -3589,6 +3634,81 @@ var MergeScripts = []queries.ScriptTest{
 			{
 				Query:    "select our_y, our_diff_type, their_y, their_diff_type from dolt_conflicts_xyz",
 				Expected: []sql.Row{{2, "modified", 3, "modified"}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/12330
+		Name: "dolt_preview_merge_conflicts: column added before another column on their side",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk INT PRIMARY KEY, v INT);",
+			"INSERT INTO t VALUES (1, 10);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"CALL DOLT_BRANCH('right');",
+
+			"UPDATE t SET v = 12;",
+			"CALL DOLT_COMMIT('-am', 'left commit');",
+
+			"CALL DOLT_CHECKOUT('right');",
+			"ALTER TABLE t ADD COLUMN w INT DEFAULT 99 AFTER pk;",
+			"UPDATE t SET v = 11;",
+			"CALL DOLT_COMMIT('-am', 'right commit');",
+			"CALL DOLT_CHECKOUT('main');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT base_pk, base_v, our_pk, our_v, our_diff_type, their_pk, their_w, their_v, their_diff_type FROM dolt_preview_merge_conflicts('main', 'right', 't');",
+				Expected: []sql.Row{{1, 10, 1, 12, "modified", 1, 99, 11, "modified"}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/12330
+		Name: "dolt_preview_merge_conflicts: column added on their side",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk INT PRIMARY KEY, v INT);",
+			"INSERT INTO t VALUES (1, 10);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"CALL DOLT_BRANCH('right');",
+
+			"UPDATE t SET v = 12;",
+			"CALL DOLT_COMMIT('-am', 'left commit');",
+
+			"CALL DOLT_CHECKOUT('right');",
+			"ALTER TABLE t ADD COLUMN c INT DEFAULT 7;",
+			"UPDATE t SET v = 11;",
+			"CALL DOLT_COMMIT('-am', 'right commit');",
+			"CALL DOLT_CHECKOUT('main');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT base_pk, base_v, our_pk, our_v, our_diff_type, their_pk, their_v, their_c, their_diff_type FROM dolt_preview_merge_conflicts('main', 'right', 't');",
+				Expected: []sql.Row{{1, 10, 1, 12, "modified", 1, 11, 7, "modified"}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/12330
+		Name: "dolt_preview_merge_conflicts: column added on our side",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk INT PRIMARY KEY, v INT);",
+			"INSERT INTO t VALUES (1, 10);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"CALL DOLT_BRANCH('right');",
+
+			"ALTER TABLE t ADD COLUMN c INT DEFAULT 7;",
+			"UPDATE t SET v = 12;",
+			"CALL DOLT_COMMIT('-am', 'left commit');",
+
+			"CALL DOLT_CHECKOUT('right');",
+			"UPDATE t SET v = 11;",
+			"CALL DOLT_COMMIT('-am', 'right commit');",
+			"CALL DOLT_CHECKOUT('main');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT base_pk, base_v, our_pk, our_v, our_c, our_diff_type, their_pk, their_v, their_diff_type FROM dolt_preview_merge_conflicts('main', 'right', 't');",
+				Expected: []sql.Row{{1, 10, 1, 12, 7, "modified", 1, 11, "modified"}},
 			},
 		},
 	},
@@ -4467,6 +4587,146 @@ var MergeScripts = []queries.ScriptTest{
 				// The vector index must be rebuilt after conflict resolution — verify it is.
 				Query:    "SELECT id FROM chunks ORDER BY VEC_DISTANCE('[0,0]', e) LIMIT 1",
 				Expected: []sql.Row{{1}},
+			},
+		},
+	},
+	{
+		// A keyless UPDATE is a delete plus an insert, so both branches delete 'seed' and neither side holds it.
+		Name: "dolt_conflicts_resolve --theirs on a keyless table with a fulltext index",
+		SetUpScript: []string{
+			"CREATE TABLE t (a VARCHAR(100), FULLTEXT INDEX fa (a))",
+			"INSERT INTO t VALUES ('seed')",
+			"CALL DOLT_COMMIT('-Am', 'c1')",
+			"CALL DOLT_BRANCH('x')",
+			"UPDATE t SET a = 'bravo'",
+			"CALL DOLT_COMMIT('-am', 'main')",
+			"CALL DOLT_CHECKOUT('x')",
+			"UPDATE t SET a = 'alpha'",
+			"CALL DOLT_COMMIT('-am', 'x')",
+			"CALL DOLT_CHECKOUT('main')",
+			"SET @@autocommit = 0",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('x')",
+				Expected: []sql.Row{{"", 0, 1, "conflicts found"}},
+			},
+			{
+				Query:    "SELECT base_a, base_cardinality, our_cardinality, their_cardinality FROM dolt_conflicts_t",
+				Expected: []sql.Row{{"seed", uint64(1), uint64(0), uint64(0)}},
+			},
+			{
+				Query:    "CALL DOLT_CONFLICTS_RESOLVE('--theirs', 't')",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SELECT COUNT(*) FROM dolt_conflicts_t",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SELECT COUNT(*) FROM t",
+				Expected: []sql.Row{{2}},
+			},
+			{
+				Query:    "SELECT a FROM t WHERE MATCH(a) AGAINST('alpha')",
+				Expected: []sql.Row{{"alpha"}},
+			},
+			{
+				Query:    "SELECT a FROM t WHERE MATCH(a) AGAINST('bravo')",
+				Expected: []sql.Row{{"bravo"}},
+			},
+			{
+				Query:    "SELECT a FROM t WHERE MATCH(a) AGAINST('seed')",
+				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
+		Name: "dolt_conflicts_resolve --theirs on a keyless table with a secondary index",
+		SetUpScript: []string{
+			"CREATE TABLE t (a VARCHAR(100), INDEX ia (a))",
+			"INSERT INTO t VALUES ('seed')",
+			"CALL DOLT_COMMIT('-Am', 'c1')",
+			"CALL DOLT_BRANCH('x')",
+			"UPDATE t SET a = 'bravo'",
+			"CALL DOLT_COMMIT('-am', 'main')",
+			"CALL DOLT_CHECKOUT('x')",
+			"UPDATE t SET a = 'alpha'",
+			"CALL DOLT_COMMIT('-am', 'x')",
+			"CALL DOLT_CHECKOUT('main')",
+			"SET @@autocommit = 0",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('x')",
+				Expected: []sql.Row{{"", 0, 1, "conflicts found"}},
+			},
+			{
+				Query:    "SELECT base_a, base_cardinality, our_cardinality, their_cardinality FROM dolt_conflicts_t",
+				Expected: []sql.Row{{"seed", uint64(1), uint64(0), uint64(0)}},
+			},
+			{
+				Query:    "CALL DOLT_CONFLICTS_RESOLVE('--theirs', 't')",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SELECT COUNT(*) FROM dolt_conflicts_t",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SELECT a FROM t ORDER BY a",
+				Expected: []sql.Row{{"alpha"}, {"bravo"}},
+			},
+			{
+				Query:    "SELECT a FROM t WHERE a = 'alpha'",
+				Expected: []sql.Row{{"alpha"}},
+			},
+			{
+				Query:    "SELECT a FROM t WHERE a = 'seed'",
+				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
+		// Our side is read from the working set at resolve time, so deleting the row there empties both sides.
+		Name: "dolt_conflicts_resolve --theirs after deleting a conflicted row in the working set",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk INT PRIMARY KEY, v INT, INDEX iv (v))",
+			"INSERT INTO t VALUES (1, 1), (2, 2)",
+			"CALL DOLT_COMMIT('-Am', 'c1')",
+			"CALL DOLT_BRANCH('x')",
+			"UPDATE t SET v = 10 WHERE pk = 1",
+			"CALL DOLT_COMMIT('-am', 'main')",
+			"CALL DOLT_CHECKOUT('x')",
+			"DELETE FROM t WHERE pk = 1",
+			"CALL DOLT_COMMIT('-am', 'x')",
+			"CALL DOLT_CHECKOUT('main')",
+			"SET @@autocommit = 0",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('x')",
+				Expected: []sql.Row{{"", 0, 1, "conflicts found"}},
+			},
+			{
+				Query:    "DELETE FROM t WHERE pk = 1",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "CALL DOLT_CONFLICTS_RESOLVE('--theirs', 't')",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SELECT COUNT(*) FROM dolt_conflicts_t",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SELECT pk, v FROM t ORDER BY pk",
+				Expected: []sql.Row{{2, 2}},
+			},
+			{
+				Query:    "SELECT pk FROM t WHERE v = 10",
+				Expected: []sql.Row{},
 			},
 		},
 	},
@@ -5751,6 +6011,44 @@ var MergeArtifactsScripts = []queries.ScriptTest{
 					{"unique index", 2, 1},
 					{"unique index", 3, 1},
 					{"unique index", 4, 1}},
+			},
+		},
+	},
+	{
+		Name:    "a case-sensitive collation resolves existing unique index violations",
+		Dialect: "mysql",
+		SetUpScript: []string{
+			"SET dolt_force_transaction_commit = on;",
+			"CREATE TABLE t (pk INT PRIMARY KEY, n VARCHAR(40) COLLATE utf8mb4_general_ci UNIQUE);",
+			"CALL DOLT_COMMIT('-Am', 'empty table');",
+			"CALL DOLT_CHECKOUT('-b', 'case-sensitive');",
+			"ALTER TABLE t MODIFY n VARCHAR(40) COLLATE utf8mb4_bin;",
+			"CALL DOLT_COMMIT('-am', 'make index case-sensitive');",
+			"CALL DOLT_CHECKOUT('-b', 'duplicate', 'main');",
+			"INSERT INTO t VALUES (2, 'HELLO');",
+			"CALL DOLT_COMMIT('-am', 'uppercase');",
+			"CALL DOLT_CHECKOUT('main');",
+			"INSERT INTO t VALUES (1, 'hello');",
+			"CALL DOLT_COMMIT('-am', 'lowercase');",
+			"CALL DOLT_MERGE('duplicate');",
+			"CALL DOLT_COMMIT('-afm', 'persist duplicate violations');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT pk FROM dolt_constraint_violations_t ORDER BY pk;",
+				Expected: []sql.Row{{1}, {2}},
+			},
+			{
+				Query:    "CALL DOLT_MERGE('case-sensitive');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "SELECT pk FROM dolt_constraint_violations_t;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "SELECT pk, n = 'hello' FROM t ORDER BY pk;",
+				Expected: []sql.Row{{1, true}, {2, false}},
 			},
 		},
 	},

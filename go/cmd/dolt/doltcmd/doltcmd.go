@@ -82,7 +82,6 @@ var doltSubCommands = []cli.Command{
 	dumpZshCommand,
 	docscmds.Commands,
 	commands.StashCmd{},
-	&commands.Assist{},
 	commands.ProfileCmd{},
 	commands.QueryDiff{},
 	commands.ReflogCmd{},

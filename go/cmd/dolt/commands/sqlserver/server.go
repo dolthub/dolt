@@ -46,6 +46,7 @@ import (
 	remotesapi "github.com/dolthub/dolt/go/gen/proto/dolt/services/remotesapi/v1alpha1"
 	"github.com/dolthub/dolt/go/libraries/doltcore/dconfig"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
+	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/gcctx"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
 	"github.com/dolthub/dolt/go/libraries/doltcore/remotesrv"
 	"github.com/dolthub/dolt/go/libraries/doltcore/servercfg"
@@ -103,6 +104,9 @@ type EngineInitializer interface {
 	InitializeEngine(ctx context.Context, engine *engine.SqlEngine) error
 }
 
+// ErrNilEngineVariables is the startup error of a server configured without an engine variable bundle.
+var ErrNilEngineVariables = errors.New("sqlserver: Config.EngineVariables is required")
+
 // Serve starts a MySQL-compatible server. Returns any errors that were encountered.
 func Serve(
 	ctx context.Context,
@@ -112,7 +116,6 @@ func Serve(
 	if cfg.Controller == nil {
 		cfg.Controller = svcs.NewController()
 	}
-
 	ConfigureServices(cfg)
 
 	go cfg.Controller.Start(ctx)
@@ -127,21 +130,22 @@ func ConfigureServices(
 	cfg *Config,
 ) {
 	controller := cfg.Controller
-	vars := sql.SystemVariables
-	if cfg.EngineVariables != nil {
-		vars = cfg.EngineVariables.System
+	if cfg.EngineVariables == nil {
+		controller.Register(&svcs.AnonService{InitF: func(context.Context) error {
+			return ErrNilEngineVariables
+		}})
+		return
 	}
+	vars := cfg.EngineVariables.System
 	ValidateConfigStep := &svcs.AnonService{
 		InitF: func(context.Context) error {
 			return servercfg.ValidateConfig(cfg.ServerConfig)
 		},
 	}
 	controller.Register(ValidateConfigStep)
-	if cfg.EngineVariables != nil {
-		controller.Register(&svcs.AnonService{InitF: func(ctx context.Context) error {
-			return servercfg.ApplySystemVariables(sql.NewContextWithVariables(ctx, cfg.EngineVariables), cfg.ServerConfig, vars)
-		}})
-	}
+	controller.Register(&svcs.AnonService{InitF: func(ctx context.Context) error {
+		return servercfg.ApplySystemVariables(sql.NewContextWithVariables(ctx, cfg.EngineVariables), cfg.ServerConfig, vars)
+	}})
 
 	lgr := logrus.StandardLogger()
 	lgr.SetOutput(cli.CliErr)
@@ -208,19 +212,30 @@ func ConfigureServices(
 	InitMultiEnv := &svcs.AnonService{
 		InitF: func(ctx context.Context) (err error) {
 			mrEnv, err = env.MultiEnvForDirectory(ctx, fs, cfg.DoltEnv)
-			if err == nil && cfg.EngineVariables != nil {
-				err = mrEnv.Iter(func(name string, _ *env.DoltEnv) (bool, error) {
-					dsess.DefineSystemVariablesForDBInRegistry(vars, name)
-					return false, nil
-				})
+			if err != nil {
+				return err
 			}
-			return err
+			return mrEnv.Iter(func(name string, _ *env.DoltEnv) (bool, error) {
+				dsess.DefineSystemVariablesForDBInRegistry(vars, name)
+				return false, nil
+			})
+		},
+		// Registered before every service that uses |mrEnv|, so it stops after them.
+		StopF: func(_ svcs.RunState) error {
+			return mrEnv.Close(context.Background())
 		},
 	}
 	controller.Register(InitMultiEnv)
 
+	// The server's sessions, including the ones the engine creates, all share this controller.
+	gcSafepointController := gcctx.NewGCSafepointController()
+
 	AssertNoDatabasesInAccessModeReadOnly := &svcs.AnonService{
 		InitF: func(ctx context.Context) (err error) {
+			ctx = gcctx.WithGCSafepointController(ctx, gcSafepointController)
+			defer gcctx.SessionEnd(ctx)
+			gcctx.SessionCommandBegin(ctx)
+			defer gcctx.SessionCommandEnd(ctx)
 			return mrEnv.Iter(func(name string, dEnv *env.DoltEnv) (stop bool, err error) {
 				readOnly, err := dEnv.IsAccessModeReadOnly(ctx)
 				if err != nil {
@@ -303,6 +318,7 @@ func ConfigureServices(
 				SkipRootUserInitialization: cfg.SkipRootUserInit,
 				EngineOverrides:            cfg.ServerConfig.Overrides(),
 				ProviderFactory:            cfg.ProviderFactory,
+				GCSafepointController:      gcSafepointController,
 			}
 			return nil
 		},
@@ -391,7 +407,11 @@ func ConfigureServices(
 			if config.IsReadOnly {
 				readOnlyValue = int8(1)
 			}
-			return vars.SetGlobal(sqlCtx, "read_only", readOnlyValue)
+			if err := vars.SetGlobal(sqlCtx, "read_only", readOnlyValue); err != nil {
+				// A failed InitF never gets its StopF, so close the engine here.
+				return errors.Join(err, sqlEngine.Close())
+			}
+			return nil
 		},
 		StopF: func(_ svcs.RunState) error {
 			sqlEngine.Close()
@@ -884,6 +904,13 @@ func ConfigureServices(
 	}
 	controller.Register(RunClusterRemoteSrv)
 
+	StartClusterReplication := &svcs.AnonService{
+		InitF: func(context.Context) error {
+			return clusterController.RunCommitHooks(sqlEngine.GetUnderlyingEngine().BackgroundThreads)
+		},
+	}
+	controller.Register(StartClusterReplication)
+
 	// We still have some startup to do from this point, and we do not run
 	// the SQL server until we are fully booted. We also want to stop the
 	// SQL server as the first thing we stop. However, if startup fails
@@ -1246,10 +1273,6 @@ func newSessionBuilder(se *engine.SqlEngine, config servercfg.ServerConfig) serv
 }
 
 // getConfigFromServerConfig processes ServerConfig and returns server.Config for sql-server.
-func getConfigFromServerConfig(serverConfig servercfg.ServerConfig, plf server.ProtocolListenerFunc) (server.Config, error) {
-	return getConfigFromServerConfigWithVariables(serverConfig, plf, nil)
-}
-
 func getConfigFromServerConfigWithVariables(serverConfig servercfg.ServerConfig, plf server.ProtocolListenerFunc, vars *sql.EngineVariables) (server.Config, error) {
 	serverConf, err := handleProtocolAndAddress(serverConfig)
 	if err != nil {
@@ -1266,11 +1289,7 @@ func getConfigFromServerConfigWithVariables(serverConfig servercfg.ServerConfig,
 		return server.Config{}, err
 	}
 
-	if vars != nil {
-		serverConf, err = serverConf.NewConfigWithVariables(vars)
-	} else {
-		serverConf, err = serverConf.NewConfig()
-	}
+	serverConf, err = serverConf.NewConfigWithVariables(vars)
 	if err != nil {
 		return server.Config{}, err
 	}
