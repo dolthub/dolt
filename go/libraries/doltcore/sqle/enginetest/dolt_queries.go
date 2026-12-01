@@ -8880,6 +8880,39 @@ var DoltIndexPrefixScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "binary prefix index lookups with bounds that fill the prefix",
+		SetUpScript: []string{
+			"create table t (id int primary key, s varbinary(10), index (s(2)))",
+			"insert into t values (1, 'aa'), (2, 'ab'), (3, 'abb'), (4, 'abc'), (5, 'b'), (6, null)",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select id from t where s < 'ab' order by id",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "select id from t where s <= 'ab' order by id",
+				Expected: []sql.Row{{1}, {2}},
+			},
+			{
+				Query:    "select id from t where s < 'abc' order by id",
+				Expected: []sql.Row{{1}, {2}, {3}},
+			},
+			{
+				Query:    "select id from t where s > 'ab' order by id",
+				Expected: []sql.Row{{3}, {4}, {5}},
+			},
+			{
+				Query:    "select id from t where s < 'ab' or s = 'abc' order by id",
+				Expected: []sql.Row{{1}, {4}},
+			},
+			{
+				Query:    "select id from t where s < 'ab' or s > 'ab' order by id",
+				Expected: []sql.Row{{1}, {3}, {4}, {5}},
+			},
+		},
+	},
+	{
 		Name: "multi-byte prefix index lookups with ranges that share a prefix",
 		SetUpScript: []string{
 			"create table t (id int primary key, s varchar(10), index (s(1)))",
