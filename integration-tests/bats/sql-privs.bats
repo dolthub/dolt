@@ -822,7 +822,11 @@ teardown() {
      dolt sql -q "FLUSH PRIVILEGES"
 
      PORT=$( definePORT )
-     dolt sql-server --host 0.0.0.0 --port=$PORT --socket "dolt.$PORT.sock" &
+     if [ "$IS_WINDOWS" == true ]; then
+       dolt sql-server --host 0.0.0.0 --port=$PORT &
+     else
+       dolt sql-server --host 0.0.0.0 --port=$PORT --socket "dolt.$PORT.sock" &
+     fi
      SERVER_PID=$!
      sleep 1
 
