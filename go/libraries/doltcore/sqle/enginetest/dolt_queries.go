@@ -530,6 +530,44 @@ var DoltScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "dolt_status errors on irreconcilable dolt_ignore patterns",
+		SetUpScript: []string{
+			"INSERT INTO dolt_ignore VALUES ('*_ignore', true), ('commit_*', false);",
+			"CREATE TABLE commit_ignore (pk int primary key);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "SELECT * FROM dolt_status;",
+				ExpectedErrStr: "the table commit_ignore matches conflicting patterns in dolt_ignore:\nignored:     *_ignore\nnot ignored: commit_*",
+			},
+			{
+				// dolt_status_ignored reports a table matched by conflicting patterns as not ignored
+				Query:    "SELECT table_name, staged, status, ignored FROM dolt_status_ignored WHERE table_name = 'commit_ignore';",
+				Expected: []sql.Row{{"commit_ignore", byte(0), "new table", false}},
+			},
+		},
+	},
+	{
+		Name: "dolt_status shows tracked tables that match dolt_ignore patterns",
+		SetUpScript: []string{
+			"INSERT INTO dolt_ignore VALUES ('scratch_*', true);",
+			"CREATE TABLE scratch_one (pk int primary key);",
+			"CALL DOLT_ADD('--force', 'scratch_one');",
+			"CALL DOLT_COMMIT('-m', 'track scratch_one');",
+			"INSERT INTO scratch_one VALUES (1);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT table_name, staged, status FROM dolt_status WHERE table_name = 'scratch_one';",
+				Expected: []sql.Row{{"scratch_one", byte(0), "modified"}},
+			},
+			{
+				Query:    "SELECT table_name, staged, status, ignored FROM dolt_status_ignored WHERE table_name = 'scratch_one';",
+				Expected: []sql.Row{{"scratch_one", byte(0), "modified", false}},
+			},
+		},
+	},
+	{
 		Name: "dolt_status reports AUTO_INCREMENT value changes",
 		// See https://github.com/dolthub/dolt/issues/11145
 		SetUpScript: []string{
@@ -1067,6 +1105,34 @@ var DoltScripts = []queries.ScriptTest{
 				Query: "select a1.* from a as of @second_commit a1 " +
 					"left join a as of @second_commit a2 on a1.pk = a2.pk where a2.pk is null order by 1",
 				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
+		Name: "left outer merge join with a single matching right row per key and non-merge filter (https://github.com/dolthub/doltgresql/issues/3939)",
+		SetUpScript: []string{
+			"create table r (id varchar(4) primary key, grp varchar(4) not null, key(grp))",
+			"create table l (id varchar(4) primary key, k varchar(4), m varchar(4) not null, st varchar(10) not null, key(k), key(m))",
+			"insert into r values ('0a','01'),('14','01'),('1e','02')",
+			"insert into l values ('a1','0a','02','active'),('a2','0a','01','active'),('b1','14','01','active'),('b2','1e','02','active'),('b3','1e','02','removed'),('b4',null,'02','active'),('b5','14','09','active'),('b6','1e','09','active')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: "select /*+ JOIN_ORDER(f, s) MERGE_JOIN(f, s) */ f.id, s.id from l f " +
+					"left join r s on s.id = f.k and s.grp = f.m where f.st = 'active' and f.k is not null order by 1",
+				Expected: []sql.Row{
+					{"a1", nil},
+					{"a2", "0a"},
+					{"b1", "14"},
+					{"b2", "1e"},
+					{"b5", nil},
+					{"b6", nil},
+				},
+			},
+			{
+				Query: "select /*+ JOIN_ORDER(f, s) MERGE_JOIN(f, s) */ f.id from l f " +
+					"left join r s on s.id = f.k and s.grp = f.m where f.st = 'active' and f.k is not null and s.id is null order by 1",
+				Expected: []sql.Row{{"a1"}, {"b5"}, {"b6"}},
 			},
 		},
 	},
@@ -4202,6 +4268,236 @@ var DoltBranchScripts = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		Name: "dolt_branch --orphan creates a parentless commit with the start point's contents",
+		SetUpScript: []string{
+			"create table t (pk int primary key);",
+			"insert into t values (1);",
+			"call dolt_commit('-Am', 'c1');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_branch('--orphan', 'orph');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "select count(*) from dolt_log('orph');",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "select message like 'Initialize orphan branch orph from %' from dolt_log('orph');",
+				Expected: []sql.Row{{true}},
+			},
+			{
+				Query:    "select pk from t as of 'orph';",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "select * from dolt_merge_bases('main', 'orph');",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "select dolt_merge_base('main', 'orph');",
+				Expected: []sql.Row{{nil}},
+			},
+			{
+				Query:          "call dolt_branch('--orphan', 'orph');",
+				ExpectedErrStr: "fatal: A branch named 'orph' already exists.",
+			},
+			{
+				Query:    "call dolt_branch('--orphan', '-f', 'orph', 'HEAD~1');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "show tables as of 'orph';",
+				Expected: []sql.Row{},
+				Dialect:  "mysql",
+			},
+			{
+				Query:    "call dolt_checkout('orph');",
+				Expected: []sql.Row{{0, "Switched to branch 'orph'"}},
+			},
+			{
+				Query:    "call dolt_commit('--amend', '-m', 'renamed');",
+				Expected: []sql.Row{{doltCommit}},
+			},
+			{
+				Query:    "select message from dolt_log;",
+				Expected: []sql.Row{{"renamed"}},
+			},
+		},
+	},
+	{
+		Name: "dolt_branch --orphan of the initial commit does not reuse its hash",
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_branch('--orphan', 'alt_root', 'HEAD');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "select count(*) from dolt_log('alt_root') where commit_hash in (select commit_hash from dolt_log('main'));",
+				Expected: []sql.Row{{0}},
+			},
+		},
+	},
+	{
+		Name: "dolt_branch --orphan uses the session committer",
+		SetUpScript: []string{
+			"set @@dolt_committer_name = 'Expected Committer';",
+			"set @@dolt_committer_email = 'committer@example.com';",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_branch('--orphan', 'orph');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "select committer, email from dolt_log('orph');",
+				Expected: []sql.Row{{"Expected Committer", "committer@example.com"}},
+			},
+		},
+	},
+	{
+		Name: "dolt_rebase refuses to rebase an orphan branch onto an unrelated history",
+		SetUpScript: []string{
+			"create table t (pk int primary key);",
+			"insert into t values (1);",
+			"call dolt_commit('-Am', 'main c1');",
+			"call dolt_branch('--orphan', 'solo');",
+			"call dolt_branch('--orphan', 'orph');",
+			"call dolt_checkout('orph');",
+			"insert into t values (2);",
+			"call dolt_commit('-am', 'orph c1');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "call dolt_rebase('main');",
+				ExpectedErrStr: "cannot rebase branch 'orph' onto 'main': no common ancestor",
+			},
+			{
+				Query:          "call dolt_rebase('-i', 'main');",
+				ExpectedErrStr: "cannot rebase branch 'orph' onto 'main': no common ancestor",
+			},
+			{
+				Query:    "select count(*) from dolt_branches where name like 'dolt_rebase_%';",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "select count(*) from dolt_log;",
+				Expected: []sql.Row{{2}},
+			},
+			{
+				Query:    "select message from dolt_log limit 1;",
+				Expected: []sql.Row{{"orph c1"}},
+			},
+			{
+				Query:    "call dolt_checkout('solo');",
+				Expected: []sql.Row{{0, "Switched to branch 'solo'"}},
+			},
+			{
+				Query:          "call dolt_rebase('main');",
+				ExpectedErrStr: "cannot rebase branch 'solo' onto 'main': no common ancestor",
+			},
+		},
+	},
+	{
+		Name: "dolt_cherry_pick from an orphan branch",
+		SetUpScript: []string{
+			"create table t (pk int primary key);",
+			"insert into t values (1);",
+			"call dolt_commit('-Am', 'main c1');",
+			"call dolt_branch('--orphan', 'orph');",
+			"call dolt_checkout('orph');",
+			"create table o (pk int primary key);",
+			"insert into o values (10);",
+			"call dolt_commit('-Am', 'orph c1');",
+			"call dolt_checkout('main');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_cherry_pick('orph');",
+				Expected: []sql.Row{{doltCommit, 0, 0, 0}},
+			},
+			{
+				Query:    "select pk from o;",
+				Expected: []sql.Row{{10}},
+			},
+			{
+				Query:    "select pk from t;",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:          "call dolt_cherry_pick('orph~1');",
+				ExpectedErrStr: "cherry-picking a commit without parents is not supported",
+			},
+		},
+	},
+	{
+		Name: "dolt_branch --orphan argument errors",
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "call dolt_branch('--orphan');",
+				ExpectedErrStr: "error: invalid usage",
+			},
+			{
+				Query:          "call dolt_branch('--orphan', 'a', 'b', 'c');",
+				ExpectedErrStr: "error: invalid usage",
+			},
+			{
+				Query:          "call dolt_branch('--orphan', '-c', 'main', 'copy');",
+				ExpectedErrStr: "--orphan cannot be used with --copy",
+			},
+			{
+				Query:          "call dolt_branch('--orphan', '-t', 'tracked', 'main');",
+				ExpectedErrStr: "--orphan cannot be used with --track",
+			},
+			{
+				Query:          "call dolt_branch('--orphan', 'orph', 'nosuch');",
+				ExpectedErrStr: "fatal: 'nosuch' is not a commit and a branch 'orph' cannot be created from it",
+			},
+			{
+				Query:          "call dolt_branch('--orphan', 'HEAD');",
+				ExpectedErrStr: "fatal: 'HEAD' is an invalid branch name.",
+			},
+			{
+				Query:    "select count(*) from dolt_branches;",
+				Expected: []sql.Row{{1}},
+			},
+		},
+	},
+	{
+		Name: "dolt_branch refuses names longer than the ref name limit",
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_branch(repeat('a', 1024));",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:          "call dolt_branch(repeat('b', 1025));",
+				ExpectedErrStr: "fatal: '" + strings.Repeat("b", 1025) + "' is an invalid branch name.",
+			},
+			{
+				Query:          "call dolt_branch(repeat('c', 32768));",
+				ExpectedErrStr: "fatal: '" + strings.Repeat("c", 32768) + "' is an invalid branch name.",
+			},
+			{
+				Query:          "call dolt_branch('--orphan', repeat('d', 1025));",
+				ExpectedErrStr: "fatal: '" + strings.Repeat("d", 1025) + "' is an invalid branch name.",
+			},
+			{
+				Query:          "call dolt_branch('-c', 'main', repeat('e', 1025));",
+				ExpectedErrStr: "fatal: '" + strings.Repeat("e", 1025) + "' is not a valid branch name.",
+			},
+			{
+				Query:          "call dolt_branch('-m', repeat('a', 1024), repeat('f', 1025));",
+				ExpectedErrStr: doltdb.ErrInvBranchName.Error(),
+			},
+			{
+				Query:    "select length(name) from dolt_branches order by 1;",
+				Expected: []sql.Row{{4}, {1024}},
+			},
+		},
+	},
 }
 
 var DoltResetTestScripts = []queries.ScriptTest{
@@ -5365,6 +5661,71 @@ var LogTableFunctionScriptTests = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "dolt_log --all includes every ref",
+		SetUpScript: []string{
+			"call dolt_commit('--allow-empty', '-m', 'on main');",
+			"call dolt_checkout('-b', 'feature');",
+			"call dolt_commit('--allow-empty', '-m', 'on feature');",
+			"call dolt_checkout('-b', 'other', 'main');",
+			"call dolt_commit('--allow-empty', '-m', 'on other');",
+			"call dolt_checkout('-b', 'doomed', 'main');",
+			"call dolt_commit('--allow-empty', '-m', 'only tagged');",
+			"call dolt_tag('tagged');",
+			"call dolt_checkout('main');",
+			"call dolt_branch('-D', 'doomed');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select message from dolt_log() order by message;",
+				Expected: []sql.Row{{"Initialize data repository"}, {"on main"}},
+			},
+			{
+				Query:    "select message from dolt_log('--all') order by message;",
+				Expected: []sql.Row{{"Initialize data repository"}, {"on feature"}, {"on main"}, {"on other"}, {"only tagged"}},
+			},
+			{
+				Query:    "select refs from dolt_log('--all') where message = 'on main';",
+				Expected: []sql.Row{{"HEAD -> main"}},
+			},
+			{
+				Query:    "select message from dolt_log('--all', 'feature') order by message;",
+				Expected: []sql.Row{{"Initialize data repository"}, {"on feature"}, {"on main"}, {"on other"}, {"only tagged"}},
+			},
+			{
+				Query:    "select message from dolt_log('--all', '--not', 'main') order by message;",
+				Expected: []sql.Row{{"on feature"}, {"on other"}, {"only tagged"}},
+			},
+			{
+				Query:    "select message from dolt_log('--all', '^feature') order by message;",
+				Expected: []sql.Row{{"on other"}, {"only tagged"}},
+			},
+			{
+				Query:    "select message from dolt_log('--all', 'main..feature') order by message;",
+				Expected: []sql.Row{{"on feature"}, {"on other"}, {"only tagged"}},
+			},
+			{
+				Query:    "select message from dolt_log('--all', 'feature..main') order by message;",
+				Expected: []sql.Row{{"on other"}, {"only tagged"}},
+			},
+			{
+				Query:    "select message from dolt_log('--all', 'feature...main') order by message;",
+				Expected: []sql.Row{{"on feature"}, {"on other"}, {"only tagged"}},
+			},
+			{
+				Query:    "select message from dolt_log('--all', '--tables', 'nonexistent');",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "use `mydb/tagged`;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "select message from dolt_log('--all') order by message;",
+				Expected: []sql.Row{{"Initialize data repository"}, {"on feature"}, {"on main"}, {"on other"}, {"only tagged"}},
+			},
+		},
+	},
+	{
 		Name: "dolt_log with non-literal arguments",
 		SetUpScript: []string{
 			"create table t (pk int primary key, c1 varchar(20), c2 varchar(20));",
@@ -6287,6 +6648,31 @@ var JsonAdaptiveEncodingScriptTests = []queries.ScriptTest{
 }
 
 var DoltTagTestScripts = []queries.ScriptTest{
+	{
+		Name: "dolt-tag: refuses names longer than the ref name limit",
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_TAG(repeat('a', 1024), 'HEAD')",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:          "CALL DOLT_TAG(repeat('b', 1025), 'HEAD')",
+				ExpectedErrStr: doltdb.ErrInvTagName.Error(),
+			},
+			{
+				Query:          "CALL DOLT_TAG(repeat('c', 65536), 'HEAD')",
+				ExpectedErrStr: doltdb.ErrInvTagName.Error(),
+			},
+			{
+				Query:          "CALL DOLT_TAG(repeat('d', 65537), 'HEAD')",
+				ExpectedErrStr: doltdb.ErrInvTagName.Error(),
+			},
+			{
+				Query:    "SELECT length(tag_name) FROM dolt_tags",
+				Expected: []sql.Row{{1024}},
+			},
+		},
+	},
 	{
 		Name: "dolt-tag: SQL create tags",
 		SetUpScript: []string{
@@ -8230,6 +8616,81 @@ var DoltIndexPrefixScripts = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		// Geometry columns in non-spatial indexes are stored as lossy spatial cells, much like prefix indexes
+		// https://github.com/dolthub/dolt/issues/12622
+		Name: "geometry columns in non-spatial indexes",
+		SetUpScript: []string{
+			"create table poly (id int primary key, g polygon not null, key (g))",
+			"insert into poly values (1, ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 0))')), (2, ST_GeomFromText('POLYGON((0 0,2 0,2 2,0 0))')), (3, ST_GeomFromText('POLYGON((-1 -1,1 0,1 1,-1 -1))')), (4, ST_GeomFromText('POLYGON((0 0,1 1,0 1,0 0))'))",
+			"create table line (id int primary key, g linestring not null, key (g))",
+			"insert into line values (1, ST_GeomFromText('LINESTRING(0 0,1 1)')), (2, ST_GeomFromText('LINESTRING(0 0,2 2)')), (3, ST_GeomFromText('LINESTRING(-1 -1,1 1)'))",
+			"create table pt (id int primary key, g point, x int, key (g, x))",
+			"insert into pt values (1, point(0,0), 1), (2, point(1,1), 2), (3, point(-1,5), 3), (4, point(0,0), 4), (5, null, 5)",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select count(*) from poly where g < ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 0))')",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "select id from poly where g < ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 0))') order by id",
+				Expected: []sql.Row{{2}},
+			},
+			{
+				Query:    "select id from poly where g <= ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 0))') order by id",
+				Expected: []sql.Row{{1}, {2}},
+			},
+			{
+				Query:    "select id from poly where g > ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 0))') order by id",
+				Expected: []sql.Row{{3}, {4}},
+			},
+			{
+				Query:    "select id from poly where g = ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 0))')",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "select ST_AsText(g) from poly where g = ST_GeomFromText('POLYGON((0 0,1 1,0 1,0 0))')",
+				Expected: []sql.Row{{"POLYGON((0 0,1 1,0 1,0 0))"}},
+			},
+			{
+				Query:    "select id from poly where g in (ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 0))'), ST_GeomFromText('POLYGON((0 0,2 0,2 2,0 0))')) order by id",
+				Expected: []sql.Row{{1}, {2}},
+			},
+			{
+				Query:    "select id from poly where g <> ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 0))') order by id",
+				Expected: []sql.Row{{2}, {3}, {4}},
+			},
+			{
+				Query:    "select id from poly order by g",
+				Expected: []sql.Row{{2}, {1}, {4}, {3}},
+			},
+			{
+				Query:    "select count(*) from line where g < ST_GeomFromText('LINESTRING(0 0,1 1)')",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "select id from line where g >= ST_GeomFromText('LINESTRING(0 0,1 1)') order by id",
+				Expected: []sql.Row{{1}, {3}},
+			},
+			{
+				Query:    "select id from line where g = ST_GeomFromText('LINESTRING(0 0,1 1)')",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "select id from pt where g > point(0,0) order by id",
+				Expected: []sql.Row{{2}, {3}},
+			},
+			{
+				Query:    "select id from pt where g = point(0,0) and x > 1",
+				Expected: []sql.Row{{4}},
+			},
+			{
+				Query:    "select id from pt where g is null",
+				Expected: []sql.Row{{5}},
+			},
+		},
+	},
 }
 
 // DoltCallAsOf are tests of using CALL ... AS OF using commits
@@ -8617,228 +9078,6 @@ var DoltSystemVariables = []queries.ScriptTest{
 					{"dolt_status_ignored"},
 					{"dolt_workspace_test"},
 					{"test"},
-				},
-			},
-		},
-	},
-}
-
-// DoltTempTableScripts tests temporary tables.
-// Temporary tables are not supported in GMS, eventually should move those tests there.
-var DoltTempTableScripts = []queries.ScriptTest{
-	{
-		Name: "temporary and non-temporary table name collisions",
-		SetUpScript: []string{
-			"create table t1 (id varchar(100))",
-			"insert into t1 values ('this is a non-temporary table')",
-			"create temporary table t1 (id varchar(100))", // okay to create temporary table with the same name as a non-temporary table
-			"insert into t1 values ('this is a temporary table')",
-			"create temporary table t2 (id int)",
-			"create table t2 (id int)", // okay to create a non-temporary table with the same name as a temporary table
-			"create temporary table t3 (id int)",
-		},
-		Assertions: []queries.ScriptTestAssertion{
-			{
-				// should show temporary table t1
-				Query:    "select * from t1",
-				Expected: []sql.Row{{"this is a temporary table"}},
-			},
-			{
-				// cannot create a temporary table with the same name as another temporary table
-				Query:       "create temporary table t3 (id int)",
-				ExpectedErr: sql.ErrTableAlreadyExists,
-			},
-			{
-				// should show temporary table
-				Query:    "show create table t1",
-				Expected: []sql.Row{{"t1", "CREATE TEMPORARY TABLE `t1` (\n  `id` varchar(100)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"}},
-			},
-			{
-				// should drop temporary table t1
-				Query:    "drop table t1",
-				Expected: []sql.Row{{types.NewOkResult(0)}},
-			},
-			{
-				// should show non-temporary table that was created before
-				Query:    "show create table t1",
-				Expected: []sql.Row{{"t1", "CREATE TABLE `t1` (\n  `id` varchar(100)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"}},
-			},
-		},
-	},
-	{
-		Name: "temporary table supports auto increment",
-		SetUpScript: []string{
-			"create temporary table t (i int primary key auto_increment)",
-		},
-		Assertions: []queries.ScriptTestAssertion{
-			{
-				Query: "show create table t;",
-				Expected: []sql.Row{
-					{"t", "CREATE TEMPORARY TABLE `t` (\n" +
-						"  `i` int NOT NULL AUTO_INCREMENT,\n" +
-						"  PRIMARY KEY (`i`)\n" +
-						") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"},
-				},
-			},
-			{
-				Query: "insert into t values (), (), ()",
-				Expected: []sql.Row{
-					{types.OkResult{RowsAffected: 3, InsertID: 1}},
-				},
-			},
-			{
-				Query: "show create table t;",
-				Expected: []sql.Row{
-					{"t", "CREATE TEMPORARY TABLE `t` (\n" +
-						"  `i` int NOT NULL AUTO_INCREMENT,\n" +
-						"  PRIMARY KEY (`i`)\n" +
-						") ENGINE=InnoDB AUTO_INCREMENT=4 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"},
-				},
-			},
-			{
-				Query: "select * from t",
-				Expected: []sql.Row{
-					{1},
-					{2},
-					{3},
-				},
-			},
-			{
-				Query: "insert into t values (100), (1000)",
-				Expected: []sql.Row{
-					{types.OkResult{RowsAffected: 2, InsertID: 100}},
-				},
-			},
-			{
-				Query: "show create table t;",
-				Expected: []sql.Row{
-					{"t", "CREATE TEMPORARY TABLE `t` (\n" +
-						"  `i` int NOT NULL AUTO_INCREMENT,\n" +
-						"  PRIMARY KEY (`i`)\n" +
-						") ENGINE=InnoDB AUTO_INCREMENT=1001 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"},
-				},
-			},
-			{
-				Query: "insert into t values (), (), ()",
-				Expected: []sql.Row{
-					{types.OkResult{RowsAffected: 3, InsertID: 0x3e9}},
-				},
-			},
-			{
-				Query: "select * from t",
-				Expected: []sql.Row{
-					{1},
-					{2},
-					{3},
-					{100},
-					{1000},
-					{1001},
-					{1002},
-					{1003},
-				},
-			},
-		},
-	},
-	{
-		Name: "temporary table tag collision",
-		SetUpScript: []string{
-			"CREATE TABLE note(a int, b int, userid int);",
-		},
-		Assertions: []queries.ScriptTestAssertion{
-			{
-				Query: "CREATE TEMPORARY TABLE tmp_tbl(a int, b int, c int, d int, e int, f int, g int);",
-				Expected: []sql.Row{
-					{types.NewOkResult(0)},
-				},
-			},
-		},
-	},
-	{
-		Name:    "drop temporary table behavior",
-		Dialect: "mysql",
-		SetUpScript: []string{
-			"create table t (i int);",
-			"create temporary table tmp (i int);",
-		},
-		Assertions: []queries.ScriptTestAssertion{
-			{
-				Query: "show create table tmp;",
-				Expected: []sql.Row{
-					{"tmp", "CREATE TEMPORARY TABLE `tmp` (\n" +
-						"  `i` int\n" +
-						") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"},
-				},
-			},
-			{
-				Query: "drop temporary table tmp;",
-				Expected: []sql.Row{
-					{types.NewOkResult(0)},
-				},
-			},
-
-			{
-				Query: "create temporary table t (i int, j int);",
-				Expected: []sql.Row{
-					{types.NewOkResult(0)},
-				},
-			},
-			{
-				Query: "show create table t;",
-				Expected: []sql.Row{
-					{"t", "CREATE TEMPORARY TABLE `t` (\n" +
-						"  `i` int,\n" +
-						"  `j` int\n" +
-						") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"},
-				},
-			},
-			{
-				Query: "drop temporary table t;",
-				Expected: []sql.Row{
-					{types.NewOkResult(0)},
-				},
-			},
-			{
-				Query: "show create table t;",
-				Expected: []sql.Row{
-					{"t", "CREATE TABLE `t` (\n" +
-						"  `i` int\n" +
-						") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"},
-				},
-			},
-			{
-				Query:       "drop temporary table t;",
-				ExpectedErr: sql.ErrUnknownTable,
-			},
-		},
-	},
-	{
-		Name:    "temporary tables in stored procedures",
-		Dialect: "mysql",
-		SetUpScript: []string{
-			`
-create procedure proc()
-begin
-  create temporary table tmp (i int primary key);
-  insert into tmp values (1), (2), (3);
-  select * from tmp;
-end;
-`,
-		},
-		Assertions: []queries.ScriptTestAssertion{
-			{
-				Query: "call proc();",
-				Expected: []sql.Row{
-					{1},
-					{2},
-					{3},
-				},
-			},
-			{
-				Query: "select * from tmp;",
-				Expected: []sql.Row{
-					{1},
-					{2},
-					{3},
 				},
 			},
 		},

@@ -55,7 +55,6 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
 	"github.com/dolthub/dolt/go/libraries/doltcore/memlimit"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dfunctions"
-	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dtables"
 	"github.com/dolthub/dolt/go/libraries/events"
 	"github.com/dolthub/dolt/go/libraries/utils/argparser"
@@ -85,7 +84,6 @@ var commandsWithoutCliCtx = []cli.Command{
 	dumpDocsCommand,
 	dumpZshCommand,
 	docscmds.Commands,
-	&commands.Assist{},
 	commands.ProfileCmd{},
 	commands.FsckCmd{},
 	commands.ConfigCmd{},
@@ -117,10 +115,12 @@ var commandsWithoutCurrentDirWrites = []cli.Command{
 // commands that specifically skip the env.MultiEnvForDirectory loading step. These commands work in a context where
 // we expect the database to fail loading, but we need to get through to the Exec call anyway. The dEnv created with LoadWithoutDB
 // will be passed to these commands, so we can determine where the data root is, but commands will need to load the database
-// on terms that make sense for their purpose.
+// on terms that make sense for their purpose. sql-server builds its own env.MultiRepoEnv, and building one here as well
+// would open each of its databases twice.
 var commandsSkippingDBLoad = []cli.Command{
 	commands.FsckCmd{},
 	commands.InitCmd{},
+	sqlserver.SqlServerCmd{VersionStr: doltversion.Version},
 }
 
 // commands that use stdio directly and must not have it redirected.
@@ -487,8 +487,8 @@ func runMain() int {
 	}
 	defer tempfiles.MovableTempFileProvider.Clean()
 
-	// Register database-specific variable definitions before loading persisted
-	// values, so those settings can be decoded.
+	// Engines that bind to these databases load persisted system variables
+	// with sqle.NewEngineVariablesForEnv.
 	//
 	// In general, there is a lot of work TODO in this area. System global
 	// variables are persisted to the Dolt local config if found and if not
@@ -508,17 +508,6 @@ func runMain() int {
 		if err != nil {
 			cli.PrintErrln("failed to load database names:", err.Error())
 			return 1
-		}
-		_ = mrEnv.Iter(func(dbName string, dEnv *env.DoltEnv) (stop bool, err error) {
-			dsess.DefineSystemVariablesForDB(dbName)
-			return false, nil
-		})
-
-		// TODO: we set persisted vars here, and this should be deferred until after we know what command line arguments might change them
-		err = dsess.InitPersistedSystemVars(dEnv)
-		// With a CLI context, the late binder loads and reports these itself.
-		if err != nil && !initCliContext(cfg.subCommand) {
-			cli.Printf("error: failed to load persisted global variables: %s\n", err.Error())
 		}
 	}
 
@@ -562,24 +551,33 @@ or check the docs for questions about usage.`)
 		}
 	}
 
-	ctx, stop := context.WithCancel(ctx)
-	res := doltCommand.Exec(ctx, "dolt", cfg.remainingArgs, dEnv, cliCtx)
+	execCtx, stop := context.WithCancel(ctx)
+	res := doltCommand.Exec(execCtx, "dolt", cfg.remainingArgs, dEnv, cliCtx)
 	if cliCtx != nil {
 		cliCtx.Close()
 	}
 	stop()
 
-	if err = dbfactory.CloseAllLocalDatabases(); err != nil {
-		cli.PrintErrln(err)
-		if res == 0 {
-			res = 1
-		}
-	}
-
+	// The summary reads the store, so print it before closing.
 	if csMetrics && dEnv.DoltDB(ctx) != nil {
 		metricsSummary := dEnv.DoltDB(ctx).CSMetricsSummary()
 		cli.Println("Command took", time.Since(start).Seconds())
 		cli.PrintErrln(metricsSummary)
+	}
+
+	// mrEnv closes only the sub-envs it opened; dEnv is ours to close.
+	var closeErrs []error
+	if mrEnv != nil {
+		closeErrs = append(closeErrs, mrEnv.Close(ctx))
+	}
+	closeErrs = append(closeErrs, dEnv.Close())
+	// Backstop for stores opened outside an env until the singleton cache is removed.
+	closeErrs = append(closeErrs, dbfactory.CloseAllLocalDatabases())
+	if err = errors.Join(closeErrs...); err != nil {
+		cli.PrintErrln(err)
+		if res == 0 {
+			res = 1
+		}
 	}
 
 	return res
@@ -673,6 +671,13 @@ If you're interested in running this command against a remote host, hit us up on
 		}
 	}
 
+	// Commands which skip the DB load don't use a Queryist.
+	if mrEnv == nil {
+		return func(context.Context, ...cli.LateBindQueryistOption) (res cli.LateBindQueryistResult, err error) {
+			return res, fmt.Errorf("The %s command cannot run queries.", subcommandName)
+		}, nil
+	}
+
 	var dbName string
 
 	if hasUseDb {
@@ -703,7 +708,6 @@ If you're interested in running this command against a remote host, hit us up on
 	commandsNotRequiringRepo := map[string]bool{
 		"init":                         true,
 		"sql":                          true,
-		"sql-server":                   true,
 		"sql-client":                   true,
 		commands.DoltBackupCommandName: true,
 	}
