@@ -1081,3 +1081,22 @@ func (s *Spinner) Tick() {
 func (s *Spinner) Text() string {
 	return SpinnerChars[int(*s)%len(SpinnerChars)]
 }
+
+func (ts *TextSpinner) next() string {
+	now := time.Now()
+	if now.Sub(ts.lastUpdate) > minSpinnerUpdate {
+		ts.seqPos = (ts.seqPos + 1) % len(spinnerSeq)
+		ts.lastUpdate = now
+	}
+
+	return string([]rune{spinnerSeq[ts.seqPos]})
+}
+
+const minSpinnerUpdate = 100 * time.Millisecond
+
+var spinnerSeq = []rune{'/', '-', '\\', '|'}
+
+type TextSpinner struct {
+	seqPos     int
+	lastUpdate time.Time
+}

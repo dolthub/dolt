@@ -84,7 +84,6 @@ var commandsWithoutCliCtx = []cli.Command{
 	dumpDocsCommand,
 	dumpZshCommand,
 	docscmds.Commands,
-	&commands.Assist{},
 	commands.ProfileCmd{},
 	commands.FsckCmd{},
 	commands.ConfigCmd{},

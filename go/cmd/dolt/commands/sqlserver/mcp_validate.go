@@ -17,25 +17,26 @@ package sqlserver
 import (
 	"fmt"
 	"net"
-	"os"
 	"strconv"
 
-	"github.com/dolthub/dolt/go/libraries/doltcore/dconfig"
 	"github.com/dolthub/dolt/go/libraries/doltcore/servercfg"
 )
 
 // validateAndPrepareMCP performs coherence checks for MCP options and fails fast
-// when the specified port is unavailable. It also sets DOLT_ROOT_HOST dynamically
-// when MCP is enabled and the env var is not already set.
+// when the specified host and port are unavailable.
 func validateAndPrepareMCP(
 	serverConfig servercfg.ServerConfig,
 	mcpPort *int,
+	mcpHost *string,
 	mcpUser *string,
 	mcpPassword *string,
 	mcpDatabase *string,
 ) error {
 	// If any MCP-related arg is supplied without --mcp-port, error
 	if mcpPort == nil {
+		if mcpHost != nil && *mcpHost != "" {
+			return fmt.Errorf("--%s requires --%s to be set", mcpHostFlag, mcpPortFlag)
+		}
 		if mcpUser != nil && *mcpUser != "" {
 			return fmt.Errorf("--%s requires --%s to be set", mcpUserFlag, mcpPortFlag)
 		}
@@ -61,21 +62,15 @@ func validateAndPrepareMCP(
 		return fmt.Errorf("--%s must differ from --%s (both set to %d)", mcpPortFlag, portFlag, *mcpPort)
 	}
 
-	// If MCP is enabled and no explicit root host override exists, set DOLT_ROOT_HOST dynamically
-	// to the SQL listener host, defaulting to 127.0.0.1 when unspecified or wildcard.
-	if _, ok := os.LookupEnv(dconfig.EnvDoltRootHost); !ok {
-		hostForRoot := serverConfig.Host()
-		if hostForRoot == "" || hostForRoot == "0.0.0.0" || hostForRoot == "::" {
-			hostForRoot = "127.0.0.1"
-		}
-		_ = os.Setenv(dconfig.EnvDoltRootHost, hostForRoot)
+	// Preflight host and port availability to fail fast before starting controller
+	host := servercfg.DefaultMCPHost
+	if mcpHost != nil && *mcpHost != "" {
+		host = *mcpHost
 	}
-
-	// Preflight port availability to fail fast before starting controller
-	addr := net.JoinHostPort("0.0.0.0", strconv.Itoa(*mcpPort))
+	addr := net.JoinHostPort(host, strconv.Itoa(*mcpPort))
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
-		return fmt.Errorf("MCP port %d already in use: %v", *mcpPort, err)
+		return fmt.Errorf("cannot listen for MCP on %s: %v", addr, err)
 	}
 	_ = l.Close()
 	return nil

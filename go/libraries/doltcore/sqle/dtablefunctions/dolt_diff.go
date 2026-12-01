@@ -84,7 +84,7 @@ func (dtf *DiffTableFunction) IndexedAccess(ctx *sql.Context, lookup sql.IndexLo
 
 // GetIndexes implements sql.IndexAddressable
 func (dtf *DiffTableFunction) GetIndexes(ctx *sql.Context) ([]sql.Index, error) {
-	indexes := index.MakeDiffTableIndexes(dtf.Name(), dtf.tableDelta.ToSch, dtf.tableDelta.FromSch, dtf.tableDelta.ToNodeStore, false)
+	indexes := index.MakeDiffTableIndexes(dtf.Name(), dtf.tableDelta.ToSch, dtf.tableDelta.FromSch, dtf.toRefDetails.root.NodeStore(), false)
 
 	if dtf.tableDelta.ToTable == nil {
 		// The entire table was removed.

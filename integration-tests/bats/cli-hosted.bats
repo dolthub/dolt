@@ -23,7 +23,11 @@ setup() {
   PORT=$( definePORT )
   DOLT_CLI_PASSWORD="d01t"
   dolt sql -q "create user dolt@'%' identified by '$DOLT_CLI_PASSWORD'; grant all on *.* to dolt@'%'"
-  dolt sql-server --host 0.0.0.0 --port=$PORT --socket "dolt.$PORT.sock" &
+  if [ "$IS_WINDOWS" == true ]; then
+    dolt sql-server --host 0.0.0.0 --port=$PORT &
+  else
+    dolt sql-server --host 0.0.0.0 --port=$PORT --socket "dolt.$PORT.sock" &
+  fi
   SERVER_PID=$!
 
   # Also, wait_for_connection code is pulled in here and replaced with a use of `dolt sql` instead. This

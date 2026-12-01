@@ -48,6 +48,7 @@ type LogTableFunctionArgs struct {
 	decoration      string
 	showParents     bool
 	showSignature   bool
+	allRefs         bool
 }
 
 // Name implements the sql.TableFunction interface
@@ -141,6 +142,7 @@ func (ltfa *LogTableFunctionArgs) addOptions(ctx *sql.Context, expressions []sql
 
 	ltfa.showParents = apr.Contains(cli.ParentsFlag)
 	ltfa.showSignature = apr.Contains(cli.ShowSignatureFlag)
+	ltfa.allRefs = apr.Contains(cli.AllFlag)
 
 	// Default to short so ad-hoc SQL callers see refs without an extra flag. auto has no
 	// defined meaning here because the server has no tty signal, so accept it for back
@@ -272,6 +274,10 @@ func (ltf *LogTableFunction) getOptionsString() string {
 
 	if ltf.showSignature {
 		options = append(options, fmt.Sprintf("--%s", cli.ShowSignatureFlag))
+	}
+
+	if ltf.allRefs {
+		options = append(options, fmt.Sprintf("--%s", cli.AllFlag))
 	}
 
 	if len(ltf.tableNames) > 0 {
@@ -481,14 +487,19 @@ func (ltf *LogTableFunction) RowIter(ctx *sql.Context, row sql.Row) (sql.RowIter
 		return nil, err
 	}
 
-	var commits []*doltdb.Commit
-	if len(revisionValStrs) == 0 {
-		// If no revisions given, use session head
-		commit, err = sess.GetHeadCommit(ctx, sqledb.RevisionQualifiedName())
+	// If no revision is specified, default to HEAD. Also include HEAD if --all is specified, like git
+	// log --all, so a detached head is walked even when no ref points to it.
+	var sessionHead *doltdb.Commit
+	if len(revisionValStrs) == 0 || args.allRefs {
+		sessionHead, err = sess.GetHeadCommit(ctx, sqledb.RevisionQualifiedName())
 		if err != nil {
 			return nil, err
 		}
-		commits = append(commits, commit)
+	}
+
+	var commits []*doltdb.Commit
+	if len(revisionValStrs) == 0 {
+		commits = append(commits, sessionHead)
 	}
 
 	dbName := sess.Session.GetCurrentDatabase()
@@ -537,6 +548,30 @@ func (ltf *LogTableFunction) RowIter(ctx *sql.Context, row sql.Row) (sql.RowIter
 		notCommits = append(notCommits, notCommit)
 	}
 
+	rowOpts := dtables.LogRowOptions{ShowParents: args.showParents, ShowSignature: args.showSignature}
+	ddb := sqledb.DbData().Ddb
+
+	if args.allRefs {
+		refHeads, err := refHeadCommits(ctx, ddb)
+		if err != nil {
+			return nil, err
+		}
+		// Append after the explicit revisions: for A...B, the merge base lookup below reads A and B
+		// from commits[0] and commits[1].
+		commits, err = appendUniqueCommits(commits, append([]*doltdb.Commit{sessionHead}, refHeads...))
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var headHash hash.Hash
+	if args.allRefs {
+		headHash, err = sessionHead.HashOf()
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	if threeDot {
 		// Like git log A...B, exclude every merge base, so that no commit reachable from both sides is listed.
 		mergeBases, err := doltdb.GetCommitAncestors(ctx, commits[0], commits[1])
@@ -551,14 +586,56 @@ func (ltf *LogTableFunction) RowIter(ctx *sql.Context, row sql.Row) (sql.RowIter
 			notCommits = append(notCommits, mergeCommit)
 		}
 
-		return ltf.NewDotDotLogTableFunctionRowIter(ctx, sqledb.DbData().Ddb, commits, notCommits, matchFunc, cHashToRefs, ltf.tableNames, dtables.LogRowOptions{ShowParents: args.showParents, ShowSignature: args.showSignature})
+		return ltf.NewDotDotLogTableFunctionRowIter(ctx, ddb, commits, notCommits, matchFunc, cHashToRefs, ltf.tableNames, rowOpts, headHash)
 	}
 
-	if len(revisionValStrs) <= 1 && len(notRevisionValStrs) == 0 {
-		return ltf.NewLogTableFunctionRowIter(ctx, sqledb.DbData().Ddb, commits[0], matchFunc, cHashToRefs, ltf.tableNames, dtables.LogRowOptions{ShowParents: args.showParents, ShowSignature: args.showSignature})
+	if len(commits) == 1 && len(notCommits) == 0 {
+		return ltf.NewLogTableFunctionRowIter(ctx, ddb, commits[0], matchFunc, cHashToRefs, ltf.tableNames, rowOpts)
 	}
 
-	return ltf.NewDotDotLogTableFunctionRowIter(ctx, sqledb.DbData().Ddb, commits, notCommits, matchFunc, cHashToRefs, ltf.tableNames, dtables.LogRowOptions{ShowParents: args.showParents, ShowSignature: args.showSignature})
+	return ltf.NewDotDotLogTableFunctionRowIter(ctx, ddb, commits, notCommits, matchFunc, cHashToRefs, ltf.tableNames, rowOpts, headHash)
+}
+
+// refHeadCommits returns the commit of each ref in |ddb| that points to a commit, so stashes are skipped.
+func refHeadCommits(ctx *sql.Context, ddb *doltdb.DoltDB) ([]*doltdb.Commit, error) {
+	refs, err := ddb.GetHeadRefs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	commits := make([]*doltdb.Commit, 0, len(refs))
+	for _, r := range refs {
+		commit, err := ddb.ResolveCommitRef(ctx, r)
+		if err != nil {
+			return nil, err
+		}
+		commits = append(commits, commit)
+	}
+	return commits, nil
+}
+
+// appendUniqueCommits appends each commit in |toAdd| to |commits| unless a commit with the same hash is
+// already present.
+func appendUniqueCommits(commits []*doltdb.Commit, toAdd []*doltdb.Commit) ([]*doltdb.Commit, error) {
+	seen := make(map[hash.Hash]struct{}, len(commits)+len(toAdd))
+	for _, commit := range commits {
+		h, err := commit.HashOf()
+		if err != nil {
+			return nil, err
+		}
+		seen[h] = struct{}{}
+	}
+	for _, commit := range toAdd {
+		h, err := commit.HashOf()
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := seen[h]; ok {
+			continue
+		}
+		seen[h] = struct{}{}
+		commits = append(commits, commit)
+	}
+	return commits, nil
 }
 
 var _ sql.RowIter = (*logTableFunctionRowIter)(nil)
@@ -595,8 +672,9 @@ func (ltf *LogTableFunction) NewLogTableFunctionRowIter(ctx *sql.Context, ddb *d
 }
 
 // NewDotDotLogTableFunctionRowIter creates iterator for range queries with inclusion/exclusion
-// commits. |rowOpts| selects which opt-in columns the iterator should populate.
-func (ltf *LogTableFunction) NewDotDotLogTableFunctionRowIter(ctx *sql.Context, ddb *doltdb.DoltDB, commits []*doltdb.Commit, excludingCommits []*doltdb.Commit, matchFn func(*doltdb.OptionalCommit) (bool, error), cHashToRefs map[hash.Hash][]string, tableNames []string, rowOpts dtables.LogRowOptions) (*logTableFunctionRowIter, error) {
+// commits. |rowOpts| selects which opt-in columns the iterator should populate. |headHash| is the
+// commit decorated as HEAD; when it is empty and there is a single start commit, that commit is used.
+func (ltf *LogTableFunction) NewDotDotLogTableFunctionRowIter(ctx *sql.Context, ddb *doltdb.DoltDB, commits []*doltdb.Commit, excludingCommits []*doltdb.Commit, matchFn func(*doltdb.OptionalCommit) (bool, error), cHashToRefs map[hash.Hash][]string, tableNames []string, rowOpts dtables.LogRowOptions, headHash hash.Hash) (*logTableFunctionRowIter, error) {
 	hashes := make([]hash.Hash, len(commits))
 	for i, commit := range commits {
 		h, err := commit.HashOf()
@@ -620,9 +698,7 @@ func (ltf *LogTableFunction) NewDotDotLogTableFunctionRowIter(ctx *sql.Context, 
 		return nil, err
 	}
 
-	var headHash hash.Hash
-
-	if len(hashes) == 1 {
+	if headHash.IsEmpty() && len(hashes) == 1 {
 		headHash = hashes[0]
 	}
 

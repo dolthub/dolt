@@ -11,68 +11,15 @@ on:
     types: [ bats-windows ]
 
 jobs:
-  get-files:
-    name: Get file list
-    runs-on: ubuntu-22.04
-    outputs:
-      files: ${{ steps.get_file_list.outputs.files }}
-    steps:
-      - uses: actions/checkout@v6
-        if: ${{ github.event_name == 'repository_dispatch' }}
-        with:
-          ref: ${{ github.event.client_payload.ref }}
-      - uses: actions/checkout@v6
-        if: ${{ github.event_name == 'workflow_dispatch' }}
-      - name: Get file list
-        id: get_file_list
-        run: |
-          files=$(ls *.bats)
-
-          SAVEIFS=$IFS
-          IFS=$'\n'
-
-          file_arr=($files)
-          echo "files=${file_arr[@]}" >> $GITHUB_OUTPUT
-
-          IFS=$SAVEIFS
-        working-directory: ./integration-tests/bats
-  format-files-output:
-    name: Format files output
-    runs-on: ubuntu-22.04
-    needs: get-files
-    outputs:
-      files: ${{ steps.format_files.outputs.files }}
-    steps:
-      - name: Format
-        id: format_files
-        uses: actions/github-script@v7
-        env:
-          FILES: ${{ needs.get-files.outputs.files }}
-        with:
-          debug: true
-          github-token: ${{ secrets.REPO_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
-          script: |
-            try {
-              const { FILES } = process.env;
-              const fileList = FILES.split(" ");
-              core.setOutput("files", JSON.stringify(fileList));
-              process.exit(0);
-            } catch(err) {
-              console.log("Error:", err);
-              process.exit(1);
-            }
-  test-per-file:
-    name: Test file
-    needs: format-files-output
+  test:
+    name: Bats tests (windows)
     defaults:
       run:
         shell: bash
     runs-on: windows-latest
+    timeout-minutes: 360
     env:
       use_credentials: ${{ secrets.AWS_SECRET_ACCESS_KEY != '' && secrets.AWS_ACCESS_KEY_ID != '' }}
-    strategy:
-      matrix:
-        file: ${{ fromJson(needs.format-files-output.outputs.files) }}
     steps:
       - name: Conditionally Set ENV VARS for AWS tests
         run: |
@@ -91,19 +38,22 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: us-west-2
           role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
-          role-duration-seconds: 3600
+          role-duration-seconds: 10800
       - uses: actions/checkout@v6
-        if: ${{ github.event_name == 'repository_dispatch' }}
         with:
           ref: ${{ github.event.client_payload.ref }}
       - name: Set up Go toolchain
+        id: toolchain
         uses: ./.github/actions/setup-go-toolchain
+      # dolt links the MSYS2 ICU DLLs, which bats' Git Bash shell does not have on PATH.
+      - name: Add MSYS2 runtime DLLs to PATH
+        run: echo "$MSYS2_LOCATION\ucrt64\bin" >> "$GITHUB_PATH"
+        env:
+          MSYS2_LOCATION: ${{ steps.toolchain.outputs.msys2-location }}
       - name: Setup Python 3.x
         uses: actions/setup-python@v5
         with:
           python-version: "3.10"
-      - uses: actions/checkout@v6
-        if: ${{ github.event_name == 'workflow_dispatch' }}
       - uses: actions/setup-node@v4
         with:
           node-version: ^16
@@ -132,8 +82,8 @@ jobs:
           pip install pyarrow
       - name: Setup Dolt Config
         uses: ./.github/actions/setup-dolt-config
-      - name: Test file
-        run: bats --tap ${{ matrix.file }}
+      - name: Test all Windows
+        run: bats --print-output-on-failure --tap *.bats
         working-directory: ./integration-tests/bats
         env:
           IS_WINDOWS: true
@@ -142,9 +92,9 @@ jobs:
 
   report-bats-failure:
     name: Report Bats Windows Failure via Email
-    needs: test-per-file
+    needs: test
     runs-on: ubuntu-22.04
-    if: always() && (needs.test-per-file.result == 'failure')
+    if: always() && (needs.test.result == 'failure')
     steps:
       - uses: actions/checkout@v6
       - name: Configure AWS Credentials

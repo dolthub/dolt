@@ -67,6 +67,7 @@ type commithook struct {
 
 	wg             sync.WaitGroup
 	mu             sync.Mutex
+	running        bool
 	shutdown       atomic.Bool
 	lastPushedHead hash.Hash
 	nextHead       hash.Hash
@@ -114,6 +115,12 @@ func newCommitHook(lgr *logrus.Logger, remotename, remoteurl, dbname string, rol
 }
 
 func (h *commithook) Run(bt *sql.BackgroundThreads, ctxF SqlContextFactory) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.running {
+		return fmt.Errorf("cluster/commithook: replication of %s to %s is already running", h.dbname, h.remotename)
+	}
+	h.running = true
 	h.sqlCtxFactory = ctxF
 	return bt.Add("Standby Replication - "+h.dbname+" to "+h.remotename, h.run)
 }

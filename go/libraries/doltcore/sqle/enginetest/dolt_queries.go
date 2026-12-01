@@ -530,6 +530,44 @@ var DoltScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "dolt_status errors on irreconcilable dolt_ignore patterns",
+		SetUpScript: []string{
+			"INSERT INTO dolt_ignore VALUES ('*_ignore', true), ('commit_*', false);",
+			"CREATE TABLE commit_ignore (pk int primary key);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "SELECT * FROM dolt_status;",
+				ExpectedErrStr: "the table commit_ignore matches conflicting patterns in dolt_ignore:\nignored:     *_ignore\nnot ignored: commit_*",
+			},
+			{
+				// dolt_status_ignored reports a table matched by conflicting patterns as not ignored
+				Query:    "SELECT table_name, staged, status, ignored FROM dolt_status_ignored WHERE table_name = 'commit_ignore';",
+				Expected: []sql.Row{{"commit_ignore", byte(0), "new table", false}},
+			},
+		},
+	},
+	{
+		Name: "dolt_status shows tracked tables that match dolt_ignore patterns",
+		SetUpScript: []string{
+			"INSERT INTO dolt_ignore VALUES ('scratch_*', true);",
+			"CREATE TABLE scratch_one (pk int primary key);",
+			"CALL DOLT_ADD('--force', 'scratch_one');",
+			"CALL DOLT_COMMIT('-m', 'track scratch_one');",
+			"INSERT INTO scratch_one VALUES (1);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT table_name, staged, status FROM dolt_status WHERE table_name = 'scratch_one';",
+				Expected: []sql.Row{{"scratch_one", byte(0), "modified"}},
+			},
+			{
+				Query:    "SELECT table_name, staged, status, ignored FROM dolt_status_ignored WHERE table_name = 'scratch_one';",
+				Expected: []sql.Row{{"scratch_one", byte(0), "modified", false}},
+			},
+		},
+	},
+	{
 		Name: "dolt_status reports AUTO_INCREMENT value changes",
 		// See https://github.com/dolthub/dolt/issues/11145
 		SetUpScript: []string{
@@ -5623,6 +5661,71 @@ var LogTableFunctionScriptTests = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "dolt_log --all includes every ref",
+		SetUpScript: []string{
+			"call dolt_commit('--allow-empty', '-m', 'on main');",
+			"call dolt_checkout('-b', 'feature');",
+			"call dolt_commit('--allow-empty', '-m', 'on feature');",
+			"call dolt_checkout('-b', 'other', 'main');",
+			"call dolt_commit('--allow-empty', '-m', 'on other');",
+			"call dolt_checkout('-b', 'doomed', 'main');",
+			"call dolt_commit('--allow-empty', '-m', 'only tagged');",
+			"call dolt_tag('tagged');",
+			"call dolt_checkout('main');",
+			"call dolt_branch('-D', 'doomed');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select message from dolt_log() order by message;",
+				Expected: []sql.Row{{"Initialize data repository"}, {"on main"}},
+			},
+			{
+				Query:    "select message from dolt_log('--all') order by message;",
+				Expected: []sql.Row{{"Initialize data repository"}, {"on feature"}, {"on main"}, {"on other"}, {"only tagged"}},
+			},
+			{
+				Query:    "select refs from dolt_log('--all') where message = 'on main';",
+				Expected: []sql.Row{{"HEAD -> main"}},
+			},
+			{
+				Query:    "select message from dolt_log('--all', 'feature') order by message;",
+				Expected: []sql.Row{{"Initialize data repository"}, {"on feature"}, {"on main"}, {"on other"}, {"only tagged"}},
+			},
+			{
+				Query:    "select message from dolt_log('--all', '--not', 'main') order by message;",
+				Expected: []sql.Row{{"on feature"}, {"on other"}, {"only tagged"}},
+			},
+			{
+				Query:    "select message from dolt_log('--all', '^feature') order by message;",
+				Expected: []sql.Row{{"on other"}, {"only tagged"}},
+			},
+			{
+				Query:    "select message from dolt_log('--all', 'main..feature') order by message;",
+				Expected: []sql.Row{{"on feature"}, {"on other"}, {"only tagged"}},
+			},
+			{
+				Query:    "select message from dolt_log('--all', 'feature..main') order by message;",
+				Expected: []sql.Row{{"on other"}, {"only tagged"}},
+			},
+			{
+				Query:    "select message from dolt_log('--all', 'feature...main') order by message;",
+				Expected: []sql.Row{{"on feature"}, {"on other"}, {"only tagged"}},
+			},
+			{
+				Query:    "select message from dolt_log('--all', '--tables', 'nonexistent');",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "use `mydb/tagged`;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "select message from dolt_log('--all') order by message;",
+				Expected: []sql.Row{{"Initialize data repository"}, {"on feature"}, {"on main"}, {"on other"}, {"only tagged"}},
+			},
+		},
+	},
+	{
 		Name: "dolt_log with non-literal arguments",
 		SetUpScript: []string{
 			"create table t (pk int primary key, c1 varchar(20), c2 varchar(20));",
@@ -8976,6 +9079,19 @@ var DoltSystemVariables = []queries.ScriptTest{
 					{"dolt_workspace_test"},
 					{"test"},
 				},
+			},
+		},
+	},
+	{
+		Name: "transactions cannot be disabled",
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:       "SET @@dolt_transactions_disabled=1",
+				ExpectedErr: sql.ErrUnknownSystemVariable,
+			},
+			{
+				Query:       "SELECT @@dolt_transactions_disabled",
+				ExpectedErr: sql.ErrUnknownSystemVariable,
 			},
 		},
 	},
