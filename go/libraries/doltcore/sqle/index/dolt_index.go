@@ -212,7 +212,11 @@ func DoltDiffIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Tab
 	return indexes, nil
 }
 
-func MakeDiffTableIndex(tableName string, prefix string, sch schema.Schema, includeCommitColumns bool, vs val.ValueStore) *doltIndex {
+// MakeDiffTableIndex creates a *doltIndex over the primary key columns of |sch|, with each column name prefixed by
+// |prefix| (e.g. "to_pk"). |ns| must be the NodeStore of the rows the index will be used to range over: it serves as
+// the ValueStore for comparing and building key tuples, which is required for adaptively-encoded key columns (such as
+// Doltgres text keys).
+func MakeDiffTableIndex(tableName string, prefix string, sch schema.Schema, includeCommitColumns bool, ns tree.NodeStore) *doltIndex {
 	cols := make([]schema.Column, 0, len(sch.GetAllCols().GetColumns())+2)
 	if includeCommitColumns {
 		cols = append(cols,
@@ -233,19 +237,20 @@ func MakeDiffTableIndex(tableName string, prefix string, sch schema.Schema, incl
 		comment:                       "",
 		order:                         sql.IndexOrderNone,
 		constrainedToLookupExpression: false,
-		// We pass a nil ValueStore into the key builder, because we don't have one. This would cause an issue
-		// if any of the columns use Adaptive encoding, but that shouldn't be possible in the primary key.
-		keyBld: val.NewTupleBuilder(sch.GetKeyDescriptor(nil), vs),
+		ns:                            ns,
+		keyBld:                        val.NewTupleBuilder(sch.GetKeyDescriptor(ns), ns),
 	}
 }
 
-func MakeDiffTableIndexes(tbl string, toSchema, fromSchema schema.Schema, vs val.ValueStore, includeCommits bool) (indexes []sql.Index) {
+// MakeDiffTableIndexes creates the "to" and "from" primary key indexes for a diff table. |toNS| and |fromNS| are the
+// NodeStores of the "to" and "from" table rows, respectively.
+func MakeDiffTableIndexes(tbl string, toSchema, fromSchema schema.Schema, toNS, fromNS tree.NodeStore, includeCommits bool) (indexes []sql.Index) {
 	indexes = make([]sql.Index, 0)
 	if toSchema != nil {
-		indexes = append(indexes, MakeDiffTableIndex(tbl, "to", toSchema, includeCommits, vs))
+		indexes = append(indexes, MakeDiffTableIndex(tbl, "to", toSchema, includeCommits, toNS))
 	}
 	if fromSchema != nil {
-		indexes = append(indexes, MakeDiffTableIndex(tbl, "from", fromSchema, includeCommits, vs))
+		indexes = append(indexes, MakeDiffTableIndex(tbl, "from", fromSchema, includeCommits, fromNS))
 	}
 	return indexes
 }

@@ -21,6 +21,7 @@ import (
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
+	"github.com/dolthub/dolt/go/store/prolly/tree"
 	"github.com/dolthub/dolt/go/store/types"
 )
 
@@ -65,5 +66,29 @@ func TestMatchTableDeltas(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		received := matchTableDeltas(fromDeltas, toDeltas)
 		require.ElementsMatch(t, expected, received)
+	}
+}
+
+// TestMatchTableDeltasKeepsStores ensures that matched deltas retain the value stores of both sides, which are needed
+// to compare adaptively-encoded key values when filtering a diff.
+func TestMatchTableDeltasKeepsStores(t *testing.T) {
+	fromNS, toNS := tree.NewTestNodeStore(), tree.NewTestNodeStore()
+	fromVRW, toVRW := types.NewMemoryValueStore(), types.NewMemoryValueStore()
+	fromDeltas := []TableDelta{
+		{FromName: doltdb.TableName{Name: "same_name"}, FromSch: sch, FromNodeStore: fromNS, ToNodeStore: toNS, FromVRW: fromVRW, ToVRW: toVRW},
+		{FromName: doltdb.TableName{Name: "renamed_before"}, FromSch: sch5, FromNodeStore: fromNS, ToNodeStore: toNS, FromVRW: fromVRW, ToVRW: toVRW},
+	}
+	toDeltas := []TableDelta{
+		{ToName: doltdb.TableName{Name: "same_name"}, ToSch: sch, FromNodeStore: fromNS, ToNodeStore: toNS, FromVRW: fromVRW, ToVRW: toVRW},
+		{ToName: doltdb.TableName{Name: "renamed_after"}, ToSch: sch5, FromNodeStore: fromNS, ToNodeStore: toNS, FromVRW: fromVRW, ToVRW: toVRW},
+	}
+
+	received := matchTableDeltas(fromDeltas, toDeltas)
+	require.Len(t, received, 2)
+	for _, td := range received {
+		require.True(t, td.FromNodeStore == fromNS, "FromNodeStore for %s", td.ToName.Name)
+		require.True(t, td.ToNodeStore == toNS, "ToNodeStore for %s", td.ToName.Name)
+		require.True(t, td.FromVRW == fromVRW, "FromVRW for %s", td.ToName.Name)
+		require.True(t, td.ToVRW == toVRW, "ToVRW for %s", td.ToName.Name)
 	}
 }
