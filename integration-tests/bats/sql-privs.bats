@@ -347,7 +347,8 @@ teardown() {
 
     run start_sql_server inner_db
     [ "$status" -eq 1 ]
-    [[ "$output" =~ "multiple .doltcfg directories detected: ".*"inner_db/.doltcfg' and '".*"test_db/.doltcfg'" ]] || false
+    sep='[/\\]'
+    [[ "$output" =~ "multiple .doltcfg directories detected: ".*"inner_db"$sep".doltcfg' and '".*"test_db"$sep".doltcfg'" ]] || false
     [[ "$output" =~ "specify which directory to use with --doltcfg-dir or remove the redundant directory" ]] || false
 
     cd ..
@@ -367,7 +368,8 @@ teardown() {
 
     run dolt sql -q "show databases;"
     [ "$status" -eq 1 ]
-    [[ "$output" =~ "multiple .doltcfg directories detected: ".*"inner_db/.doltcfg' and '".*"test_db/.doltcfg'" ]] || false
+    sep='[/\\]'
+    [[ "$output" =~ "multiple .doltcfg directories detected: ".*"inner_db"$sep".doltcfg' and '".*"test_db"$sep".doltcfg'" ]] || false
     [[ "$output" =~ "specify which directory to use with --doltcfg-dir or remove the redundant directory" ]] || false
 
     cd ..
