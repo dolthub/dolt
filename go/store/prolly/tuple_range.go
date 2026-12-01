@@ -165,6 +165,9 @@ func MergeIntersectingRanges(ctx context.Context, ranges []Range) ([]Range, erro
 	if err := SortRangesByStart(ctx, sorted); err != nil {
 		return nil, err
 	}
+	if allPointRanges(sorted) {
+		return dedupeSortedPointRanges(ctx, sorted)
+	}
 	// Only ranges that overlap on the first field can intersect, so the pairwise merge runs within each such group.
 	merged := make([]Range, 0, len(ranges))
 	groupStart := 0
@@ -194,6 +197,33 @@ func MergeIntersectingRanges(ctx context.Context, ranges []Range) ([]Range, erro
 		}
 	}
 	return merged, nil
+}
+
+func allPointRanges(ranges []Range) bool {
+	for _, r := range ranges {
+		for _, f := range r.Fields {
+			if !f.BoundsAreEqual || !f.Lo.Inclusive || !f.Hi.Inclusive {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// dedupeSortedPointRanges drops each point range equal to the one before it. Sorting puts equal points next to each
+// other, and point ranges only intersect when they are equal.
+func dedupeSortedPointRanges(ctx context.Context, sorted []Range) ([]Range, error) {
+	deduped := sorted[:1]
+	for _, r := range sorted[1:] {
+		cmp, err := compareRangeStarts(ctx, deduped[len(deduped)-1], r)
+		if err != nil {
+			return nil, err
+		}
+		if cmp != 0 {
+			deduped = append(deduped, r)
+		}
+	}
+	return deduped, nil
 }
 
 // mergeIntersectingGroup appends the merged ranges of |group| to |merged|.

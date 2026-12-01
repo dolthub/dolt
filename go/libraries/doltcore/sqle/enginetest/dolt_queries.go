@@ -8724,6 +8724,14 @@ var DoltIndexPrefixScripts = []queries.ScriptTest{
 				Expected: []sql.Row{{2}, {3}, {5}, {6}},
 			},
 			{
+				Query:    "select id from t where s > 'ab' order by id",
+				Expected: []sql.Row{{1}, {2}, {3}, {5}, {6}},
+			},
+			{
+				Query:    "select id from t where (s > 'ab' and s < 'abd') or s = 'abe' order by id",
+				Expected: []sql.Row{{1}, {3}},
+			},
+			{
 				Query:    "select id from t where s >= 'abd' order by id",
 				Expected: []sql.Row{{2}, {3}, {5}, {6}},
 			},
@@ -8777,6 +8785,14 @@ var DoltIndexPrefixScripts = []queries.ScriptTest{
 				Expected: []sql.Row{{2}, {3}, {5}, {6}},
 			},
 			{
+				Query:    "select id from t where s > 'ab' order by id",
+				Expected: []sql.Row{{1}, {2}, {3}, {5}, {6}},
+			},
+			{
+				Query:    "select id from t where (s > 'ab' and s < 'abd') or s = 'abe' order by id",
+				Expected: []sql.Row{{1}, {3}},
+			},
+			{
 				Query:    "select id from t where s >= 'abd' order by id",
 				Expected: []sql.Row{{2}, {3}, {5}, {6}},
 			},
@@ -8828,6 +8844,14 @@ var DoltIndexPrefixScripts = []queries.ScriptTest{
 			{
 				Query:    "select id from t where s > 'abc' order by id",
 				Expected: []sql.Row{{2}, {3}, {5}, {6}},
+			},
+			{
+				Query:    "select id from t where s > 'ab' order by id",
+				Expected: []sql.Row{{1}, {2}, {3}, {5}, {6}},
+			},
+			{
+				Query:    "select id from t where (s > 'ab' and s < 'abd') or s = 'abe' order by id",
+				Expected: []sql.Row{{1}, {3}},
 			},
 			{
 				Query:    "select id from t where s >= 'abd' order by id",
@@ -8894,6 +8918,10 @@ var DoltIndexPrefixScripts = []queries.ScriptTest{
 			{
 				Query:    "select id from t where a in (1, 2) and s > 'abc' order by id",
 				Expected: []sql.Row{{2}, {4}, {5}},
+			},
+			{
+				Query:    "select id from t where a in (1, 2) and s in ('abc', 'abd') order by id",
+				Expected: []sql.Row{{1}, {2}, {3}, {4}},
 			},
 		},
 	},

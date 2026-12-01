@@ -292,7 +292,7 @@ func TestMergeIntersectingRanges(t *testing.T) {
 		{
 			name:   "equal points are merged",
 			ranges: []Range{rng(closed(2, 2)), rng(closed(2, 2))},
-			merged: []Range{spanned(closed(2, 2))},
+			merged: []Range{rng(closed(2, 2))},
 		},
 		{
 			name:   "overlapping ranges are merged",
@@ -321,6 +321,26 @@ func TestMergeIntersectingRanges(t *testing.T) {
 			name:   "a wide range absorbs ranges it holds",
 			ranges: []Range{rng(closed(1, 10)), rng(closed(2, 3)), rng(closed(5, 6)), rng(closed(11, 12))},
 			merged: []Range{spanned(closed(1, 10)), rng(closed(11, 12))},
+		},
+		{
+			name:   "equal point ranges are deduplicated",
+			ranges: []Range{rng(closed(3, 3)), rng(closed(1, 1)), rng(closed(3, 3)), rng(closed(1, 1))},
+			merged: []Range{rng(closed(1, 1)), rng(closed(3, 3))},
+		},
+		{
+			name: "multi-field point ranges are deduplicated",
+			ranges: []Range{
+				rng(closed(1, 1), closed(2, 2)), rng(closed(1, 1), closed(1, 1)),
+				rng(closed(1, 1), closed(2, 2)), rng(closed(2, 2), closed(1, 1)),
+			},
+			merged: []Range{
+				rng(closed(1, 1), closed(1, 1)), rng(closed(1, 1), closed(2, 2)), rng(closed(2, 2), closed(1, 1)),
+			},
+		},
+		{
+			name:   "a point inside a non-point range is merged",
+			ranges: []Range{rng(closed(2, 2)), rng(closed(1, 3))},
+			merged: []Range{spanned(closed(1, 3))},
 		},
 		{
 			name:   "ranges disjoint on a second field are kept",
@@ -377,4 +397,30 @@ func TestMergedRangesVisitEachTupleOnce(t *testing.T) {
 		visited = append(visited, k)
 	}
 	assert.Equal(t, rangeTuples[1:10], visited)
+}
+
+func BenchmarkMergeIntersectingPointRanges(b *testing.B) {
+	ctx := context.Background()
+	intType := val.Type{Enc: val.Int32Enc, Nullable: true}
+	desc := val.NewTupleDescriptor(intType, intType, intType)
+	point := func(v int32) RangeField {
+		return RangeField{
+			Lo:             Bound{Binding: true, Inclusive: true, Value: intVal(v)},
+			Hi:             Bound{Binding: true, Inclusive: true, Value: intVal(v)},
+			BoundsAreEqual: true,
+		}
+	}
+	// one tenant, 40 stores and 50 skus, as in an IN-list lookup on (tenant, store, sku prefix)
+	var ranges []Range
+	for store := int32(0); store < 40; store++ {
+		for sku := int32(0); sku < 50; sku++ {
+			ranges = append(ranges, Range{Fields: []RangeField{point(0), point(store), point(sku)}, Desc: desc})
+		}
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := MergeIntersectingRanges(ctx, ranges); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

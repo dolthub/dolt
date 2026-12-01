@@ -1228,7 +1228,7 @@ func pruneEmptyRanges(ctx context.Context, sqlRanges []sql.MySQLRange) (pruned [
 }
 
 // trimRangeCutValue will trim the key value retrieved, depending on its type and prefix length. Returns the
-// (possibly) trimmed value and whether trimming shortened it.
+// (possibly) trimmed value and whether it fills the prefix, in which case longer values share its index key.
 // TODO: this is just the trimKeyPart in the SecondaryIndexWriters, maybe find a different place
 func (di *doltIndex) trimRangeCutValue(to int, keyPart interface{}) (interface{}, bool) {
 	var prefixLength uint16
@@ -1241,11 +1241,11 @@ func (di *doltIndex) trimRangeCutValue(to int, keyPart interface{}) (interface{}
 
 	switch kp := keyPart.(type) {
 	case string:
-		if int(prefixLength) < len(kp) {
+		if int(prefixLength) <= len(kp) {
 			return kp[:prefixLength], true
 		}
 	case []uint8:
-		if int(prefixLength) < len(kp) {
+		if int(prefixLength) <= len(kp) {
 			return kp[:prefixLength], true
 		}
 	}
@@ -1351,15 +1351,15 @@ func (di *doltIndex) prollyRangesFromSqlRanges(ctx context.Context, ns tree.Node
 				if err != nil {
 					return nil, err
 				}
-				// a trimmed lower bound must be inclusive, since the full value may sort after its prefix
-				nv, trimmed := di.trimRangeCutValue(j, v)
+				// a bound that fills the prefix must be inclusive, since longer values share its index key
+				nv, fillsPrefix := di.trimRangeCutValue(j, v)
 				if err = tree.PutField(ctx, ns, tb, j, nv); err != nil {
 					return nil, err
 				}
 				bound := expr.LowerBound.TypeAsLowerBound()
 				fields[j].Lo = prolly.Bound{
 					Binding:   true,
-					Inclusive: bound == sql.Closed || trimmed,
+					Inclusive: bound == sql.Closed || fillsPrefix,
 				}
 			} else {
 				fields[j].Lo = prolly.Bound{}
@@ -1382,15 +1382,15 @@ func (di *doltIndex) prollyRangesFromSqlRanges(ctx context.Context, ns tree.Node
 				if err != nil {
 					return nil, err
 				}
-				// a trimmed upper bound must be inclusive, since the full value may sort after its prefix
-				nv, trimmed := di.trimRangeCutValue(i, v)
+				// a bound that fills the prefix must be inclusive, since longer values share its index key
+				nv, fillsPrefix := di.trimRangeCutValue(i, v)
 				if err = tree.PutField(ctx, ns, tb, i, nv); err != nil {
 					return nil, err
 				}
 
 				fields[i].Hi = prolly.Bound{
 					Binding:   true,
-					Inclusive: bound == sql.Closed || trimmed,
+					Inclusive: bound == sql.Closed || fillsPrefix,
 				}
 			} else {
 				fields[i].Hi = prolly.Bound{}
