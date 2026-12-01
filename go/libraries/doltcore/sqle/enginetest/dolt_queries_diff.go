@@ -2128,8 +2128,32 @@ on a.to_pk = b.to_pk;`,
 				Expected: []sql.Row{{1, "b", "a"}},
 			},
 			{
+				Query:    "SELECT to_pk, to_c1, from_c1 FROM dolt_diff((SELECT commit_hash FROM dolt_log WHERE NOW() IS NOT NULL ORDER BY date DESC LIMIT 1 OFFSET 1), (SELECT commit_hash FROM dolt_log WHERE NOW() IS NOT NULL ORDER BY date DESC LIMIT 1), 't');",
+				Expected: []sql.Row{{1, "b", "a"}},
+			},
+			{
 				Query:       "SELECT to_pk FROM dolt_diff((SELECT commit_hash FROM dolt_log), 'HEAD', 't');",
 				ExpectedErr: sql.ErrExpectedSingleRow,
+			},
+			{
+				Query:          "SELECT to_pk FROM dolt_diff((SELECT commit_hash FROM dolt_log WHERE 1 = 0), 'HEAD', 't');",
+				ExpectedErrStr: "received '<nil>' when expecting commit hash string",
+			},
+			{
+				Query:       "SELECT * FROM t WHERE EXISTS (SELECT to_pk FROM dolt_diff((SELECT commit_hash FROM dolt_log WHERE message = t.c1 LIMIT 1), 'HEAD', 't'));",
+				ExpectedErr: dtablefunctions.ErrInvalidNonLiteralArgument,
+			},
+			{
+				Query:       "SELECT to_pk FROM dolt_diff(CAST((SELECT 1) AS CHAR), 'HEAD', 't');",
+				ExpectedErr: dtablefunctions.ErrInvalidNonLiteralArgument,
+			},
+			{
+				Query:       "SELECT to_pk FROM dolt_diff(CONCAT((SELECT commit_hash FROM dolt_log LIMIT 1), '~1'), 'HEAD', 't');",
+				ExpectedErr: dtablefunctions.ErrInvalidNonLiteralArgument,
+			},
+			{
+				Query:       "PREPARE diff_subq_stmt FROM 'SELECT to_pk FROM dolt_diff((SELECT commit_hash FROM dolt_log LIMIT 1 OFFSET ?), ''HEAD'', ''t'')';",
+				ExpectedErr: dtablefunctions.ErrInvalidNonLiteralArgument,
 			},
 		},
 	},

@@ -163,6 +163,9 @@ func (pm *PreviewMergeConflictsSummaryTableFunction) WithExpressions(ctx *sql.Co
 		if _, ok := expr.(sql.FunctionExpression); ok {
 			return nil, ErrInvalidNonLiteralArgument.New(pm.Name(), expr.String())
 		}
+		if containsUnsupportedExpression(ctx, expr) {
+			return nil, ErrInvalidNonLiteralArgument.New(pm.Name(), expr.String())
+		}
 	}
 
 	newPmcs := *pm

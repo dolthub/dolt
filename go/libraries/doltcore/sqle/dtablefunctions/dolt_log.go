@@ -377,6 +377,10 @@ func (ltf *LogTableFunction) deferExpressions(ctx *sql.Context, expressions ...s
 	hasDeferredExpression := false
 	var err error
 	for _, expr := range expressions {
+		if containsUnsupportedExpression(ctx, expr) {
+			return nil, ErrInvalidNonLiteralArgument.New(ltf.Name(), expr.String())
+		}
+
 		sql.Inspect(ctx, expr, func(ctx *sql.Context, expr sql.Expression) bool {
 			// functions are not allowed as arguments
 			if _, ok := expr.(sql.FunctionExpression); ok {

@@ -224,6 +224,9 @@ func (ds *DiffStatTableFunction) WithExpressions(ctx *sql.Context, exprs ...sql.
 		if _, ok := expr.(sql.FunctionExpression); ok {
 			return nil, ErrInvalidNonLiteralArgument.New(ds.Name(), expr.String())
 		}
+		if containsUnsupportedExpression(ctx, expr) {
+			return nil, ErrInvalidNonLiteralArgument.New(ds.Name(), expr.String())
+		}
 	}
 
 	newDstf := *ds
