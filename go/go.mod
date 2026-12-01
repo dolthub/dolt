@@ -27,7 +27,7 @@ require (
 	github.com/creasty/defaults v1.6.0
 	github.com/denisbrodbeck/machineid v1.0.1
 	github.com/dolthub/aws-sdk-go-ini-parser v0.0.0-20250305001723-2821c37f6c12
-	github.com/dolthub/dolt-mcp v0.3.4
+	github.com/dolthub/dolt-mcp v0.3.9-0.20261201070427-ef87bdb213e1
 	github.com/dolthub/eventsapi_schema v0.0.0-20261119125135-6b30707d614f
 	github.com/dolthub/file-locks v0.1.2
 	github.com/dolthub/flatbuffers/v23 v23.3.3-dh.2
