@@ -32,23 +32,19 @@ var typeCompatChecker = typecompatibility.NewTypeCompatabilityChecker()
 // Each primary-key column adopts |target|'s type so the rekeyed schema's key
 // types match |target| during diffs and merges.
 func Rekey(src, target Schema) (Schema, bool, error) {
-	// Specialized indexes use auxiliary tables or non-standard layouts that
-	// table rekeying does not rebuild.
-	for _, index := range src.Indexes().AllIndexes() {
-		if index.IsFullText() || index.IsVector() || index.IsSpatial() {
-			return nil, false, nil
-		}
+	if HasUnrekeyableIndex(src) {
+		return nil, false, nil
 	}
 	srcCols, targetCols := src.GetAllCols(), target.GetAllCols()
 	targetPKColl := target.GetPKCols()
 	targetPKOrdinals := make([]int, targetPKColl.Size())
 	for i, tc := range targetPKColl.cols {
-		srcIdx, ok := sourceColumnIndex(srcCols, targetCols, tc)
+		srcIdx, ok := SourceColumnIndex(srcCols, targetCols, tc)
 		if !ok {
 			return nil, false, nil
 		}
 		col := srcCols.GetByIndex(srcIdx)
-		if col.Virtual || !isBinaryCoercible(col, tc) {
+		if col.Virtual || !IsBinaryCoercible(col, tc) {
 			return nil, false, nil
 		}
 		targetPKOrdinals[i] = srcIdx
@@ -83,12 +79,23 @@ func Rekey(src, target Schema) (Schema, bool, error) {
 	return rekeyed, true, nil
 }
 
-// sourceColumnIndex returns the column ordinal of |targetCol| in |src|.
+// HasUnrekeyableIndex reports whether |sch| defines a specialized index
+// (fulltext, vector, or spatial) that table rekeying does not rebuild.
+func HasUnrekeyableIndex(sch Schema) bool {
+	for _, index := range sch.Indexes().AllIndexes() {
+		if index.IsFullText() || index.IsVector() || index.IsSpatial() {
+			return true
+		}
+	}
+	return false
+}
+
+// SourceColumnIndex returns the column ordinal of |targetCol| in |src|.
 //
 // Columns match by tag first, then case-insensitively by name when
 // |targetCol|'s tag is absent from |src| and the matched |src| column's tag is
 // absent from |target|, so tables that were dropped and recreated still rekey.
-func sourceColumnIndex(src, target *ColCollection, targetCol Column) (int, bool) {
+func SourceColumnIndex(src, target *ColCollection, targetCol Column) (int, bool) {
 	if idx, ok := src.TagToIdx[targetCol.Tag]; ok {
 		return idx, true
 	}
@@ -102,13 +109,13 @@ func sourceColumnIndex(src, target *ColCollection, targetCol Column) (int, bool)
 	return src.TagToIdx[found.Tag], true
 }
 
-// isBinaryCoercible reports whether raw bytes of |src| can be reinterpreted as
+// IsBinaryCoercible reports whether raw bytes of |src| can be reinterpreted as
 // |target| without rewriting values or changing value collation/sort order.
 //
 // [typecompatibility.TypeCompatibilityChecker.IsTypeChangeCompatible] only
 // inspects SQL types, so we also require identical storage encodings (for
 // example, inline versus adaptive).
-func isBinaryCoercible(src, target Column) bool {
+func IsBinaryCoercible(src, target Column) bool {
 	if src.TypeInfo.Encoding() != target.TypeInfo.Encoding() {
 		return false
 	}

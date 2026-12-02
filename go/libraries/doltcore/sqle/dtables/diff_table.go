@@ -74,7 +74,26 @@ type DiffTable struct {
 
 var PrimaryKeyChangeWarning = "cannot render full diff between commits %s and %s due to primary key set change"
 
+const unpairedRowsWarning = "some rows have a duplicate or NULL primary key across the primary key change between commits %s and %s, so they are reported as removed and added rather than modified"
+
+const noCommonKeyWarning = "the primary key changed between commits %s and %s in a way that no row can pair across, so every row is reported as removed and added"
+
 const PrimaryKeyChangeWarningCode int = 1105 // Since this is our own custom warning we'll use 1105, the code for an unknown error
+
+// WarnUnpaired warns once for each kind of unpaired rows in the diff between
+// commits |from| and |to|. |hasUnpaired| reports rows left unpaired by a
+// duplicate or NULL primary key (unpairedRowsWarning). |noCommonKey| reports
+// that no row can pair across the change (noCommonKeyWarning).
+//
+// The warnings name no table, so each covers every table of the diff.
+func WarnUnpaired(ctx *sql.Context, hasUnpaired, noCommonKey bool, from, to string) {
+	if hasUnpaired {
+		ctx.Warn(PrimaryKeyChangeWarningCode, unpairedRowsWarning, from, to)
+	}
+	if noCommonKey {
+		ctx.Warn(PrimaryKeyChangeWarningCode, noCommonKeyWarning, from, to)
+	}
+}
 
 func getTableInsensitiveOrError(ctx *sql.Context, root doltdb.RootValue, tblName doltdb.TableName) (*doltdb.Table, doltdb.TableName, error) {
 	table, correctedTableName, tableExists, err := doltdb.GetTableInsensitive(ctx, root, tblName)
