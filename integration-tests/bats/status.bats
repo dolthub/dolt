@@ -611,7 +611,9 @@ SQL
 
     run dolt remote -v
     [ "$status" -eq 0 ]
-    [[ "$output" =~ "origin file:///" ]] || false
+    # Windows remotes are absolute paths written as file://D:/...
+    absolute_file_url='origin file://(/|[A-Za-z]:/)'
+    [[ "$output" =~ $absolute_file_url ]] || false
 
     dolt remote rm origin
 
