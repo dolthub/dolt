@@ -18,6 +18,7 @@ import (
 	"slices"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema/typecompatibility"
+	"github.com/dolthub/dolt/go/store/val"
 )
 
 var typeCompatChecker = typecompatibility.NewTypeCompatabilityChecker()
@@ -44,7 +45,7 @@ func Rekey(src, target Schema) (Schema, bool, error) {
 			return nil, false, nil
 		}
 		col := srcCols.GetByIndex(srcIdx)
-		if col.Virtual || !IsBinaryCoercible(col, tc) {
+		if col.Virtual || !IsRekeyableColumn(col, tc) {
 			return nil, false, nil
 		}
 		targetPKOrdinals[i] = srcIdx
@@ -88,6 +89,16 @@ func HasUnrekeyableIndex(sch Schema) bool {
 		}
 	}
 	return false
+}
+
+// IsRekeyableColumn reports whether |src| can be rekeyed to |target|, either by
+// copying raw bytes or by remapping ENUM or SET members by name.
+func IsRekeyableColumn(src, target Column) bool {
+	if IsBinaryCoercible(src, target) {
+		return true
+	}
+	srcEnc, targetEnc := src.TypeInfo.Encoding(), target.TypeInfo.Encoding()
+	return srcEnc == targetEnc && (srcEnc == val.EnumEnc || srcEnc == val.SetEnc)
 }
 
 // SourceColumnIndex returns the column ordinal of |targetCol| in |src|.

@@ -16,12 +16,17 @@ package durable
 
 import (
 	"context"
+	"errors"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/store/prolly"
 	"github.com/dolthub/dolt/go/store/prolly/tree"
 	"github.com/dolthub/dolt/go/store/val"
 )
+
+// ErrRekeyUnmappedMember is returned when a row's ENUM or SET value has no
+// matching member in the target declaration.
+var ErrRekeyUnmappedMember = errors.New("rekeyed row has unmapped enum or set member")
 
 // RekeyStatus describes the outcome of checking a primary key.
 type RekeyStatus uint8
@@ -88,13 +93,19 @@ func NewRowRekeyer(ns tree.NodeStore, src, target schema.Schema) (*RowRekeyer, b
 // NULL fields are preserved so callers can inspect invalid keys with
 // TargetKeyStatus instead of panicking on a non-nullable key descriptor.
 func (r *RowRekeyer) KeyTuple(ctx context.Context, srcKeyTuple, srcValTuple val.Tuple) (val.Tuple, error) {
-	projectFields(r.kb, r.keyProj, srcKeyTuple, srcValTuple)
+	if err := projectFields(r.kb, r.keyProj, srcKeyTuple, srcValTuple); err != nil {
+		r.kb.Recycle()
+		return nil, err
+	}
 	return r.kb.BuildPermissive(ctx, r.ns.Pool())
 }
 
 // ValTuple builds the target value tuple for |srcKeyTuple| and |srcValTuple|.
 func (r *RowRekeyer) ValTuple(ctx context.Context, srcKeyTuple, srcValTuple val.Tuple) (val.Tuple, error) {
-	projectFields(r.vb, r.valProj, srcKeyTuple, srcValTuple)
+	if err := projectFields(r.vb, r.valProj, srcKeyTuple, srcValTuple); err != nil {
+		r.vb.Recycle()
+		return nil, err
+	}
 	return r.vb.Build(ctx, r.ns.Pool())
 }
 
@@ -122,13 +133,21 @@ const (
 	srcValPart
 )
 
-// projectFields copies each raw field in |projs| from |srcKeyTuple| or
-// |srcValTuple| into |b| (see RowRekeyer).
-func projectFields(b *val.TupleBuilder, projs []fieldProjection, srcKeyTuple, srcValTuple val.Tuple) {
+// projectFields copies each field in |projs| from |srcKeyTuple| or
+// |srcValTuple| into |b|, remapping moved ENUM and SET members by name.
+func projectFields(b *val.TupleBuilder, projs []fieldProjection, srcKeyTuple, srcValTuple val.Tuple) error {
 	row := [2]val.Tuple{srcKeyTuple, srcValTuple}
 	for i, fp := range projs {
-		b.PutRaw(i, fp.desc.GetField(fp.idx, row[fp.part]))
+		tup := row[fp.part]
+		if !fp.hasMembers {
+			b.PutRaw(i, fp.desc.GetField(fp.idx, tup))
+			continue
+		}
+		if err := fp.putRemapped(b, i, tup); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // fieldProjection identifies the source tuple part, descriptor, and field
@@ -136,9 +155,40 @@ func projectFields(b *val.TupleBuilder, projs []fieldProjection, srcKeyTuple, sr
 //
 // Precomputing projections once per table avoids per-row schema lookups.
 type fieldProjection struct {
-	desc *val.TupleDesc
-	idx  int
-	part tuplePart
+	desc       *val.TupleDesc
+	idx        int
+	part       tuplePart
+	hasMembers bool
+	members    schema.MemberMap
+}
+
+// putRemapped reads the ENUM or SET field from |tup|, remaps it by member name,
+// and writes the target integer to |b| at |dstIdx|.
+func (fp fieldProjection) putRemapped(b *val.TupleBuilder, dstIdx int, tup val.Tuple) error {
+	if fp.members.Encoding() == val.EnumEnc {
+		raw, ok := fp.desc.GetEnum(fp.idx, tup)
+		if !ok {
+			b.PutRaw(dstIdx, nil)
+			return nil
+		}
+		mapped, ok := fp.members.RemapEnum(raw)
+		if !ok {
+			return ErrRekeyUnmappedMember
+		}
+		b.PutEnum(dstIdx, mapped)
+		return nil
+	}
+	raw, ok := fp.desc.GetSet(fp.idx, tup)
+	if !ok {
+		b.PutRaw(dstIdx, nil)
+		return nil
+	}
+	mapped, ok := fp.members.RemapSet(raw)
+	if !ok {
+		return ErrRekeyUnmappedMember
+	}
+	b.PutSet(dstIdx, mapped)
+	return nil
 }
 
 // fieldProjections builds a fieldProjection for each stored column in
@@ -149,15 +199,22 @@ func fieldProjections(srcPK, srcVals *schema.ColCollection, srcKD, srcVD *val.Tu
 	for i := range projs {
 		col := targetCols.GetByStoredIndex(i)
 		var fp fieldProjection
+		var srcCol schema.Column
 		if j, ok := srcPK.TagToIdx[col.Tag]; ok {
 			fp = fieldProjection{desc: srcKD, idx: j, part: srcKeyPart}
+			srcCol = srcPK.GetByIndex(j)
 		} else if j, ok := srcVals.StoredIndexByTag(col.Tag); ok {
 			fp = fieldProjection{desc: srcVD, idx: j, part: srcValPart}
+			srcCol, _ = srcVals.GetByTag(col.Tag)
 		} else {
 			return nil, false
 		}
 		if fp.desc.Types[fp.idx].Enc != targetDesc.Types[i].Enc {
 			return nil, false
+		}
+		if members, ok := schema.NewMemberMap(srcCol.TypeInfo.ToSqlType(), col.TypeInfo.ToSqlType()); ok && !members.IsIdentity() {
+			fp.hasMembers = true
+			fp.members = members
 		}
 		projs[i] = fp
 	}

@@ -759,7 +759,8 @@ func (td TableDelta) dataChange(ctx context.Context) (isChanged, hasUnpaired, no
 	if from.NoCommonKey {
 		return false, false, false, nil
 	}
-	return !from.Map.HashOf().Equal(to.Map.HashOf()), false, false, nil
+	isChanged, err = NewMovedMembers(to.Map.NodeStore(), from.Sch, to.Sch).HasChange(ctx, from.Map, to.Map)
+	return isChanged, false, false, err
 }
 
 // GetRowData returns the table's row data at the fromRoot and toRoot, or an empty map if the table did not exist.
