@@ -120,6 +120,16 @@ func visitTupleAddresses(tup val.Tuple, td *val.TupleDesc, cb func(hash.Hash)) {
 	})
 }
 
+// NewEmptyMutableMap creates an empty MutableMap with descriptors |keyDesc|
+// and |valDesc|.
+func NewEmptyMutableMap(ctx context.Context, ns tree.NodeStore, keyDesc, valDesc *val.TupleDesc) (*MutableMap, error) {
+	m, err := NewMapFromTuples(ctx, ns, keyDesc, valDesc)
+	if err != nil {
+		return nil, err
+	}
+	return m.Mutate(), nil
+}
+
 // newMutableMap returns a new MutableMap.
 func newMutableMap(m Map) *MutableMap {
 	return &MutableMap{
