@@ -31,6 +31,7 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/creds"
+	"github.com/dolthub/dolt/go/libraries/doltcore/dconfig"
 	"github.com/dolthub/dolt/go/libraries/doltcore/grpcendpoint"
 	"github.com/dolthub/dolt/go/libraries/utils/config"
 )
@@ -127,4 +128,46 @@ printf '%s' '{"headers":{"Proxy-Authorization":["Bearer proxy-token"]},"expires"
 
 	_, err = healthpb.NewHealthClient(conn).Check(context.Background(), &healthpb.HealthCheckRequest{})
 	require.NoError(t, err)
+}
+
+func TestGetRPCCredsRemoteUserPrecedence(t *testing.T) {
+	basicAuth := func(user, pass string) string {
+		return "Basic " + creds.DoltCredsForPass{Username: user, Password: pass}.ToBase64Str()
+	}
+	tests := []struct {
+		name       string
+		envUser    string
+		userPass   *creds.DoltCredsForPass
+		wantHeader string
+	}{
+		{"no user anywhere", "", nil, ""},
+		{"env user", "envuser", nil, basicAuth("envuser", "envpass")},
+		{"dolt env user wins over env user", "envuser", &creds.DoltCredsForPass{Username: "cliuser", Password: "clipass"}, basicAuth("cliuser", "clipass")},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv(dconfig.EnvDoltRemoteUser, test.envUser)
+			t.Setenv(dconfig.EnvDoltRemotePassword, "envpass")
+			dEnv, _ := createTestEnv(true, true)
+			dEnv.UserPassConfig = test.userPass
+
+			rpcCreds, err := NewGRPCDialProviderFromDoltEnv(dEnv).getRPCCreds("localhost:50051")
+			require.NoError(t, err)
+			if test.wantHeader == "" {
+				assert.Nil(t, rpcCreds)
+				return
+			}
+			md, err := rpcCreds.GetRequestMetadata(context.Background())
+			require.NoError(t, err)
+			assert.Equal(t, test.wantHeader, md["authorization"])
+		})
+	}
+}
+
+func TestGetRPCCredsEnvUserRequiresPassword(t *testing.T) {
+	t.Setenv(dconfig.EnvDoltRemoteUser, "envuser")
+	t.Setenv(dconfig.EnvDoltRemotePassword, "")
+	require.NoError(t, os.Unsetenv(dconfig.EnvDoltRemotePassword))
+	_, err := GRPCDialProvider{}.getRPCCreds("localhost:50051")
+	require.ErrorContains(t, err, dconfig.EnvDoltRemotePassword)
 }

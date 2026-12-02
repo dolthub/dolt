@@ -228,15 +228,20 @@ func (p GRPCDialProvider) getRPCCredsFromOSEnv(username string) (credentials.Per
 // only used for development and testing.
 var OverrideGRPCJWTAudience = os.Getenv("DOLT_OVERRIDE_GRPC_JWT_AUDIENCE")
 
-// getRPCCreds returns any RPC credentials available to this dial provider. If a DoltEnv has been configured
-// in this dial provider, it will be used to load custom user credentials, otherwise nil will be returned.
+// getRPCCreds returns the RPC credentials to use when no user was given for this remote. In order of
+// precedence: the DoltEnv's user and password, DOLT_REMOTE_USER with DOLT_REMOTE_PASSWORD, then the
+// DoltEnv's dolt creds. Returns nil when none apply.
 func (p GRPCDialProvider) getRPCCreds(endpoint string) (credentials.PerRPCCredentials, error) {
-	if p.dEnv == nil {
-		return nil, nil
+	if p.dEnv != nil && p.dEnv.UserPassConfig != nil {
+		return p.dEnv.UserPassConfig.RPCCreds(), nil
 	}
 
-	if p.dEnv.UserPassConfig != nil {
-		return p.dEnv.UserPassConfig.RPCCreds(), nil
+	if envUser := os.Getenv(dconfig.EnvDoltRemoteUser); envUser != "" {
+		return p.getRPCCredsFromOSEnv(envUser)
+	}
+
+	if p.dEnv == nil {
+		return nil, nil
 	}
 
 	dCreds, valid, err := p.dEnv.UserDoltCreds()

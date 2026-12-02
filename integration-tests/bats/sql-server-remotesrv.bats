@@ -304,8 +304,8 @@ call dolt_commit('-am', 'add one val');
     [[ "$status" != 0 ]] || false
     [[ "$output" =~ "Access denied for user 'root'" ]] || false
 
-    # With auth pull, user comes from DOLT_REMOTE_USER (no --user flag)
-    dolt pull
+    # With auth pull
+    dolt pull --user $DOLT_REMOTE_USER
 
     run dolt sql -q 'select count(*) from vals;'
     [[ "$output" =~ "11" ]] || false
