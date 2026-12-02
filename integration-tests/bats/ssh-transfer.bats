@@ -21,7 +21,7 @@ exec $COMMAND 2> >(tee -a "$BATS_TEST_TMPDIR/transfer_stderr.log" >&2)
 EOF
     chmod +x "$BATS_TEST_TMPDIR/mock_ssh"
 
-    export DOLT_SSH_COMMAND="$BATS_TEST_TMPDIR/mock_ssh"
+    export DOLT_SSH_COMMAND="$(scriptcommand "$BATS_TEST_TMPDIR/mock_ssh")"
 }
 
 teardown() {
@@ -311,7 +311,7 @@ COMMAND="${@: -1}"
 exec $COMMAND 2>/dev/null
 EOF
     chmod +x "$BATS_TEST_TMPDIR/custom_ssh"
-    export DOLT_SSH_COMMAND="$BATS_TEST_TMPDIR/custom_ssh"
+    export DOLT_SSH_COMMAND="$(scriptcommand "$BATS_TEST_TMPDIR/custom_ssh")"
 
     mkdir "repo_env_test"
     cd "repo_env_test"
@@ -352,7 +352,7 @@ exec $COMMAND
 MOCK
     chmod +x "$BATS_TEST_TMPDIR/mock_ssh_exec"
 
-    export DOLT_SSH_COMMAND="$BATS_TEST_TMPDIR/mock_ssh_exec"
+    export DOLT_SSH_COMMAND="$(scriptcommand "$BATS_TEST_TMPDIR/mock_ssh_exec")"
     export DOLT_SSH_EXEC_PATH="/nonsense/path/to/dolt"
 
     cd ..
