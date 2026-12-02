@@ -28,10 +28,10 @@ import (
 	"github.com/dolthub/dolt/go/store/val"
 )
 
-var ErrPrimaryKeySetChanged = errors.New("primary key set changed")
-
 type DiffStatProgress struct {
 	Adds, Removes, Changes, CellChanges, NewRowSize, OldRowSize, NewCellSize, OldCellSize uint64
+	// Unmatched reports whether a primary key change left rows unmatched.
+	Unmatched UnmatchedRows
 }
 
 type prollyReporter func(ctx context.Context, vMapping val.OrdinalMapping, fromD, toD *val.TupleDesc, change tree.Diff, ch chan<- DiffStatProgress) error
@@ -79,28 +79,74 @@ func StatForTableDelta(ctx context.Context, ch chan DiffStatProgress, td TableDe
 		return errhand.BuildDError("cannot retrieve schema for table %s", td.ToName).AddCause(err).Build()
 	}
 
-	if schema.ComparePrimaryKeys(fromSch, toSch) == schema.PrimaryKeysDiffer {
-		return fmt.Errorf("failed to compute diff stat for table %s: %w", td.CurName(), ErrPrimaryKeySetChanged)
-	}
-
-	keyless, err := td.IsKeyless(ctx)
-	if err != nil {
-		return err
-	}
-
 	fromRows, toRows, err := td.GetRowData(ctx)
 	if err != nil {
 		return err
 	}
 
+	if fromRows != nil && toRows != nil {
+		aligned, err := alignIndexes(ctx, fromRows, toRows, fromSch, toSch)
+		if err != nil {
+			return fmt.Errorf("failed to compute diff stat for table %s: %w", td.CurName(), err)
+		}
+		if err := statUnpaired(ctx, ch, aligned); err != nil {
+			return err
+		}
+		if aligned.DisjointKeys {
+			return nil
+		}
+		fromRows, toRows = durable.IndexFromProllyMap(aligned.From.Map), durable.IndexFromProllyMap(aligned.To.Map)
+		fromSch, toSch = aligned.From.Schema, aligned.To.Schema
+	}
+
+	keyless := schema.IsKeyless(fromSch) && schema.IsKeyless(toSch)
+	if fromRows == nil {
+		keyless = schema.IsKeyless(toSch)
+	} else if toRows == nil {
+		keyless = schema.IsKeyless(fromSch)
+	}
 	return diffProllyTrees(ctx, ch, keyless, fromRows, toRows, fromSch, toSch)
 }
 
+// statUnpaired sends progress for rows of aligned that had no match across a
+// primary key change. diffProllyTrees walks maps that omit these rows, so they
+// are counted here using the same keyed/keyless stat path.
+func statUnpaired(ctx context.Context, ch chan DiffStatProgress, aligned Alignment) error {
+	if aligned.Unmatched != UnmatchedNone {
+		select {
+		case ch <- DiffStatProgress{Unmatched: aligned.Unmatched}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if aligned.From.UnpairedCount > 0 {
+		err := diffProllyTrees(ctx, ch, schema.IsKeyless(aligned.From.UnpairedSchema),
+			durable.IndexFromProllyMap(aligned.From.Unpaired), nil,
+			aligned.From.UnpairedSchema, schema.EmptySchema)
+		if err != nil {
+			return err
+		}
+	}
+	if aligned.To.UnpairedCount > 0 {
+		err := diffProllyTrees(ctx, ch, schema.IsKeyless(aligned.To.UnpairedSchema),
+			nil, durable.IndexFromProllyMap(aligned.To.Unpaired),
+			schema.EmptySchema, aligned.To.UnpairedSchema)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// diffProllyTrees sends the stat of the changes between |from| and |to| on
+// |ch|. It maps columns by tag and name, and |keyless| selects the diff for
+// tables without a primary key. A nil index stands for a side with no rows.
 func diffProllyTrees(ctx context.Context, ch chan DiffStatProgress, keyless bool, from, to durable.Index, fromSch, toSch schema.Schema) error {
 	_, vMapping, err := schema.MapSchemaBasedOnTagAndName(fromSch, toSch)
 	if err != nil {
 		return err
 	}
+	vMapping = storedValueOrdinals(fromSch, toSch, vMapping)
 
 	var f, t prolly.Map
 	if from != nil {
@@ -249,4 +295,24 @@ func prollyCountCellDiff(ctx context.Context, mapping val.OrdinalMapping, fromD,
 	// some columns were added
 	changed += newCols
 	return changed, nil
+}
+
+// storedValueOrdinals filters virtual columns out of vMapping and remaps
+// target ordinals to stored value-tuple positions.
+func storedValueOrdinals(fromSch, toSch schema.Schema, vMapping val.OrdinalMapping) val.OrdinalMapping {
+	fromNonPK, toNonPK := fromSch.GetNonPKCols(), toSch.GetNonPKCols()
+	out := make(val.OrdinalMapping, 0, fromNonPK.StoredSize())
+	for i, j := range vMapping {
+		if i < fromNonPK.Size() && fromNonPK.GetByIndex(i).Virtual {
+			continue
+		}
+		if j >= 0 && j < toNonPK.Size() {
+			if storedIdx, ok := toNonPK.StoredIndexByTag(toNonPK.GetByIndex(j).Tag); ok {
+				out = append(out, storedIdx)
+				continue
+			}
+		}
+		out = append(out, -1)
+	}
+	return out
 }

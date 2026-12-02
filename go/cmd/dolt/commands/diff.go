@@ -1319,13 +1319,7 @@ func diffUserTable(
 		} else if toTableInfo == nil {
 			areTablesKeyless = fromKeyless
 		} else {
-			if fromKeyless && toKeyless {
-				areTablesKeyless = true
-			} else if !fromKeyless && !toKeyless {
-				areTablesKeyless = false
-			} else {
-				return errhand.BuildDError("mismatched keyless and keyed schemas for table %s", tableName).Build()
-			}
+			areTablesKeyless = fromKeyless || toKeyless
 		}
 
 		var diffStats []diffStatistics

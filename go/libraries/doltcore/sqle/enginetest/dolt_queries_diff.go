@@ -48,6 +48,32 @@ func dropAndRecreateScript(keyType string) []string {
 	}
 }
 
+// compositePrimaryKeyScript returns a four-commit SQL setup script for
+// table t, storing commit hashes in @initialRows, @editBeforeKeyChange,
+// @keyChanged, and @editAfterKeyChange. The @keyChanged commit changes the
+// primary key from (a) to (b, a).
+//
+// Because b = 10 - a, the leading primary key column b differs from a in every
+// row except (5, 5), verifying that rows pair by the new (b, a) primary key.
+func compositePrimaryKeyScript() []string {
+	return []string{
+		"CREATE TABLE t (a INT NOT NULL, b INT NOT NULL, v INT, PRIMARY KEY (a));",
+		"INSERT INTO t VALUES (1, 9, 10), (2, 8, 20), (3, 7, 30), (5, 5, 50), (6, 4, 60);",
+		"CALL DOLT_COMMIT_HASH_OUT(@initialRows, '-Am', 'base rows');",
+
+		"UPDATE t SET v = 21 WHERE a = 2;",
+		"CALL DOLT_COMMIT_HASH_OUT(@editBeforeKeyChange, '-am', 'edit before key change');",
+
+		"ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (b, a);",
+		"CALL DOLT_COMMIT_HASH_OUT(@keyChanged, '-am', 'change key from (a) to (b, a)');",
+
+		"UPDATE t SET v = 11 WHERE a = 1;",
+		"INSERT INTO t VALUES (4, 6, 40);",
+		"DELETE FROM t WHERE a = 3;",
+		"CALL DOLT_COMMIT_HASH_OUT(@editAfterKeyChange, '-am', 'edits after key change');",
+	}
+}
+
 var DiffSystemTableScriptTests = []queries.ScriptTest{
 	{
 		// See https://github.com/dolthub/dolt/issues/11159
@@ -2816,25 +2842,7 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 		},
 	},
 	{
-		Name: "pk set change should throw an error for 3 argument dolt_diff_stat",
-		SetUpScript: []string{
-			"CREATE table t (pk int primary key);",
-			"INSERT INTO t values (1);",
-			"CALL DOLT_COMMIT('-Am', 'table with row');",
-			"ALTER TABLE t ADD col1 int not null default 0;",
-			"ALTER TABLE t drop primary key;",
-			"ALTER TABLE t add primary key (pk, col1);",
-			"CALL DOLT_COMMIT('-am', 'add secondary column with primary key');",
-		},
-		Assertions: []queries.ScriptTestAssertion{
-			{
-				Query:          "SELECT * from dolt_diff_stat('HEAD~', 'HEAD', 't');",
-				ExpectedErrStr: "failed to compute diff stat for table t: primary key set changed",
-			},
-		},
-	},
-	{
-		Name: "pk set change should report warning for 2 argument dolt_diff_stat",
+		Name: "adding a primary key column pairs rows by the old key",
 		SetUpScript: []string{
 			"CREATE table t (pk int primary key);",
 			"INSERT INTO t values (1);",
@@ -2849,13 +2857,174 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 		},
 		Assertions: []queries.ScriptTestAssertion{
 			{
-				Query: "SELECT * from dolt_diff_stat('HEAD~', 'HEAD')",
-				Expected: []sql.Row{
-					{"t", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-					{"t2", 1, 3, 0, 0, 3, 0, 0, 1, 4, 1, 4},
-				},
-				ExpectedWarning:       dtables.PrimaryKeyChangeWarningCode,
-				ExpectedWarningsCount: 1,
+				Query:    "SELECT * from dolt_diff_stat('HEAD~', 'HEAD')",
+				Expected: []sql.Row{{"t", 0, 0, 0, 1, 1, 0, 1, 1, 1, 1, 2}, {"t2", 1, 3, 0, 0, 3, 0, 0, 1, 4, 1, 4}},
+			},
+		},
+	},
+	{
+		Name:        "prepending an existing column to the primary key counts paired rows by the new key",
+		SetUpScript: compositePrimaryKeyScript(),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: `SELECT table_name, rows_unmodified, rows_added, rows_deleted, rows_modified, old_row_count, new_row_count
+					FROM dolt_diff_stat(@initialRows, @editAfterKeyChange, 't');`,
+				Expected: []sql.Row{{"t", 2, 1, 1, 2, 5, 5}},
+			},
+			{
+				Query: `SELECT table_name, rows_unmodified, rows_added, rows_deleted, rows_modified, old_row_count, new_row_count
+					FROM dolt_diff_stat(@editBeforeKeyChange, @keyChanged, 't');`,
+				// Like any commit without row changes, the key change has no stat.
+				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
+		Name: "making a table keyless counts every row as deleted and added",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk int primary key, v int);",
+			"INSERT INTO t VALUES (1, 1), (2, 2);",
+			"CALL DOLT_COMMIT('-Am', 'keyed');",
+			"ALTER TABLE t DROP PRIMARY KEY;",
+			"CALL DOLT_COMMIT('-am', 'keyless');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT * from dolt_diff_stat('HEAD~', 'HEAD');",
+				Expected: []sql.Row{{"t", nil, 2, 2, nil, nil, nil, nil, nil, nil, nil, nil}},
+			},
+			{
+				Query:    "SELECT * from dolt_diff_stat('HEAD', 'HEAD~', 't');",
+				Expected: []sql.Row{{"t", nil, 2, 2, nil, nil, nil, nil, nil, nil, nil, nil}},
+			},
+		},
+	},
+	{
+		Name: "keyed to keyless duplicate multiplicity is preserved in both directions",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk int primary key, v int);",
+			"INSERT INTO t VALUES (1, 10);",
+			"CALL DOLT_COMMIT('-Am', 'one keyed row');",
+			"ALTER TABLE t DROP PRIMARY KEY;",
+			"INSERT INTO t VALUES (1, 10);",
+			"CALL DOLT_COMMIT('-am', 'two identical keyless rows');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:                           "SELECT table_name, rows_added, rows_deleted FROM dolt_diff_stat('HEAD~', 'HEAD');",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "no row can pair across",
+				Expected:                        []sql.Row{{"t", 2, 1}},
+			},
+			{
+				Query:                           "SELECT table_name, rows_added, rows_deleted FROM dolt_diff_stat('HEAD', 'HEAD~');",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "no row can pair across",
+				Expected:                        []sql.Row{{"t", 1, 2}},
+			},
+		},
+	},
+	{
+		Name: "replacing the primary key with a new column counts each row as deleted and added",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT PRIMARY KEY, x INT);",
+			"INSERT INTO t VALUES (1, 10);",
+			"CREATE TABLE t2 (pk INT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'key (a)');",
+			"ALTER TABLE t DROP PRIMARY KEY, DROP COLUMN a, ADD COLUMN c INT NOT NULL, ADD PRIMARY KEY (c);",
+			"INSERT INTO t2 VALUES (1);",
+			"CALL DOLT_COMMIT('-am', 'key (c)');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:                           "SELECT * from dolt_diff_stat('HEAD~', 'HEAD') ORDER BY table_name;",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "in a way that no row can pair across, so every row is reported as removed and added",
+				Expected:                        []sql.Row{{"t", 0, 1, 1, 0, 2, 2, 0, 1, 1, 2, 2}, {"t2", 0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 1}},
+			},
+			{
+				Query:                           "SELECT * from dolt_diff_stat('HEAD~', 'HEAD', 't');",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "in a way that no row can pair across, so every row is reported as removed and added",
+				Expected:                        []sql.Row{{"t", 0, 1, 1, 0, 2, 2, 0, 1, 1, 2, 2}},
+			},
+		},
+	},
+	{
+		Name: "adding a primary key to a keyless table counts every row as deleted and added",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT, b INT);",
+			"INSERT INTO t VALUES (1, 10), (2, 20);",
+			"CALL DOLT_COMMIT('-Am', 'keyless');",
+			"ALTER TABLE t ADD PRIMARY KEY (a);",
+			"CALL DOLT_COMMIT('-am', 'keyed');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:                           "SELECT table_name, rows_added, rows_deleted FROM dolt_diff_stat('HEAD~', 'HEAD');",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "in a way that no row can pair across, so every row is reported as removed and added",
+				Expected:                        []sql.Row{{"t", 2, 2}},
+			},
+		},
+	},
+	{
+		Name: "skips a table whose primary key column changed to BIGINT and retains healthy tables",
+		SetUpScript: []string{
+			"CREATE TABLE bad (a INT PRIMARY KEY, v INT);",
+			"INSERT INTO bad VALUES (1, 10);",
+			"CREATE TABLE good (a INT PRIMARY KEY, v INT);",
+			"INSERT INTO good VALUES (1, 10);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"ALTER TABLE bad MODIFY COLUMN a BIGINT;",
+			"INSERT INTO good VALUES (2, 20);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:                           "SELECT table_name, rows_unmodified, rows_added, rows_deleted, rows_modified FROM dolt_diff_stat('HEAD', 'WORKING');",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "failed to compute diff stat for table bad",
+				Expected:                        []sql.Row{{"good", 1, 1, 0, 0}},
+			},
+			{
+				Query:          "SELECT * FROM dolt_diff_stat('HEAD', 'WORKING', 'bad');",
+				ExpectedErrStr: "failed to compute diff stat for table bad: primary key column type changed: column a is int on the from side and bigint on the to side, so rows cannot be paired across the change",
+			},
+		},
+	},
+	{
+		Name: "changing the primary key on a FULLTEXT table warns on all-table stat and errors on single-table stat",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT PRIMARY KEY, b INT NOT NULL, txt VARCHAR(100), FULLTEXT idx(txt));",
+			"INSERT INTO t VALUES (1, 10, 'one'), (2, 20, 'two');",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (a, b);",
+			"CALL DOLT_COMMIT('-am', 'change pk on fulltext table');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:                           "SELECT * FROM dolt_diff_stat('HEAD~1', 'HEAD') WHERE table_name = 't';",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "fulltext, vector, or spatial index that cannot be rekeyed",
+				Expected:                        []sql.Row{},
+			},
+			{
+				Query:          "SELECT * FROM dolt_diff_stat('HEAD~1', 'HEAD', 't');",
+				ExpectedErrStr: "failed to compute diff stat for table t: primary key set changed: table has a fulltext, vector, or spatial index that cannot be rekeyed",
+			},
+			{
+				Query:                           "SELECT * FROM dolt_diff_summary('HEAD~1', 'HEAD', 't');",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "fulltext, vector, or spatial index that cannot be rekeyed",
+				Expected:                        []sql.Row{{"t", "t", "modified", true, true}},
 			},
 		},
 	},
@@ -3584,25 +3753,7 @@ var DiffSummaryTableFunctionScriptTests = []queries.ScriptTest{
 		},
 	},
 	{
-		Name: "pk set change should throw an error for 3 argument dolt_diff_summary",
-		SetUpScript: []string{
-			"CREATE table t (pk int primary key);",
-			"INSERT INTO t values (1);",
-			"CALL DOLT_COMMIT('-Am', 'table with row');",
-			"ALTER TABLE t ADD col1 int not null default 0;",
-			"ALTER TABLE t drop primary key;",
-			"ALTER TABLE t add primary key (pk, col1);",
-			"CALL DOLT_COMMIT('-am', 'add secondary column with primary key');",
-		},
-		Assertions: []queries.ScriptTestAssertion{
-			{
-				Query:          "SELECT * from dolt_diff_summary('HEAD~', 'HEAD', 't');",
-				ExpectedErrStr: "failed to compute diff summary for table t: primary key set changed",
-			},
-		},
-	},
-	{
-		Name: "pk set change should report warning for 2 argument dolt_diff_summary",
+		Name: "adding a primary key column pairs rows by the old key",
 		SetUpScript: []string{
 			"CREATE table t (pk int primary key);",
 			"INSERT INTO t values (1);",
@@ -3617,12 +3768,94 @@ var DiffSummaryTableFunctionScriptTests = []queries.ScriptTest{
 		},
 		Assertions: []queries.ScriptTestAssertion{
 			{
-				Query: "SELECT * from dolt_diff_summary('HEAD~', 'HEAD')",
-				Expected: []sql.Row{
-					{"t2", "t2", "modified", true, false},
-				},
-				ExpectedWarning:       dtables.PrimaryKeyChangeWarningCode,
-				ExpectedWarningsCount: 1,
+				Query:    "SELECT * from dolt_diff_summary('HEAD~', 'HEAD', 't');",
+				Expected: []sql.Row{{"t", "t", "modified", true, true}},
+			},
+			{
+				Query:    "SELECT * from dolt_diff_summary('HEAD~', 'HEAD');",
+				Expected: []sql.Row{{"t", "t", "modified", true, true}, {"t2", "t2", "modified", true, false}},
+			},
+		},
+	},
+	{
+		Name:        "prepending an existing column to the primary key reports a data and schema change",
+		SetUpScript: compositePrimaryKeyScript(),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT * FROM dolt_diff_summary(@initialRows, @editAfterKeyChange, 't');",
+				Expected: []sql.Row{{"t", "t", "modified", true, true}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_diff_summary(@editBeforeKeyChange, @keyChanged, 't');",
+				Expected: []sql.Row{{"t", "t", "modified", false, true}},
+			},
+		},
+	},
+	{
+		Name: "making a table keyless reports a data and schema change",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk int primary key, v int);",
+			"INSERT INTO t VALUES (1, 1), (2, 2);",
+			"CALL DOLT_COMMIT('-Am', 'keyed');",
+			"ALTER TABLE t DROP PRIMARY KEY;",
+			"CALL DOLT_COMMIT('-am', 'keyless');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT * from dolt_diff_summary('HEAD~', 'HEAD');",
+				Expected: []sql.Row{{"t", "t", "modified", true, true}},
+			},
+			{
+				Query:    "SELECT * from dolt_diff_summary('HEAD~', 'HEAD', 't');",
+				Expected: []sql.Row{{"t", "t", "modified", true, true}},
+			},
+		},
+	},
+	{
+		Name: "changing the primary key to a column with a NULL leaves that row unpaired",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT PRIMARY KEY, b INT);",
+			"INSERT INTO t VALUES (1, NULL), (2, 20);",
+			"CALL DOLT_COMMIT('-Am', 'key (a)');",
+			"UPDATE t SET b = 10 WHERE a = 1;",
+			"ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (b);",
+			"CALL DOLT_COMMIT('-am', 'key (b)');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:                           "SELECT * FROM dolt_diff_summary('HEAD~1', 'HEAD', 't');",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "some rows have a duplicate or NULL primary key across the primary key change",
+				Expected:                        []sql.Row{{"t", "t", "modified", true, true}},
+			},
+			{
+				Query:                           "SELECT table_name, rows_added, rows_deleted FROM dolt_diff_stat('HEAD~1', 'HEAD', 't');",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "some rows have a duplicate or NULL primary key across the primary key change",
+				Expected:                        []sql.Row{{"t", 1, 1}},
+			},
+		},
+	},
+	{
+		Name: "replacing the primary key with a new column reports a data and schema change",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT PRIMARY KEY, x INT);",
+			"INSERT INTO t VALUES (1, 10);",
+			"CREATE TABLE t2 (pk INT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'key (a)');",
+			"ALTER TABLE t DROP PRIMARY KEY, DROP COLUMN a, ADD COLUMN c INT NOT NULL, ADD PRIMARY KEY (c);",
+			"INSERT INTO t2 VALUES (1);",
+			"CALL DOLT_COMMIT('-am', 'key (c)');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:                           "SELECT * FROM dolt_diff_summary('HEAD~', 'HEAD') ORDER BY to_table_name;",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "in a way that no row can pair across, so every row is reported as removed and added",
+				Expected:                        []sql.Row{{"t", "t", "modified", true, true}, {"t2", "t2", "modified", true, false}},
 			},
 		},
 	},

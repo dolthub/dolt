@@ -268,6 +268,11 @@ func GetSharedCols(schema Schema, cmpNames []string, cmpKinds []types.NomsKind) 
 	return shared
 }
 
+// IsEmpty reports whether sch is nil or defines no columns.
+func IsEmpty(sch Schema) bool {
+	return sch == nil || sch.GetAllCols().Size() == 0
+}
+
 // PrimaryKeyComparisonType is the result of ComparePrimaryKeys.
 type PrimaryKeyComparisonType int
 
@@ -297,8 +302,7 @@ func ComparePrimaryKeys(fromSchema, toSchema Schema) PrimaryKeyComparisonType {
 	if fromSchema == nil && toSchema == nil {
 		return PrimaryKeysDiffer
 	}
-	if fromSchema == nil || fromSchema.GetAllCols().Size() == 0 ||
-		toSchema == nil || toSchema.GetAllCols().Size() == 0 {
+	if IsEmpty(fromSchema) || IsEmpty(toSchema) {
 		return PrimaryKeysSameTags
 	}
 

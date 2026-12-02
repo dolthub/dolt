@@ -23,6 +23,7 @@ import (
 
 	"github.com/dolthub/go-mysql-server/sql"
 	gmstypes "github.com/dolthub/go-mysql-server/sql/types"
+	"github.com/dolthub/vitess/go/mysql"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
@@ -74,7 +75,24 @@ type DiffTable struct {
 
 var PrimaryKeyChangeWarning = "cannot render full diff between commits %s and %s due to primary key set change"
 
-const PrimaryKeyChangeWarningCode int = 1105 // Since this is our own custom warning we'll use 1105, the code for an unknown error
+const unpairedRowsWarning = "some rows have a duplicate or NULL primary key across the primary key change between commits %s and %s, so they are reported as removed and added rather than modified"
+
+const noCommonKeyWarning = "the primary key changed between commits %s and %s in a way that no row can pair across, so every row is reported as removed and added"
+
+const PrimaryKeyChangeWarningCode = mysql.ERUnknownError
+
+// WarnUnmatched warns once for each kind of unmatched rows in the diff between
+// commits from and to described by unmatched.
+//
+// The warnings name no table, so each covers every table of the diff.
+func WarnUnmatched(ctx *sql.Context, unmatched diff.UnmatchedRows, from, to string) {
+	if unmatched.Has(diff.UnmatchedKeyConflict) {
+		ctx.Warn(PrimaryKeyChangeWarningCode, unpairedRowsWarning, from, to)
+	}
+	if unmatched.Has(diff.UnmatchedDisjointKeys) {
+		ctx.Warn(PrimaryKeyChangeWarningCode, noCommonKeyWarning, from, to)
+	}
+}
 
 func getTableInsensitiveOrError(ctx *sql.Context, root doltdb.RootValue, tblName doltdb.TableName) (*doltdb.Table, doltdb.TableName, error) {
 	table, correctedTableName, tableExists, err := doltdb.GetTableInsensitive(ctx, root, tblName)

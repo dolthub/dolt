@@ -82,6 +82,11 @@ type TableDeltaSummary struct {
 	FromTableName doltdb.TableName
 	ToTableName   doltdb.TableName
 	AlterStmts    []string
+	// Unmatched reports whether a primary key change left rows unmatched.
+	Unmatched UnmatchedRows
+	// AlignmentErr records a primary key alignment error when data changes
+	// could not be verified across an incompatible key change.
+	AlignmentErr error
 }
 
 // IsAdd returns true if the table was added between the fromRoot and toRoot.
@@ -679,12 +684,30 @@ func isTableDataEmpty(ctx context.Context, table *doltdb.Table) (bool, error) {
 	return rowData.Empty()
 }
 
-// GetSummary returns a summary of the table delta.
+// GetSummary returns a summary of the table delta using O(1) row-data hash
+// comparison.
 func (td TableDelta) GetSummary(ctx context.Context) (*TableDeltaSummary, error) {
-	dataChange, err := td.HasDataChanged(ctx)
+	return td.summary(ctx, false)
+}
+
+// GetAlignedSummary returns a summary of the table delta, aligning rows across
+// primary key changes so key-only rewrites are not reported as data changes.
+func (td TableDelta) GetAlignedSummary(ctx context.Context) (*TableDeltaSummary, error) {
+	return td.summary(ctx, true)
+}
+
+func (td TableDelta) summary(ctx context.Context, alignPrimaryKeys bool) (*TableDeltaSummary, error) {
+	var dc dataChangeResult
+	var err error
+	if alignPrimaryKeys {
+		dc, err = td.dataChange(ctx)
+	} else {
+		dc.changed, err = td.HasDataChanged(ctx)
+	}
 	if err != nil {
 		return nil, err
 	}
+	dataChange := dc.changed
 
 	// Dropping a table is always a schema change, and also a data change if the table contained data
 	if td.IsDrop() {
@@ -717,6 +740,8 @@ func (td TableDelta) GetSummary(ctx context.Context) (*TableDeltaSummary, error)
 			DataChange:    dataChange,
 			SchemaChange:  true,
 			DiffType:      DiffTypeRenamed,
+			Unmatched:     dc.unmatched,
+			AlignmentErr:  dc.alignErr,
 		}, nil
 	}
 
@@ -732,7 +757,71 @@ func (td TableDelta) GetSummary(ctx context.Context) (*TableDeltaSummary, error)
 		DataChange:    dataChange,
 		SchemaChange:  schemaChange,
 		DiffType:      DiffTypeModified,
+		Unmatched:     dc.unmatched,
+		AlignmentErr:  dc.alignErr,
 	}, nil
+}
+
+type dataChangeResult struct {
+	changed   bool
+	unmatched UnmatchedRows
+	alignErr  error
+}
+
+// dataChange reports whether td has row changes, any UnmatchedRows flags, and
+// any primary key alignment error when data changes could not be verified.
+func (td TableDelta) dataChange(ctx context.Context) (dataChangeResult, error) {
+	if td.FromTable == nil || td.ToTable == nil || schema.EqualPrimaryKeyEncoding(td.FromSch, td.ToSch) {
+		changed, err := td.HasDataChanged(ctx)
+		return dataChangeResult{changed: changed}, err
+	}
+
+	// A primary key change alone changes the row hash, so the rows are compared
+	// keyed by one primary key. Prolly maps with the same rows have the same
+	// hash, and an unmatched row cannot exist unchanged on the other side.
+	fromRows, toRows, err := td.GetRowData(ctx)
+	if err != nil {
+		return dataChangeResult{}, err
+	}
+	fromCount, err := fromRows.Count()
+	if err != nil {
+		return dataChangeResult{}, err
+	}
+	toCount, err := toRows.Count()
+	if err != nil {
+		return dataChangeResult{}, err
+	}
+	if fromCount == 0 && toCount == 0 {
+		return dataChangeResult{}, nil
+	}
+
+	keySch, hasCommonKey, err := schema.CommonPrimaryKey(td.FromSch, td.ToSch)
+	if schema.IsPrimaryKeyAlignmentError(err) {
+		return dataChangeResult{changed: true, alignErr: err}, nil
+	} else if err != nil {
+		return dataChangeResult{}, err
+	}
+	if !hasCommonKey {
+		var unmatched UnmatchedRows
+		if fromCount > 0 && toCount > 0 {
+			unmatched = UnmatchedDisjointKeys
+		}
+		return dataChangeResult{changed: true, unmatched: unmatched}, nil
+	}
+	if fromCount != toCount {
+		return dataChangeResult{changed: true}, nil
+	}
+
+	aligned, err := alignIndexesToKey(ctx, fromRows, toRows, td.FromSch, td.ToSch, keySch)
+	if schema.IsPrimaryKeyAlignmentError(err) {
+		return dataChangeResult{changed: true, alignErr: err}, nil
+	} else if err != nil {
+		return dataChangeResult{}, err
+	}
+	if aligned.From.UnpairedCount+aligned.To.UnpairedCount > 0 {
+		return dataChangeResult{changed: true, unmatched: aligned.Unmatched}, nil
+	}
+	return dataChangeResult{changed: !aligned.From.Map.HashOf().Equal(aligned.To.Map.HashOf())}, nil
 }
 
 // GetRowData returns the table's row data at the fromRoot and toRoot, or an empty map if the table did not exist.
