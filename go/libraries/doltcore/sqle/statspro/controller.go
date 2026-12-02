@@ -23,6 +23,7 @@ import (
 	"maps"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -425,6 +426,12 @@ func (sc *StatsController) DropDbStats(ctx *sql.Context, sch, dbName string, flu
 		if err := sc.lockedRotateStorage(ctx); err != nil {
 			return err
 		}
+		// The new store starts empty, and only newly computed buckets are
+		// written to it. A GC cycle writes every live bucket, so the store
+		// is complete before the next restart needs it.
+		if !sc.memOnly {
+			sc.doGc = true
+		}
 	}
 
 	var deleteKeys []tableIndexesKey
@@ -550,14 +557,7 @@ func (sc *StatsController) lockedRotateStorage(ctx context.Context) error {
 		return nil
 	}
 
-	var newStorageTarget filesys.Filesys
-	for _, dbFs := range sc.dbFs {
-		newStorageTarget = dbFs
-		if newStorageTarget == sc.statsBackingDb {
-			// prefer continuity when possible
-			break
-		}
-	}
+	newStorageTarget := sc.nextStorageTargetLocked()
 
 	if err := sc.rm(newStorageTarget); err != nil {
 		return err
@@ -572,6 +572,21 @@ func (sc *StatsController) lockedRotateStorage(ctx context.Context) error {
 	sc.kv = newKv
 	sc.statsBackingDb = newStorageTarget
 	return nil
+}
+
+// nextStorageTargetLocked keeps the current backing database if it is still
+// registered, and otherwise picks the first database by name, which is the
+// first one Init checks for an existing store on the next restart.
+func (sc *StatsController) nextStorageTargetLocked() filesys.Filesys {
+	for _, dbFs := range sc.dbFs {
+		if dbFs == sc.statsBackingDb {
+			return dbFs
+		}
+	}
+	names := slices.SortedFunc(maps.Keys(sc.dbFs), func(a, b string) int {
+		return strings.Compare(strings.ToLower(a), strings.ToLower(b))
+	})
+	return sc.dbFs[names[0]]
 }
 
 func (sc *StatsController) rm(fs filesys.Filesys) error {

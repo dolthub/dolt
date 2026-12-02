@@ -45,15 +45,15 @@ package statspro
 // integrity.
 //
 // All stats are persisted within a single database in the `.dolt/stats`
-// folder separate from user data. If there are multiple databases,
-// one is selected by random as the storage target. If during
-// initialization multiple databases have stats, one will be chosen
-// by random as the target. If a database changes between server
+// folder separate from user data. On startup the first database, by
+// name, with an existing stats folder is the storage target; if none
+// has one, the first database is. If a database changes between server
 // restarts, the storage stats will be useless but not impair regular
 // operations because storage is only ever a best-effort
 // content-addressed persistence layer; buckets will be regenerated if
 // they are missing. If the database acting as a storage target is
-// deleted, we swap the cache and write to a new storage target.
+// dropped, the first remaining database by name becomes the target,
+// and a GC cycle writes every live bucket to it.
 //
 // The main data structures:
 //  - Table statistics map, that returns a list of table index statistics

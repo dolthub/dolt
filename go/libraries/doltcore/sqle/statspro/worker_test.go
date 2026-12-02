@@ -659,10 +659,15 @@ func TestRotateBackingDb(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "backupdb", filepath.Base(statsPath))
 
-	// lost the backing storage, previous in-memory moves into new kv
-	require.Equal(t, 5, sc.kv.Len())
 	require.Equal(t, 1, len(sc.Stats.stats))
 
+	// The store is rebuilt in backupdb by a GC cycle, which also drops mydb's buckets.
+	require.NoError(t, sc.Restart(ctx))
+	runBlock(t, ctx, sqlEng, "use backupdb", "call dolt_stats_wait()")
+	info, err := sc.Info(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, info.CachedBucketCnt)
+	require.Equal(t, 1, info.StorageBucketCnt)
 }
 
 func TestFailedRotateStorage(t *testing.T) {

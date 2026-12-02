@@ -25,6 +25,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
+	"github.com/dolthub/dolt/go/libraries/utils/filesys"
 )
 
 var ErrStatsIssuerPaused = fmt.Errorf("stats issuer is paused")
@@ -167,7 +168,7 @@ func (sc *StatsController) Init(ctx context.Context, pro dsess.DoltDatabaseProvi
 	sql.SessionCommandBegin(sqlCtx.Session)
 	defer sql.SessionCommandEnd(sqlCtx.Session)
 
-	backingDbChosen := false
+	var statsDbFs []filesys.Filesys
 	for _, db := range dbs {
 		if db, ok := db.(sqle.Database); ok { // exclude read replica dbs
 			fs, err := sc.pro.FileSystemForDatabase(db.AliasedName())
@@ -178,36 +179,36 @@ func (sc *StatsController) Init(ctx context.Context, pro dsess.DoltDatabaseProvi
 				return err
 			}
 			db.DbData().Ddb.PrependCommitHooks(ctx, sc.commithook())
-			if backingDbChosen || sc.memOnly {
-				continue
-			}
-			backingDbChosen = true
-			// attempt to access previously written stats
-			statsFs, err := fs.WithWorkingDir(dbfactory.DoltStatsDir)
-			if err != nil {
-				return err
-			}
-
-			exists, isDir := statsFs.Exists("")
-			if exists && isDir {
-				newKv, err := sc.initStorage(sqlCtx, fs)
-				if err == nil {
-					sc.kv = newKv
-					sc.statsBackingDb = fs
-					continue
-				} else {
-					path, _ := statsFs.Abs("")
-					sc.descError("failed to reboot stats from: "+path, err)
-				}
-			}
-
-			// otherwise wipe and create new stats dir
-			if err := sc.lockedRotateStorage(sqlCtx); err != nil {
-				return err
-			}
+			statsDbFs = append(statsDbFs, fs)
 		}
 	}
-	return nil
+	if sc.memOnly || len(statsDbFs) == 0 {
+		return nil
+	}
+
+	// Reuse the first existing stats store, which need not be in the first
+	// database: the store moves when its database is dropped, and databases
+	// that sort before it can be added later.
+	for _, fs := range statsDbFs {
+		statsFs, err := fs.WithWorkingDir(dbfactory.DoltStatsDir)
+		if err != nil {
+			return err
+		}
+		exists, isDir := statsFs.Exists("")
+		if !exists || !isDir {
+			continue
+		}
+		newKv, err := sc.initStorage(sqlCtx, fs)
+		if err == nil {
+			sc.kv = newKv
+			sc.statsBackingDb = fs
+			return nil
+		}
+		path, _ := statsFs.Abs("")
+		sc.descError("failed to reboot stats from: "+path, err)
+	}
+
+	return sc.lockedRotateStorage(sqlCtx)
 }
 
 func (sc *StatsController) waitForSignal(ctx context.Context, signal listenerEvent, cnt int) (err error) {
