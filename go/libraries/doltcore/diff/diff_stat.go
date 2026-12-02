@@ -37,7 +37,7 @@ type DiffStatProgress struct {
 	NoCommonKey bool
 }
 
-type prollyReporter func(ctx context.Context, vMapping val.OrdinalMapping, fromD, toD *val.TupleDesc, change tree.Diff, ch chan<- DiffStatProgress) error
+type prollyReporter func(ctx context.Context, vMapping val.OrdinalMapping, moved MovedMembers, fromD, toD *val.TupleDesc, change tree.Diff, ch chan<- DiffStatProgress) error
 
 // Stat reports a stat of diff changes between two values
 // todo: make package private once dolthub is migrated
@@ -211,11 +211,13 @@ func diffProllyTrees(ctx context.Context, ch chan DiffStatProgress, keyless bool
 		}
 	}
 
-	// TODO: Use `vMapping` to determine whether columns have been added or removed. If so, then all rows should
-	// count as modifications in the diff.
-	considerAllRowsModified := false
+	var moved MovedMembers
+	if !keyless && from != nil && to != nil {
+		moved = NewMovedMembers(t.NodeStore(), fromSch, toSch)
+	}
+	considerAllRowsModified := moved.HasMoved()
 	err = prolly.DiffMaps(ctx, f, t, considerAllRowsModified, func(ctx context.Context, diff tree.Diff) error {
-		return rpr(ctx, vMapping, fVD, tVD, diff, ch)
+		return rpr(ctx, vMapping, moved, fVD, tVD, diff, ch)
 	})
 	if err != nil && err != io.EOF {
 		return err
@@ -223,7 +225,8 @@ func diffProllyTrees(ctx context.Context, ch chan DiffStatProgress, keyless bool
 	return nil
 }
 
-func reportPkChanges(ctx context.Context, vMapping val.OrdinalMapping, fromD, toD *val.TupleDesc, change tree.Diff, ch chan<- DiffStatProgress) error {
+// reportPkChanges sends the row and cell stat for one keyed diff on |ch|.
+func reportPkChanges(ctx context.Context, vMapping val.OrdinalMapping, moved MovedMembers, fromD, toD *val.TupleDesc, change tree.Diff, ch chan<- DiffStatProgress) error {
 	var stat DiffStatProgress
 	switch change.Type {
 	case tree.AddedDiff:
@@ -231,7 +234,14 @@ func reportPkChanges(ctx context.Context, vMapping val.OrdinalMapping, fromD, to
 	case tree.RemovedDiff:
 		stat.Removes++
 	case tree.ModifiedDiff:
-		cellChanges, err := prollyCountCellDiff(ctx, vMapping, fromD, toD, val.Tuple(change.From), val.Tuple(change.To))
+		unchanged, err := moved.IsUnchanged(ctx, change)
+		if err != nil {
+			return err
+		}
+		if unchanged {
+			return nil
+		}
+		cellChanges, err := prollyCountCellDiff(ctx, vMapping, moved, fromD, toD, val.Tuple(change.From), val.Tuple(change.To))
 		if err != nil {
 			return err
 		}
@@ -248,7 +258,8 @@ func reportPkChanges(ctx context.Context, vMapping val.OrdinalMapping, fromD, to
 	}
 }
 
-func reportKeylessChanges(ctx context.Context, vMapping val.OrdinalMapping, fromD, toD *val.TupleDesc, change tree.Diff, ch chan<- DiffStatProgress) error {
+// reportKeylessChanges sends the row stat for one keyless diff on |ch|.
+func reportKeylessChanges(ctx context.Context, vMapping val.OrdinalMapping, _ MovedMembers, fromD, toD *val.TupleDesc, change tree.Diff, ch chan<- DiffStatProgress) error {
 	var stat DiffStatProgress
 	var n, n2 uint64
 	switch change.Type {
@@ -279,7 +290,7 @@ func reportKeylessChanges(ctx context.Context, vMapping val.OrdinalMapping, from
 
 // prollyCountCellDiff counts the number of changes columns between two tuples
 // |from| and |to|. |mapping| should map columns from |from| to |to|.
-func prollyCountCellDiff(ctx context.Context, mapping val.OrdinalMapping, fromD, toD *val.TupleDesc, from, to val.Tuple) (uint64, error) {
+func prollyCountCellDiff(ctx context.Context, mapping val.OrdinalMapping, moved MovedMembers, fromD, toD *val.TupleDesc, from, to val.Tuple) (uint64, error) {
 	newCols := uint64(toD.Count())
 	changed := uint64(0)
 	for i, j := range mapping {
@@ -287,6 +298,13 @@ func prollyCountCellDiff(ctx context.Context, mapping val.OrdinalMapping, fromD,
 		if j == -1 {
 			// column was dropped
 			changed++
+			continue
+		}
+
+		if moved.HasMovedField(i) {
+			if !moved.IsSameField(i, j, from, to) {
+				changed++
+			}
 			continue
 		}
 

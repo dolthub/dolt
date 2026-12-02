@@ -113,7 +113,13 @@ func MutateMapWithTupleIter(ctx context.Context, m Map, iter TupleIter) (Map, er
 	}, nil
 }
 
+// DiffMaps invokes |cb| for each difference between |from| and |to|.
+// When |considerAllRowsModified| is true, |cb| receives every row of both
+// maps, even when its stored bytes are equal.
 func DiffMaps(ctx context.Context, from, to Map, considerAllRowsModified bool, cb tree.DiffFn) error {
+	if considerAllRowsModified {
+		return tree.DiffOrderedTrees(ctx, from.tuples, to.tuples, considerAllRowsModified, cb)
+	}
 	return tree.DiffOrderedTrees(ctx, from.tuples, to.tuples, considerAllRowsModified, makeDiffCallBack(from, to, cb))
 }
 

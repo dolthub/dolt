@@ -16,6 +16,7 @@ package dtables
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -68,8 +69,9 @@ type prollyDiffIter struct {
 	// rows pair by, so they need their own conversion.
 	toUnpairedConverter ProllyRowConverter
 
-	fromKeyless bool
-	toKeyless   bool
+	fromKeyless  bool
+	toKeyless    bool
+	movedMembers diff.MovedMembers
 }
 
 var _ sql.RowIter = prollyDiffIter{}
@@ -156,6 +158,11 @@ func newProllyDiffIter(ctx *sql.Context, dp DiffPartition, targetFromSchema, tar
 		nodeStore = dp.from.NodeStore()
 	}
 
+	movedMembers := diff.NewMovedMembers(nodeStore, fsch, tsch)
+	if movedMembers.HasMoved() {
+		ranges = nil
+	}
+
 	fromConverter, err := NewProllyRowConverter(ctx, fsch, targetFromSchema, ctx.Warn, nodeStore)
 	if err != nil {
 		return prollyDiffIter{}, err
@@ -201,6 +208,7 @@ func newProllyDiffIter(ctx *sql.Context, dp DiffPartition, targetFromSchema, tar
 		toConverter:   toConverter,
 		fromKeyless:   fromKeyless,
 		toKeyless:     toKeyless,
+		movedMembers:  movedMembers,
 		fromCm:        fromCm,
 		toCm:          toCm,
 		fromUnpaired:  fromAligned,
@@ -288,9 +296,8 @@ func (itr prollyDiffIter) queueRows(ctx context.Context) {
 // diffRows queues the diff of from and to within ranges, then the unpaired
 // rows, and returns the first error.
 func (itr prollyDiffIter) diffRows(ctx context.Context) error {
-	// TODO: Determine whether or not the schema has changed. If it has, then all rows should count as modifications in the diff.
+	considerAllRowsModified := itr.movedMembers.HasMoved()
 	if itr.ranges == nil {
-		considerAllRowsModified := false
 		err := prolly.DiffMaps(ctx, itr.from, itr.to, considerAllRowsModified, itr.queueDiff)
 		if err != nil && err != io.EOF {
 			return err
@@ -305,7 +312,7 @@ func (itr prollyDiffIter) diffRows(ctx context.Context) error {
 		}
 		if matches {
 			isEveryRowPassed = true
-			err = prolly.DiffMaps(ctx, itr.from, itr.to, false, itr.queueDiff)
+			err = prolly.DiffMaps(ctx, itr.from, itr.to, considerAllRowsModified, itr.queueDiff)
 		} else {
 			err = prolly.RangeDiffMaps(ctx, itr.from, itr.to, rng, itr.queueDiff)
 		}
@@ -330,6 +337,9 @@ func (itr prollyDiffIter) queueUnpaired(ctx context.Context, isEveryRowPassed bo
 			return unpaired.queueDiff(ctx, d)
 		}
 		key, err := side.UnpairedKey(ctx, k, v)
+		if errors.Is(err, durable.ErrRekeyUnmappedMember) {
+			return unpaired.queueDiff(ctx, d)
+		}
 		if err != nil {
 			return err
 		}
@@ -357,6 +367,15 @@ func (itr prollyDiffIter) queueUnpaired(ctx context.Context, isEveryRowPassed bo
 
 // queueDiff sends the diff table rows of |d| to the rows channel.
 func (itr prollyDiffIter) queueDiff(ctx context.Context, d tree.Diff) error {
+	if itr.movedMembers.HasMoved() {
+		unchanged, err := itr.movedMembers.IsUnchanged(ctx, d)
+		if err != nil {
+			return err
+		}
+		if unchanged {
+			return nil
+		}
+	}
 	dItr, err := itr.makeDiffRowItr(ctx, d)
 	if err != nil {
 		return err

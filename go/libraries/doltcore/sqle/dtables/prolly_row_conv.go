@@ -19,6 +19,7 @@ import (
 	"fmt"
 
 	"github.com/dolthub/go-mysql-server/sql"
+	gmstypes "github.com/dolthub/go-mysql-server/sql/types"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/rowconv"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
@@ -38,8 +39,15 @@ type ProllyRowConverter struct {
 	valDesc          *val.TupleDesc
 	keyProj          val.OrdinalMapping
 	valProj          val.OrdinalMapping
-	pkTargetTypes    []sql.Type
-	nonPkTargetTypes []sql.Type
+	pkConversions    []fieldConversion
+	nonPkConversions []fieldConversion
+}
+
+// fieldConversion is the type change of one column between the input and
+// output schemas. Both are nil when the column keeps its type or has no place
+// in the output.
+type fieldConversion struct {
+	from, to sql.Type
 }
 
 // NewProllyRowConverter returns a ProllyRowConverter that converts |inSch| rows
@@ -52,13 +60,13 @@ func NewProllyRowConverter(ctx *sql.Context, inSch, outSch schema.Schema, warnFn
 		return ProllyRowConverter{}, err
 	}
 
-	pkTargetTypes := targetTypes(inSch.GetPKCols(), outSch, keyProj)
-	nonPkTargetTypes := targetTypes(inSch.GetNonPKCols(), outSch, valProj)
+	pkConversions := conversions(inSch.GetPKCols(), outSch, keyProj)
+	nonPkConversions := conversions(inSch.GetNonPKCols(), outSch, valProj)
 
 	if len(valProj) != 0 && schema.IsKeyless(inSch) {
 		// Adjust for cardinality
 		valProj = append(val.OrdinalMapping{-1}, valProj...)
-		nonPkTargetTypes = append([]sql.Type{nil}, nonPkTargetTypes...)
+		nonPkConversions = append([]fieldConversion{{}}, nonPkConversions...)
 	}
 
 	kd, vd := inSch.GetMapDescriptors(ns)
@@ -69,8 +77,8 @@ func NewProllyRowConverter(ctx *sql.Context, inSch, outSch schema.Schema, warnFn
 		valProj:          valProj,
 		keyDesc:          kd,
 		valDesc:          vd,
-		pkTargetTypes:    pkTargetTypes,
-		nonPkTargetTypes: nonPkTargetTypes,
+		pkConversions:    pkConversions,
+		nonPkConversions: nonPkConversions,
 		warnFn:           warnFn,
 		ns:               ns,
 	}, nil
@@ -100,9 +108,12 @@ func rowPlacements(inSch, outSch schema.Schema) (val.OrdinalMapping, val.Ordinal
 			if !isNamed {
 				// The column is not in |outSch|, so it has no place there.
 				j = -1
-			} else if !out.TypeInfo.ToSqlType().Equals(col.TypeInfo.ToSqlType()) {
-				return nil, nil, fmt.Errorf("could not map primary key column %s", col.Name)
 			} else {
+				fromEnc, toEnc := col.TypeInfo.Encoding(), out.TypeInfo.Encoding()
+				isMember := fromEnc == toEnc && (fromEnc == val.EnumEnc || fromEnc == val.SetEnc)
+				if !out.TypeInfo.ToSqlType().Equals(col.TypeInfo.ToSqlType()) && !isMember {
+					return nil, nil, fmt.Errorf("could not map primary key column %s", col.Name)
+				}
 				j = outCols.TagToIdx[out.Tag]
 			}
 		}
@@ -134,10 +145,10 @@ func rowPlacements(inSch, outSch schema.Schema) (val.OrdinalMapping, val.Ordinal
 	return keyProj, valProj, nil
 }
 
-// targetTypes returns the target SQL type for each column in |inCols| whose
-// type differs from its destination in |outSch| (at |proj|), or nil otherwise.
-func targetTypes(inCols *schema.ColCollection, outSch schema.Schema, proj val.OrdinalMapping) []sql.Type {
-	types := make([]sql.Type, len(proj))
+// conversions returns the input and target SQL types for each column in
+// |inCols| whose type differs from its destination in |outSch| (at |proj|).
+func conversions(inCols *schema.ColCollection, outSch schema.Schema, proj val.OrdinalMapping) []fieldConversion {
+	convs := make([]fieldConversion, len(proj))
 	for i, j := range proj {
 		if j == -1 {
 			continue
@@ -145,24 +156,26 @@ func targetTypes(inCols *schema.ColCollection, outSch schema.Schema, proj val.Or
 		inColType := inCols.GetByIndex(i).TypeInfo.ToSqlType()
 		outColType := outSch.GetAllCols().GetByIndex(j).TypeInfo.ToSqlType()
 		if !inColType.Equals(outColType) {
-			types[i] = outColType
+			convs[i] = fieldConversion{from: inColType, to: outColType}
 		}
 	}
-	return types
+	return convs
 }
 
 // PutConverted converts the |key| and |value| val.Tuple from |inSchema| to |outSchema|
 // and places the converted row in |dstRow|.
 func (c ProllyRowConverter) PutConverted(ctx context.Context, key, value val.Tuple, dstRow sql.Row) error {
-	err := c.putFields(ctx, key, c.keyProj, c.keyDesc, c.pkTargetTypes, dstRow, true)
+	err := c.putFields(ctx, key, c.keyProj, c.keyDesc, c.pkConversions, dstRow, true)
 	if err != nil {
 		return err
 	}
 
-	return c.putFields(ctx, value, c.valProj, c.valDesc, c.nonPkTargetTypes, dstRow, false)
+	return c.putFields(ctx, value, c.valProj, c.valDesc, c.nonPkConversions, dstRow, false)
 }
 
-func (c ProllyRowConverter) putFields(ctx context.Context, tup val.Tuple, proj val.OrdinalMapping, desc *val.TupleDesc, targetTypes []sql.Type, dstRow sql.Row, isPk bool) error {
+// putFields converts the fields of |tup| according to |conversions| and places
+// them into |dstRow| at the positions given by |proj|.
+func (c ProllyRowConverter) putFields(ctx context.Context, tup val.Tuple, proj val.OrdinalMapping, desc *val.TupleDesc, conversions []fieldConversion, dstRow sql.Row, isPk bool) error {
 	virtualOffset := 0
 	for i, j := range proj {
 		if j == -1 {
@@ -181,10 +194,16 @@ func (c ProllyRowConverter) putFields(ctx context.Context, tup val.Tuple, proj v
 		if err != nil {
 			return err
 		}
-		if t := targetTypes[i]; t != nil {
+		if t := conversions[i].to; t != nil {
+			f, err = labelOf(conversions[i].from, f)
+			if err != nil {
+				return err
+			}
 			var inRange sql.ConvertInRange
 			dstRow[j], inRange, err = t.Convert(ctx, f)
-			if (sql.ErrInvalidValue.Is(err) || sql.ErrTruncatedIncorrect.Is(err)) && c.warnFn != nil {
+			if (sql.ErrInvalidValue.Is(err) || sql.ErrTruncatedIncorrect.Is(err) ||
+				gmstypes.ErrConvertingToEnum.Is(err) || sql.ErrConvertingToSet.Is(err) ||
+				sql.ErrInvalidSetValue.Is(err)) && c.warnFn != nil {
 				col := c.inSchema.GetAllCols().GetByIndex(i)
 				c.warnFn(rowconv.DatatypeCoercionFailureWarningCode, rowconv.DatatypeCoercionFailureWarning, col.Name)
 				dstRow[j] = nil
@@ -200,4 +219,24 @@ func (c ProllyRowConverter) putFields(ctx context.Context, tup val.Tuple, proj v
 		}
 	}
 	return nil
+}
+
+// labelOf returns the label of the ENUM or SET value |f| of type |inType|, and
+// returns any other value unchanged.
+func labelOf(inType sql.Type, f interface{}) (interface{}, error) {
+	if enum, ok := inType.(sql.EnumType); ok {
+		if ord, ok := f.(uint16); ok {
+			if ord == 0 {
+				return ord, nil
+			}
+			label, _ := enum.At(int(ord))
+			return label, nil
+		}
+	}
+	if set, ok := inType.(sql.SetType); ok {
+		if bits, ok := f.(uint64); ok {
+			return set.BitsToString(bits)
+		}
+	}
+	return f, nil
 }

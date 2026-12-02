@@ -132,7 +132,7 @@ func AlignSchema(fromSch, toSch schema.Schema) (schema.Schema, bool, error) {
 			continue
 		}
 		fc := fromCols.GetByIndex(idx)
-		if fc.Virtual || tc.Virtual || !schema.IsBinaryCoercible(fc, tc) {
+		if fc.Virtual || tc.Virtual || !schema.IsRekeyableColumn(fc, tc) {
 			return nil, false, unalignableError(fromSch, toSch)
 		}
 		tags = append(tags, tc.Tag)
@@ -209,6 +209,8 @@ func rekeyTo(ctx context.Context, side AlignedMap, keySch, other schema.Schema) 
 	}, nil
 }
 
+// rekeyMap rekeys |srcMap| to |targetSch| via |rk|, placing rows with NULL,
+// unmapped, or duplicate target keys into the returned unpaired map.
 func rekeyMap(ctx context.Context, rk *durable.RowRekeyer, srcMap prolly.Map, targetSch schema.Schema) (prolly.Map, prolly.Map, error) {
 	ns := srcMap.NodeStore()
 	targetKD, targetVD := targetSch.GetMapDescriptors(ns)
@@ -228,6 +230,9 @@ func rekeyMap(ctx context.Context, rk *durable.RowRekeyer, srcMap prolly.Map, ta
 
 	err = iterMap(ctx, srcMap, func(k, v val.Tuple) error {
 		nk, err := rk.KeyTuple(ctx, k, v)
+		if errors.Is(err, durable.ErrRekeyUnmappedMember) {
+			return unpairedMut.Put(ctx, k, v)
+		}
 		if err != nil {
 			return err
 		}
@@ -260,6 +265,9 @@ func rekeyMap(ctx context.Context, rk *durable.RowRekeyer, srcMap prolly.Map, ta
 		}
 		err = iterMap(ctx, srcMap, func(k, v val.Tuple) error {
 			nk, err := rk.KeyTuple(ctx, k, v)
+			if errors.Is(err, durable.ErrRekeyUnmappedMember) {
+				return nil
+			}
 			if err != nil {
 				return err
 			}

@@ -973,6 +973,58 @@ var DiffSystemTableScriptTests = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		Name: "dropping an ENUM primary key on an empty table in dolt_diff_t",
+		SetUpScript: []string{
+			"CREATE TABLE t (e ENUM('a') PRIMARY KEY, id INT NOT NULL);",
+			"CALL DOLT_COMMIT('-Am', 'before');",
+			"ALTER TABLE t DROP PRIMARY KEY, DROP COLUMN e, ADD PRIMARY KEY (id);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT * FROM dolt_diff_t;",
+				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
+		Name: "historical ENUM ordinal 0 and dropped member in dolt_diff_t",
+		SetUpScript: []string{
+			"CREATE TABLE t (id INT PRIMARY KEY, e ENUM('a','b','c'));",
+			"INSERT IGNORE INTO t VALUES (1, 'invalid'), (2, 'b');",
+			"CALL DOLT_COMMIT_HASH_OUT(@c1, '-Am', 'c1');",
+			"UPDATE t SET e = 'a' WHERE id = 2;",
+			"ALTER TABLE t MODIFY e ENUM('a','c','d');",
+			"CALL DOLT_COMMIT_HASH_OUT(@c2, '-am', 'c2');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT diff_type, to_id, to_e FROM dolt_diff_t WHERE to_commit = @c1 ORDER BY to_id;",
+				Expected: []sql.Row{{"added", 1, ""}, {"added", 2, nil}},
+			},
+			{
+				Query:    "SELECT diff_type, from_id, from_e, to_e FROM dolt_diff_t WHERE to_commit = @c2 ORDER BY to_id;",
+				Expected: []sql.Row{{"modified", 2, nil, "a"}},
+			},
+		},
+	},
+	{
+		Name: "filtering on prefix of composite PK with dropped ENUM member in dolt_diff_t",
+		SetUpScript: []string{
+			"CREATE TABLE t (id INT, e ENUM('a','x'), PRIMARY KEY (id, e));",
+			"INSERT INTO t VALUES (5, 'x'), (6, 'a');",
+			"CALL DOLT_COMMIT('-Am', 'c1');",
+			"DELETE FROM t WHERE id = 5;",
+			"ALTER TABLE t MODIFY e ENUM('a') NOT NULL;",
+			"CALL DOLT_COMMIT_HASH_OUT(@c2, '-am', 'c2');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT diff_type, from_id, from_e FROM dolt_diff_t WHERE to_commit = @c2 AND from_id = 5;",
+				Expected: []sql.Row{{"removed", 5, nil}},
+			},
+		},
+	},
 }
 
 var Dolt1DiffSystemTableScripts = []queries.ScriptTest{
@@ -2540,6 +2592,56 @@ on a.to_pk = b.to_pk;`,
 			},
 		},
 	},
+	{
+		Name: "reordered ENUM primary key reports no row data changes",
+		SetUpScript: []string{
+			"CREATE TABLE t (k ENUM('a','b') PRIMARY KEY, v INT);",
+			"INSERT INTO t VALUES ('a', 1), ('b', 2);",
+			"CALL DOLT_COMMIT('-Am', 'before');",
+			"ALTER TABLE t MODIFY k ENUM('b','a');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT * FROM dolt_diff('HEAD', 'WORKING', 't');",
+				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
+		Name: "filtering on a reordered ENUM primary key in dolt_diff",
+		SetUpScript: []string{
+			"CREATE TABLE t (e ENUM('a','b') PRIMARY KEY);",
+			"INSERT INTO t VALUES ('a');",
+			"CALL DOLT_COMMIT('-Am', 'before');",
+			"ALTER TABLE t MODIFY e ENUM('b','a') NOT NULL;",
+			"DELETE FROM t;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT from_e, diff_type FROM dolt_diff('HEAD', 'WORKING', 't') WHERE from_e = 'a';",
+				Expected: []sql.Row{{"a", "removed"}},
+			},
+		},
+	},
+	{
+		Name: "equal-ordinal ENUM edit with trailing nullable column",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk INT PRIMARY KEY, e ENUM('a','b'), v INT);",
+			"INSERT INTO t VALUES (1, 'a', 10);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"ALTER TABLE t MODIFY e ENUM('b','a');",
+			"UPDATE t SET e = 'b';",
+			"CALL DOLT_COMMIT('-am', 'reorder and edit enum');",
+			"ALTER TABLE t ADD COLUMN extra INT NULL;",
+			"CALL DOLT_COMMIT('-am', 'add nullable column');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT diff_type, from_e, to_e FROM dolt_diff('HEAD~2', 'HEAD', 't');",
+				Expected: []sql.Row{{"modified", "a", "b"}},
+			},
+		},
+	},
 }
 
 var DiffStatTableFunctionScriptTests = []queries.ScriptTest{
@@ -3381,6 +3483,40 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 			{
 				Query:    "SELECT rows_modified, cells_modified, old_row_count, new_row_count FROM dolt_diff_stat(@Commit2, @Commit3, 't1');",
 				Expected: []sql.Row{{1, 1, 1, 1}},
+			},
+		},
+	},
+	{
+		Name: "reordered ENUM equal-ordinal edit reports 1 row and 1 cell modified",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk INT PRIMARY KEY, e ENUM('a','b'), v INT);",
+			"INSERT INTO t VALUES (1, 'a', 10);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"ALTER TABLE t MODIFY e ENUM('b','a');",
+			"UPDATE t SET e = 'b';",
+			"CALL DOLT_COMMIT('-am', 'reorder and edit enum');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT rows_modified, cells_modified FROM dolt_diff_stat('HEAD~1', 'HEAD', 't');",
+				Expected: []sql.Row{{1, 1}},
+			},
+		},
+	},
+	{
+		Name: "reordered ENUM with unrelated column edit reports 1 row and 1 cell modified",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk INT PRIMARY KEY, e ENUM('a','b'), v INT);",
+			"INSERT INTO t VALUES (1, 'a', 10);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"ALTER TABLE t MODIFY e ENUM('b','a');",
+			"UPDATE t SET v = 11;",
+			"CALL DOLT_COMMIT('-am', 'reorder enum and edit v');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT rows_modified, cells_modified FROM dolt_diff_stat('HEAD~1', 'HEAD', 't');",
+				Expected: []sql.Row{{1, 1}},
 			},
 		},
 	},
@@ -4238,6 +4374,25 @@ var DiffSummaryTableFunctionScriptTests = []queries.ScriptTest{
 			{
 				Query:    "SELECT diff_type, data_change FROM dolt_diff_summary(@Commit2, @Commit3, 't1');",
 				Expected: []sql.Row{{"modified", true}},
+			},
+		},
+	},
+	{
+		Name: "equal-ordinal ENUM edit with trailing nullable column reports data and schema change",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk INT PRIMARY KEY, e ENUM('a','b'), v INT);",
+			"INSERT INTO t VALUES (1, 'a', 10);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"ALTER TABLE t MODIFY e ENUM('b','a');",
+			"UPDATE t SET e = 'b';",
+			"CALL DOLT_COMMIT('-am', 'reorder and edit enum');",
+			"ALTER TABLE t ADD COLUMN extra INT NULL;",
+			"CALL DOLT_COMMIT('-am', 'add nullable column');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT data_change, schema_change FROM dolt_diff_summary('HEAD~2', 'HEAD', 't');",
+				Expected: []sql.Row{{true, true}},
 			},
 		},
 	},
