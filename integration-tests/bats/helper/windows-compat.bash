@@ -3,6 +3,8 @@ nativevar() { eval export "$1"="$2"; }
 skiponwindows() { :; }
 # Prints the command dolt should run to execute the given bash script.
 scriptcommand() { echo "$1"; }
+# Prints a file:// URL for the given path that dolt resolves to the same place as this shell.
+fileurl() { echo "file://$1"; }
 
 IS_WINDOWS=${IS_WINDOWS:-false}
 WINDOWS_BASE_DIR=${WINDOWS_BASE_DIR:-/mnt/c}
@@ -34,5 +36,9 @@ if { [ -d "$WINDOWS_BASE_DIR"/Windows/System32 ] && [ "$IS_WSL" == false ]; } ||
     # Windows cannot execute a script directly, so run it through bash.
     scriptcommand() {
         echo "bash $1"
+    }
+    # Git Bash paths such as /tmp/x mean nothing to dolt.exe when embedded in a URL.
+    fileurl() {
+        echo "file:///$(cygpath -m "$1")"
     }
 fi
