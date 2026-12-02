@@ -417,47 +417,68 @@ NOT_VALID_REPO_ERROR="The current directory is not a valid dolt repository."
     [[ "$output" =~ "Unknown Command notarealcommand" ]] || false
 }
 
+# Removes all access to a directory. chmod has no effect on Windows, so deny access with an ACL there.
+deny_all_access() {
+    if [ "$IS_WINDOWS" == true ]; then
+        MSYS2_ARG_CONV_EXCL='*' icacls "$(cygpath -w "$1")" /deny "$USERNAME:(OI)(CI)F" >/dev/null
+    else
+        chmod 000 "$1"
+    fi
+}
+
+# Leaves a directory traversable but neither listable nor writable.
+allow_traverse_only() {
+    if [ "$IS_WINDOWS" == true ]; then
+        MSYS2_ARG_CONV_EXCL='*' icacls "$(cygpath -w "$1")" /deny "$USERNAME:(OI)(CI)(RD,W)" >/dev/null
+    else
+        chmod 000 "$1"
+        chmod a+x "$1"
+    fi
+}
+
+# Windows reports "Access is denied." where other platforms say "permission denied".
+permission_denied='permission denied|Access is denied'
+
 @test "no-repo: the global dolt directory is not accessible due to permissions" {
     noPermissionsDir=$(mktemp -d -t noPermissions-XXXX)
-    chmod 000 $noPermissionsDir
+    deny_all_access "$noPermissionsDir"
     DOLT_ROOT_PATH=$noPermissionsDir
 
     run dolt version
     [ "$status" -eq 1 ]
     [[ "$output" =~ "Failed to load the global config" ]] || false
-    [[ "$output" =~ "permission denied" ]] || false
+    [[ "$output" =~ $permission_denied ]] || false
 
     run dolt sql
     [ "$status" -eq 1 ]
     [[ "$output" =~ "Failed to load the global config" ]] || false
-    [[ "$output" =~ "permission denied" ]] || false
+    [[ "$output" =~ $permission_denied ]] || false
 
     run dolt sql-server
     [ "$status" -eq 1 ]
     [[ "$output" =~ "Failed to load the global config" ]] || false
-    [[ "$output" =~ "permission denied" ]] || false
+    [[ "$output" =~ $permission_denied ]] || false
 }
 
 @test "no-repo: the global dolt directory is accessible, but not writable" {
     noPermissionsDir=$(mktemp -d -t noPermissions-XXXX)
-    chmod 000 $noPermissionsDir
-    chmod a+x $noPermissionsDir
+    allow_traverse_only "$noPermissionsDir"
     DOLT_ROOT_PATH=$noPermissionsDir
 
     run dolt version
     [ "$status" -eq 1 ]
     [[ "$output" =~ "Failed to load the global config" ]] || false
-    [[ "$output" =~ "permission denied" ]] || false
+    [[ "$output" =~ $permission_denied ]] || false
 
     run dolt sql
     [ "$status" -eq 1 ]
     [[ "$output" =~ "Failed to load the global config" ]] || false
-    [[ "$output" =~ "permission denied" ]] || false
+    [[ "$output" =~ $permission_denied ]] || false
 
     run dolt sql-server
     [ "$status" -eq 1 ]
     [[ "$output" =~ "Failed to load the global config" ]] || false
-    [[ "$output" =~ "permission denied" ]] || false
+    [[ "$output" =~ $permission_denied ]] || false
 }
 
 with_http_proxy_env() {
