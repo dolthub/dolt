@@ -370,6 +370,9 @@ func (p *PatchTableFunction) WithExpressions(ctx *sql.Context, expr ...sql.Expre
 		if _, ok := expr.(sql.FunctionExpression); ok {
 			return nil, ErrInvalidNonLiteralArgument.New(p.Name(), expr.String())
 		}
+		if containsUnsupportedExpression(ctx, expr) {
+			return nil, ErrInvalidNonLiteralArgument.New(p.Name(), expr.String())
+		}
 	}
 
 	newPtf := *p
