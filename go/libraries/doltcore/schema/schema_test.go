@@ -552,3 +552,52 @@ func TestSchemaReplaceColumnTags(t *testing.T) {
 	_, err = orig.ReplaceColumnTags(map[uint64]uint64{3: 1})
 	assert.ErrorIs(t, err, ErrColTagCollision)
 }
+
+func TestMapSchemaBasedOnTagAndName(t *testing.T) {
+	t.Parallel()
+
+	pk := NewColumn("pk", 1, types.IntKind, true, NotNullConstraint{})
+	vCol := NewColumn("v", 2, types.IntKind, false)
+	vCol.Virtual = true
+	bCol := NewColumn("b", 3, types.IntKind, false)
+	cCol := NewColumn("c", 4, types.IntKind, false)
+	bVirtual := NewColumn("b", 5, types.IntKind, false)
+	bVirtual.Virtual = true
+
+	tests := []struct {
+		name     string
+		fromCols []Column
+		toCols   []Column
+		expected val.OrdinalMapping
+	}{
+		{
+			name:     "virtual column omitted and target remapped",
+			fromCols: []Column{pk, vCol, bCol},
+			toCols:   []Column{pk, vCol, cCol, bCol},
+			expected: val.OrdinalMapping{1},
+		},
+		{
+			name:     "dropped stored column maps to negative one",
+			fromCols: []Column{pk, vCol, bCol, cCol},
+			toCols:   []Column{pk, vCol, cCol},
+			expected: val.OrdinalMapping{-1, 0},
+		},
+		{
+			name:     "stored column changed to virtual maps to negative one",
+			fromCols: []Column{pk, bCol},
+			toCols:   []Column{pk, bVirtual},
+			expected: val.OrdinalMapping{-1},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			fromSch := MustSchemaFromCols(NewColCollection(tt.fromCols...))
+			toSch := MustSchemaFromCols(NewColCollection(tt.toCols...))
+			_, got, err := MapSchemaBasedOnTagAndName(fromSch, toSch)
+			require.NoError(t, err)
+			require.Equal(t, tt.expected, got)
+		})
+	}
+}

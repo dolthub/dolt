@@ -413,14 +413,18 @@ func (b *binlogProducer) createRowEvents(ctx *sql.Context, tableDeltas []diff.Ta
 			continue
 		}
 
-		fromRowData, toRowData, err := tableDelta.GetRowData(ctx)
-		if err != nil {
-			return nil, err
-		}
-
 		tableName := tableDelta.ToName
 		if tableName.Name == "" {
 			tableName = tableDelta.FromName
+		}
+		tableId, ok := tablesToId[tableName.Name]
+		if !ok {
+			continue
+		}
+
+		fromRowData, toRowData, err := tableDelta.GetRowData(ctx)
+		if err != nil {
+			return nil, err
 		}
 
 		var fromMap, toMap prolly.Map
@@ -463,7 +467,6 @@ func (b *binlogProducer) createRowEvents(ctx *sql.Context, tableDeltas []diff.Ta
 			fromSerializer = newBinlogRowSerializer(fromSch, sch, resolved)
 		}
 		nonSystemHiddenCols := sch.GetAllCols().GetNonSystemHiddenCols()
-		tableId := tablesToId[tableName.Name]
 
 		var tableRowsToWrite []mysql.Row
 		var tableRowsToDelete []mysql.Row
