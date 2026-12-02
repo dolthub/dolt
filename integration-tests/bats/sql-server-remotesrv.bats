@@ -249,7 +249,7 @@ select count(*) from vals;
     dolt sql -q 'insert into vals (i) values (1), (2), (3), (4), (5);'
     dolt add vals
     dolt commit -m 'initial vals.'
-    export DOLT_REMOTE_USER="user0"
+    DOLT_REMOTE_USER="user0"
     export DOLT_REMOTE_PASSWORD="pass0"
     dolt sql -q "CREATE USER user0@'%' identified by 'pass0'; GRANT ALL ON *.* to user0@'%';"
 
@@ -277,7 +277,7 @@ call dolt_commit('-am', 'add some vals');
     [[ ! "$output" =~ "remotes/origin/new_branch" ]] || false
 
     # No auth fetch
-    run env -u DOLT_REMOTE_USER dolt fetch
+    run dolt fetch
     [[ "$status" != 0 ]] || false
     [[ "$output" =~ "Access denied for user 'root'" ]] || false
 
@@ -300,7 +300,7 @@ call dolt_commit('-am', 'add one val');
 "
 
     # No auth pull
-    run env -u DOLT_REMOTE_USER dolt pull
+    run dolt pull
     [[ "$status" != 0 ]] || false
     [[ "$output" =~ "Access denied for user 'root'" ]] || false
 
@@ -424,7 +424,6 @@ call dolt_commit('-am', 'add one val');"
     dolt sql -q 'insert into vals (i) values (1), (2), (3), (4), (5);'
     dolt add vals
     dolt commit -m 'initial vals.'
-    export DOLT_REMOTE_USER="user0"
     export DOLT_REMOTE_PASSWORD="pass0"
     dolt sql -q "CREATE USER user0@'%' identified by 'pass0'; GRANT ALL ON *.* to user0@'%';"
 
@@ -432,7 +431,7 @@ call dolt_commit('-am', 'add one val');"
     srv_pid=$!
 
     cd ../../
-    run env -u DOLT_REMOTE_USER dolt clone http://localhost:50051/remote repo1
+    run dolt clone http://localhost:50051/remote repo1
     [[ "$status" != 0 ]] || false
     [[ "$output" =~ "Access denied for user 'root'" ]] || false
 }
