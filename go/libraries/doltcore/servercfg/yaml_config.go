@@ -138,7 +138,7 @@ func (r RemotesapiYAMLConfig) ReadOnly() bool {
 // MCPServerYAMLConfig contains configuration for running an MCP HTTP server alongside sql-server
 type MCPServerYAMLConfig struct {
 	Port     *int    `yaml:"port,omitempty"`
-	Host     *string `yaml:"host,omitempty" minver:"TBD"`
+	Host     *string `yaml:"host,omitempty" minver:"2.7.9"`
 	User     *string `yaml:"user,omitempty"`
 	Password *string `yaml:"password,omitempty"`
 	Database *string `yaml:"database,omitempty"`
