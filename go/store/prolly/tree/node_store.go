@@ -248,7 +248,11 @@ func (ns *nodeStore) PurgeCaches() {
 	ns.cache.purge()
 }
 
-func (ns *nodeStore) ReadBytes(ctx context.Context, h hash.Hash) (result []byte, err error) {
+func (ns *nodeStore) ReadBytes(ctx context.Context, h hash.Hash) ([]byte, error) {
+	return readBytes(ctx, ns, h)
+}
+
+func readBytes(ctx context.Context, ns NodeStore, h hash.Hash) (result []byte, err error) {
 	n, err := ns.Read(ctx, h)
 	if err != nil {
 		return nil, err
@@ -292,8 +296,37 @@ func (ns *nodeStore) WriteBytes(ctx context.Context, b []byte) (hash.Hash, error
 
 // CompareAdaptive implements val.ValueStore
 func (ns *nodeStore) CompareAdaptive(ctx context.Context, l val.AdaptiveValue, r val.AdaptiveValue, enc val.Encoding) (int, error) {
+	return compareAdaptive(ctx, ns, l, r, enc)
+}
+
+// CompareAdaptiveCollatedStrings implements val.ValueStore
+func (ns *nodeStore) CompareAdaptiveCollatedStrings(ctx context.Context, l, r val.AdaptiveValue, collation sql.CollationID) (int, error) {
+	return compareAdaptiveCollatedStrings(ctx, ns, l, r, collation)
+}
+
+func compareAdaptiveCollatedStrings(ctx context.Context, ns NodeStore, l, r val.AdaptiveValue, collation sql.CollationID) (int, error) {
+	// no collation uses the faster byte order comparison
+	if collation == sql.Collation_Unspecified {
+		return compareAdaptive(ctx, ns, l, r, val.StringAdaptiveEnc)
+	}
+
+	lPayload, lInline := val.InlineValueBytes(l)
+	rPayload, rInline := val.InlineValueBytes(r)
+	if lInline && rInline {
+		return val.CompareCollatedStrings(collation, lPayload, rPayload), nil
+	}
+
+	differ, err := newBlobChunkDiffer(ctx, ns, l, r)
+	if err != nil {
+		return 0, err
+	}
+
+	return compareCollatedChunkDiffer(ctx, differ, collation)
+}
+
+func compareAdaptive(ctx context.Context, ns NodeStore, l, r val.AdaptiveValue, enc val.Encoding) (int, error) {
 	if enc == val.JsonAdaptiveEnc {
-		return ns.CompareJsonAdaptiveValues(ctx, l, r)
+		return compareJsonAdaptiveValues(ctx, ns, l, r)
 	}
 
 	// If both values are inline we can compare their payloads without touching the ValueStore.
@@ -321,27 +354,6 @@ func compareChunkDiffer(ctx context.Context, d chunkDiffer) (int, error) {
 	}
 
 	return bytes.Compare(lChunk, rChunk), nil
-}
-
-// CompareAdaptiveCollatedStrings implements val.ValueStore
-func (ns *nodeStore) CompareAdaptiveCollatedStrings(ctx context.Context, l, r val.AdaptiveValue, collation sql.CollationID) (int, error) {
-	// no collation uses the faster byte order comparison
-	if collation == sql.Collation_Unspecified {
-		return ns.CompareAdaptive(ctx, l, r, val.StringAdaptiveEnc)
-	}
-
-	lPayload, lInline := val.InlineValueBytes(l)
-	rPayload, rInline := val.InlineValueBytes(r)
-	if lInline && rInline {
-		return val.CompareCollatedStrings(collation, lPayload, rPayload), nil
-	}
-
-	differ, err := newBlobChunkDiffer(ctx, ns, l, r)
-	if err != nil {
-		return 0, err
-	}
-
-	return compareCollatedChunkDiffer(ctx, differ, collation)
 }
 
 // compareCollatedChunkDiffer is the streaming version of CompareCollatedStrings, getting just the diff between two

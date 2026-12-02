@@ -373,7 +373,7 @@ func rekeyPlan(src, target schema.Schema) (schema.RekeyPlan, bool, error) {
 	if src.GetAllCols().StoredSize() != src.GetAllCols().Size() {
 		return schema.RekeyPlan{}, false, nil
 	}
-	return schema.NewRekeyPlan(src, target)
+	return schema.NewRekeyPlan(src, target, schema.RekeyOptions{})
 }
 
 // rekeyMap rebuilds |srcMap| under |targetSch|'s primary key using |rrk|.
@@ -383,11 +383,10 @@ func rekeyPlan(src, target schema.Schema) (schema.RekeyPlan, bool, error) {
 // diff against it.
 func rekeyMap(ctx context.Context, name doltdb.TableName, ns tree.NodeStore, rrk *durable.RowRekeyer, srcMap prolly.Map, targetSch schema.Schema) (prolly.Map, error) {
 	targetKD, targetVD := targetSch.GetMapDescriptors(ns)
-	m, err := prolly.NewMapFromTuples(ctx, ns, targetKD, targetVD)
+	mutMap, err := prolly.NewEmptyMutableMap(ctx, ns, targetKD, targetVD)
 	if err != nil {
 		return prolly.Map{}, err
 	}
-	mutMap := m.Mutate()
 	iter, err := srcMap.IterAll(ctx)
 	if err != nil {
 		return prolly.Map{}, err

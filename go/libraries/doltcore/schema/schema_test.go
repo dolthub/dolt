@@ -552,3 +552,75 @@ func TestSchemaReplaceColumnTags(t *testing.T) {
 	_, err = orig.ReplaceColumnTags(map[uint64]uint64{3: 1})
 	assert.ErrorIs(t, err, ErrColTagCollision)
 }
+
+func TestMapSchemaBasedOnTagAndName(t *testing.T) {
+	t.Parallel()
+
+	pk := NewColumn("pk", 1, types.IntKind, true, NotNullConstraint{})
+	vCol := NewColumn("v", 2, types.IntKind, false)
+	vCol.Virtual = true
+	bCol := NewColumn("b", 3, types.IntKind, false)
+	cCol := NewColumn("c", 4, types.IntKind, false)
+	bVirtual := NewColumn("b", 5, types.IntKind, false)
+	bVirtual.Virtual = true
+
+	tests := []struct {
+		name     string
+		fromCols []Column
+		toCols   []Column
+		expected val.OrdinalMapping
+	}{
+		{"virtual column omitted and target remapped", []Column{pk, vCol, bCol}, []Column{pk, vCol, cCol, bCol}, val.OrdinalMapping{1}},
+		{"dropped stored column maps to negative one", []Column{pk, vCol, bCol, cCol}, []Column{pk, vCol, cCol}, val.OrdinalMapping{-1, 0}},
+		{"stored column changed to virtual maps to negative one", []Column{pk, bCol}, []Column{pk, bVirtual}, val.OrdinalMapping{-1}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			fromSch := MustSchemaFromCols(NewColCollection(tt.fromCols...))
+			toSch := MustSchemaFromCols(NewColCollection(tt.toCols...))
+			_, got, err := MapSchemaBasedOnTagAndName(fromSch, toSch)
+			require.NoError(t, err)
+			require.Equal(t, tt.expected, got)
+		})
+	}
+}
+
+func TestRekeyPlanOrdered(t *testing.T) {
+	t.Parallel()
+
+	colA := NewColumn("a", 1, types.IntKind, true, NotNullConstraint{})
+	colBNonPK := NewColumn("b", 2, types.IntKind, false)
+	colBPK := NewColumn("b", 2, types.IntKind, true, NotNullConstraint{})
+	colANonPK := NewColumn("a", 1, types.IntKind, false)
+	opts := RekeyOptions{MatchColumnNames: true, IgnoreSecondaryIndexes: true}
+
+	schA := MustSchemaFromCols(NewColCollection(colA, colBNonPK))
+	schAB := MustSchemaFromCols(NewColCollection(colA, colBPK))
+	schBA, err := NewSchema(NewColCollection(colA, colBPK), []int{1, 0}, Collation_Default, nil, nil)
+	require.NoError(t, err)
+	schB := MustSchemaFromCols(NewColCollection(colANonPK, colBPK))
+
+	tests := []struct {
+		name string
+		src  Schema
+		dst  Schema
+		want bool
+	}{
+		{"prefix superset primary key", schA, schAB, true},
+		{"non-prefix superset primary key", schA, schBA, false},
+		{"reordered primary key", schAB, schBA, false},
+		{"narrowed primary key", schAB, schA, false},
+		{"replaced primary key", schA, schB, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			plan, ok, err := NewRekeyPlan(tt.src, tt.dst, opts)
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, tt.want, plan.Ordered())
+		})
+	}
+}

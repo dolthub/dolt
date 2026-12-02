@@ -164,3 +164,27 @@ func WithQueryWarningsLocked(sqlCtx *sql.Context, queryist Queryist, fn func() e
 	}
 	return runErr
 }
+
+// WarningPrinter writes each distinct SQL session warning to stderr once across
+// multiple CLI queries. A nil receiver is a no-op.
+type WarningPrinter struct {
+	seen map[string]struct{}
+}
+
+// Print writes any unseen warnings from |ctx|'s session to stderr.
+func (p *WarningPrinter) Print(ctx *sql.Context) {
+	if p == nil {
+		return
+	}
+	if p.seen == nil {
+		p.seen = make(map[string]struct{})
+	}
+	for _, w := range ctx.Session.Warnings() {
+		msg := fmt.Sprintf("Warning (Code %d): %s\n", w.Code, w.Message)
+		if _, dup := p.seen[msg]; dup {
+			continue
+		}
+		p.seen[msg] = struct{}{}
+		PrintErr(msg)
+	}
+}

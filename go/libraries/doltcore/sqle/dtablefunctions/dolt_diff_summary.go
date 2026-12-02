@@ -15,6 +15,7 @@
 package dtablefunctions
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -306,30 +307,11 @@ func (ds *DiffSummaryTableFunction) RowIter(ctx *sql.Context, row sql.Row) (sql.
 		if err != nil {
 			return nil, err
 		}
-		delta := findMatchingDelta(deltas, resolvedName)
-
-		ignore, err := ignorePatterns.ShouldIgnoreDelta(delta.IsAdd(), delta.IsDrop(), delta.ToName, delta.FromName)
-		if err != nil {
-			return nil, err
-		}
-		if ignore {
-			return NewDiffSummaryTableFunctionRowIter([]*diff.TableDeltaSummary{}), nil
-		}
-
-		summ, err := getSummaryForDelta(ctx, delta, sqledb, fromDetails, toDetails, true)
-		if err != nil {
-			return nil, err
-		}
-
-		summs := []*diff.TableDeltaSummary{}
-		if summ != nil {
-			summs = []*diff.TableDeltaSummary{summ}
-		}
-
-		return NewDiffSummaryTableFunctionRowIter(summs), nil
+		deltas = []diff.TableDelta{findMatchingDelta(deltas, resolvedName)}
 	}
 
 	var diffSummaries []*diff.TableDeltaSummary
+	var unmatched diff.UnmatchedFlags
 	for _, delta := range deltas {
 		ignore, err := ignorePatterns.ShouldIgnoreDelta(delta.IsAdd(), delta.IsDrop(), delta.ToName, delta.FromName)
 		if err != nil {
@@ -339,37 +321,28 @@ func (ds *DiffSummaryTableFunction) RowIter(ctx *sql.Context, row sql.Row) (sql.
 			continue
 		}
 
-		summ, err := getSummaryForDelta(ctx, delta, sqledb, fromDetails, toDetails, false)
+		summ, err := summaryForDelta(ctx, delta)
 		if err != nil {
 			return nil, err
 		}
 		if summ != nil {
 			diffSummaries = append(diffSummaries, summ)
+			unmatched |= summ.Unmatched
 		}
 	}
+	dtables.WarnUnmatchedRows(ctx, unmatched, fromDetails.refStr, toDetails.refStr)
 
 	return NewDiffSummaryTableFunctionRowIter(diffSummaries), nil
 }
 
-func getSummaryForDelta(ctx *sql.Context, delta diff.TableDelta, sqledb dsess.SqlDatabase, fromDetails, toDetails *refDetails, shouldErrorOnPKChange bool) (*diff.TableDeltaSummary, error) {
+// summaryForDelta returns the summary of |delta|, or nil when |delta| has no
+// observable change.
+func summaryForDelta(ctx *sql.Context, delta diff.TableDelta) (*diff.TableDeltaSummary, error) {
 	if delta.FromTable == nil && delta.ToTable == nil && delta.FromRootObject == nil && delta.ToRootObject == nil {
 		if !strings.HasPrefix(delta.FromName.Name, diff.DBPrefix) && !strings.HasPrefix(delta.ToName.Name, diff.DBPrefix) {
 			return nil, nil
 		}
-		summ, err := delta.GetSummary(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return summ, nil
-	}
-
-	if schema.ComparePrimaryKeys(delta.FromSch, delta.ToSch) == schema.PrimaryKeysDiffer {
-		if shouldErrorOnPKChange {
-			return nil, fmt.Errorf("failed to compute diff summary for table %s: %w", delta.CurName(), diff.ErrPrimaryKeySetChanged)
-		}
-
-		ctx.Warn(dtables.PrimaryKeyChangeWarningCode, dtables.PrimaryKeyChangeWarning, fromDetails.hashStr, toDetails.hashStr)
-		return nil, nil
+		return delta.GetSummary(ctx)
 	}
 
 	// A table whose only change is column tags has no observable change.
@@ -383,9 +356,29 @@ func getSummaryForDelta(ctx *sql.Context, delta diff.TableDelta, sqledb dsess.Sq
 
 	summ, err := delta.GetSummary(ctx)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to compute diff summary for table %s: %w", delta.CurName(), err)
 	}
-
+	if delta.FromTable != nil && delta.ToTable != nil && schema.ComparePrimaryKeys(delta.FromSch, delta.ToSch) == schema.PrimaryKeysDiffer {
+		fromRows, toRows, err := delta.GetRowData(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("failed to compute diff summary for table %s: %w", delta.CurName(), err)
+		}
+		rekeyed, err := diff.RekeyPrimaryIndexes(ctx, fromRows, toRows, delta.FromSch, delta.ToSch)
+		if errors.Is(err, diff.ErrPrimaryKeySetChanged) {
+			ctx.Warn(dtables.PrimaryKeyChangeWarningCode, "table %s: %s", delta.CurName(), err.Error())
+			summ.DataChange = true
+		} else if err != nil {
+			return nil, fmt.Errorf("failed to compute diff summary for table %s: %w", delta.CurName(), err)
+		} else {
+			defer rekeyed.Close()
+			equal, err := rekeyed.Equal()
+			if err != nil {
+				return nil, fmt.Errorf("failed to compute diff summary for table %s: %w", delta.CurName(), err)
+			}
+			summ.DataChange = !equal
+			summ.Unmatched = rekeyed.Unmatched
+		}
+	}
 	return summ, nil
 }
 

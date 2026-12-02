@@ -19,6 +19,7 @@ import (
 	"io"
 	"math"
 	"math/rand"
+	"os"
 	"testing"
 
 	"github.com/dolthub/go-mysql-server/sql"
@@ -444,4 +445,31 @@ func TestWalkNodesSkipsKeyAddresses(t *testing.T) {
 			assert.True(t, addrs.Has(h))
 		}
 	}
+}
+
+func TestOverlayNodeStore(t *testing.T) {
+	t.Parallel()
+
+	t.Run("spills to temp file when exceeding memory budget", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		base := &writeCountingNodeStore{NodeStore: NewTestNodeStore()}
+		overlay := newOverlayNodeStore(base, 1) // force spill to temp file
+
+		n1 := newLeafNode([]Item{[]byte("k1")}, []Item{[]byte("v1")})
+		h1, err := overlay.Write(ctx, n1)
+		require.NoError(t, err)
+		require.Equal(t, 0, base.writes)
+		require.NotNil(t, overlay.spill)
+		spillPath := overlay.spill.Name()
+
+		got, err := overlay.Read(ctx, h1)
+		require.NoError(t, err)
+		require.Equal(t, []byte("k1"), []byte(got.GetKey(0)))
+
+		require.NoError(t, overlay.Close())
+		_, statErr := os.Stat(spillPath)
+		require.ErrorIs(t, statErr, os.ErrNotExist)
+		require.NoError(t, overlay.Close())
+	})
 }

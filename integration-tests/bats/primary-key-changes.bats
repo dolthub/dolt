@@ -369,9 +369,10 @@ teardown() {
     [ "$status" -eq 0 ]
     [[ "$output" =~ "Primary key sets differ between revisions for table 't', skipping data diff" ]] || false
 
+    # The stat pairs rows by the new primary key, and no row changed.
     run dolt diff --stat
-    [ "$status" -eq 1 ]
-    [[ "$output" =~ "failed to compute diff stat for table t: primary key set changed" ]] || false
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "No data changes" ]] || false
 
     dolt add .
 
@@ -743,4 +744,45 @@ SQL
     run grep 'NOT NULL' output.txt
     [ "$status" -eq 0 ]
     [ "${#lines[@]}" -eq 3 ]
+}
+
+@test "primary-key-changes: diff --stat json and stderr warnings on keyed to keyless change" {
+    dolt sql -q "CREATE TABLE t (a INT PRIMARY KEY, b INT); INSERT INTO t VALUES (1, 10), (2, 20);"
+    dolt commit -Am "init"
+
+    dolt sql -q "ALTER TABLE t DROP PRIMARY KEY"
+    dolt commit -Am "drop pk"
+
+    dolt diff --stat --result-format=json HEAD~1 HEAD > out.json 2> err.txt
+    run cat out.json
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ '"stats":{"rows_added":2,"rows_deleted":2}' ]] || false
+    ! [[ "$output" =~ "rows_unmodified" ]] || false
+    ! [[ "$output" =~ "Warning (Code 1105):" ]] || false
+
+    [ "$(cat err.txt)" = "Warning (Code 1105): primary key changed between commits HEAD~1 and HEAD: no common key column exists, so all rows are reported as removed and added" ]
+
+    dolt diff --summary HEAD~1 HEAD >/dev/null 2> err.txt
+    [ "$(cat err.txt)" = "Warning (Code 1105): primary key changed between commits HEAD~1 and HEAD: no common key column exists, so all rows are reported as removed and added" ]
+}
+
+@test "primary-key-changes: fast-forward merge and log --stat succeed with warning on incompatible pk type change" {
+    dolt sql -q "CREATE TABLE bad (a INT PRIMARY KEY, v INT); INSERT INTO bad VALUES (1, 10); CREATE TABLE good (a INT PRIMARY KEY, v INT); INSERT INTO good VALUES (1, 10);"
+    dolt commit -Am "init"
+
+    dolt checkout -b feat
+    dolt sql -q "ALTER TABLE bad MODIFY COLUMN a BIGINT; INSERT INTO good VALUES (2, 20);"
+    dolt commit -am "change pk type and update good"
+
+    dolt checkout main
+    run dolt merge feat
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "good" ]] || false
+    [[ "$output" =~ "Warning (Code 1105): failed to compute diff stat for table bad: primary key set changed: column a is int on the from side and bigint on the to side, so rows cannot be paired across the change" ]] || false
+
+    run dolt log --stat
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "change pk type and update good" ]] || false
+    [[ "$output" =~ "init" ]] || false
+    [[ "$output" =~ "Warning (Code 1105): failed to compute diff stat for table bad: primary key set changed: column a is int on the from side and bigint on the to side, so rows cannot be paired across the change" ]] || false
 }
