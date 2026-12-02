@@ -25,7 +25,7 @@ lower_prune_grace_floor() {
 
 setup_backup() {
     backup_dir="$BATS_TEST_TMPDIR/backup"
-    dolt backup add b1 "file://$backup_dir"
+    dolt backup add b1 "$(fileurl "$backup_dir")"
     dolt sql <<SQL
 create table t (pk int primary key);
 insert into t values (1);
@@ -302,7 +302,7 @@ EOF
 
 @test "sql-backup: dolt_backup sync-url releases file descriptors after sync" {
     backup_dir="$BATS_TEST_TMPDIR/the_backup"
-    backup_url="file://$backup_dir"
+    backup_url="$(fileurl "$backup_dir")"
 
     dolt sql -q "create table t (pk int primary key); insert into t values (1); call dolt_commit('-Am', 'init');"
 
@@ -314,7 +314,7 @@ EOF
 
 @test "sql-backup: dolt_backup restore releases file descriptors after restore" {
     backup_dir="$BATS_TEST_TMPDIR/the_backup"
-    backup_url="file://$backup_dir"
+    backup_url="$(fileurl "$backup_dir")"
 
     dolt sql -q "create table t (pk int primary key); insert into t values (1); call dolt_commit('-Am', 'init');"
     dolt sql -q "call dolt_backup('sync-url', '$backup_url');"
@@ -328,7 +328,7 @@ EOF
 @test "sql-backup: server sees restored auto_increment value for inserts after cli restore" {
     skip_if_remote
     backup_dir="$BATS_TEST_TMPDIR/ai_backup"
-    backup_url="file://$backup_dir"
+    backup_url="$(fileurl "$backup_dir")"
 
     dolt sql -q "create database ai_src"
     start_sql_server
@@ -358,7 +358,7 @@ SQL
     # So the test does not have to wait out the production minimum.
     lower_prune_grace_floor 1s
 
-    dolt backup add hostedapidb-0 "file://$backupDir"
+    dolt backup add hostedapidb-0 "$(fileurl "$backupDir")"
     dolt sql -q "call dolt_backup('sync', 'hostedapidb-0')"
 
     # Stands in for a sync killed after landing a table file but before
@@ -375,7 +375,7 @@ SQL
 
     [ ! -f "$backupDir/$orphan" ] || false
 
-    dolt backup restore "file://$backupDir" the_restore
+    dolt backup restore "$(fileurl "$backupDir")" the_restore
     (cd the_restore && dolt sql -q "select * from t")
 }
 
@@ -385,7 +385,7 @@ SQL
 
     lower_prune_grace_floor 1s
 
-    dolt backup add hostedapidb-0 "file://$backupDir"
+    dolt backup add hostedapidb-0 "$(fileurl "$backupDir")"
     dolt sql -q "call dolt_backup('sync', 'hostedapidb-0')"
 
     echo "orphaned table file" > "$backupDir/$orphan"
@@ -457,7 +457,7 @@ SQL
     [[ "$output" =~ "42" ]] || false
     [[ ! "$output" =~ "99" ]] || false
 
-    dolt backup restore "file://$backup_dir" the_restore
+    dolt backup restore "$(fileurl "$backup_dir")" the_restore
     run dolt sql -r csv -q "use the_restore; select pk from t"
     [ "$status" -eq 0 ]
     [[ "$output" =~ "42" ]] || false

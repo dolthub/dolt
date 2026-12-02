@@ -2,6 +2,9 @@
 load $BATS_TEST_DIRNAME/helper/common.bash
 load $BATS_TEST_DIRNAME/helper/query-server-common.bash
 
+# Go reports a missing file differently on Windows.
+file_not_found='no such file or directory|cannot find the file specified'
+
 setup() {
     setup_common
 }
@@ -39,14 +42,13 @@ SQL
 }
 
 @test "sql-load-data: load with unknown file throws error" {
-    skiponwindows
     run dolt sql << SQL
 CREATE TABLE test(pk int primary key, c1 int, c2 int, c3 int, c4 int, c5 int);
 LOAD DATA INFILE 'hello-ints.csv' INTO TABLE test CHARACTER SET UTF8MB4 FIELDS TERMINATED BY '||' ESCAPED BY '' LINES TERMINATED BY '\n' IGNORE 1 LINES;
 SQL
 
     [ "$status" -eq 1 ]
-    [[ "$output" =~  "no such file or directory" ]] || false
+    [[ "$output" =~ $file_not_found ]] || false
 }
 
 @test "sql-load-data: works with enclosed terms" {
@@ -620,7 +622,7 @@ CSV
     # File not found errors
     run dolt sql -q "load data infile 'foo.csv' into table t"
     [ $status -ne 0 ]
-    [[ $output =~ "no such file or directory" ]] || false
+    [[ "$output" =~ $file_not_found ]] || false
     
     dolt sql -q "
 load data infile 'in.csv' into table t                                    

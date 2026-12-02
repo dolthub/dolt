@@ -37,7 +37,8 @@ wait_for_port() {
     local end_time=$((SECONDS+($timeout_ms/1000)))
 
     while [ $SECONDS -lt $end_time ]; do
-        nc -z localhost "$port" >/dev/null 2>&1 && return 0
+        # /dev/tcp is a bash built-in that avoids a dependency on netcat.
+        (: >/dev/tcp/localhost/"$port") 2>/dev/null && return 0
         sleep 0.1
     done
 
