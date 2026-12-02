@@ -247,7 +247,7 @@ func (cmd DebugCmd) Exec(ctx context.Context, commandStr string, args []string, 
 			case <-wait:
 				done = true
 			default:
-				execDebugMode(queryist.Context, sqlEng, queryFile, continueOnError, format)
+				execDebugMode(queryist.Context, sqlEng, queryFile, continueOnError, format, cliCtx)
 			}
 		}
 	}()
@@ -272,7 +272,7 @@ func (cmd DebugCmd) Exec(ctx context.Context, commandStr string, args []string, 
 			case <-wait:
 				done = true
 			default:
-				execDebugMode(queryist.Context, sqlEng, queryFile, continueOnError, format)
+				execDebugMode(queryist.Context, sqlEng, queryFile, continueOnError, format, cliCtx)
 			}
 		}
 	}()
@@ -297,7 +297,7 @@ func (cmd DebugCmd) Exec(ctx context.Context, commandStr string, args []string, 
 			case <-wait:
 				done = true
 			default:
-				execDebugMode(queryist.Context, sqlEng, queryFile, continueOnError, format)
+				execDebugMode(queryist.Context, sqlEng, queryFile, continueOnError, format, cliCtx)
 			}
 		}
 	}()
@@ -334,6 +334,8 @@ func addFileToTar(tarWriter *tar.Writer, filePath string) error {
 	return err
 }
 
+// debugAnalyze analyzes each SQL statement in |sqlFile|, skipping backslash
+// commands, and writes the resulting query plans to |tempDir|.
 func debugAnalyze(ctx *sql.Context, tempDir string, sqlEng *engine.SqlEngine, sqlFile *os.File) error {
 	_, err := sqlFile.Seek(0, 0)
 	if err != nil {
@@ -384,34 +386,29 @@ func debugAnalyze(ctx *sql.Context, tempDir string, sqlEng *engine.SqlEngine, sq
 		cli.CliErr = origCliErr
 	}()
 
-	scanner := NewStreamScanner(sqlFile)
-	var query string
-	for scanner.Scan() {
-		if fileReadProg != nil {
-			updateFileReadProgressOutput()
-			fileReadProg.setReadBytes(int64(len(scanner.Bytes())))
-		}
-		query += scanner.Text()
-		if len(query) == 0 || query == "\n" {
-			continue
-		}
-
-		cli.Println("analyzing: " + query[:min(len(query), 60)])
-
-		planned, err := eng.AnalyzeQuery(ctx, query)
-		if err != nil {
-			return err
-		}
-
-		fmt.Fprintf(planBuf, "query: %s\n", query)
-		fmt.Fprintf(planBuf, "plan: \n%s", planned.String())
-		fmt.Fprintf(planBuf, "debug plan: \n%s", sql.DebugString(ctx, planned))
+	err = newCommandScanner(sqlFile).scanStatements(
+		func(string) error { return nil },
+		func(query string, _ int) error {
+			cli.Println("analyzing: " + query[:min(len(query), 60)])
+			planned, err := eng.AnalyzeQuery(ctx, query)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(planBuf, "query: %s\n", query)
+			fmt.Fprintf(planBuf, "plan: \n%s", planned.String())
+			fmt.Fprintf(planBuf, "debug plan: \n%s", sql.DebugString(ctx, planned))
+			return nil
+		},
+	)
+	if err != nil {
+		return err
 	}
 
 	return planBuf.Flush()
 }
 
-func execDebugMode(ctx *sql.Context, qryist cli.Queryist, queryFile *os.File, continueOnErr bool, format engine.PrintResultFormat) error {
+// execDebugMode rewinds |queryFile| and executes its statements in batch mode.
+func execDebugMode(ctx *sql.Context, qryist cli.Queryist, queryFile *os.File, continueOnErr bool, format engine.PrintResultFormat, cliCtx cli.CliContext) error {
 	_, err := queryFile.Seek(0, 0)
 	if err != nil {
 		return err
@@ -421,6 +418,6 @@ func execDebugMode(ctx *sql.Context, qryist cli.Queryist, queryFile *os.File, co
 	}()
 	input := bufio.NewReader(transform.NewReader(queryFile, textunicode.BOMOverride(transform.Nop)))
 
-	_, err = execBatchMode(ctx, qryist, input, continueOnErr, format, false, false)
+	_, err = execBatchMode(ctx, qryist, input, continueOnErr, format, false, false, cliCtx)
 	return err
 }
