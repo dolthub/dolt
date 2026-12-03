@@ -304,6 +304,7 @@ func IsJsonKeyPrefix(path, prefix []byte) bool {
 // in the order that JsonDiffer emits them: element by element, rather than byte by byte. A plain byte comparison
 // disagrees with the emission order when one object key is a prefix of another, because the 0xFF separator that follows
 // the shorter key sorts after any UTF-8 byte: "$.a.q" is emitted before "$.ab", but bytes.Compare orders it after.
+// IndexedJsonDiffer walks documents in the order given by compareJsonLocations, so the two orders must agree.
 func CompareJsonDiffKeys(left, right []byte) int {
 	for len(left) > 0 && len(right) > 0 {
 		l, r := jsonDiffKeyElementLen(left), jsonDiffKeyElementLen(right)
@@ -317,7 +318,7 @@ func CompareJsonDiffKeys(left, right []byte) int {
 
 // jsonDiffKeyElementLen returns the length of the path element at the start of |key|.
 func jsonDiffKeyElementLen(key []byte) int {
-	if key[0] == beginArrayKey {
+	if key[0] == beginArrayKey && len(key) > 1 {
 		return min(1+varIntLength(key[1]), len(key))
 	}
 	i := 1
