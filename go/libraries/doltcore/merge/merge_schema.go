@@ -27,6 +27,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema/typecompatibility"
+	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/overrides"
 	"github.com/dolthub/dolt/go/store/prolly/tree"
 	storetypes "github.com/dolthub/dolt/go/store/types"
 )
@@ -1449,7 +1450,7 @@ func isCheckReferenced(ctx *sql.Context, sch schema.Schema, chk schema.Check) (b
 func ColumnsFromCheckDefinition(ctx *sql.Context, def *sql.CheckDefinition) ([]string, error) {
 	// Evaluate the CheckDefinition to get evaluated Expression
 	parseStr := fmt.Sprintf("select %s", def.CheckExpression)
-	parsed, err := ast.Parse(parseStr)
+	parsed, err := overrides.ParserFromContext(ctx).ParseSimple(parseStr)
 	if err != nil {
 		return nil, err
 	}
