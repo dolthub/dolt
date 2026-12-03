@@ -293,6 +293,11 @@ func (d *DoltSession) Provider() DoltDatabaseProvider {
 	return d.provider
 }
 
+// BranchOps returns the BranchOps through which this session creates and deletes branches.
+func (d *DoltSession) BranchOps() *BranchOps {
+	return d.provider.BranchOps()
+}
+
 // GenericProvider returns the sql.MutableDatabaseProvider for this session. This allows access to the provider without
 // incurring import cycles in some cases.
 func (d *DoltSession) GenericProvider() sql.MutableDatabaseProvider {

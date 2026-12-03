@@ -19,12 +19,10 @@ import (
 	goerrors "errors"
 	"fmt"
 	"os"
-	"sync"
 	"sync/atomic"
 
 	flatbuffers "github.com/dolthub/flatbuffers/v23/go"
 	"github.com/dolthub/go-mysql-server/sql"
-	"github.com/sirupsen/logrus"
 	"gopkg.in/src-d/go-errors.v1"
 
 	"github.com/dolthub/dolt/go/gen/fb/serial"
@@ -69,10 +67,6 @@ type Controller struct {
 
 	branchControlFilePath string
 	doltConfigDirPath     string
-
-	// branchMu serializes UpdateBranches, so that the access rows for a branch name only describe the branch that has
-	// that name.
-	branchMu sync.Mutex
 }
 
 // CreateDefaultController returns a default controller, which only has a single entry allowing all users to have write
@@ -375,11 +369,12 @@ func CanDeleteBranch(ctx context.Context, branchName string) error {
 	return nil
 }
 
-// AddAdminForContext adds an entry in the access table for the user represented by the given context. If the
-// context is missing some functionality that is needed to perform the addition, such as a user or the Controller, then
-// this simply returns. The entry matches exactly the database, branch and user, even if their names contain characters
-// that expressions treat as wildcards, and the host of the user's account.
-func AddAdminForContext(ctx context.Context, branchName string) error {
+// AddBranchAdmin makes the user of the given context an admin of |branch| in |database|, by adding an access entry
+// that matches exactly that database, branch and user, even if their names contain characters that expressions treat
+// as wildcards, and the host of the user's account. It does nothing if the user is already an admin. If the context is
+// missing some functionality that is needed to perform the addition, such as a user or the Controller, then this
+// simply returns.
+func AddBranchAdmin(ctx context.Context, database string, branch string) error {
 	branchAwareSession := GetBranchAwareSession(ctx)
 	if branchAwareSession == nil {
 		return nil
@@ -391,81 +386,39 @@ func AddAdminForContext(ctx context.Context, branchName string) error {
 
 	user := branchAwareSession.GetUser()
 	host := branchAwareSession.GetHost()
-	database := getDatabaseNameOnly(branchAwareSession.GetCurrentDatabase())
+	database = getDatabaseNameOnly(database)
 	// Check if we already have admin permissions for the given branch, as there's no need to do another insertion if so
 	controller.Access.RWMutex.RLock()
-	_, modPerms := controller.Access.MatchNames(database, branchName, user, host)
+	_, modPerms := controller.Access.MatchNames(database, branch, user, host)
 	controller.Access.RWMutex.RUnlock()
 	if modPerms&Permissions_Admin == Permissions_Admin {
 		return nil
 	}
 	controller.Access.RWMutex.Lock()
-	controller.Access.Insert(EscapeExpression(database), EscapeExpression(branchName), EscapeExpression(user), host,
+	controller.Access.Insert(EscapeExpression(database), EscapeExpression(branch), EscapeExpression(user), host,
 		Permissions_Admin)
 	controller.Access.RWMutex.Unlock()
 	return SaveData(ctx)
 }
 
-// UpdateBranches calls |update|, which creates the branches named |created| and deletes the branches named |deleted|
-// in the current database, and keeps the admin rows scoped to exactly that database and one of those names in step
-// with the branches. Such rows are added for the creator of a branch, and must not outlive it. Otherwise they would
-// grant admin over any later branch that reuses its name. Other rows for a name are left alone, as they may be granted
-// before the branch is created. |exists| reports whether a branch has the given name, ignoring case as branch control
-// does.
-//
-// Before |update|, rows for each created name that no branch has are removed, as a deleted branch left them behind.
-// After |update|, rows for each deleted name that no branch has any longer are removed. This is best effort, as the
-// branch is already gone, and the next branch with that name removes them anyway.
-//
-// Calls are serialized, so that a creation can neither remove the rows that a concurrent creation added for its new
-// branch, nor have its own rows removed by a concurrent deletion. |update| must add the rows of the branches it
-// creates.
-func UpdateBranches(ctx context.Context, created, deleted []string, exists func(string) (bool, error), update func() error) error {
+// RemoveBranchAdmins removes the admin entries scoped to exactly |database| and |branch|, such as the ones that
+// AddBranchAdmin adds for the creator of a branch. Entries for other databases or branches, including patterns that
+// match this branch, and entries with other permissions are kept, since they may be granted before a branch is
+// created. Callers remove these entries when no branch has the name, so that they do not carry over to a later branch
+// with the same name.
+func RemoveBranchAdmins(ctx context.Context, database string, branch string) error {
 	branchAwareSession := GetBranchAwareSession(ctx)
 	if branchAwareSession == nil {
-		return update()
+		return nil
 	}
 	controller := branchAwareSession.GetController()
 	if controller == nil {
-		return update()
+		return nil
 	}
-	database := getDatabaseNameOnly(branchAwareSession.GetCurrentDatabase())
-
-	controller.branchMu.Lock()
-	defer controller.branchMu.Unlock()
-
-	if err := controller.deleteRowsOfMissingBranches(ctx, database, created, exists); err != nil {
-		return err
-	}
-	if err := update(); err != nil {
-		return err
-	}
-	if err := controller.deleteRowsOfMissingBranches(ctx, database, deleted, exists); err != nil {
-		logrus.Warnf("failed to remove the branch control entries of deleted branches %v: %v", deleted, err)
-	}
-	return nil
-}
-
-// deleteRowsOfMissingBranches removes the admin rows scoped to exactly |database| and each of |branches| that no
-// branch has, according to |exists|, and saves the result.
-func (controller *Controller) deleteRowsOfMissingBranches(ctx context.Context, database string, branches []string, exists func(string) (bool, error)) error {
-	var missing []string
-	for _, branch := range branches {
-		ok, err := exists(branch)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			missing = append(missing, branch)
-		}
-	}
-	deleted := false
 	controller.Access.RWMutex.Lock()
-	for _, branch := range missing {
-		deleted = controller.Access.deleteBranchAdminRows(database, branch) || deleted
-	}
+	removed := controller.Access.deleteBranchAdminRows(getDatabaseNameOnly(database), branch)
 	controller.Access.RWMutex.Unlock()
-	if !deleted {
+	if !removed {
 		return nil
 	}
 	return SaveData(ctx)

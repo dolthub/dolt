@@ -95,7 +95,8 @@ type DoltDatabaseProvider struct {
 	// the constructor so that copies of the provider share it.
 	createdDBs map[*doltdb.DoltDB]struct{}
 
-	txLocks keymutex.Keymutex
+	txLocks   keymutex.Keymutex
+	branchOps *dsess.BranchOps
 
 	defaultBranch     string
 	dbFactoryUrl      string
@@ -239,6 +240,7 @@ func NewDoltDatabaseProviderWithDatabases(defaultBranch string, fs filesys.Files
 		droppedDatabaseManager: newDroppedDatabaseManager(fs),
 		overrides:              overrides,
 		txLocks:                keymutex.NewMapped(),
+		branchOps:              dsess.NewBranchOps(),
 		gitRemotes:             map[string]*doltdb.DoltDB{},
 		gitRemotesMu:           &sync.Mutex{},
 	}, nil
@@ -1902,6 +1904,10 @@ func (p *DoltDatabaseProvider) EngineOverrides() sql.EngineOverrides {
 
 func (p *DoltDatabaseProvider) TxLocks() keymutex.Keymutex {
 	return p.txLocks
+}
+
+func (p *DoltDatabaseProvider) BranchOps() *dsess.BranchOps {
+	return p.branchOps
 }
 
 // isBranch returns whether a branch with the given name is in scope for the database given

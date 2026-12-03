@@ -122,6 +122,8 @@ type DoltDatabaseProvider interface {
 	// TxLocks returns the per-engine keymutex used to serialize
 	// transaction commits by working-set reference.
 	TxLocks() keymutex.Keymutex
+	// BranchOps returns the per-engine BranchOps, through which branches are created and deleted.
+	BranchOps() *BranchOps
 }
 
 type SessionDatabaseBranchSpec struct {

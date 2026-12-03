@@ -16,10 +16,7 @@ package branch_control
 
 import (
 	"context"
-	"strings"
-	"sync"
 	"testing"
-	"time"
 
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/stretchr/testify/assert"
@@ -31,7 +28,6 @@ import (
 type testContext struct {
 	context.Context
 	controller *Controller
-	database   string
 	user       string
 	host       string
 }
@@ -39,13 +35,8 @@ type testContext struct {
 var _ Context = testContext{}
 
 func (c testContext) GetBranch() (string, error) { return "main", nil }
-func (c testContext) GetCurrentDatabase() string {
-	if c.database == "" {
-		return "mydb"
-	}
-	return c.database
-}
-func (c testContext) GetUser() string { return c.user }
+func (c testContext) GetCurrentDatabase() string { return "mydb" }
+func (c testContext) GetUser() string            { return c.user }
 func (c testContext) GetHost() string {
 	if c.host == "" {
 		return "localhost"
@@ -56,16 +47,72 @@ func (c testContext) GetPrivilegeSet() (sql.PrivilegeSet, uint64) { return nil, 
 func (c testContext) GetController() *Controller                  { return c.controller }
 func (c testContext) GetFileSystem() filesys.Filesys              { return nil }
 
+func branchUsers(controller *Controller, database, branch string) []string {
+	controller.Access.RWMutex.RLock()
+	defer controller.Access.RWMutex.RUnlock()
+	var users []string
+	for iter := controller.Access.Iter(); ; {
+		row, ok := iter.Next()
+		if !ok {
+			return users
+		}
+		if row.Database == database && row.Branch == branch {
+			users = append(users, row.User)
+		}
+	}
+}
+
+func TestBranchAdmins(t *testing.T) {
+	newTest := func() (*Controller, testContext) {
+		controller := CreateDefaultController(context.Background())
+		return controller, testContext{Context: context.Background(), controller: controller, user: "alice"}
+	}
+
+	t.Run("AddBranchAdmin uses the given database", func(t *testing.T) {
+		controller, alice := newTest()
+		require.NoError(t, AddBranchAdmin(alice, "otherdb/feat", "feat"))
+		assert.Equal(t, []string{"alice"}, branchUsers(controller, "otherdb", "feat"))
+		assert.Empty(t, branchUsers(controller, "mydb", "feat"))
+	})
+
+	t.Run("RemoveBranchAdmins removes the admin entries scoped to exactly the branch", func(t *testing.T) {
+		controller, alice := newTest()
+		require.NoError(t, AddBranchAdmin(alice, "mydb", "feat"))
+		controller.Access.RWMutex.Lock()
+		controller.Access.Insert("mydb", "FEAT", "bob", "%", Permissions_Admin)
+		controller.Access.RWMutex.Unlock()
+		require.NoError(t, RemoveBranchAdmins(alice, "MyDB", "Feat"))
+		assert.Empty(t, branchUsers(controller, "mydb", "feat"))
+	})
+
+	t.Run("RemoveBranchAdmins keeps other entries", func(t *testing.T) {
+		controller, alice := newTest()
+		controller.Access.RWMutex.Lock()
+		controller.Access.Insert("mydb", "feat", "bob", "localhost", Permissions_Write)
+		controller.Access.Insert("%", "feat", "carol", "localhost", Permissions_Admin)
+		controller.Access.Insert("mydb", "feat%", "dave", "localhost", Permissions_Admin)
+		controller.Access.Insert("otherdb", "feat", "erin", "localhost", Permissions_Admin)
+		controller.Access.Insert("mydb", "feat2", "frank", "localhost", Permissions_Admin)
+		controller.Access.RWMutex.Unlock()
+		require.NoError(t, RemoveBranchAdmins(alice, "mydb", "feat"))
+		assert.Equal(t, []string{"bob"}, branchUsers(controller, "mydb", "feat"))
+		assert.Equal(t, []string{"carol"}, branchUsers(controller, "%", "feat"))
+		assert.Equal(t, []string{"dave"}, branchUsers(controller, "mydb", "feat%"))
+		assert.Equal(t, []string{"erin"}, branchUsers(controller, "otherdb", "feat"))
+		assert.Equal(t, []string{"frank"}, branchUsers(controller, "mydb", "feat2"))
+	})
+}
+
 func TestEscapeExpression(t *testing.T) {
 	assert.Equal(t, "main", EscapeExpression("main"))
 	assert.Equal(t, `feat\_1`, EscapeExpression("feat_1"))
 	assert.Equal(t, `50\%\\off`, EscapeExpression(`50%\off`))
 }
 
-// TestAddAdminForContextMatchesExactly checks that the entry for the creator of a branch matches only that branch,
+// TestAddBranchAdminMatchesExactly checks that the entry for the creator of a branch matches only that branch,
 // database and user, and not every name that their wildcard characters would match. The host is the host of the
 // user's account, which is already an expression.
-func TestAddAdminForContextMatchesExactly(t *testing.T) {
+func TestAddBranchAdminMatchesExactly(t *testing.T) {
 	controller := CreateDefaultController(context.Background())
 	controller.Access.RWMutex.Lock()
 	controller.Access.Delete("%", "%", "%", "%")
@@ -73,11 +120,10 @@ func TestAddAdminForContextMatchesExactly(t *testing.T) {
 	ctx := testContext{
 		Context:    context.Background(),
 		controller: controller,
-		database:   "my_db/feat_1",
 		user:       "al_ice",
 		host:       "192.168.%",
 	}
-	require.NoError(t, AddAdminForContext(ctx, `feat_1%\`))
+	require.NoError(t, AddBranchAdmin(ctx, "my_db", `feat_1%\`))
 
 	isAdmin := func(database, branch, user, host string) bool {
 		controller.Access.RWMutex.RLock()
@@ -96,7 +142,7 @@ func TestAddAdminForContextMatchesExactly(t *testing.T) {
 	assert.False(t, isAdmin("my_db", `feat_1%\`, "al_ice", "%"))
 
 	// A second call finds the existing entry rather than adding another
-	require.NoError(t, AddAdminForContext(ctx, `feat_1%\`))
+	require.NoError(t, AddBranchAdmin(ctx, "my_db", `feat_1%\`))
 	controller.Access.RWMutex.RLock()
 	defer controller.Access.RWMutex.RUnlock()
 	var rows []AccessRow
@@ -136,130 +182,4 @@ func TestMatchNamesKeepsPatterns(t *testing.T) {
 	}
 	_, perms := controller.Access.MatchNames("my_db", "feat_1", "al-ice", "localhost")
 	assert.Equal(t, Permissions_Write, perms&Permissions_Write)
-}
-
-// testBranches is a set of branches that UpdateBranches keeps the access rows of in step.
-type testBranches struct {
-	mu       sync.Mutex
-	branches map[string]bool
-}
-
-func (b *testBranches) exists(name string) (bool, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.branches[strings.ToLower(name)], nil
-}
-
-func (b *testBranches) set(name string, exists bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.branches[strings.ToLower(name)] = exists
-}
-
-func (b *testBranches) create(ctx testContext, name string) error {
-	return UpdateBranches(ctx, []string{name}, nil, b.exists, func() error {
-		b.set(name, true)
-		return AddAdminForContext(ctx, name)
-	})
-}
-
-func (b *testBranches) delete(ctx testContext, name string, exists func(string) (bool, error)) error {
-	return UpdateBranches(ctx, nil, []string{name}, exists, func() error {
-		b.set(name, false)
-		return nil
-	})
-}
-
-func branchUsers(controller *Controller, branch string) []string {
-	controller.Access.RWMutex.RLock()
-	defer controller.Access.RWMutex.RUnlock()
-	var users []string
-	for iter := controller.Access.Iter(); ; {
-		row, ok := iter.Next()
-		if !ok {
-			return users
-		}
-		if row.Branch == branch {
-			users = append(users, row.User)
-		}
-	}
-}
-
-func TestUpdateBranches(t *testing.T) {
-	newTest := func() (*Controller, testContext, testContext, *testBranches) {
-		controller := CreateDefaultController(context.Background())
-		alice := testContext{Context: context.Background(), controller: controller, user: "alice"}
-		bob := testContext{Context: context.Background(), controller: controller, user: "bob"}
-		return controller, alice, bob, &testBranches{branches: map[string]bool{}}
-	}
-
-	t.Run("deleting a branch removes its rows", func(t *testing.T) {
-		controller, alice, _, branches := newTest()
-		require.NoError(t, branches.create(alice, "feat"))
-		assert.Equal(t, []string{"alice"}, branchUsers(controller, "feat"))
-		require.NoError(t, branches.delete(alice, "feat", branches.exists))
-		assert.Empty(t, branchUsers(controller, "feat"))
-	})
-
-	t.Run("creating a branch removes leftover rows", func(t *testing.T) {
-		controller, alice, bob, branches := newTest()
-		require.NoError(t, branches.create(alice, "feat"))
-		// The branch is deleted without removing its rows, as before UpdateBranches did.
-		branches.set("feat", false)
-		require.NoError(t, branches.create(bob, "FEAT"))
-		assert.Equal(t, []string{"bob"}, branchUsers(controller, "feat"))
-	})
-
-	t.Run("deleting a branch keeps rows that are not admin rows scoped to it", func(t *testing.T) {
-		controller, alice, _, branches := newTest()
-		controller.Access.RWMutex.Lock()
-		controller.Access.Insert("mydb", "feat", "bob", "localhost", Permissions_Write)
-		controller.Access.Insert("%", "feat", "carol", "localhost", Permissions_Admin)
-		controller.Access.RWMutex.Unlock()
-		require.NoError(t, branches.create(alice, "feat"))
-		require.NoError(t, branches.delete(alice, "feat", branches.exists))
-		assert.ElementsMatch(t, []string{"bob", "carol"}, branchUsers(controller, "feat"))
-	})
-
-	t.Run("deleting a case variant keeps the rows of the remaining branch", func(t *testing.T) {
-		controller, alice, _, branches := newTest()
-		require.NoError(t, branches.create(alice, "feat"))
-		require.NoError(t, UpdateBranches(alice, nil, []string{"FEAT"}, branches.exists, func() error { return nil }))
-		assert.Equal(t, []string{"alice"}, branchUsers(controller, "feat"))
-	})
-
-	t.Run("failed creation keeps the rows", func(t *testing.T) {
-		controller, alice, bob, branches := newTest()
-		require.NoError(t, branches.create(alice, "feat"))
-		err := UpdateBranches(bob, []string{"feat"}, nil, branches.exists, func() error { return assert.AnError })
-		require.ErrorIs(t, err, assert.AnError)
-		assert.Equal(t, []string{"alice"}, branchUsers(controller, "feat"))
-	})
-
-	t.Run("deletion does not remove the rows of a concurrent creation", func(t *testing.T) {
-		controller, alice, bob, branches := newTest()
-		require.NoError(t, branches.create(alice, "feat"))
-
-		// Bob creates the branch again while alice's deletion has seen it gone but not yet removed its rows.
-		bobCreated := make(chan error, 1)
-		bobEntered := make(chan struct{})
-		exists := func(name string) (bool, error) {
-			ok, err := branches.exists(name)
-			go func() {
-				bobCreated <- UpdateBranches(bob, []string{name}, nil, branches.exists, func() error {
-					close(bobEntered)
-					branches.set(name, true)
-					return AddAdminForContext(bob, name)
-				})
-			}()
-			select {
-			case <-bobEntered:
-			case <-time.After(100 * time.Millisecond):
-			}
-			return ok, err
-		}
-		require.NoError(t, branches.delete(alice, "feat", exists))
-		require.NoError(t, <-bobCreated)
-		assert.Equal(t, []string{"bob"}, branchUsers(controller, "feat"))
-	})
 }
