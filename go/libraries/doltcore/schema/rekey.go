@@ -22,8 +22,27 @@ import (
 
 var typeCompatChecker = typecompatibility.NewTypeCompatabilityChecker()
 
-// Rekey returns |src| with the primary key of |target|, or false if |src|
-// cannot be rekeyed to |target|.
+// RekeyPlan holds a validated source schema and its rekeyed target schema.
+//
+// Fields are unexported so only NewRekeyPlan can construct a valid plan. The
+// zero value is invalid.
+type RekeyPlan struct {
+	src    Schema
+	target Schema
+}
+
+// Source returns the source schema that the plan rekeys from.
+func (p RekeyPlan) Source() Schema {
+	return p.src
+}
+
+// Target returns the rekeyed schema with the target primary key.
+func (p RekeyPlan) Target() Schema {
+	return p.target
+}
+
+// NewRekeyPlan returns a validated RekeyPlan rekeying |src| to the primary key
+// of |target|, or false if |src| cannot be rekeyed to |target|.
 //
 // Primary-key columns in SQL cannot be NULL, so any column promoted into the
 // primary key gains an explicit NOT NULL constraint (matching ALTER TABLE ...
@@ -31,25 +50,30 @@ var typeCompatChecker = typecompatibility.NewTypeCompatabilityChecker()
 //
 // Each primary-key column adopts |target|'s type so the rekeyed schema's key
 // types match |target| during diffs and merges.
-func Rekey(src, target Schema) (Schema, bool, error) {
+func NewRekeyPlan(src, target Schema) (RekeyPlan, bool, error) {
+	// Keyless value tuples start with a hidden cardinality field, so stored
+	// column ordinals do not align with tuple fields.
+	if IsKeyless(src) || IsKeyless(target) {
+		return RekeyPlan{}, false, nil
+	}
 	// Specialized indexes use auxiliary tables or non-standard layouts that
 	// table rekeying does not rebuild.
 	for _, index := range src.Indexes().AllIndexes() {
 		if index.IsFullText() || index.IsVector() || index.IsSpatial() {
-			return nil, false, nil
+			return RekeyPlan{}, false, nil
 		}
 	}
-	srcCols, targetCols := src.GetAllCols(), target.GetAllCols()
+	srcCols := src.GetAllCols()
 	targetPKColl := target.GetPKCols()
 	targetPKOrdinals := make([]int, targetPKColl.Size())
 	for i, tc := range targetPKColl.cols {
-		srcIdx, ok := sourceColumnIndex(srcCols, targetCols, tc)
+		srcIdx, ok := sourceColumnIndex(srcCols, tc)
 		if !ok {
-			return nil, false, nil
+			return RekeyPlan{}, false, nil
 		}
 		col := srcCols.GetByIndex(srcIdx)
 		if col.Virtual || !isBinaryCoercible(col, tc) {
-			return nil, false, nil
+			return RekeyPlan{}, false, nil
 		}
 		targetPKOrdinals[i] = srcIdx
 	}
@@ -73,40 +97,27 @@ func Rekey(src, target Schema) (Schema, bool, error) {
 	}
 	rekeyed, err := NewSchema(NewColCollection(cols...), targetPKOrdinals, src.GetCollation(), nil, checks)
 	if err != nil {
-		return nil, false, err
+		return RekeyPlan{}, false, err
 	}
 	rekeyed.SetComment(src.GetComment())
 	rekeyed.SetTargetRowSize(src.GetTargetRowSize())
 	// Add indexes after NewSchema so each secondary index rebinds its trailing
 	// PK tags to the new primary key.
 	rekeyed.Indexes().AddIndex(src.Indexes().AllIndexes()...)
-	return rekeyed, true, nil
+	return RekeyPlan{src: src, target: rekeyed}, true, nil
 }
 
-// sourceColumnIndex returns the column ordinal of |targetCol| in |src|.
-//
-// Columns match by tag first, then case-insensitively by name when
-// |targetCol|'s tag is absent from |src| and the matched |src| column's tag is
-// absent from |target|, so tables that were dropped and recreated still rekey.
-func sourceColumnIndex(src, target *ColCollection, targetCol Column) (int, bool) {
-	if idx, ok := src.TagToIdx[targetCol.Tag]; ok {
-		return idx, true
-	}
-	found, ok := src.GetByNameCaseInsensitive(targetCol.Name)
-	if !ok {
-		return 0, false
-	}
-	if _, ok := target.GetByTag(found.Tag); ok {
-		return 0, false
-	}
-	return src.TagToIdx[found.Tag], true
+// sourceColumnIndex returns the ordinal of |targetCol| in |src| by tag.
+func sourceColumnIndex(src *ColCollection, targetCol Column) (int, bool) {
+	idx, ok := src.TagToIdx[targetCol.Tag]
+	return idx, ok
 }
 
 // isBinaryCoercible reports whether raw bytes of |src| can be reinterpreted as
 // |target| without rewriting values or changing value collation/sort order.
 //
 // [typecompatibility.TypeCompatibilityChecker.IsTypeChangeCompatible] only
-// inspects SQL types, so we also require identical storage encodings (for
+// inspects SQL types, so this also requires identical storage encodings (for
 // example, inline versus adaptive).
 func isBinaryCoercible(src, target Column) bool {
 	if src.TypeInfo.Encoding() != target.TypeInfo.Encoding() {

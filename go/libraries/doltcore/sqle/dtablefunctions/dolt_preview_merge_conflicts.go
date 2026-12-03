@@ -380,7 +380,7 @@ func getConflictSchemasFromRoots(ctx *sql.Context, tblName doltdb.TableName, lef
 		return nil, nil, nil, err
 	}
 	if baseOk && theirOk {
-		if baseSch, err = doltdb.ConflictBaseSchema(baseSch, theirSch); err != nil {
+		if baseSch, err = merge.ConflictBaseSchema(baseSch, theirSch); err != nil {
 			return nil, nil, nil, err
 		}
 	}

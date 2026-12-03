@@ -141,7 +141,7 @@ func rekeyAncestorTables(ctx *sql.Context, ourRoot, theirRoot, ancRoot doltdb.Ro
 		if err != nil {
 			return nil, false, err
 		}
-		rekeyed, ok, err := RekeyTable(ctx, name, ancTbl, ancSch, ourSch)
+		rekeyed, ok, err := rekeyTable(ctx, name, ancTbl, ancSch, ourSch)
 		if (skipUnrekeyable || sameOnBothSides) && (ErrRekeyedAncestorCollision.Is(err) || ErrRekeyedAncestorNullKey.Is(err)) {
 			continue
 		} else if err != nil {
@@ -194,7 +194,7 @@ func rekeyToOtherSide(ctx *sql.Context, root, otherRoot, ancRoot doltdb.RootValu
 			schema.ComparePrimaryKeys(sch, otherSch) == schema.PrimaryKeysSameTags {
 			continue
 		}
-		rekeyed, ok, err := RekeyTable(ctx, name, tbl, sch, otherSch)
+		rekeyed, ok, err := rekeyTable(ctx, name, tbl, sch, otherSch)
 		if ErrRekeyedAncestorCollision.Is(err) || ErrRekeyedAncestorNullKey.Is(err) {
 			continue
 		} else if err != nil {
@@ -281,13 +281,31 @@ func needsRekeyedAncestor(ourSch, theirSch, ancSch schema.Schema) bool {
 		schema.ComparePrimaryKeys(ourSch, ancSch) != schema.PrimaryKeysSameTags
 }
 
-// RekeyTable returns |tbl|, whose schema is |src|, rewritten to the primary
+// ConflictBaseSchema returns the base schema a merge uses for conflicts given
+// the merge-base schema |src| and their schema |target|.
+//
+// When both sides change a table's primary key the same way, merge diffs
+// against the ancestor rekeyed to |target|'s key, so conflict base rows use
+// that rekeyed schema.
+func ConflictBaseSchema(src, target schema.Schema) (schema.Schema, error) {
+	if schema.IsKeyless(src) || schema.IsKeyless(target) ||
+		schema.ComparePrimaryKeys(target, src) == schema.PrimaryKeysSameTags {
+		return src, nil
+	}
+	plan, ok, err := rekeyPlan(src, target)
+	if err != nil || !ok {
+		return src, err
+	}
+	return plan.Target(), nil
+}
+
+// rekeyTable returns |tbl|, whose schema is |src|, rewritten to the primary
 // key of |target|, or false if |tbl| cannot be rekeyed.
 //
 // Three-way merge diffs each branch against the common ancestor by primary
 // key, so the ancestor must share the branches' new primary key.
-func RekeyTable(ctx *sql.Context, name doltdb.TableName, tbl *doltdb.Table, src, target schema.Schema) (*doltdb.Table, bool, error) {
-	rekeyedSch, ok, err := schema.Rekey(src, target)
+func rekeyTable(ctx *sql.Context, name doltdb.TableName, tbl *doltdb.Table, src, target schema.Schema) (*doltdb.Table, bool, error) {
+	plan, ok, err := rekeyPlan(src, target)
 	if err != nil || !ok {
 		return nil, false, err
 	}
@@ -296,10 +314,11 @@ func RekeyTable(ctx *sql.Context, name doltdb.TableName, tbl *doltdb.Table, src,
 	}
 
 	vrw, ns := tbl.ValueReadWriter(), tbl.NodeStore()
-	rrk, ok := durable.NewRowRekeyer(ns, src, rekeyedSch)
+	rrk, ok := durable.NewRowRekeyer(ns, plan)
 	if !ok {
 		return nil, false, nil
 	}
+	rekeyedSch := plan.Target()
 	rd, err := tbl.GetRowData(ctx)
 	if err != nil {
 		return nil, false, err
@@ -345,6 +364,16 @@ func RekeyTable(ctx *sql.Context, name doltdb.TableName, tbl *doltdb.Table, src,
 		return nil, false, err
 	}
 	return rekeyed, true, nil
+}
+
+// rekeyPlan returns a RekeyPlan for |src| and |target| in merge.
+//
+// TODO(#12741, #12742): allow virtual columns once merge handles them.
+func rekeyPlan(src, target schema.Schema) (schema.RekeyPlan, bool, error) {
+	if src.GetAllCols().StoredSize() != src.GetAllCols().Size() {
+		return schema.RekeyPlan{}, false, nil
+	}
+	return schema.NewRekeyPlan(src, target)
 }
 
 // rekeyMap rebuilds |srcMap| under |targetSch|'s primary key using |rrk|.

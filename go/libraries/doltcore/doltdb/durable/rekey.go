@@ -37,7 +37,7 @@ const (
 	RekeyStatusDuplicateKey
 )
 
-// RowRekeyer rebuilds tuples of one schema under the primary key of another.
+// RowRekeyer rebuilds tuples from a source schema into a target schema.
 //
 // It copies raw field bytes without decoding so rekeying avoids value
 // conversion and out-of-band chunk reads.
@@ -53,14 +53,13 @@ type RowRekeyer struct {
 	targetKD *val.TupleDesc
 }
 
-// NewRowRekeyer returns a RowRekeyer for |src| and |target|, or false when
-// either schema is keyless or any stored column cannot be projected.
+// NewRowRekeyer returns a RowRekeyer for |plan|, or false if |plan| is empty
+// or any stored column cannot be projected with a matching storage encoding.
 //
-// Stored columns are matched by tag and must share the same storage encoding.
-func NewRowRekeyer(ns tree.NodeStore, src, target schema.Schema) (*RowRekeyer, bool) {
-	// Keyless value tuples start with a hidden cardinality field, so stored
-	// column ordinals do not align with tuple fields.
-	if schema.IsKeyless(src) || schema.IsKeyless(target) {
+// Tuples passed to KeyTuple and ValTuple must be encoded with |plan|.Source().
+func NewRowRekeyer(ns tree.NodeStore, plan schema.RekeyPlan) (*RowRekeyer, bool) {
+	src, target := plan.Source(), plan.Target()
+	if src == nil || target == nil {
 		return nil, false
 	}
 	srcKD, srcVD := src.GetMapDescriptors(ns)

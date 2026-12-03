@@ -622,12 +622,8 @@ var MergeSamePrimaryKeyChangeScripts = []queries.ScriptTest{
 			[]string{"UPDATE t SET v = 11 WHERE a = 1;"}),
 		Assertions: []queries.ScriptTestAssertion{
 			{
-				Query:    "CALL DOLT_MERGE('feature');",
-				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
-			},
-			{
-				Query:    "SELECT * FROM t ORDER BY a;",
-				Expected: []sql.Row{{1, 1, 11, 2}, {2, 2, 20, 4}},
+				Query:          "CALL DOLT_MERGE('feature');",
+				ExpectedErrStr: "error: cannot merge because table t has different primary keys in its common ancestor",
 			},
 		},
 	},
@@ -649,9 +645,9 @@ var MergeSamePrimaryKeyChangeScripts = []queries.ScriptTest{
 		},
 	},
 	{
-		Name: "rekey ancestor: promoted varchar primary key widened with same collation",
+		Name: "rekey ancestor: promoted nullable varchar primary key widened with same collation",
 		SetUpScript: samePkChangeSetup(
-			"CREATE TABLE t (a INT NOT NULL, b VARCHAR(10) NOT NULL, v INT, PRIMARY KEY (a));",
+			"CREATE TABLE t (a INT NOT NULL, b VARCHAR(10), v INT, PRIMARY KEY (a));",
 			[]string{"INSERT INTO t VALUES (1, 'one', 10), (2, 'two', 20);"},
 			"ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (b), MODIFY COLUMN b VARCHAR(20) NOT NULL;",
 			nil,
@@ -664,25 +660,6 @@ var MergeSamePrimaryKeyChangeScripts = []queries.ScriptTest{
 			{
 				Query:    "SELECT * FROM t ORDER BY a;",
 				Expected: []sql.Row{{1, "one", 11}, {2, "two", 20}},
-			},
-		},
-	},
-	{
-		Name: "rekey ancestor: virtual column preceding not-null column preserves null validation",
-		SetUpScript: samePkChangeSetup(
-			"CREATE TABLE t (a INT NOT NULL, b INT NOT NULL, g INT AS (a + b) VIRTUAL, x INT NOT NULL, v INT, PRIMARY KEY (a));",
-			[]string{"INSERT INTO t (a, b, x, v) VALUES (1, 1, 100, 10), (2, 2, 200, 20);"},
-			pkChangeAlter,
-			[]string{"UPDATE t SET x = 101 WHERE a = 1;"},
-			[]string{"UPDATE t SET v = NULL WHERE a = 1;"}),
-		Assertions: []queries.ScriptTestAssertion{
-			{
-				Query:    "CALL DOLT_MERGE('feature');",
-				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
-			},
-			{
-				Query:    "SELECT * FROM t ORDER BY a;",
-				Expected: []sql.Row{{1, 1, 2, 101, nil}, {2, 2, 4, 200, 20}},
 			},
 		},
 	},
