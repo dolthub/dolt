@@ -1,5 +1,6 @@
 #!/usr/bin/env bats
 load $BATS_TEST_DIRNAME/helper/common.bash
+load $BATS_TEST_DIRNAME/helper/criss-cross.bash
 
 setup() {
     setup_common
@@ -641,7 +642,7 @@ export NO_COLOR=1
     # each commit gets its parents in the log
     run dolt log --parents
     [ $status -eq 0 ]
-    regex='commit .* .*\n'
+    regex='commit [0-9a-v]{32} [0-9a-v]{32}'
     [[ "$output" =~ $regex ]] || false
 }
 
@@ -1108,4 +1109,65 @@ export NO_COLOR=1
     [[ "$output" =~ "A table for br1" ]] || false
     ! [[ "$output" =~ "Initialize data repository" ]] || false
     ! [[ "$output" =~ "commit 1 br2" ]] || false
+}
+
+@test "log: --all includes remote tracking branches and tags" {
+    mkdir -p remotes/origin
+    dolt remote add origin file://./remotes/origin
+
+    dolt commit --allow-empty -m "only on remote"
+    dolt branch pushed
+    dolt reset --hard HEAD~1
+    dolt push origin pushed
+    dolt branch -D pushed
+    dolt commit --allow-empty -m "only tagged"
+    dolt tag v1
+    dolt reset --hard HEAD~1
+
+    run dolt log --all
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "only on remote" ]] || false
+    [[ "$output" =~ "only tagged" ]] || false
+    [[ "$output" =~ "Initialize data repository" ]] || false
+
+    run dolt sql -r csv -q "select message from dolt_log('--all') order by message"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "only on remote" ]] || false
+    [[ "$output" =~ "only tagged" ]] || false
+}
+
+@test "log: --all with a revision range" {
+    # Like git, --all adds every ref and HEAD as start points, and a range only adds exclusions:
+    # A..B excludes the ancestors of A, and A...B excludes the ancestors of the merge base of A and B.
+    dolt commit --allow-empty -m "on main"
+    dolt commit --allow-empty -m "on feature"
+    dolt branch feature
+    dolt reset --hard HEAD~1
+    dolt commit --allow-empty -m "only tagged"
+    dolt tag v1
+    dolt reset --hard HEAD~1
+
+    # Every ancestor of feature is excluded, which leaves only the tagged commit.
+    run dolt log --oneline --all feature..main
+    [ "$status" -eq 0 ]
+    [ "${#lines[@]}" -eq 1 ]
+    [[ "$output" =~ "only tagged" ]] || false
+
+    # The merge base of feature and main is "on main", so only it and its ancestors are excluded.
+    run dolt log --oneline --all feature...main
+    [ "$status" -eq 0 ]
+    [ "${#lines[@]}" -eq 2 ]
+    [[ "$output" =~ "on feature" ]] || false
+    [[ "$output" =~ "only tagged" ]] || false
+}
+
+@test "log: A...B with several merge bases leaves out every merge base" {
+    criss_cross
+
+    # Like git log branchA...branchB, list only the commits that one of branchA and branchB has and the other does not.
+    run dolt log --oneline branchA...branchB
+    [ "$status" -eq 0 ]
+    [ "${#lines[@]}" -eq 2 ]
+    [[ "$output" =~ "mergeA" ]] || false
+    [[ "$output" =~ "mergeB" ]] || false
 }

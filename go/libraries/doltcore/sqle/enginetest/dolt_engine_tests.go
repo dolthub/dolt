@@ -20,13 +20,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	gms "github.com/dolthub/go-mysql-server"
 	"github.com/dolthub/go-mysql-server/enginetest"
 	"github.com/dolthub/go-mysql-server/enginetest/queries"
-	"github.com/dolthub/go-mysql-server/enginetest/scriptgen/setup"
+	"github.com/dolthub/go-mysql-server/enginetest/setup"
 	"github.com/dolthub/go-mysql-server/server"
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/memo"
@@ -113,8 +114,16 @@ func RunAutoIncrementTrackerLockModeTest(t *testing.T, harness DoltEnginetestHar
 // In a real use case, these interleaved operations would be happening in different sessions on different threads.
 // In order to make the test behave predictably, we manually interleave the two iterators.
 func testAutoIncrementTrackerWithLockMode(t *testing.T, harness DoltEnginetestHarness, lockMode int64) {
-	err := sql.SystemVariables.AssignValues(map[string]interface{}{"innodb_autoinc_lock_mode": lockMode})
-	require.NoError(t, err)
+	harness = harness.NewHarness(t)
+	if localHarness, ok := harness.(*DoltHarness); ok {
+		vars := sqle.NewEngineVariables()
+		localHarness.WithEngineVariables(vars)
+		ctx := sql.NewContextWithVariables(context.Background(), vars)
+		err := vars.System.AssignValues(ctx, map[string]interface{}{"innodb_autoinc_lock_mode": lockMode})
+		require.NoError(t, err)
+	} else {
+		t.Skip("harness does not expose engine variables")
+	}
 
 	setupScripts := []setup.SetupScript{[]string{
 		"CREATE TABLE test1 (pk int NOT NULL PRIMARY KEY AUTO_INCREMENT,c0 int,index t1_c_index (c0));",
@@ -126,7 +135,6 @@ func testAutoIncrementTrackerWithLockMode(t *testing.T, harness DoltEnginetestHa
 		"CREATE VIEW sequence5bit AS SELECT b1.v + 2*b2.v + 4*b3.v + 8*b4.v + 16*b5.v AS v from bin b1, bin b2, bin b3, bin b4, bin b5;",
 	}}
 
-	harness = harness.NewHarness(t)
 	defer harness.Close()
 	harness.Setup(setup.MydbData, setupScripts)
 	e := mustNewEngine(t, harness)
@@ -1047,10 +1055,32 @@ func RunDoltMergeTests(t *testing.T, h DoltEnginetestHarness) {
 	}
 }
 
+func RunDoltMergeMultipleBasesTests(t *testing.T, h DoltEnginetestHarness) {
+	for _, script := range AllMergeMultipleBasesScripts() {
+		func() {
+			h := h.NewHarness(t)
+			defer h.Close()
+			h.Setup(setup.MydbData)
+			enginetest.TestScript(t, h, script)
+		}()
+	}
+}
+
+func RunDoltMergeMultipleBasesPreparedTests(t *testing.T, h DoltEnginetestHarness) {
+	for _, script := range AllMergeMultipleBasesScripts() {
+		func() {
+			h := h.NewHarness(t)
+			defer h.Close()
+			h.Setup(setup.MydbData)
+			enginetest.TestScriptPrepared(t, h, script)
+		}()
+	}
+}
+
 func RunDoltMergeBasesTableFunctionTests(t *testing.T, h DoltEnginetestHarness) {
 	cleanup := installTestCommitClock(&testCommitClock{})
 	defer cleanup()
-	for _, script := range MergeBasesTableFunctionScripts {
+	for _, script := range concatScripts(MergeBasesTableFunctionScripts, ThreeDotScripts) {
 		func() {
 			h := h.NewHarness(t)
 			defer h.Close()
@@ -1063,7 +1093,7 @@ func RunDoltMergeBasesTableFunctionTests(t *testing.T, h DoltEnginetestHarness) 
 func RunDoltMergeBasesTableFunctionPreparedTests(t *testing.T, h DoltEnginetestHarness) {
 	cleanup := installTestCommitClock(&testCommitClock{})
 	defer cleanup()
-	for _, script := range MergeBasesTableFunctionScripts {
+	for _, script := range concatScripts(MergeBasesTableFunctionScripts, ThreeDotScripts) {
 		func() {
 			h := h.NewHarness(t)
 			defer h.Close()
@@ -1993,6 +2023,78 @@ func RunStatsStorageTests(t *testing.T, h DoltEnginetestHarness) {
 	}
 }
 
+// RunRevisionStatisticsTests verifies that qualifying a table with a branch does not
+// change its optimizer statistics, even when the session is on another branch.
+func RunRevisionStatisticsTests(t *testing.T, h DoltEnginetestHarness) {
+	h = h.WithConfigureStats(true)
+	defer h.Close()
+	h.Setup(setup.MydbData)
+	e := mustNewEngine(t, h)
+	defer e.Close()
+	ctx := enginetest.NewContext(h)
+	query := func(t *testing.T, q string) []sql.Row {
+		_, iter, _, err := e.Query(ctx, q)
+		require.NoError(t, err, q)
+		rows, err := sql.RowIterToRows(ctx, iter)
+		require.NoError(t, err, q)
+		return rows
+	}
+
+	query(t, "CREATE TABLE orders (w SMALLINT, d SMALLINT, id INT, carrier SMALLINT, PRIMARY KEY (w, d, id))")
+	query(t, "CREATE TABLE order_line (w SMALLINT, d SMALLINT, o_id INT, n SMALLINT, delivery INT, PRIMARY KEY (w, d, o_id, n))")
+	var orders, lines []string
+	for i := 1; i <= 300; i++ {
+		value := "1"
+		if i%3 == 0 {
+			value = "NULL"
+		}
+
+		orders = append(orders, fmt.Sprintf("(1,%d,%d,%s)", i%10+1, i, value))
+		for n := 1; n <= 10; n++ {
+			lines = append(lines, fmt.Sprintf("(1,%d,%d,%d,%s)", i%10+1, i, n, value))
+		}
+	}
+
+	query(t, "INSERT INTO orders VALUES "+strings.Join(orders, ","))
+	query(t, "INSERT INTO order_line VALUES "+strings.Join(lines, ","))
+	query(t, "CALL dolt_commit('-Am', 'load')")
+	query(t, "CALL dolt_checkout('-b', 'feature/stats')")
+	query(t, "DELETE FROM order_line WHERE o_id > 1")
+	query(t, "CALL dolt_commit('-am', 'smaller branch')")
+	query(t, "CALL dolt_stats_wait()")
+
+	joinQuery := func(db string) string {
+		prefix := ""
+		if db != "" {
+			prefix = "`" + db + "`."
+		}
+
+		return "SELECT COUNT(*) FROM " + prefix + "order_line ol JOIN " + prefix + "orders o " +
+			"ON o.w = ol.w AND o.d = ol.d AND o.id = ol.o_id " +
+			"WHERE (ol.delivery IS NULL AND o.carrier IS NOT NULL) OR " +
+			"(ol.delivery IS NOT NULL AND o.carrier IS NULL)"
+	}
+
+	plans := make(map[string][]sql.Row)
+	for _, branch := range []string{"main", "feature/stats"} {
+		query(t, "CALL dolt_checkout('"+branch+"')")
+		plans[branch] = query(t, "EXPLAIN FORMAT=TREE "+joinQuery(""))
+	}
+
+	// The branches have different cardinalities and should not share their plans.
+	require.NotEqual(t, plans["main"], plans["feature/stats"])
+	for _, sessionBranch := range []string{"main", "feature/stats"} {
+		query(t, "CALL dolt_checkout('"+sessionBranch+"')")
+		for _, branch := range []string{"main", "feature/stats"} {
+			t.Run(sessionBranch+"/"+branch, func(t *testing.T) {
+				q := joinQuery("mydb/" + branch)
+				assert.Equal(t, plans[branch], query(t, "EXPLAIN FORMAT=TREE "+q))
+				assert.Equal(t, query(t, joinQuery("")), query(t, q))
+			})
+		}
+	}
+}
+
 // these are sensitive to cardinality estimates,
 // particularly the join-filter tests that trade-off
 // smallest table first vs smallest join first
@@ -2502,5 +2604,27 @@ func RunDoltCommitVerificationScripts(t *testing.T, harness DoltEnginetestHarnes
 
 		enginetest.TestScript(t, harness, script)
 		harness.Close()
+	}
+}
+
+func RunDoltMergeSamePrimaryKeyChangeTests(t *testing.T, h DoltEnginetestHarness) {
+	for _, script := range MergeSamePrimaryKeyChangeScripts {
+		func() {
+			h := h.NewHarness(t)
+			defer h.Close()
+			h.Setup(setup.MydbData)
+			enginetest.TestScript(t, h, script)
+		}()
+	}
+}
+
+func RunDoltMergeSamePrimaryKeyChangePreparedTests(t *testing.T, h DoltEnginetestHarness) {
+	for _, script := range MergeSamePrimaryKeyChangeScripts {
+		func() {
+			h := h.NewHarness(t)
+			defer h.Close()
+			h.Setup(setup.MydbData)
+			enginetest.TestScriptPrepared(t, h, script)
+		}()
 	}
 }

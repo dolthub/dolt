@@ -74,6 +74,7 @@ const (
 	DefaultMetricsHost               = ""
 	DefaultMetricsPort               = -1
 	DefaultMCPPort                   = 7007
+	DefaultMCPHost                   = "localhost"
 	DefaultAllowCleartextPasswords   = false
 	DefaultMySQLUnixSocketFilePath   = "/tmp/mysql.sock"
 	DefaultMaxLoggedQueryLen         = 0
@@ -235,6 +236,8 @@ type ServerConfig interface {
 	RemotesapiReadOnly() *bool
 	// MCPPort returns the port for the MCP HTTP server if configured.
 	MCPPort() *int
+	// MCPHost returns the host the MCP HTTP server binds to if configured.
+	MCPHost() *string
 	// MCPUser returns the SQL user MCP should connect as if configured.
 	MCPUser() *string
 	// MCPPassword returns the SQL password MCP should use if configured.
@@ -393,14 +396,16 @@ func ApplySystemVariables(ctx *sql.Context, cfg ServerConfig, sysVarTarget Syste
 		}
 	}
 
-	if cfg.ValueSet(ReadTimeoutKey) {
+	// A zero listener timeout disables the deadline; the SQL variable has a
+	// minimum of one second, so leave its default in that case.
+	if cfg.ValueSet(ReadTimeoutKey) && cfg.ReadTimeout() != 0 {
 		err := sysVarTarget.SetGlobal(ctx, "net_read_timeout", cfg.ReadTimeout())
 		if err != nil {
 			return err
 		}
 	}
 
-	if cfg.ValueSet(WriteTimeoutKey) {
+	if cfg.ValueSet(WriteTimeoutKey) && cfg.WriteTimeout() != 0 {
 		err := sysVarTarget.SetGlobal(ctx, "net_write_timeout", cfg.WriteTimeout())
 		if err != nil {
 			return err

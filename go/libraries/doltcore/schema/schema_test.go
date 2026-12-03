@@ -522,3 +522,33 @@ func validateCols(t *testing.T, cols []Column, colColl *ColCollection, msg strin
 		t.Error()
 	}
 }
+
+func TestSchemaReplaceColumnTags(t *testing.T) {
+	// https://github.com/dolthub/dolt/pull/11152
+	cols := NewColCollection(
+		NewColumn("pk1", 1, types.IntKind, true),
+		NewColumn("pk2", 2, types.StringKind, true),
+		NewColumn("val", 3, types.IntKind, false),
+	)
+	orig, err := SchemaFromCols(cols)
+	require.NoError(t, err)
+	require.NoError(t, orig.SetPkOrdinals([]int{1, 0}))
+	_, err = orig.Indexes().AddIndexByColTags("val_idx", []uint64{3}, nil, IndexProperties{IsUserDefined: true})
+	require.NoError(t, err)
+
+	// Swap tags in one pass and verify the original schema is not mutated.
+	swapped, err := orig.ReplaceColumnTags(map[uint64]uint64{1: 2, 2: 1, 3: 30})
+	require.NoError(t, err)
+	assert.Equal(t, []uint64{1, 2, 3}, orig.GetAllCols().Tags)
+	assert.Equal(t, []uint64{3}, orig.Indexes().GetByName("val_idx").IndexedColumnTags())
+	assert.Equal(t, []int{1, 0}, orig.GetPkOrdinals())
+
+	assert.Equal(t, []uint64{2, 1, 30}, swapped.GetAllCols().Tags)
+	assert.Equal(t, []uint64{30}, swapped.Indexes().GetByName("val_idx").IndexedColumnTags())
+	assert.Equal(t, []uint64{30, 1, 2}, swapped.Indexes().GetByName("val_idx").AllTags())
+	assert.Equal(t, []int{1, 0}, swapped.GetPkOrdinals())
+
+	// Colliding tags must return ErrColTagCollision.
+	_, err = orig.ReplaceColumnTags(map[uint64]uint64{3: 1})
+	assert.ErrorIs(t, err, ErrColTagCollision)
+}

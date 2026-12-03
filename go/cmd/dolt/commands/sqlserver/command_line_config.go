@@ -70,6 +70,9 @@ var _ servercfg.ServerConfig = (*commandLineServerConfig)(nil)
 // MCPPort returns nil for command-line config, which does not persist MCP settings.
 func (cfg *commandLineServerConfig) MCPPort() *int { return nil }
 
+// MCPHost returns nil for command-line config.
+func (cfg *commandLineServerConfig) MCPHost() *string { return nil }
+
 // MCPUser returns nil for command-line config.
 func (cfg *commandLineServerConfig) MCPUser() *string { return nil }
 
@@ -455,6 +458,14 @@ func (cfg *commandLineServerConfig) WithHost(host string) *commandLineServerConf
 func (cfg *commandLineServerConfig) WithPort(port int) *commandLineServerConfig {
 	cfg.port = port
 	cfg.valuesSet[servercfg.PortKey] = struct{}{}
+	return cfg
+}
+
+// WithBranchActivityTracking updates whether branch activity is tracked and returns the called
+// `*commandLineServerConfig`, which is useful for chaining calls.
+func (cfg *commandLineServerConfig) WithBranchActivityTracking(enabled bool) *commandLineServerConfig {
+	cfg.branchActivityTracking = enabled
+	cfg.valuesSet[servercfg.BranchActivityTrackingKey] = struct{}{}
 	return cfg
 }
 

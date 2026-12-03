@@ -15,6 +15,7 @@
 package enginetest
 
 import (
+	"context"
 	gosql "database/sql"
 	"fmt"
 	"os"
@@ -26,7 +27,7 @@ import (
 
 	"github.com/dolthub/go-mysql-server/enginetest"
 	"github.com/dolthub/go-mysql-server/enginetest/queries"
-	"github.com/dolthub/go-mysql-server/enginetest/scriptgen/setup"
+	"github.com/dolthub/go-mysql-server/enginetest/setup"
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/mysql_db"
 	"github.com/dolthub/go-mysql-server/sql/plan"
@@ -950,12 +951,6 @@ func TestBlobs(t *testing.T) {
 		dir := t.TempDir()
 		path := filepath.Join(dir, "md5_binary")
 		require.NoError(t, os.WriteFile(path, []byte{0xff, 0x00, 0x80, 'a', 'b', 'c'}, 0600))
-		_, oldSecureFilePriv, ok := sql.SystemVariables.GetGlobal("secure_file_priv")
-		require.True(t, ok)
-		require.NoError(t, sql.SystemVariables.AssignValues(map[string]interface{}{"secure_file_priv": dir}))
-		t.Cleanup(func() {
-			require.NoError(t, sql.SystemVariables.AssignValues(map[string]interface{}{"secure_file_priv": oldSecureFilePriv}))
-		})
 		script := queries.ScriptTest{
 			Name: "MD5 of binary file contents",
 			Assertions: []queries.ScriptTestAssertion{{
@@ -967,6 +962,10 @@ func TestBlobs(t *testing.T) {
 			t.Run(fmt.Sprintf("prepared=%t", prepared), func(t *testing.T) {
 				h := newDoltHarness(t)
 				defer h.Close()
+				vars := sqle.NewEngineVariables()
+				h.WithEngineVariables(vars)
+				ctx := sql.NewContextWithVariables(context.Background(), vars)
+				require.NoError(t, vars.System.AssignValues(ctx, map[string]interface{}{"secure_file_priv": dir}))
 				if prepared {
 					enginetest.TestScriptPrepared(t, h, script)
 				} else {
@@ -1608,6 +1607,26 @@ func TestDoltMerge(t *testing.T) {
 	RunDoltMergeTests(t, h)
 }
 
+func TestDoltMergeMultipleBases(t *testing.T) {
+	h := newDoltEnginetestHarness(t)
+	RunDoltMergeMultipleBasesTests(t, h)
+}
+
+func TestDoltMergeMultipleBasesPrepared(t *testing.T) {
+	h := newDoltEnginetestHarness(t)
+	RunDoltMergeMultipleBasesPreparedTests(t, h)
+}
+
+func TestDoltMergeSamePrimaryKeyChange(t *testing.T) {
+	h := newDoltEnginetestHarness(t)
+	RunDoltMergeSamePrimaryKeyChangeTests(t, h)
+}
+
+func TestDoltMergeSamePrimaryKeyChangePrepared(t *testing.T) {
+	h := newDoltEnginetestHarness(t)
+	RunDoltMergeSamePrimaryKeyChangePreparedTests(t, h)
+}
+
 func TestDoltMergeBasesTableFunction(t *testing.T) {
 	h := newDoltEnginetestHarness(t)
 	RunDoltMergeBasesTableFunctionTests(t, h)
@@ -1804,13 +1823,24 @@ func TestBackupsSystemTable(t *testing.T) {
 }
 
 func TestHistorySystemTable(t *testing.T) {
-	harness := newDoltEnginetestHarness(t).WithParallelism(2)
-	RunHistorySystemTableTests(t, harness)
+	forEachEngine(t, RunHistorySystemTableTests)
 }
 
 func TestHistorySystemTablePrepared(t *testing.T) {
-	harness := newDoltEnginetestHarness(t).WithParallelism(2)
-	RunHistorySystemTableTestsPrepared(t, harness)
+	forEachEngine(t, RunHistorySystemTableTestsPrepared)
+}
+
+// forEachEngine runs |f| as an engine subtest, then as a server engine subtest.
+//
+// Some behavior differs over the wire, which the engine never exercises.
+// A suite that passes on the engine can still fail on the server engine.
+func forEachEngine(t *testing.T, f func(t *testing.T, h DoltEnginetestHarness)) {
+	t.Run("engine", func(t *testing.T) {
+		f(t, newDoltEnginetestHarness(t))
+	})
+	t.Run("server engine", func(t *testing.T) {
+		f(t, newDoltServerTestHarness(t))
+	})
 }
 
 func TestBrokenHistorySystemTablePrepared(t *testing.T) {
@@ -2118,6 +2148,11 @@ func TestStatsHistograms(t *testing.T) {
 func TestStatsStorage(t *testing.T) {
 	h := newDoltEnginetestHarness(t)
 	RunStatsStorageTests(t, h)
+}
+
+func TestRevisionStatistics(t *testing.T) {
+	h := newDoltHarness(t)
+	RunRevisionStatisticsTests(t, h)
 }
 
 func TestJoinStats(t *testing.T) {
@@ -2785,13 +2820,14 @@ func TestDriverExecution(t *testing.T) {
 		Address: "localhost",
 	})
 
-	q := "call dolt_backup('add', 'backup1', 'file:///tmp/backup1');"
+	backupURL := "file://" + filepath.ToSlash(t.TempDir())
+	q := fmt.Sprintf("call dolt_backup('add', 'backup1', '%s/backup1');", backupURL)
 	enginetest.TestQueryWithContext(t, ctx, engine, h, q, []sql.Row{{0}}, nil, nil, nil)
 
 	q = "select name from dolt_backups where name = 'backup1'"
 	enginetest.TestQueryWithContext(t, ctx, engine, h, q, []sql.Row{{"backup1"}}, nil, nil, nil)
 
-	q = "call dolt_backup('sync-url', 'file:///tmp/backup_sync_url');"
+	q = fmt.Sprintf("call dolt_backup('sync-url', '%s/backup_sync_url');", backupURL)
 	enginetest.TestQueryWithContext(t, ctx, engine, h, q, []sql.Row{{0}}, nil, nil, nil)
 
 	q = "call dolt_backup('remove', 'backup1');"

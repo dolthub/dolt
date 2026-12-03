@@ -16,6 +16,7 @@ package dtables
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"time"
 
@@ -154,10 +155,24 @@ func newProllyDiffIter(ctx *sql.Context, dp DiffPartition, targetFromSchema, tar
 	}
 
 	go func() {
+		defer sendRecoveredPanic(child, iter.errChan)
 		iter.queueRows(child)
 	}()
 
 	return iter, nil
+}
+
+// sendRecoveredPanic recovers a panic in a goroutine that produces diff rows and sends it to |errChan| as an error.
+// It must be deferred directly by the goroutine. Panics in these goroutines are not caught by the query handler's
+// panic recovery, so an unrecovered panic here would bring down the entire server.
+func sendRecoveredPanic(ctx context.Context, errChan chan<- error) {
+	if r := recover(); r != nil {
+		err := fmt.Errorf("panic while computing diff: %v", r)
+		select {
+		case <-ctx.Done():
+		case errChan <- err:
+		}
+	}
 }
 
 // copyIndexLookupWithoutCommitRanges returns a copy of the specified |lookup|, with the lookup ranges for to_commit
