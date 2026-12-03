@@ -522,8 +522,12 @@ func (i IndexedJsonDocument) setWithLocation(ctx context.Context, keyPath jsonLo
 	}
 
 	// The supplied path may be 0-indexing into a scalar, which is the same as referencing the scalar. Remove
-	// the index and try again.
+	// the index and try again. A cursor at the start of an empty array is not at a scalar: index 0 there names a
+	// new first element, so the path is inserted as given.
 	for !found && keyPath.size() > jsonCursor.jsonScanner.currentPath.size() {
+		if jsonCursor.jsonScanner.currentPath.getScannerState() == arrayInitialElement {
+			break
+		}
 		lastKeyPathElement := keyPath.getLastPathElement()
 		if !lastKeyPathElement.isArrayIndex || lastKeyPathElement.getArrayIndex() != 0 {
 			// The key does not exist in the document.
