@@ -1597,13 +1597,8 @@ var DoltScripts = []queries.ScriptTest{
 		},
 	},
 	{
-		// Updating a column tag, when it is used in a foreign key, doesn't currently update
-		// the tag metadata used in the foreign key, so it becomes invalidated.
-		//
-		// TODO: dolt_update_column_tag() should be updated to correct any column tag references
-		//       in index and foreign key definitions.
-		//       https://github.com/dolthub/dolt/issues/10003
-		Name: "Nonmatching column tags – invalidates FK",
+		// https://github.com/dolthub/dolt/issues/10003
+		Name: "Nonmatching column tags – preserves FK",
 		SetUpScript: []string{
 			"CREATE TABLE parent(pk int primary key);",
 			"INSERT INTO parent VALUES (1), (2), (3);",
@@ -1617,8 +1612,157 @@ var DoltScripts = []queries.ScriptTest{
 				Expected: []sql.Row{{0}},
 			},
 			{
-				Query:          "CALL dolt_commit('-Am', 'initial tables');",
-				ExpectedErrStr: "foreign key `fk1` has entered an invalid state, table `t1` has unexpected schema",
+				Query:    "CALL dolt_commit('-Am', 'initial tables');",
+				Expected: []sql.Row{{doltCommit}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/pull/11152
+		Name: "Updating column tag preserves foreign keys, indexes, checks, and table metadata",
+		SetUpScript: []string{
+			"CREATE TABLE parent (pk INT PRIMARY KEY);",
+			"INSERT INTO parent VALUES (1), (2), (3);",
+			`CREATE TABLE t1 (
+				pk INT NOT NULL,
+				region VARCHAR(8) NOT NULL,
+				email VARCHAR(255) NOT NULL,
+				c2 INT,
+				parent_pk INT,
+				PRIMARY KEY (region, pk),
+				UNIQUE KEY email_idx (email(16)) COMMENT 'email lookup',
+				KEY c2_desc_idx (c2 DESC, region),
+				CONSTRAINT email_format CHECK (email LIKE '%@%'),
+				CONSTRAINT fk1 FOREIGN KEY (c2) REFERENCES parent(pk),
+				CONSTRAINT fk_self FOREIGN KEY (region, parent_pk) REFERENCES t1(region, pk)
+			) COLLATE=utf8mb4_general_ci COMMENT='accounts table';`,
+			"INSERT INTO t1 VALUES (1, 'us', 'a@example.com', 1, 1), (2, 'us', 'b@example.com', 2, 1);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL dolt_update_column_tag('parent', 'pk', 9001);",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "CALL dolt_update_column_tag('t1', 'pk', 9002);",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "CALL dolt_update_column_tag('t1', 'email', 9003);",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "CALL dolt_update_column_tag('t1', 'c2', 9004);",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "CALL dolt_update_column_tag('t1', 'parent_pk', 9005);",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "CALL dolt_commit('-Am', 'updated column tags');",
+				Expected: []sql.Row{{doltCommit}},
+			},
+			{
+				Query:          "CALL dolt_update_column_tag('t1', 'c2', 9002);",
+				ExpectedErrStr: "failed to update table schema: two different columns with the same tag",
+			},
+			{
+				Query:    "CALL dolt_verify_constraints('--all');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SHOW CREATE TABLE t1;",
+				Expected: []sql.Row{{"t1", "CREATE TABLE `t1` (\n  `pk` int NOT NULL,\n  `region` varchar(8) NOT NULL,\n  `email` varchar(255) NOT NULL,\n  `c2` int,\n  `parent_pk` int,\n  PRIMARY KEY (`region`,`pk`),\n  KEY `c2_desc_idx` (`c2` DESC,`region`),\n  UNIQUE KEY `email_idx` (`email`(16)) COMMENT 'email lookup',\n  KEY `fk_self` (`region`,`parent_pk`),\n  CONSTRAINT `fk1` FOREIGN KEY (`c2`) REFERENCES `parent` (`pk`),\n  CONSTRAINT `fk_self` FOREIGN KEY (`region`,`parent_pk`) REFERENCES `t1` (`region`,`pk`),\n  CONSTRAINT `email_format` CHECK (`email` LIKE '%@%')\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='accounts table'"}},
+			},
+			{
+				Query:       "INSERT INTO t1 VALUES (3, 'us', 'invalid', 1, 1);",
+				ExpectedErr: sql.ErrCheckConstraintViolated,
+			},
+			{
+				Query:       "INSERT INTO t1 VALUES (3, 'us', 'c@example.com', 99, 1);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:       "INSERT INTO t1 VALUES (3, 'us', 'c@example.com', 1, 99);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:       "DELETE FROM parent WHERE pk = 1;",
+				ExpectedErr: sql.ErrForeignKeyParentViolation,
+			},
+			{
+				Query:       "DELETE FROM t1 WHERE pk = 1;",
+				ExpectedErr: sql.ErrForeignKeyParentViolation,
+			},
+			{
+				Query:    "SELECT pk, email FROM t1 WHERE email = 'b@example.com';",
+				Expected: []sql.Row{{2, "b@example.com"}},
+			},
+			{
+				Query:    "SELECT pk, c2 FROM t1 WHERE c2 = 2;",
+				Expected: []sql.Row{{2, 2}},
+			},
+			{
+				Query:    "SELECT pk, region, email FROM t1 WHERE region = 'us' AND pk = 2;",
+				Expected: []sql.Row{{2, "us", "b@example.com"}},
+			},
+			{
+				Query:    "SELECT pk, region, email, c2, parent_pk FROM t1 ORDER BY pk;",
+				Expected: []sql.Row{{1, "us", "a@example.com", 1, 1}, {2, "us", "b@example.com", 2, 1}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/pull/11152
+		Name: "Updating column tag on keyless table preserves index and foreign key",
+		SetUpScript: []string{
+			"CREATE TABLE k_parent (pk INT PRIMARY KEY);",
+			"INSERT INTO k_parent VALUES (1), (2);",
+			`CREATE TABLE k_child (
+				a INT,
+				b VARCHAR(32),
+				KEY b_idx (b),
+				CONSTRAINT fk_k FOREIGN KEY (a) REFERENCES k_parent(pk)
+			);`,
+			"INSERT INTO k_child VALUES (1, 'one'), (2, 'two');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL dolt_update_column_tag('k_parent', 'pk', 9101);",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "CALL dolt_update_column_tag('k_child', 'a', 9102);",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "CALL dolt_update_column_tag('k_child', 'b', 9103);",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "CALL dolt_commit('-Am', 'updated keyless column tags');",
+				Expected: []sql.Row{{doltCommit}},
+			},
+			{
+				Query:    "CALL dolt_verify_constraints('--all');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SHOW CREATE TABLE k_child;",
+				Expected: []sql.Row{{"k_child", "CREATE TABLE `k_child` (\n  `a` int,\n  `b` varchar(32),\n  KEY `b_idx` (`b`),\n  KEY `fk_k` (`a`),\n  CONSTRAINT `fk_k` FOREIGN KEY (`a`) REFERENCES `k_parent` (`pk`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"}},
+			},
+			{
+				Query:       "INSERT INTO k_child VALUES (99, 'bad');",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:       "DELETE FROM k_parent WHERE pk = 1;",
+				ExpectedErr: sql.ErrForeignKeyParentViolation,
+			},
+			{
+				Query:    "SELECT a, b FROM k_child WHERE b = 'two';",
+				Expected: []sql.Row{{2, "two"}},
 			},
 		},
 	},
