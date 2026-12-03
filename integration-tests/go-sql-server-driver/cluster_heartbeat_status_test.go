@@ -167,7 +167,7 @@ func requireEventuallyStatus(t *testing.T, ctx context.Context, db *sql.DB, cond
 		defer mu.Unlock()
 		last, lastErr = s, err
 		return err == nil && cond(s)
-	}, 30*time.Second, 100*time.Millisecond)
+	}, 60*time.Second, 100*time.Millisecond)
 	mu.Lock()
 	defer mu.Unlock()
 	require.Truef(t, ok, "last dolt_cluster_status for repo1: %+v, error: %v", last, lastErr)

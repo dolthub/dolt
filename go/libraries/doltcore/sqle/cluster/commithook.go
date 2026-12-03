@@ -99,6 +99,8 @@ type commithook struct {
 	// dolt_cluster_ack_writes_timeout_secs sysvar into the hook.
 	nextProbeAt time.Time
 	probeBudget time.Duration
+	// heartbeatTimeout bounds each heartbeat RPC. It is overridable in tests.
+	heartbeatTimeout time.Duration
 	// nowFunc returns the current time. It is time.Now in production and is
 	// overridable in tests to make probe scheduling deterministic.
 	nowFunc func() time.Time
@@ -108,7 +110,7 @@ var errDestDBRootHashMoved error = errors.New("cluster/commithook: standby repli
 
 var errHeartbeatRejected error = errors.New("standby did not accept the heartbeat commit")
 
-const heartbeatTimeout = 5 * time.Second
+const defaultHeartbeatTimeout = 5 * time.Second
 const heartbeatFailureLogInterval = 1 * time.Minute
 
 const logFieldThread = "thread"
@@ -126,6 +128,7 @@ func newCommitHook(lgr *logrus.Logger, remotename, remoteurl, dbname string, rol
 	ret.srcDB = srcDB
 	ret.tempDir = tempDir
 	ret.nowFunc = time.Now
+	ret.heartbeatTimeout = defaultHeartbeatTimeout
 	ret.cond = sync.NewCond(&ret.mu)
 	return &ret
 }
@@ -303,19 +306,23 @@ func (h *commithook) attemptHeartbeat(ctx context.Context) {
 	}
 	destDB := h.destDB
 	parentCtx := ctx
-	ctx, h.cancelReplicate = context.WithTimeout(ctx, heartbeatTimeout)
+	ctx, h.cancelReplicate = context.WithCancel(ctx)
 	defer func() {
 		if h.cancelReplicate != nil {
 			h.cancelReplicate()
 		}
 		h.cancelReplicate = nil
 	}()
+	timeout := h.heartbeatTimeout
 	// We do not take a sql.Context here. Our
 	// sql Session lifecycle events are for
 	// accessing srcDB, not destDB.
 	h.mu.Unlock()
 	var err error
 	if destDB == nil {
+		// As in attemptReplicate, opening the standby is not bounded by
+		// the heartbeat timeout: connecting can take longer than one
+		// heartbeat, and we must let it finish to ever reconnect.
 		destDB, err = h.destDBF(ctx)
 		if err != nil {
 			destDB = nil
@@ -325,8 +332,10 @@ func (h *commithook) attemptHeartbeat(ctx context.Context) {
 	if err == nil {
 		datasDB := doltdb.ExposeDatabaseFromDoltDB(destDB)
 		cs := datas.ChunkStoreFromDatabase(datasDB)
+		hbCtx, cancel := context.WithTimeout(ctx, timeout)
 		var ok bool
-		ok, err = cs.Commit(ctx, head, head)
+		ok, err = cs.Commit(hbCtx, head, head)
+		cancel()
 		if err == nil && !ok {
 			err = errHeartbeatRejected
 		}

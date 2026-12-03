@@ -341,6 +341,34 @@ func TestCommitHookHeartbeatReportsStatus(t *testing.T) {
 	require.Nil(t, lastContact)
 }
 
+// TestCommitHookHeartbeatOpensStandbyBeyondTimeout checks that a heartbeat
+// which must open the standby again gives the open longer than one heartbeat
+// timeout. Otherwise, a standby which takes longer than that to connect to
+// is never reached again while the primary is idle.
+func TestCommitHookHeartbeatOpensStandbyBeyondTimeout(t *testing.T) {
+	ctx := context.Background()
+	lgr, _ := logtest.NewNullLogger()
+	clock := &fakeClock{t: time.Unix(1_000_000, 0)}
+	var openErr error
+	hook := heartbeatTestHook(t, lgr, clock, &openErr)
+	hook.heartbeatTimeout = 10 * time.Millisecond
+	open := hook.destDBF
+	hook.destDBF = func(ctx context.Context) (*doltdb.DoltDB, error) {
+		time.Sleep(10 * hook.heartbeatTimeout)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return open(ctx)
+	}
+	hook.mu.Lock()
+	defer hook.mu.Unlock()
+
+	hook.attemptHeartbeat(ctx)
+	require.Nil(t, hook.currentError)
+	require.NotNil(t, hook.destDB)
+	require.Equal(t, clock.now(), hook.lastContact)
+}
+
 // TestCommitHookHeartbeatFailureLogging checks that a run of failed
 // heartbeats logs its first failure at once, then at most once per
 // heartbeatFailureLogInterval, and logs when the standby answers again.
