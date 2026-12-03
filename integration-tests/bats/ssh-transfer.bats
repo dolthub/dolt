@@ -564,7 +564,7 @@ MOCK
     dolt add .
     dolt commit -m "initial bare test"
 
-    dolt backup add bac1 "file://$BATS_TEST_TMPDIR/bare_backup"
+    dolt backup add bac1 "$(fileurl "$BATS_TEST_TMPDIR/bare_backup")"
     dolt backup sync bac1
 
     cd "$BATS_TEST_TMPDIR"
@@ -591,7 +591,7 @@ MOCK
     dolt add .
     dolt commit -m "initial"
 
-    dolt backup add bac1 "file://$BATS_TEST_TMPDIR/bare_pull_backup"
+    dolt backup add bac1 "$(fileurl "$BATS_TEST_TMPDIR/bare_pull_backup")"
     dolt backup sync bac1
 
     cd "$BATS_TEST_TMPDIR"
@@ -623,7 +623,7 @@ MOCK
     dolt add .
     dolt commit -m "initial"
 
-    dolt backup add bac1 "file://$BATS_TEST_TMPDIR/bare_push_backup"
+    dolt backup add bac1 "$(fileurl "$BATS_TEST_TMPDIR/bare_push_backup")"
     dolt backup sync bac1
 
     cd "$BATS_TEST_TMPDIR"
@@ -683,7 +683,7 @@ MOCK
 
     # Restore from the bare repository using dolt backup restore.
     cd "$BATS_TEST_TMPDIR"
-    run dolt backup restore "file://$BATS_TEST_TMPDIR/empty_bare_target" bare_restored
+    run dolt backup restore "$(fileurl "$BATS_TEST_TMPDIR/empty_bare_target")" bare_restored
     [ "$status" -eq 0 ]
 
     cd "bare_restored"
