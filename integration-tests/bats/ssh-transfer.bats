@@ -11,13 +11,18 @@ setup() {
     # Create mock SSH script that executes the remote command locally.
     # Real SSH runs its last argument as a command on the remote host.
     # buildTransferCommand always passes the dolt transfer invocation as
-    # the final argument, so we just exec that.  All args are logged so
-    # tests can verify user@host, -p port, etc.
+    # the final argument, so we just run that.  All args are logged so
+    # tests can verify user@host, -p port, etc.  Stderr is copied to a log
+    # through a pipeline rather than exec with process substitution, which
+    # on Windows can exit before the remote error reaches dolt.
     cat > "$BATS_TEST_TMPDIR/mock_ssh" <<'EOF'
 #!/bin/bash
+# Fail if the command fails, not just tee.
+set -o pipefail
 echo "$@" >> "$BATS_TEST_TMPDIR/mock_ssh.log"
 COMMAND="${@: -1}"
-exec $COMMAND 2> >(tee -a "$BATS_TEST_TMPDIR/transfer_stderr.log" >&2)
+# stdout carries the transfer data, so it bypasses the pipe on fd 3; only stderr goes through tee.
+{ $COMMAND 2>&1 1>&3 3>&- | tee -a "$BATS_TEST_TMPDIR/transfer_stderr.log" >&2; } 3>&1
 EOF
     chmod +x "$BATS_TEST_TMPDIR/mock_ssh"
 
