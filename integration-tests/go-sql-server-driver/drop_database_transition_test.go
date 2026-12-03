@@ -158,7 +158,7 @@ cluster:
 // allocated in ports and must match the listener port embedded in config.
 // makeClusterServer starts a sql-server with |config| in a repo store of its
 // own, returning the server and the repo store it runs in.
-func makeClusterServer(t *testing.T, ports *DynamicResources, name, portName, config string) (*driver.SqlServer, driver.RepoStore) {
+func makeClusterServer(t *testing.T, ports *DynamicResources, name, portName, config string, opts ...driver.SqlServerOpt) (*driver.SqlServer, driver.RepoStore) {
 	u, err := driver.NewDoltUser()
 	require.NoError(t, err)
 	t.Cleanup(func() { u.Cleanup() })
@@ -173,7 +173,7 @@ func makeClusterServer(t *testing.T, ports *DynamicResources, name, portName, co
 		Name:        name,
 		Args:        []string{"--config", "server.yaml"},
 		DynamicPort: portName,
-	}, ports)
+	}, ports, opts...)
 	require.NotNil(t, server)
 	return server, rs
 }
