@@ -103,6 +103,7 @@ const (
 	binaryAsHexFlag       = "binary-as-hex"
 	skipBinaryAsHexFlag   = "skip-binary-as-hex"
 	disableAutoGCFlag     = "disable-auto-gc"
+	localInfileFlag       = "local-infile"
 	// TODO: Consider simplifying to use MySQL's skip pattern with single flag definition
 	// MySQL handles both --binary-as-hex and --skip-binary-as-hex with one option definition
 	// and uses disabled_my_option to distinguish between enable/disable
@@ -159,6 +160,7 @@ func (cmd SqlCmd) ArgParser() *argparser.ArgParser {
 	// TODO: MySQL uses a skip- pattern for negating flags and doesn't show them in help
 	ap.SupportsFlag(skipBinaryAsHexFlag, "", "Disable binary data as hex output.")
 	ap.SupportsFlag(disableAutoGCFlag, "", "Disable automatically running GC.")
+	ap.SupportsFlag(localInfileFlag, "", "Allow {{.EmphasisLeft}}LOAD DATA LOCAL INFILE{{.EmphasisRight}} to send files from this machine to the server. Only available when connected to a server.")
 	return ap
 }
 
@@ -219,6 +221,8 @@ func (cmd SqlCmd) Exec(ctx context.Context, commandStr string, args []string, dE
 		return HandleVErrAndExitCode(errhand.BuildDError("cannot use both --%s and --%s", binaryAsHexFlag, skipBinaryAsHexFlag).Build(), usage)
 	}
 
+	localInfile := apr.Contains(localInfileFlag)
+
 	enableAutoGC := true
 	if apr.Contains(disableAutoGCFlag) {
 		enableAutoGC = false
@@ -237,11 +241,11 @@ func (cmd SqlCmd) Exec(ctx context.Context, commandStr string, args []string, dE
 
 	if query, queryOK := apr.GetValue(QueryFlag); queryOK {
 		if apr.Contains(saveFlag) {
-			return SaveQuery(queryist.Context, queryist.Queryist, apr, query, format, usage, binaryAsHex)
+			return SaveQuery(queryist.Context, queryist.Queryist, apr, query, format, usage, binaryAsHex, localInfile)
 		}
-		return queryMode(queryist.Context, queryist.Queryist, apr, query, format, usage, binaryAsHex)
+		return queryMode(queryist.Context, queryist.Queryist, apr, query, format, usage, binaryAsHex, localInfile)
 	} else if savedQueryName, exOk := apr.GetValue(executeFlag); exOk {
-		return executeSavedQuery(queryist.Context, queryist.Queryist, savedQueryName, format, usage, binaryAsHex)
+		return executeSavedQuery(queryist.Context, queryist.Queryist, savedQueryName, format, usage, binaryAsHex, localInfile)
 	} else if apr.Contains(listSavedFlag) {
 		return listSavedQueries(queryist.Context, queryist.Queryist, format, usage)
 	} else {
@@ -284,13 +288,13 @@ func (cmd SqlCmd) Exec(ctx context.Context, commandStr string, args []string, dE
 		if isTty {
 			// In shell mode, default to hex format unless explicitly disabled
 			shellBinaryAsHex := !apr.Contains(skipBinaryAsHexFlag)
-			err := execShell(queryist.Context, queryist.Queryist, format, cliCtx, shellBinaryAsHex)
+			err := execShell(queryist.Context, queryist.Queryist, format, cliCtx, shellBinaryAsHex, localInfile)
 			if err != nil {
 				return sqlHandleVErrAndExitCode(queryist.Queryist, errhand.VerboseErrorFromError(err), usage)
 			}
 		} else {
 			input = transform.NewReader(input, textunicode.BOMOverride(transform.Nop))
-			info, err := execBatchMode(queryist.Context, queryist.Queryist, input, continueOnError, format, binaryAsHex)
+			info, err := execBatchMode(queryist.Context, queryist.Queryist, input, continueOnError, format, binaryAsHex, localInfile)
 			if err != nil {
 				return sqlHandleVErrAndExitCode(queryist.Queryist, errhand.VerboseErrorFromError(err), usage)
 			}
@@ -374,10 +378,10 @@ func (cmd SqlCmd) handleLegacyArguments(ap *argparser.ArgParser, commandStr stri
 
 func listSavedQueries(ctx *sql.Context, qryist cli.Queryist, format engine.PrintResultFormat, usage cli.UsagePrinter) int {
 	query := "SELECT * FROM " + doltdb.DoltQueryCatalogTableName
-	return sqlHandleVErrAndExitCode(qryist, execSingleQuery(ctx, qryist, query, format, false), usage)
+	return sqlHandleVErrAndExitCode(qryist, execSingleQuery(ctx, qryist, query, format, false, false), usage)
 }
 
-func executeSavedQuery(ctx *sql.Context, qryist cli.Queryist, savedQueryName string, format engine.PrintResultFormat, usage cli.UsagePrinter, binaryAsHex bool) int {
+func executeSavedQuery(ctx *sql.Context, qryist cli.Queryist, savedQueryName string, format engine.PrintResultFormat, usage cli.UsagePrinter, binaryAsHex bool, localInfile bool) int {
 	var buffer bytes.Buffer
 	buffer.WriteString("SELECT query FROM dolt_query_catalog where id = ?")
 	searchQuery, err := dbr.InterpolateForDialect(buffer.String(), []interface{}{savedQueryName}, dialect.MySQL)
@@ -403,7 +407,7 @@ func executeSavedQuery(ctx *sql.Context, qryist cli.Queryist, savedQueryName str
 	}
 
 	cli.PrintErrf("Executing saved query '%s':\n%s\n", savedQueryName, query)
-	return sqlHandleVErrAndExitCode(qryist, execSingleQuery(ctx, qryist, query, format, binaryAsHex), usage)
+	return sqlHandleVErrAndExitCode(qryist, execSingleQuery(ctx, qryist, query, format, binaryAsHex, localInfile), usage)
 }
 
 func queryMode(
@@ -414,11 +418,12 @@ func queryMode(
 	format engine.PrintResultFormat,
 	usage cli.UsagePrinter,
 	binaryAsHex bool,
+	localInfile bool,
 ) int {
 	_, continueOnError := apr.GetValue(continueFlag)
 
 	input := strings.NewReader(query)
-	info, err := execBatchMode(ctx, qryist, input, continueOnError, format, binaryAsHex)
+	info, err := execBatchMode(ctx, qryist, input, continueOnError, format, binaryAsHex, localInfile)
 	if err != nil {
 		return sqlHandleVErrAndExitCode(qryist, errhand.VerboseErrorFromError(err), usage)
 	}
@@ -450,10 +455,10 @@ func isDoltCheckoutCall(stmt sqlparser.Statement) bool {
 	return strings.EqualFold(call.ProcName.Name.String(), "dolt_checkout")
 }
 
-func SaveQuery(ctx *sql.Context, qryist cli.Queryist, apr *argparser.ArgParseResults, query string, format engine.PrintResultFormat, usage cli.UsagePrinter, binaryAsHex bool) int {
+func SaveQuery(ctx *sql.Context, qryist cli.Queryist, apr *argparser.ArgParseResults, query string, format engine.PrintResultFormat, usage cli.UsagePrinter, binaryAsHex bool, localInfile bool) int {
 	saveName := apr.GetValueOrDefault(saveFlag, "")
 
-	verr := execSingleQuery(ctx, qryist, query, format, binaryAsHex)
+	verr := execSingleQuery(ctx, qryist, query, format, binaryAsHex, localInfile)
 	if verr != nil {
 		return sqlHandleVErrAndExitCode(qryist, verr, usage)
 	}
@@ -493,9 +498,10 @@ func execSingleQuery(
 	query string,
 	format engine.PrintResultFormat,
 	binaryAsHex bool,
+	localInfile bool,
 ) errhand.VerboseError {
 
-	sqlSch, rowIter, _, err := processQuery(sqlCtx, query, qryist)
+	sqlSch, rowIter, _, err := processQuery(sqlCtx, query, qryist, localInfile)
 	if err != nil {
 		return formatQueryError("", err)
 	}
@@ -662,7 +668,7 @@ func validateSqlArgs(apr *argparser.ArgParseResults) error {
 
 // execBatchMode runs all the queries in the input reader.
 // It returns metadata about the executed statements.
-func execBatchMode(ctx *sql.Context, qryist cli.Queryist, input io.Reader, continueOnErr bool, format engine.PrintResultFormat, binaryAsHex bool) (batchExecInfo, error) {
+func execBatchMode(ctx *sql.Context, qryist cli.Queryist, input io.Reader, continueOnErr bool, format engine.PrintResultFormat, binaryAsHex bool, localInfile bool) (batchExecInfo, error) {
 	var info batchExecInfo
 	var stmtCount int
 	scanner := NewStreamScanner(input)
@@ -702,7 +708,7 @@ func execBatchMode(ctx *sql.Context, qryist cli.Queryist, input io.Reader, conti
 
 		// store start time for query
 		ctx.SetQueryTime(time.Now())
-		sqlSch, rowIter, _, err := processParsedQuery(ctx, query, qryist, sqlStatement)
+		sqlSch, rowIter, _, err := processParsedQuery(ctx, query, qryist, sqlStatement, localInfile)
 		if err != nil {
 			info.isLoneDoltCheckout = false
 			err = buildBatchSqlErr(scanner.state.statementStartLine, query, err)
@@ -749,7 +755,7 @@ func buildBatchSqlErr(stmtStartLine int, query string, err error) error {
 
 // execShell starts a SQL shell. Returns when the user exits the shell. The Root of the sqlEngine may
 // be updated by any queries which were processed.
-func execShell(sqlCtx *sql.Context, qryist cli.Queryist, format engine.PrintResultFormat, cliCtx cli.CliContext, binaryAsHex bool) error {
+func execShell(sqlCtx *sql.Context, qryist cli.Queryist, format engine.PrintResultFormat, cliCtx cli.CliContext, binaryAsHex bool, localInfile bool) error {
 	_ = iohelp.WriteLine(cli.CliOut, welcomeMsg)
 	historyFile := filepath.Join(".sqlhistory") // history file written to working dir
 
@@ -918,7 +924,7 @@ func execShell(sqlCtx *sql.Context, qryist cli.Queryist, format engine.PrintResu
 				} else if err == nil {
 					var sqlSch sql.Schema
 					var rowIter sql.RowIter
-					sqlSch, rowIter, _, err = processParsedQuery(sqlCtx, query, qryist, sqlStmt)
+					sqlSch, rowIter, _, err = processParsedQuery(sqlCtx, query, qryist, sqlStmt, localInfile)
 					if err != nil {
 						verr := formatQueryError("", err)
 						shell.Println(verr.Verbose())
@@ -1191,7 +1197,7 @@ func prepend(s string, ss []string) []string {
 
 // processQuery processes a single query. The Root of the sqlEngine will be updated if necessary.
 // Returns the schema and the row iterator for the results, which may be nil, and an error if one occurs.
-func processQuery(ctx *sql.Context, query string, qryist cli.Queryist) (sql.Schema, sql.RowIter, *sql.QueryFlags, error) {
+func processQuery(ctx *sql.Context, query string, qryist cli.Queryist, localInfile bool) (sql.Schema, sql.RowIter, *sql.QueryFlags, error) {
 	sqlStatement, err := sqlparser.Parse(query)
 	if err == sqlparser.ErrEmpty {
 		// silently skip empty statements
@@ -1199,8 +1205,10 @@ func processQuery(ctx *sql.Context, query string, qryist cli.Queryist) (sql.Sche
 	} else if err != nil {
 		return nil, nil, nil, err
 	}
-	return processParsedQuery(ctx, query, qryist, sqlStatement)
+	return processParsedQuery(ctx, query, qryist, sqlStatement, localInfile)
 }
+
+var errLoadDataLocalDisabled = fmt.Errorf("LOAD DATA LOCAL INFILE is disabled; run dolt sql with --%s to enable it", localInfileFlag)
 
 // loadDataLocalQueryist is a client connected to a SQL server. LOAD DATA LOCAL
 // INFILE is read by that client. The embedded engine does not implement this.
@@ -1210,8 +1218,8 @@ type loadDataLocalQueryist interface {
 
 // processParsedQuery processes a single query with the parsed statement provided. The Root of the sqlEngine
 // will be updated if necessary. Returns the schema and the row iterator for the results, which may be nil,
-// and an error if one occurs.
-func processParsedQuery(ctx *sql.Context, query string, qryist cli.Queryist, sqlStatement sqlparser.Statement) (sql.Schema, sql.RowIter, *sql.QueryFlags, error) {
+// and an error if one occurs. |localInfile| permits LOAD DATA LOCAL INFILE to send the file it names.
+func processParsedQuery(ctx *sql.Context, query string, qryist cli.Queryist, sqlStatement sqlparser.Statement, localInfile bool) (sql.Schema, sql.RowIter, *sql.QueryFlags, error) {
 	switch s := sqlStatement.(type) {
 	case *sqlparser.Use, *sqlparser.Commit:
 		_, ri, _, err := qryist.Query(ctx, query)
@@ -1242,6 +1250,9 @@ func processParsedQuery(ctx *sql.Context, query string, qryist cli.Queryist, sql
 			// sql-server connection does: this process is the client.
 			if local, ok := qryist.(loadDataLocalQueryist); !ok || !local.SupportsLoadDataLocal() {
 				return nil, nil, nil, fmt.Errorf("LOCAL supported only in sql-server mode")
+			}
+			if !localInfile {
+				return nil, nil, nil, errLoadDataLocalDisabled
 			}
 			// Allow only the file this statement names. The driver rejects any
 			// other path the server requests.

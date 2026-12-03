@@ -57,21 +57,30 @@ func TestProcessParsedQueryLoadDataLocal(t *testing.T) {
 	require.True(t, bool(load.Local))
 	require.Equal(t, "in.csv", load.Infile)
 
-	embedded := &recordingQueryist{}
-	_, _, _, err = processParsedQuery(ctx, query, embedded, stmt)
-	require.EqualError(t, err, "LOCAL supported only in sql-server mode")
-	require.Empty(t, embedded.queries)
+	for _, localInfile := range []bool{false, true} {
+		embedded := &recordingQueryist{}
+		_, _, _, err = processParsedQuery(ctx, query, embedded, stmt, localInfile)
+		require.EqualError(t, err, "LOCAL supported only in sql-server mode")
+		require.Empty(t, embedded.queries)
+	}
+
+	disabled := &recordingQueryist{}
+	_, _, _, err = processParsedQuery(ctx, query, serverQueryist{disabled}, stmt, false)
+	require.ErrorIs(t, err, errLoadDataLocalDisabled)
+	require.Empty(t, disabled.queries)
 
 	remote := &recordingQueryist{}
-	_, _, _, err = processParsedQuery(ctx, query, serverQueryist{remote}, stmt)
+	_, _, _, err = processParsedQuery(ctx, query, serverQueryist{remote}, stmt, true)
 	require.NoError(t, err)
 	require.Equal(t, []string{query}, remote.queries)
 
 	const serverQuery = "load data infile 'in.csv' into table t"
 	serverStmt, err := sqlparser.Parse(serverQuery)
 	require.NoError(t, err)
-	embedded.queries = nil
-	_, _, _, err = processParsedQuery(ctx, serverQuery, embedded, serverStmt)
-	require.NoError(t, err)
-	require.Equal(t, []string{serverQuery}, embedded.queries)
+	for _, localInfile := range []bool{false, true} {
+		embedded := &recordingQueryist{}
+		_, _, _, err = processParsedQuery(ctx, serverQuery, embedded, serverStmt, localInfile)
+		require.NoError(t, err)
+		require.Equal(t, []string{serverQuery}, embedded.queries)
+	}
 }
