@@ -72,6 +72,7 @@ var accessSchema = sql.Schema{
 // BranchControlTable provides a layer over the branch_control.Access structure, exposing it as a system table.
 type BranchControlTable struct {
 	*branch_control.Access
+	edits *statementEdits
 }
 
 var _ sql.Table = BranchControlTable{}
@@ -86,7 +87,7 @@ var _ sql.RowDeleter = BranchControlTable{}
 
 // NewBranchControlTable returns a new BranchControlTable.
 func NewBranchControlTable(access *branch_control.Access) BranchControlTable {
-	return BranchControlTable{access}
+	return BranchControlTable{Access: access, edits: &statementEdits{}}
 }
 
 // Name implements the interface sql.Table.
@@ -155,18 +156,24 @@ func (tbl BranchControlTable) Deleter(context *sql.Context) sql.RowDeleter {
 
 // StatementBegin implements the interface sql.TableEditor.
 func (tbl BranchControlTable) StatementBegin(ctx *sql.Context) {
-	//TODO: will use the binlog to implement
+	tbl.RWMutex.Lock()
+	defer tbl.RWMutex.Unlock()
+	tbl.edits.clear()
 }
 
 // DiscardChanges implements the interface sql.TableEditor.
 func (tbl BranchControlTable) DiscardChanges(ctx *sql.Context, errorEncountered error) error {
-	//TODO: will use the binlog to implement
+	tbl.RWMutex.Lock()
+	defer tbl.RWMutex.Unlock()
+	tbl.edits.undo()
 	return nil
 }
 
 // StatementComplete implements the interface sql.TableEditor.
 func (tbl BranchControlTable) StatementComplete(ctx *sql.Context) error {
-	//TODO: will use the binlog to implement
+	tbl.RWMutex.Lock()
+	defer tbl.RWMutex.Unlock()
+	tbl.edits.clear()
 	return nil
 }
 
@@ -216,7 +223,7 @@ func (tbl BranchControlTable) Insert(ctx *sql.Context, row sql.Row) error {
 			sql.Row{database, branch, user, host, permBits})
 	}
 
-	tbl.Access.Insert(database, branch, user, host, perms)
+	tbl.insert(database, branch, user, host, perms)
 	return nil
 }
 
@@ -292,8 +299,8 @@ func (tbl BranchControlTable) Update(ctx *sql.Context, old sql.Row, new sql.Row)
 		}
 	}
 
-	tbl.Access.Delete(oldDatabase, oldBranch, oldUser, oldHost)
-	tbl.Access.Insert(newDatabase, newBranch, newUser, newHost, newPerms)
+	tbl.delete(oldDatabase, oldBranch, oldUser, oldHost)
+	tbl.insert(newDatabase, newBranch, newUser, newHost, newPerms)
 	return nil
 }
 
@@ -322,11 +329,34 @@ func (tbl BranchControlTable) Delete(ctx *sql.Context, row sql.Row) error {
 		}
 	}
 
-	tbl.Access.Delete(database, branch, user, host)
+	tbl.delete(database, branch, user, host)
 	return nil
 }
 
 // Close implements the interface sql.Closer.
 func (tbl BranchControlTable) Close(context *sql.Context) error {
 	return branch_control.SaveData(context)
+}
+
+// insert adds the row, which must not exist, and records how to undo it. Assumes that the expressions have already
+// been folded.
+func (tbl BranchControlTable) insert(database, branch, user, host string, perms branch_control.Permissions) {
+	tbl.Access.Insert(database, branch, user, host, perms)
+	tbl.edits.record(func() {
+		tbl.Access.Delete(database, branch, user, host)
+	})
+}
+
+// delete removes the row if it exists, and records how to undo it. Assumes that the expressions have already been
+// folded.
+func (tbl BranchControlTable) delete(database, branch, user, host string) {
+	node := tbl.ExactMatch(database, branch, user, host)
+	if node == nil {
+		return
+	}
+	perms := node.Data.Permissions
+	tbl.Access.Delete(database, branch, user, host)
+	tbl.edits.record(func() {
+		tbl.Access.Insert(database, branch, user, host, perms)
+	})
 }
