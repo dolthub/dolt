@@ -310,9 +310,9 @@ func encodeTableNameForSerialization(name TableName) string {
 	return fmt.Sprintf("\000%s\000%s", name.Schema, name.Name)
 }
 
-// decodeTableNameFromSerialization decodes a table name from a serialized string. See notes on serialization in
-// |encodeTableNameForSerialization|
-func decodeTableNameFromSerialization(encodedName string) (TableName, bool) {
+// DecodeTableNameFromSerialization decodes a table name from a serialized address map key.
+// See notes on serialization in |encodeTableNameForSerialization|.
+func DecodeTableNameFromSerialization(encodedName string) (TableName, bool) {
 	if len(encodedName) == 0 {
 		return TableName{}, false
 	}

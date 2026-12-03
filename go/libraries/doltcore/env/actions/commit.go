@@ -143,7 +143,7 @@ func GetCommitStaged(
 	}
 
 	if !props.Force {
-		inConflict, violatesConstraints, err := doltdb.TablesWithIntroducedConflictsAndViolations(ctx, roots.Head, roots.Working)
+		inConflict, violatesConstraints, err := diff.TablesWithIntroducedConflictsAndViolations(ctx, roots.Head, roots.Working)
 		if err != nil {
 			return nil, err
 		}

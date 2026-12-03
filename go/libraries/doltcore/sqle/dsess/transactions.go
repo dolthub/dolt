@@ -28,6 +28,7 @@ import (
 	"github.com/dolthub/vitess/go/mysql"
 	"github.com/sirupsen/logrus"
 
+	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/durable"
 	"github.com/dolthub/dolt/go/libraries/doltcore/merge"
@@ -672,7 +673,7 @@ func (tx *DoltTransaction) validateWorkingSetForCommit(ctx *sql.Context, existin
 	}
 
 	workingRoot := workingSet.WorkingRoot()
-	conflictTables, tablesWithViolations, err := doltdb.TablesWithIntroducedConflictsAndViolations(ctx, existingRoot, workingRoot)
+	conflictTables, tablesWithViolations, err := diff.TablesWithIntroducedConflictsAndViolations(ctx, existingRoot, workingRoot)
 	if err != nil {
 		return err
 	}

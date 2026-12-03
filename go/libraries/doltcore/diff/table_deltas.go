@@ -246,18 +246,22 @@ func GetTableDeltas(ctx context.Context, fromRoot, toRoot doltdb.RootValue) (del
 		return nil
 	}
 
-	err = doltdb.DiffTableAddresses(ctx, fromRoot, toRoot, func(d doltdb.TableAddrDiff) (bool, error) {
+	for d, err := range DiffTableAddresses(ctx, fromRoot, toRoot) {
+		if err != nil {
+			return nil, err
+		}
+
 		changedTables = append(changedTables, d.Name)
 
 		if d.Type != tree.AddedDiff {
 			tbl, ok, err := doltdb.GetTable(ctx, fromRoot, d.From)
 			if err != nil {
-				return true, err
+				return nil, err
 			}
 
 			if ok {
 				if err := appendFromTable(d.Name, tbl); err != nil {
-					return true, err
+					return nil, err
 				}
 			}
 		}
@@ -265,20 +269,15 @@ func GetTableDeltas(ctx context.Context, fromRoot, toRoot doltdb.RootValue) (del
 		if d.Type != tree.RemovedDiff {
 			tbl, ok, err := doltdb.GetTable(ctx, toRoot, d.To)
 			if err != nil {
-				return true, err
+				return nil, err
 			}
 
 			if ok {
 				if err := appendToTable(d.Name, tbl); err != nil {
-					return true, err
+					return nil, err
 				}
 			}
 		}
-
-		return false, nil
-	})
-	if err != nil {
-		return nil, err
 	}
 
 	// Include tables whose address did not change, but whose foreign keys or referenced
