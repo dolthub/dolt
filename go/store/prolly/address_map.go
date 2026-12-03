@@ -191,6 +191,62 @@ func (c AddressMap) IterKeyRangeBytes(ctx context.Context, start, stop []byte, c
 	return nil
 }
 
+// AddressMapDiff represents a single changed entry between two AddressMaps.
+type AddressMapDiff struct {
+	Key  string
+	From hash.Hash
+	To   hash.Hash
+	Type tree.DiffType
+}
+
+// DiffAddressMaps calls |cb| for each key whose address differs between |from| and |to|,
+// skipping identical subtrees in O(Δ log N). Iteration stops early if |cb| returns true
+// or a non-nil error.
+func DiffAddressMaps(ctx context.Context, from, to AddressMap, cb func(AddressMapDiff) (bool, error)) error {
+	if from.HashOf() == to.HashOf() {
+		return nil
+	}
+
+	differ, err := tree.DifferFromRoots[stringSlice](ctx, from.addresses.NodeStore, to.addresses.NodeStore, from.addresses.Root, to.addresses.Root, lexicographic{}, false)
+	if err != nil {
+		return err
+	}
+
+	for {
+		d, err := differ.Next(ctx)
+		if err == io.EOF {
+			return nil
+		}
+
+		if err != nil {
+			return err
+		}
+
+		var fromHash, toHash hash.Hash
+		if len(d.From) > 0 {
+			fromHash = hash.New(d.From)
+		}
+
+		if len(d.To) > 0 {
+			toHash = hash.New(d.To)
+		}
+
+		stop, err := cb(AddressMapDiff{
+			Key:  string(d.Key),
+			From: fromHash,
+			To:   toHash,
+			Type: d.Type,
+		})
+		if err != nil {
+			return err
+		}
+
+		if stop {
+			return nil
+		}
+	}
+}
+
 func (c AddressMap) Editor() AddressMapEditor {
 	return AddressMapEditor{
 		addresses: c.addresses.Mutate(),

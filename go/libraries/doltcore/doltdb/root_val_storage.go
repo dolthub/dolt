@@ -34,6 +34,7 @@ type rootValueStorage interface {
 	GetFeatureVersion() (FeatureVersion, bool, error)
 
 	GetTablesMap(ctx context.Context, vr types.ValueReadWriter, ns tree.NodeStore, databaseSchema string) (tableMap, error)
+	GetAddressMap(vrw types.ValueReadWriter, ns tree.NodeStore) (prolly.AddressMap, error)
 	GetForeignKeys(ctx context.Context, vr types.ValueReader) (types.Value, bool, error)
 	GetForeignKeysAddr() hash.Hash
 	GetCollation(ctx context.Context) (schema.Collation, error)
@@ -145,7 +146,7 @@ func (r fbRvStorage) GetFeatureVersion() (FeatureVersion, bool, error) {
 	return FeatureVersion(r.srv.FeatureVersion()), true, nil
 }
 
-func (r fbRvStorage) getAddressMap(vrw types.ValueReadWriter, ns tree.NodeStore) (prolly.AddressMap, error) {
+func (r fbRvStorage) GetAddressMap(vrw types.ValueReadWriter, ns tree.NodeStore) (prolly.AddressMap, error) {
 	tbytes := r.srv.TablesBytes()
 	node, fileId, err := shim.NodeFromValue(types.SerialMessage(tbytes))
 	if err != nil {
@@ -158,7 +159,7 @@ func (r fbRvStorage) getAddressMap(vrw types.ValueReadWriter, ns tree.NodeStore)
 }
 
 func (r fbRvStorage) GetTablesMap(ctx context.Context, vrw types.ValueReadWriter, ns tree.NodeStore, databaseSchema string) (tableMap, error) {
-	am, err := r.getAddressMap(vrw, ns)
+	am, err := r.GetAddressMap(vrw, ns)
 	if err != nil {
 		return nil, err
 	}
@@ -192,7 +193,7 @@ func (r fbRvStorage) GetCollation(ctx context.Context) (schema.Collation, error)
 }
 
 func (r fbRvStorage) EditTablesMap(ctx context.Context, vrw types.ValueReadWriter, ns tree.NodeStore, edits []tableEdit) (rootValueStorage, error) {
-	am, err := r.getAddressMap(vrw, ns)
+	am, err := r.GetAddressMap(vrw, ns)
 	if err != nil {
 		return nil, err
 	}
@@ -320,10 +321,12 @@ func decodeTableNameFromSerialization(encodedName string) (TableName, bool) {
 		return TableName{Name: encodedName}, true
 	} else if len(encodedName) >= 4 { // 2 null bytes plus at least one char for schema and table name
 		schemaEnd := strings.LastIndexByte(encodedName, 0)
-		return TableName{
-			Schema: encodedName[1:schemaEnd],
-			Name:   encodedName[schemaEnd+1:],
-		}, true
+		if schemaEnd > 1 && schemaEnd < len(encodedName)-1 {
+			return TableName{
+				Schema: encodedName[1:schemaEnd],
+				Name:   encodedName[schemaEnd+1:],
+			}, true
+		}
 	}
 
 	// invalid encoding
