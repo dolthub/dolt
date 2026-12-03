@@ -280,7 +280,7 @@ EOF
 }
 
 @test "sql-backup: dolt_backup works in invalid dolt repository" {
-    backupFileUrl="file://$BATS_TEST_TMPDIR/t_backup"
+    backupFileUrl="$(fileurl "$BATS_TEST_TMPDIR/t_backup")"
     run dolt sql -q "create table t (i int);"
     [ "$status" -eq 0 ]
     run dolt sql -q "insert into t values (4), (3);"

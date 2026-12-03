@@ -478,11 +478,9 @@ func ConnectionString(config ServerConfig, database string) string {
 // ConfigInfo returns a summary of some of the config which contains some of the more important information
 func ConfigInfo(config ServerConfig) string {
 	socket := ""
+	// An invalid socket setting is reported when the server starts; this summary just leaves it out.
 	sock, useSock, err := CheckForUnixSocket(config)
-	if err != nil {
-		panic(err)
-	}
-	if useSock {
+	if err == nil && useSock {
 		socket = fmt.Sprintf(`|S="%v"`, sock)
 	}
 	return fmt.Sprintf(`HP="%v:%v"|T="%v"|R="%v"|L="%v"%s`, config.Host(), config.Port(),
