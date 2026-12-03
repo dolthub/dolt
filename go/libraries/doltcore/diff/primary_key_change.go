@@ -82,29 +82,73 @@ type Alignment struct {
 	DisjointKeys bool
 }
 
-// AlignPrimaryKeys aligns fromMap and toMap to a common primary key.
-func AlignPrimaryKeys(ctx context.Context, fromMap, toMap prolly.Map, fromSch, toSch schema.Schema) (Alignment, error) {
-	fromSide := AlignedSide{Map: fromMap, Schema: fromSch}
-	toSide := AlignedSide{Map: toMap, Schema: toSch}
+// KeyMatchMode describes how rows from two schemas are matched across a diff.
+type KeyMatchMode uint8
+
+const (
+	// KeyMatchUnknown is the zero value for an uninitialized KeyMatchPlan.
+	KeyMatchUnknown KeyMatchMode = iota
+	// KeyMatchDirect matches rows directly without rekeying.
+	KeyMatchDirect
+	// KeyMatchRekey rekeys one or both sides to KeyMatchPlan.KeySchema.
+	KeyMatchRekey
+	// KeyMatchDisjoint leaves every row unmatched.
+	KeyMatchDisjoint
+)
+
+// KeyMatchPlan describes how two schemas match rows across a diff.
+type KeyMatchPlan struct {
+	Mode      KeyMatchMode
+	KeySchema schema.Schema
+}
+
+// PlanKeyMatch decides once how rows from fromSch and toSch should be matched.
+func PlanKeyMatch(fromSch, toSch schema.Schema) (KeyMatchPlan, error) {
 	if schema.IsEmpty(fromSch) || schema.IsEmpty(toSch) {
-		return Alignment{From: fromSide, To: toSide}, nil
+		return KeyMatchPlan{Mode: KeyMatchDirect}, nil
 	}
 	fromKeyless, toKeyless := schema.IsKeyless(fromSch), schema.IsKeyless(toSch)
 	if fromKeyless != toKeyless {
-		return unpairBoth(ctx, fromMap, toMap, fromSch, toSch)
+		return KeyMatchPlan{Mode: KeyMatchDisjoint}, nil
 	}
 	if fromKeyless || schema.EqualPrimaryKeyEncoding(fromSch, toSch) {
-		return Alignment{From: fromSide, To: toSide}, nil
+		return KeyMatchPlan{Mode: KeyMatchDirect}, nil
 	}
 
 	keySch, ok, err := schema.CommonPrimaryKey(fromSch, toSch)
 	if err != nil {
-		return Alignment{}, err
+		return KeyMatchPlan{}, err
 	}
 	if !ok {
-		return unpairBoth(ctx, fromMap, toMap, fromSch, toSch)
+		return KeyMatchPlan{Mode: KeyMatchDisjoint}, nil
 	}
-	return alignToKey(ctx, fromMap, toMap, fromSch, toSch, keySch)
+	return KeyMatchPlan{Mode: KeyMatchRekey, KeySchema: keySch}, nil
+}
+
+// AlignPrimaryKeys plans and aligns fromMap and toMap to a common primary key.
+func AlignPrimaryKeys(ctx context.Context, fromMap, toMap prolly.Map, fromSch, toSch schema.Schema) (Alignment, error) {
+	plan, err := PlanKeyMatch(fromSch, toSch)
+	if err != nil {
+		return Alignment{}, err
+	}
+	return AlignWithPlan(ctx, plan, fromMap, toMap, fromSch, toSch)
+}
+
+// AlignWithPlan aligns fromMap and toMap according to plan.
+func AlignWithPlan(ctx context.Context, plan KeyMatchPlan, fromMap, toMap prolly.Map, fromSch, toSch schema.Schema) (Alignment, error) {
+	switch plan.Mode {
+	case KeyMatchDirect:
+		return Alignment{
+			From: AlignedSide{Map: fromMap, Schema: fromSch},
+			To:   AlignedSide{Map: toMap, Schema: toSch},
+		}, nil
+	case KeyMatchDisjoint:
+		return unpairBoth(ctx, fromMap, toMap, fromSch, toSch)
+	case KeyMatchRekey:
+		return alignToKey(ctx, fromMap, toMap, fromSch, toSch, plan.KeySchema)
+	default:
+		return Alignment{}, fmt.Errorf("unknown key match mode: %d", plan.Mode)
+	}
 }
 
 func alignToKey(ctx context.Context, fromMap, toMap prolly.Map, fromSch, toSch, keySch schema.Schema) (Alignment, error) {

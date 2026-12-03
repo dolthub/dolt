@@ -51,8 +51,9 @@ type CommitDiffTable struct {
 	// sql.IndexAddressable interface
 	toCommit   string
 	fromCommit string
-	dbName     string
-	sqlSch     sql.PrimaryKeySchema
+	dbName         string
+	sqlSch         sql.PrimaryKeySchema
+	alignmentCache *AlignmentCache
 }
 
 var _ sql.Table = (*CommitDiffTable)(nil)
@@ -90,9 +91,10 @@ func NewCommitDiffTable(ctx *sql.Context, dbName string, tblName doltdb.TableNam
 		tableName:    tblName,
 		table:        table,
 		ddb:          ddb,
-		workingRoot:  wRoot,
-		stagedRoot:   sRoot,
-		headRef:      headRef,
+		workingRoot:    wRoot,
+		stagedRoot:     sRoot,
+		headRef:        headRef,
+		alignmentCache: &AlignmentCache{},
 		sqlSch:       sqlSch,
 		targetSchema: sch,
 	}, nil
@@ -156,6 +158,10 @@ func (dt *CommitDiffTable) Partitions(ctx *sql.Context) (sql.PartitionIter, erro
 	return nil, fmt.Errorf("error querying table %s: %w", dt.Name(), ErrExactlyOneToCommit)
 }
 
+// LookupPartitions returns a partition that diffs the table between the
+// commits named by the to_commit and from_commit ranges of lookup. The
+// partition is limited to the key ranges that remain. A commit pair whose
+// primary key change cannot be aligned yields no partitions and a warning.
 func (dt *CommitDiffTable) LookupPartitions(ctx *sql.Context, lookup sql.IndexLookup) (sql.PartitionIter, error) {
 	ranges, ok := lookup.Ranges.(sql.MySQLRangeCollection)
 	if !ok {
@@ -229,18 +235,21 @@ func (dt *CommitDiffTable) LookupPartitions(ctx *sql.Context, lookup sql.IndexLo
 		toSch:    dt.targetSchema,
 		fromSch:  dt.targetSchema,
 		ranges:   prollyRanges,
+		rangeSch: dt.targetSchema,
 	}
 
-	isDiffable, _, err := dp.isDiffablePartition(ctx)
+	plan, alignErr, isDiffable, err := dp.isDiffablePartition(ctx)
 	if err != nil {
 		return nil, err
 	}
 
 	if !isDiffable {
-		ctx.Warn(PrimaryKeyChangeWarningCode, PrimaryKeyChangeWarning, dp.fromName, dp.toName)
+		dp.warnUnalignable(ctx, alignErr)
 		return NewSliceOfPartitionsItr([]sql.Partition{}), nil
 	}
 
+	dp.plan = &plan
+	dp.alignmentCache = dt.alignmentCache
 	return NewSliceOfPartitionsItr([]sql.Partition{dp}), nil
 }
 

@@ -45,6 +45,43 @@ func (r readOnlyNodeStore) WriteBytes(_ context.Context, _ []byte) (hash.Hash, e
 	return hash.Hash{}, nil
 }
 
+func TestPlanKeyMatch(t *testing.T) {
+	t.Parallel()
+	aPK := schema.NewColumn("a", 1, types.IntKind, true, schema.NotNullConstraint{})
+	aRetagged := schema.NewColumn("a", 99, types.IntKind, true, schema.NotNullConstraint{})
+	bNonPK := schema.NewColumn("b", 2, types.IntKind, false)
+	bPK := schema.NewColumn("b", 2, types.IntKind, true, schema.NotNullConstraint{})
+	cPK := schema.NewColumn("c", 3, types.IntKind, true, schema.NotNullConstraint{})
+	aNonPK := schema.NewColumn("a", 1, types.IntKind, false)
+
+	base := schema.MustSchemaFromCols(schema.NewColCollection(aPK, bNonPK))
+	retagged := schema.MustSchemaFromCols(schema.NewColCollection(aRetagged, bNonPK))
+	rekey := schema.MustSchemaFromCols(schema.NewColCollection(aNonPK, bPK))
+	disjoint := schema.MustSchemaFromCols(schema.NewColCollection(cPK))
+	keyless := schema.MustSchemaFromCols(schema.NewColCollection(aNonPK, bNonPK))
+
+	cases := []struct {
+		name     string
+		from, to schema.Schema
+		want     KeyMatchMode
+	}{
+		{name: "identical keys", from: base, to: base, want: KeyMatchDirect},
+		{name: "empty from", from: schema.EmptySchema, to: base, want: KeyMatchDirect},
+		{name: "both keyless", from: keyless, to: keyless, want: KeyMatchDirect},
+		{name: "retagged key", from: base, to: retagged, want: KeyMatchDirect},
+		{name: "rekey to existing column", from: base, to: rekey, want: KeyMatchRekey},
+		{name: "disjoint keys", from: base, to: disjoint, want: KeyMatchDisjoint},
+		{name: "keyed to keyless", from: base, to: keyless, want: KeyMatchDisjoint},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := PlanKeyMatch(tc.from, tc.to)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, plan.Mode)
+		})
+	}
+}
+
 func TestAlignPrimaryKeys(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

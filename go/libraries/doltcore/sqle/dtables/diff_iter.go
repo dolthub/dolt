@@ -22,9 +22,11 @@ import (
 
 	"github.com/dolthub/go-mysql-server/sql"
 
+	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/durable"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
+	"github.com/dolthub/dolt/go/store/hash"
 	"github.com/dolthub/dolt/go/store/prolly"
 	"github.com/dolthub/dolt/go/store/prolly/tree"
 	"github.com/dolthub/dolt/go/store/val"
@@ -54,7 +56,21 @@ type prollyDiffIter struct {
 	to     prolly.Map
 	ranges []prolly.Range
 
-	keyless bool
+	// fromSide holds the from rows that a primary key change left unpaired.
+	fromSide diff.AlignedSide
+	// toSide holds the to rows that a primary key change left unpaired.
+	toSide diff.AlignedSide
+	// fromUnpairedConverter maps unpaired from-side rows to the diff output
+	// schema. Their stored bytes use the source table's key rather than the key
+	// the other rows pair by, so they need their own conversion.
+	fromUnpairedConverter ProllyRowConverter
+	// toUnpairedConverter maps unpaired to-side rows to the diff output schema.
+	// Their stored bytes use the source table's key rather than the key the other
+	// rows pair by, so they need their own conversion.
+	toUnpairedConverter ProllyRowConverter
+
+	fromKeyless bool
+	toKeyless   bool
 }
 
 var _ sql.RowIter = prollyDiffIter{}
@@ -117,24 +133,109 @@ func newProllyDiffIter(ctx *sql.Context, dp DiffPartition, targetFromSchema, tar
 		}
 	}
 
-	var nodeStore tree.NodeStore
-	if dp.to != nil {
-		nodeStore = dp.to.NodeStore()
+	var plan diff.KeyMatchPlan
+	if dp.plan != nil {
+		plan = *dp.plan
 	} else {
-		nodeStore = dp.from.NodeStore()
+		var err error
+		plan, err = diff.PlanKeyMatch(fsch, tsch)
+		if err != nil {
+			return prollyDiffIter{}, err
+		}
+	}
+	origFromSch, origToSch := fsch, tsch
+	// prolly.DiffMaps pairs rows by key bytes, so both sides need one key.
+	// When rekeying is needed, AlignWithPlan materializes the aligned map up
+	// front before rows stream; reuse the partition's AlignmentCache when set.
+	var aligned diff.Alignment
+	var err error
+	if dp.alignmentCache != nil && plan.Mode == diff.KeyMatchRekey {
+		var fromSchHash, toSchHash hash.Hash
+		if dp.from != nil {
+			if fromSchHash, err = dp.from.GetSchemaHash(ctx); err != nil {
+				return prollyDiffIter{}, err
+			}
+		}
+		if dp.to != nil {
+			if toSchHash, err = dp.to.GetSchemaHash(ctx); err != nil {
+				return prollyDiffIter{}, err
+			}
+		}
+		aligned, err = dp.alignmentCache.Align(ctx, plan, from, to, fsch, tsch, fromSchHash, toSchHash)
+	} else {
+		aligned, err = diff.AlignWithPlan(ctx, plan, from, to, fsch, tsch)
+	}
+	if err != nil {
+		return prollyDiffIter{}, err
+	}
+	from, fsch, to, tsch = aligned.From.Map, aligned.From.Schema, aligned.To.Map, aligned.To.Schema
+	// The ranges narrow only rows whose key bytes match dp.rangeSch, since a
+	// range compares those bytes. When the table is dropped on the to side,
+	// compare against fsch. Rows keyed otherwise, or by a key the sides do not
+	// share, are diffed in full, and the filter above the scan selects them.
+	activeKeySch := tsch
+	if dp.to == nil {
+		activeKeySch = fsch
+	}
+	if dp.rangeSch == nil || !schema.EqualPrimaryKeyEncoding(dp.rangeSch, activeKeySch) || aligned.DisjointKeys {
+		ranges = nil
 	}
 
-	fromConverter, err := NewProllyRowConverter(ctx, fsch, targetFromSchema, ctx.Warn, nodeStore)
+	var fallbackNS tree.NodeStore
+	if dp.to != nil {
+		fallbackNS = dp.to.NodeStore()
+	} else {
+		fallbackNS = dp.from.NodeStore()
+	}
+	fromNS := from.NodeStore()
+	if fromNS == nil {
+		fromNS = fallbackNS
+	}
+	toNS := to.NodeStore()
+	if toNS == nil {
+		toNS = fallbackNS
+	}
+
+	fromConverter, err := newProllyRowConverter(ctx, fsch, targetFromSchema, demotedPKTags(origFromSch, fsch), ctx.Warn, fromNS)
 	if err != nil {
 		return prollyDiffIter{}, err
 	}
 
-	toConverter, err := NewProllyRowConverter(ctx, tsch, targetToSchema, ctx.Warn, nodeStore)
+	toConverter, err := newProllyRowConverter(ctx, tsch, targetToSchema, demotedPKTags(origToSch, tsch), ctx.Warn, toNS)
 	if err != nil {
 		return prollyDiffIter{}, err
 	}
 
-	keyless := schema.IsKeyless(targetFromSchema) && schema.IsKeyless(targetToSchema)
+	// A diff shows unmatched rows as removed or added rather than modified,
+	// which the warning explains. They convert from the schema they are
+	// stored with, so a value the new key cannot hold still shows.
+	var fromUnpairedConverter, toUnpairedConverter ProllyRowConverter
+	if !dp.suppressWarnings {
+		WarnUnmatched(ctx, aligned.Unmatched, dp.fromName, dp.toName)
+	}
+	if aligned.From.UnpairedCount > 0 {
+		unpairedNS := aligned.From.Unpaired.NodeStore()
+		if unpairedNS == nil {
+			unpairedNS = fromNS
+		}
+		fromUnpairedConverter, err = NewProllyRowConverter(ctx, aligned.From.UnpairedSchema, targetFromSchema, ctx.Warn, unpairedNS)
+		if err != nil {
+			return prollyDiffIter{}, err
+		}
+	}
+	if aligned.To.UnpairedCount > 0 {
+		unpairedNS := aligned.To.Unpaired.NodeStore()
+		if unpairedNS == nil {
+			unpairedNS = toNS
+		}
+		toUnpairedConverter, err = NewProllyRowConverter(ctx, aligned.To.UnpairedSchema, targetToSchema, ctx.Warn, unpairedNS)
+		if err != nil {
+			return prollyDiffIter{}, err
+		}
+	}
+
+	fromKeyless := dp.from != nil && schema.IsKeyless(fsch)
+	toKeyless := dp.to != nil && schema.IsKeyless(tsch)
 	child, cancel := context.WithCancel(ctx)
 	iter := prollyDiffIter{
 		from:          from,
@@ -145,13 +246,19 @@ func newProllyDiffIter(ctx *sql.Context, dp DiffPartition, targetFromSchema, tar
 		targetToSch:   targetToSchema,
 		fromConverter: fromConverter,
 		toConverter:   toConverter,
-		keyless:       keyless,
+		fromKeyless:   fromKeyless,
+		toKeyless:     toKeyless,
 		fromCm:        fromCm,
 		toCm:          toCm,
+		fromSide:      aligned.From,
+		toSide:        aligned.To,
 		ranges:        ranges,
 		rows:          make(chan sql.Row, 64),
 		errChan:       make(chan error),
 		cancel:        cancel,
+
+		fromUnpairedConverter: fromUnpairedConverter,
+		toUnpairedConverter:   toUnpairedConverter,
 	}
 
 	go func() {
@@ -212,86 +319,144 @@ func (itr prollyDiffIter) Close(ctx *sql.Context) error {
 	return nil
 }
 
+// queueRows sends the rows of diffRows to the rows channel, and closes it. It
+// sends the first error to errChan instead.
 func (itr prollyDiffIter) queueRows(ctx context.Context) {
-	// TODO: Determine whether or not the schema has changed. If it has, then all rows should count as modifications in the diff.
-	cb := func(ctx context.Context, d tree.Diff) error {
-		dItr, err := itr.makeDiffRowItr(ctx, d)
-		if err != nil {
-			return err
+	if err := itr.diffRows(ctx); err != nil {
+		select {
+		case <-ctx.Done():
+		case itr.errChan <- err:
 		}
-		for {
-			r, err := dItr.Next(ctx)
-			if err == io.EOF {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case itr.rows <- r:
-				continue
-			}
-		}
+		return
 	}
-	if itr.ranges == nil {
-		considerAllRowsModified := false
-		err := prolly.DiffMaps(ctx, itr.from, itr.to, considerAllRowsModified, cb)
-		if err != nil && err != io.EOF {
-			select {
-			case <-ctx.Done():
-			case itr.errChan <- err:
-			}
-			return
-		}
-	}
-	for _, rng := range itr.ranges {
-		var err error
-		// if the filter can match all NILs, then we need to return every added/removed diff
-		matches, mErr := rng.Matches(ctx, val.EmptyTuple)
-		if mErr != nil {
-			select {
-			case <-ctx.Done():
-			case itr.errChan <- mErr:
-			}
-			return
-		}
-		if matches {
-			err = prolly.DiffMaps(ctx, itr.from, itr.to, false, cb)
-		} else {
-			err = prolly.RangeDiffMaps(ctx, itr.from, itr.to, rng, cb)
-		}
-		if err != nil && err != io.EOF {
-			select {
-			case <-ctx.Done():
-			case itr.errChan <- err:
-			}
-			return
-		}
-	}
-	// we need to drain itr.rows before returning io.EOF
 	close(itr.rows)
 }
 
+// diffRows queues the diff of from and to within ranges, then the unpaired
+// rows, and returns the first error.
+func (itr prollyDiffIter) diffRows(ctx context.Context) error {
+	// TODO: Determine whether or not the schema has changed. If it has, then all rows should count as modifications in the diff.
+	if itr.ranges == nil {
+		considerAllRowsModified := false
+		err := prolly.DiffMaps(ctx, itr.from, itr.to, considerAllRowsModified, itr.queueDiff)
+		if err != nil && err != io.EOF {
+			return err
+		}
+	}
+	allRows := itr.ranges == nil
+	for _, rng := range itr.ranges {
+		// if the filter can match all NILs, then we need to return every added/removed diff
+		matches, err := rng.Matches(ctx, val.EmptyTuple)
+		if err != nil {
+			return err
+		}
+		if matches {
+			allRows = true
+			err = prolly.DiffMaps(ctx, itr.from, itr.to, false, itr.queueDiff)
+		} else {
+			err = prolly.RangeDiffMaps(ctx, itr.from, itr.to, rng, itr.queueDiff)
+		}
+		if err != nil && err != io.EOF {
+			return err
+		}
+	}
+	return itr.queueUnpaired(ctx, allRows)
+}
+
+// queueUnpaired sends the rows that diff.AlignWithPlan kept apart, as removed
+// rows of the from side and added rows of the to side. Unmatched rows are
+// emitted after all matched rows rather than merged into key order.
+//
+// It sends every row when allRows is true, and otherwise only rows whose key
+// is within ranges. The rows convert from the schema they are stored with,
+// not the rekeyed one.
+func (itr prollyDiffIter) queueUnpaired(ctx context.Context, allRows bool) error {
+	queue := func(side diff.AlignedSide, d tree.Diff, k, v val.Tuple) error {
+		if allRows {
+			return itr.queueDiffWith(ctx, d, itr.fromUnpairedConverter, itr.toUnpairedConverter)
+		}
+		key, err := side.UnpairedKey(ctx, k, v)
+		if err != nil {
+			return err
+		}
+		for _, rng := range itr.ranges {
+			matchesKey, err := rng.Matches(ctx, key)
+			if err != nil {
+				return err
+			}
+			if matchesKey {
+				return itr.queueDiffWith(ctx, d, itr.fromUnpairedConverter, itr.toUnpairedConverter)
+			}
+		}
+		return nil
+	}
+	err := itr.fromSide.IterUnpaired(ctx, func(k, v val.Tuple) error {
+		return queue(itr.fromSide, tree.Diff{Type: tree.RemovedDiff, Key: tree.Item(k), From: tree.Item(v)}, k, v)
+	})
+	if err != nil {
+		return err
+	}
+	return itr.toSide.IterUnpaired(ctx, func(k, v val.Tuple) error {
+		return queue(itr.toSide, tree.Diff{Type: tree.AddedDiff, Key: tree.Item(k), To: tree.Item(v)}, k, v)
+	})
+}
+
+// queueDiff sends the diff table rows of d to the rows channel.
+func (itr prollyDiffIter) queueDiff(ctx context.Context, d tree.Diff) error {
+	return itr.queueDiffWith(ctx, d, itr.fromConverter, itr.toConverter)
+}
+
+func (itr prollyDiffIter) queueDiffWith(ctx context.Context, d tree.Diff, fromConv, toConv ProllyRowConverter) error {
+	dItr, err := itr.makeDiffRowItr(ctx, d, fromConv, toConv)
+	if err != nil {
+		return err
+	}
+	for {
+		r, err := dItr.Next(ctx)
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case itr.rows <- r:
+		}
+	}
+}
+
 // todo(andy): copy string fields
-func (itr prollyDiffIter) makeDiffRowItr(ctx context.Context, d tree.Diff) (*repeatingRowIter, error) {
-	if !itr.keyless {
-		r, err := itr.getDiffTableRow(ctx, d)
+func (itr prollyDiffIter) makeDiffRowItr(ctx context.Context, d tree.Diff, fromConv, toConv ProllyRowConverter) (*repeatingRowIter, error) {
+	if itr.fromKeyless && itr.toKeyless {
+		r, n, err := itr.getDiffRowAndCardinality(ctx, d, fromConv, toConv)
 		if err != nil {
 			return nil, err
 		}
-		return &repeatingRowIter{row: r, n: 1}, nil
+		return &repeatingRowIter{row: r, n: n}, nil
 	}
 
-	r, n, err := itr.getDiffRowAndCardinality(ctx, d)
+	var n uint64 = 1
+	switch d.Type {
+	case tree.AddedDiff:
+		if itr.toKeyless {
+			n = val.ReadKeylessCardinality(val.Tuple(d.To))
+		}
+	case tree.RemovedDiff:
+		if itr.fromKeyless {
+			n = val.ReadKeylessCardinality(val.Tuple(d.From))
+		}
+	}
+
+	r, err := itr.getDiffTableRow(ctx, d, fromConv, toConv)
 	if err != nil {
 		return nil, err
 	}
 	return &repeatingRowIter{row: r, n: n}, nil
 }
 
-func (itr prollyDiffIter) getDiffRowAndCardinality(ctx context.Context, d tree.Diff) (r sql.Row, n uint64, err error) {
+func (itr prollyDiffIter) getDiffRowAndCardinality(ctx context.Context, d tree.Diff, fromConv, toConv ProllyRowConverter) (r sql.Row, n uint64, err error) {
 	switch d.Type {
 	case tree.AddedDiff:
 		n = val.ReadKeylessCardinality(val.Tuple(d.To))
@@ -309,7 +474,7 @@ func (itr prollyDiffIter) getDiffRowAndCardinality(ctx context.Context, d tree.D
 		}
 	}
 
-	r, err = itr.getDiffTableRow(ctx, d)
+	r, err = itr.getDiffTableRow(ctx, d, fromConv, toConv)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -319,7 +484,7 @@ func (itr prollyDiffIter) getDiffRowAndCardinality(ctx context.Context, d tree.D
 
 // getDiffTableRow returns a row for the diff table given the diff type and the row from the source and target tables. The
 // output schema is intended for dolt_diff_* tables and dolt_diff function.
-func (itr prollyDiffIter) getDiffTableRow(ctx context.Context, dif tree.Diff) (row sql.Row, err error) {
+func (itr prollyDiffIter) getDiffTableRow(ctx context.Context, dif tree.Diff, fromConv, toConv ProllyRowConverter) (row sql.Row, err error) {
 	tLen := schemaSize(itr.targetToSch)
 	fLen := schemaSize(itr.targetFromSch)
 
@@ -334,7 +499,7 @@ func (itr prollyDiffIter) getDiffTableRow(ctx context.Context, dif tree.Diff) (r
 	// todo (dhruv): implement warnings for row column value coercions.
 
 	if dif.Type != tree.RemovedDiff {
-		err = itr.toConverter.PutConverted(ctx, val.Tuple(dif.Key), val.Tuple(dif.To), row[0:tLen])
+		err = toConv.PutConverted(ctx, val.Tuple(dif.Key), val.Tuple(dif.To), row[0:tLen])
 		if err != nil {
 			return nil, err
 		}
@@ -345,7 +510,7 @@ func (itr prollyDiffIter) getDiffTableRow(ctx context.Context, dif tree.Diff) (r
 	row[idx+1] = maybeTime(itr.toCm.ts)
 
 	if dif.Type != tree.AddedDiff {
-		err = itr.fromConverter.PutConverted(ctx, val.Tuple(dif.Key), val.Tuple(dif.From), row[tLen+2:tLen+2+fLen])
+		err = fromConv.PutConverted(ctx, val.Tuple(dif.Key), val.Tuple(dif.From), row[tLen+2:tLen+2+fLen])
 		if err != nil {
 			return nil, err
 		}

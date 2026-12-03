@@ -74,6 +74,22 @@ func compositePrimaryKeyScript() []string {
 	}
 }
 
+// addedPrimaryKeyColumnScript returns a two-commit SQL setup script for
+// table t, storing commit hashes in @beforeKeyChange and @keyChanged. The
+// @keyChanged commit adds column c with default 0, changes the primary key
+// from (a) to (c, a), and updates one row.
+func addedPrimaryKeyColumnScript() []string {
+	return []string{
+		"CREATE TABLE t (a INT PRIMARY KEY, v INT);",
+		"INSERT INTO t VALUES (1, 10), (2, 20);",
+		"CALL DOLT_COMMIT_HASH_OUT(@beforeKeyChange, '-Am', 'key (a)');",
+		"ALTER TABLE t ADD c INT NOT NULL DEFAULT 0;",
+		"ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (c, a);",
+		"UPDATE t SET v = 11 WHERE a = 1;",
+		"CALL DOLT_COMMIT_HASH_OUT(@keyChanged, '-am', 'key (c, a)');",
+	}
+}
+
 var DiffSystemTableScriptTests = []queries.ScriptTest{
 	{
 		// See https://github.com/dolthub/dolt/issues/11159
@@ -598,13 +614,13 @@ var DiffSystemTableScriptTests = []queries.ScriptTest{
 			{
 				Query:                           "select * from dolt_diff_t;",
 				ExpectedWarning:                 1105,
-				ExpectedWarningsCount:           1,
-				ExpectedWarningMessageSubstring: "cannot render full diff between commits",
+				ExpectedWarningsCount:           2,
+				ExpectedWarningMessageSubstring: "no row can pair across",
 				SkipResultsCheck:                true,
 			},
 			{
 				Query:    "SELECT COUNT(*) FROM DOLT_DIFF_t;",
-				Expected: []sql.Row{{7}},
+				Expected: []sql.Row{{14}},
 			},
 			{
 				Query:    "SELECT to_pk, to_c1, from_pk, from_c1, diff_type FROM DOLT_DIFF_t where to_commit=@Commit4;",
@@ -625,20 +641,14 @@ var DiffSystemTableScriptTests = []queries.ScriptTest{
 		Assertions: []queries.ScriptTestAssertion{
 			{
 				Query: "SELECT to_i,to_j,from_i,from_j,diff_type  FROM dolt_diff_tbl;",
-				// Output in the situation is admittedly wonky. Updating the PK leaves in a place where we can't really render
-				// the diff, but we want to show something. In this case, the 'pk' column tag changes, so in the last two rows
-				// of the output you see we add "nil,23" and remove "nil,23" when in fact those columns were "42" with a different
-				// tag.
-				//
-				// In the past we just returned an empty set in this case. The
-				// warning is kind of essential to understand what is happening.
 				Expected: []sql.Row{
 					{42, 23, nil, nil, "added"},
-					{nil, nil, nil, 23, "removed"},
+					{nil, nil, 42, 23, "removed"},
+					{42, 23, nil, nil, "added"},
 				},
 				ExpectedWarningsCount:           1,
 				ExpectedWarning:                 1105,
-				ExpectedWarningMessageSubstring: "due to primary key set change",
+				ExpectedWarningMessageSubstring: "no row can pair across",
 			},
 		},
 	},
@@ -941,11 +951,167 @@ var DiffSystemTableScriptTests = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		Name:        "prepending an existing column to the primary key reports no rows for the key change commit",
+		SetUpScript: compositePrimaryKeyScript(),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT diff_type, from_a, from_b, from_v, to_a, to_b, to_v FROM dolt_diff_t WHERE to_commit = @keyChanged;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "SELECT diff_type, from_a, from_b, from_v, to_a, to_b, to_v FROM dolt_diff_t WHERE to_commit = @editAfterKeyChange ORDER BY COALESCE(to_a, from_a);",
+				Expected: []sql.Row{{"modified", 1, 9, 10, 1, 9, 11}, {"removed", 3, 7, 30, nil, nil, nil}, {"added", nil, nil, nil, 4, 6, 40}},
+			},
+		},
+	},
+	{
+		Name:        "filtering on a new key column returns all rows",
+		SetUpScript: addedPrimaryKeyColumnScript(),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT diff_type, from_a, from_v, to_a, to_v, to_c FROM dolt_diff_t WHERE to_commit = @keyChanged ORDER BY to_a;",
+				Expected: []sql.Row{{"modified", 1, 10, 1, 11, 0}, {"modified", 2, 20, 2, 20, 0}},
+			},
+			{
+				Query:    "SELECT diff_type, from_a, from_v, to_a, to_v, to_c FROM dolt_diff_t WHERE to_commit = @keyChanged AND to_c = 0 ORDER BY to_a;",
+				Expected: []sql.Row{{"modified", 1, 10, 1, 11, 0}, {"modified", 2, 20, 2, 20, 0}},
+			},
+		},
+	},
+	{
+		Name: "filtering unpaired duplicate and NULL key rows by key range returns matching rows",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT PRIMARY KEY, b INT);",
+			"INSERT INTO t VALUES (1, 10), (2, 10), (3, NULL), (4, 20);",
+			"CALL DOLT_COMMIT('-Am', 'key (a)');",
+			"DELETE FROM t WHERE a IN (2, 3);",
+			"ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (b);",
+			"CALL DOLT_COMMIT_HASH_OUT(@keyChanged, '-am', 'key (b)');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:                           "SELECT diff_type, from_a, from_b, to_a, to_b FROM dolt_diff_t WHERE to_commit = @keyChanged AND to_b = 10 ORDER BY diff_type, from_a;",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "some rows have a duplicate or NULL primary key across the primary key change",
+				Expected:                        []sql.Row{{"added", nil, nil, 1, 10}},
+			},
+		},
+	},
+	{
+		Name: "adding a primary key to a keyless table reports removed and added rows in dolt_diff_t and dolt_commit_diff_t",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT, v INT);",
+			"INSERT INTO t VALUES (1, 10), (2, 20);",
+			"CALL DOLT_COMMIT_HASH_OUT(@keyless, '-Am', 'keyless');",
+			"ALTER TABLE t ADD PRIMARY KEY (a);",
+			"CALL DOLT_COMMIT_HASH_OUT(@keyed, '-am', 'keyed');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:                           "SELECT diff_type, from_a, from_v, to_a, to_v FROM dolt_diff_t WHERE to_commit = @keyed ORDER BY diff_type, COALESCE(to_a, from_a);",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "no row can pair across",
+				Expected:                        []sql.Row{{"added", nil, nil, 1, 10}, {"added", nil, nil, 2, 20}, {"removed", 1, 10, nil, nil}, {"removed", 2, 20, nil, nil}},
+			},
+			{
+				Query:                           "SELECT diff_type, from_a, from_v, to_a, to_v FROM dolt_commit_diff_t WHERE from_commit = @keyless AND to_commit = @keyed ORDER BY diff_type, COALESCE(to_a, from_a);",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "no row can pair across",
+				Expected:                        []sql.Row{{"added", nil, nil, 1, 10}, {"added", nil, nil, 2, 20}, {"removed", 1, 10, nil, nil}, {"removed", 2, 20, nil, nil}},
+			},
+		},
+	},
+	{
+		Name: "renaming a demoted primary key column keeps its from value in dolt_diff_t",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT PRIMARY KEY, b INT NOT NULL, v INT);",
+			"INSERT INTO t VALUES (1, 10, 100), (2, 20, 200);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"ALTER TABLE t RENAME COLUMN a TO a2, DROP PRIMARY KEY, ADD PRIMARY KEY (b);",
+			"UPDATE t SET v = 101 WHERE b = 10;",
+			"CALL DOLT_COMMIT_HASH_OUT(@keyChanged, '-am', 'rename a and move pk to b');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT diff_type, from_a2, from_b, from_v, to_a2, to_b, to_v FROM dolt_diff_t WHERE to_commit = @keyChanged;",
+				Expected: []sql.Row{{"modified", 1, 10, 100, 1, 10, 101}},
+			},
+		},
+	},
+	{
+		Name: "retagging and widening a VARCHAR primary key column works in dolt_diff_t",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk VARCHAR(10) PRIMARY KEY, v INT);",
+			"INSERT INTO t VALUES ('alpha', 10);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"CALL dolt_update_column_tag('t', 'pk', '9001');",
+			"ALTER TABLE t MODIFY COLUMN pk VARCHAR(20);",
+			"UPDATE t SET v = 11 WHERE pk = 'alpha';",
+			"CALL DOLT_COMMIT_HASH_OUT(@keyChanged, '-am', 'retag and widen');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT diff_type, from_pk, from_v, to_pk, to_v FROM dolt_diff_t WHERE to_commit = @keyChanged;",
+				Expected: []sql.Row{{"modified", "alpha", 10, "alpha", 11}},
+			},
+		},
+	},
+	{
+		Name: "dropping the primary key from a keyed table reports removed and added rows in dolt_diff_t and dolt_commit_diff_t",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT PRIMARY KEY, v INT);",
+			"INSERT INTO t VALUES (1, 10), (2, 20);",
+			"CALL DOLT_COMMIT_HASH_OUT(@keyed, '-Am', 'keyed');",
+			"ALTER TABLE t DROP PRIMARY KEY;",
+			"CALL DOLT_COMMIT_HASH_OUT(@keyless, '-am', 'keyless');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:                           "SELECT diff_type, from_a, from_v, to_a, to_v FROM dolt_diff_t WHERE to_commit = @keyless ORDER BY diff_type, COALESCE(to_a, from_a);",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "no row can pair across",
+				Expected:                        []sql.Row{{"added", nil, nil, 1, 10}, {"added", nil, nil, 2, 20}, {"removed", 1, 10, nil, nil}, {"removed", 2, 20, nil, nil}},
+			},
+			{
+				Query:                           "SELECT diff_type, from_a, from_v, to_a, to_v FROM dolt_commit_diff_t WHERE from_commit = @keyed AND to_commit = @keyless ORDER BY diff_type, COALESCE(to_a, from_a);",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "no row can pair across",
+				Expected:                        []sql.Row{{"added", nil, nil, 1, 10}, {"added", nil, nil, 2, 20}, {"removed", 1, 10, nil, nil}, {"removed", 2, 20, nil, nil}},
+			},
+		},
+	},
+	{
+		Name: "changing a primary key column from INT to BIGINT stops dolt_diff_t traversal with a warning",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT PRIMARY KEY, v INT);",
+			"INSERT INTO t VALUES (1, 10);",
+			"CALL DOLT_COMMIT('-Am', 'key a INT');",
+			"ALTER TABLE t MODIFY COLUMN a BIGINT;",
+			"CALL DOLT_COMMIT('-am', 'key a BIGINT');",
+			"INSERT INTO t VALUES (2, 20);",
+			"CALL DOLT_COMMIT('-am', 'after bigint');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:                           "SELECT diff_type, to_a, to_v FROM dolt_diff_t;",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "cannot render full diff",
+				Expected:                        []sql.Row{{"added", int64(2), 20}},
+			},
+		},
+	},
 }
 
 var Dolt1DiffSystemTableScripts = []queries.ScriptTest{
 	{
-		Name: "Diff table stops creating diff partitions when any primary key type has changed",
+		Name: "widening a VARCHAR primary key column keeps diff history",
 		SetUpScript: []string{
 			"CREATE TABLE t (pk1 VARCHAR(100), pk2 VARCHAR(100), PRIMARY KEY (pk1, pk2));",
 			"CALL DOLT_ADD('.')",
@@ -960,10 +1126,8 @@ var Dolt1DiffSystemTableScripts = []queries.ScriptTest{
 		},
 		Assertions: []queries.ScriptTestAssertion{
 			{
-				Query: "SELECT to_pk1, to_pk2, from_pk1, from_pk2, diff_type from dolt_diff_t;",
-				Expected: []sql.Row{
-					{"2", "2", nil, nil, "added"},
-				},
+				Query:    "SELECT to_pk1, to_pk2, from_pk1, from_pk2, diff_type from dolt_diff_t;",
+				Expected: []sql.Row{{"2", "2", nil, nil, "added"}, {"1", "1", nil, nil, "added"}},
 			},
 		},
 	},
@@ -2183,6 +2347,387 @@ on a.to_pk = b.to_pk;`,
 			},
 		},
 	},
+	{
+		Name:        "prepending an existing column to the primary key pairs rows by the new key",
+		SetUpScript: compositePrimaryKeyScript(),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: `SELECT diff_type, from_a, from_b, from_v, to_a, to_b, to_v
+					FROM dolt_diff(@initialRows, @editAfterKeyChange, 't') ORDER BY COALESCE(to_a, from_a);`,
+				Expected: []sql.Row{{"modified", 1, 9, 10, 1, 9, 11}, {"modified", 2, 8, 20, 2, 8, 21}, {"removed", 3, 7, 30, nil, nil, nil}, {"added", nil, nil, nil, 4, 6, 40}},
+			},
+			{
+				Query:    "SELECT diff_type, from_a, from_b, from_v, to_a, to_b, to_v FROM dolt_diff(@editBeforeKeyChange, @keyChanged, 't');",
+				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
+		Name: "adding a primary key column pairs rows by the old key",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk INT PRIMARY KEY, v INT);",
+			"INSERT INTO t VALUES (1, 10), (2, 20);",
+			"CALL DOLT_COMMIT('-Am', 'key (pk)');",
+			"ALTER TABLE t ADD c INT NOT NULL DEFAULT 0;",
+			"ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (pk, c);",
+			"UPDATE t SET v = 21 WHERE pk = 2;",
+			"INSERT INTO t VALUES (1, 11, 1);",
+			"CALL DOLT_COMMIT('-am', 'key (pk, c)');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:                           "SELECT diff_type, from_pk, from_v, to_pk, to_v, to_c FROM dolt_diff('HEAD~1', 'HEAD', 't') ORDER BY diff_type, to_c;",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "some rows have a duplicate or NULL primary key across the primary key change",
+				Expected:                        []sql.Row{{"added", nil, nil, 1, 10, 0}, {"added", nil, nil, 1, 11, 1}, {"modified", 2, 20, 2, 21, 0}, {"removed", 1, 10, nil, nil, nil}},
+			},
+		},
+	},
+	{
+		Name: "dropping a primary key column pairs unique rows and leaves duplicates unpaired",
+		SetUpScript: []string{
+			"CREATE TABLE t (a VARCHAR(10) NOT NULL, b VARCHAR(10) NOT NULL, d DATE NOT NULL, PRIMARY KEY (a, b, d));",
+			"INSERT INTO t VALUES ('a1', 'b1', '2026-01-01'), ('a2', 'b2', '2026-01-01'), ('a3', 'b3', '2026-01-01'), ('a3', 'b3', '2026-01-02');",
+			"CALL DOLT_COMMIT('-Am', 'key (a, b, d)');",
+			"DELETE FROM t WHERE d = '2026-01-02';",
+			"ALTER TABLE t DROP PRIMARY KEY;",
+			"ALTER TABLE t DROP COLUMN d;",
+			"ALTER TABLE t ADD PRIMARY KEY (a, b);",
+			"INSERT INTO t VALUES ('a4', 'b4');",
+			"CALL DOLT_COMMIT('-am', 'key (a, b) and add a4');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: `SELECT diff_type, from_a, from_b, CAST(from_d AS CHAR), to_a, to_b
+					FROM dolt_diff('HEAD~1', 'HEAD', 't') ORDER BY diff_type, COALESCE(to_a, from_a), from_d;`,
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "some rows have a duplicate or NULL primary key across the primary key change",
+				Expected:                        []sql.Row{{"added", nil, nil, nil, "a3", "b3"}, {"added", nil, nil, nil, "a4", "b4"}, {"modified", "a1", "b1", "2026-01-01", "a1", "b1"}, {"modified", "a2", "b2", "2026-01-01", "a2", "b2"}, {"removed", "a3", "b3", "2026-01-01", nil, nil}, {"removed", "a3", "b3", "2026-01-02", nil, nil}},
+			},
+			{
+				Query:                           "SELECT rows_unmodified, rows_added, rows_deleted, rows_modified, old_row_count, new_row_count FROM dolt_diff_stat('HEAD~1', 'HEAD', 't');",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "some rows have a duplicate or NULL primary key across the primary key change",
+				Expected:                        []sql.Row{{0, 2, 2, 2, 4, 4}},
+			},
+			{
+				Query:                           "SELECT data_change, schema_change FROM dolt_diff_summary('HEAD~1', 'HEAD', 't');",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "some rows have a duplicate or NULL primary key across the primary key change",
+				Expected:                        []sql.Row{{true, true}},
+			},
+		},
+	},
+	{
+		Name: "replacing the primary key with a new column reports each row as removed and added",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT PRIMARY KEY, x INT);",
+			"INSERT INTO t VALUES (1, 10);",
+			"CALL DOLT_COMMIT('-Am', 'key (a)');",
+			"ALTER TABLE t DROP PRIMARY KEY, DROP COLUMN a, ADD COLUMN c INT NOT NULL, ADD PRIMARY KEY (c);",
+			"CALL DOLT_COMMIT('-am', 'key (c)');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:                           "SELECT diff_type, from_a, from_x, to_c, to_x FROM dolt_diff('HEAD~1', 'HEAD', 't') ORDER BY diff_type;",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "in a way that no row can pair across, so every row is reported as removed and added",
+				Expected:                        []sql.Row{{"added", nil, nil, 0, 10}, {"removed", 1, 10, nil, nil}},
+			},
+		},
+	},
+	{
+		Name: "changing the primary key to an existing column pairs rows by the new key",
+		SetUpScript: []string{
+			"CREATE TABLE t (id INT PRIMARY KEY, email VARCHAR(50) NOT NULL);",
+			"INSERT INTO t VALUES (1, 'old@example.com'), (3, 'kept@example.com');",
+			"CALL DOLT_COMMIT('-Am', 'key (id)');",
+			"UPDATE t SET email = 'new@example.com' WHERE id = 1;",
+			"UPDATE t SET id = 30 WHERE id = 3;",
+			"ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (email);",
+			"CALL DOLT_COMMIT('-am', 'key (email)');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT diff_type, from_id, from_email, to_id, to_email FROM dolt_diff('main~1', 'main', 't') ORDER BY diff_type;",
+				Expected: []sql.Row{{"added", nil, nil, 1, "new@example.com"}, {"modified", 3, "kept@example.com", 30, "kept@example.com"}, {"removed", 1, "old@example.com", nil, nil}},
+			},
+		},
+	},
+	{
+		Name:        "filtering on a new key column returns all rows",
+		SetUpScript: addedPrimaryKeyColumnScript(),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT diff_type, from_a, from_v, to_a, to_v, to_c FROM dolt_diff('HEAD~1', 'HEAD', 't') ORDER BY to_a;",
+				Expected: []sql.Row{{"modified", 1, 10, 1, 11, 0}, {"modified", 2, 20, 2, 20, 0}},
+			},
+			{
+				Query:    "SELECT diff_type, from_a, from_v, to_a, to_v, to_c FROM dolt_diff('HEAD~1', 'HEAD', 't') WHERE to_c = 0 ORDER BY to_a;",
+				Expected: []sql.Row{{"modified", 1, 10, 1, 11, 0}, {"modified", 2, 20, 2, 20, 0}},
+			},
+		},
+	},
+	{
+		Name: "filtering on dolt_diff WORKING with an added primary key column returns matching rows",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT PRIMARY KEY, v INT);",
+			"INSERT INTO t VALUES (1, 10), (2, 20);",
+			"CALL DOLT_COMMIT('-Am', 'key (a)');",
+			"ALTER TABLE t ADD c INT NOT NULL DEFAULT 0, DROP PRIMARY KEY, ADD PRIMARY KEY(c, a);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT to_c FROM dolt_diff('HEAD', 'WORKING', 't') WHERE to_c = 0;",
+				Expected: []sql.Row{{0}, {0}},
+			},
+		},
+	},
+	{
+		Name: "changing the primary key of a table with a virtual column pairs rows by the new key",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT PRIMARY KEY, b INT NOT NULL, c INT, v INT AS (a + b) VIRTUAL);",
+			"INSERT INTO t (a, b, c) VALUES (1, 10, 100), (2, 20, 200);",
+			"CALL DOLT_COMMIT('-Am', 'key (a)');",
+			"ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (b, a);",
+			"UPDATE t SET c = 101 WHERE a = 1;",
+			"CALL DOLT_COMMIT('-am', 'key (b, a)');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT diff_type, from_a, from_b, from_c, from_v, to_a, to_b, to_c, to_v FROM dolt_diff('HEAD~1', 'HEAD', 't');",
+				Expected: []sql.Row{{"modified", 1, 10, 100, nil, 1, 10, 101, nil}},
+			},
+			{
+				Query:    "SELECT rows_unmodified, rows_modified, cells_modified FROM dolt_diff_stat('HEAD~1', 'HEAD', 't');",
+				Expected: []sql.Row{{1, 1, 1}},
+			},
+		},
+	},
+	{
+		Name: "reordering the primary key columns reports only the edited row",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT, b INT, v INT, PRIMARY KEY (a, b));",
+			"INSERT INTO t VALUES (1, 2, 10), (3, 4, 30);",
+			"CALL DOLT_COMMIT('-Am', 'key (a, b)');",
+			"ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (b, a);",
+			"UPDATE t SET v = 11 WHERE a = 1 AND b = 2;",
+			"CALL DOLT_COMMIT('-am', 'key (b, a)');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT diff_type, from_a, from_b, from_v, to_a, to_b, to_v FROM dolt_diff('HEAD~1', 'HEAD', 't');",
+				Expected: []sql.Row{{"modified", 1, 2, 10, 1, 2, 11}},
+			},
+		},
+	},
+	{
+		Name: "reversing a key change pairs rows by the to commit's key",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT PRIMARY KEY, b INT);",
+			"INSERT INTO t VALUES (1, 10), (2, 20);",
+			"CALL DOLT_COMMIT('-Am', 'key (a)');",
+			"ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (b, a);",
+			"UPDATE t SET b = 11 WHERE a = 1;",
+			"CALL DOLT_COMMIT('-am', 'key (b, a), b of row 1 changed');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT diff_type, from_a, from_b, to_a, to_b FROM dolt_diff('HEAD~1', 'HEAD', 't') ORDER BY diff_type;",
+				Expected: []sql.Row{{"added", nil, nil, 1, 11}, {"removed", 1, 10, nil, nil}},
+			},
+			{
+				Query:    "SELECT diff_type, from_a, from_b, to_a, to_b FROM dolt_diff('HEAD', 'HEAD~1', 't') ORDER BY diff_type;",
+				Expected: []sql.Row{{"modified", 1, 11, 1, 10}},
+			},
+		},
+	},
+	{
+		Name: "retagging a primary key column pairs rows by its name",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk INT PRIMARY KEY, v INT);",
+			"INSERT INTO t VALUES (1, 10);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"CALL dolt_update_column_tag('t', 'pk', '9001');",
+			"UPDATE t SET v = 11 WHERE pk = 1;",
+			"CALL DOLT_COMMIT('-am', 'retagged key');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT diff_type, from_pk, from_v, to_pk, to_v FROM dolt_diff('HEAD~1', 'HEAD', 't');",
+				Expected: []sql.Row{{"modified", 1, 10, 1, 11}},
+			},
+		},
+	},
+	{
+		Name: "changing a primary key column from INT to BIGINT returns an error",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT PRIMARY KEY, v INT);",
+			"INSERT INTO t VALUES (1, 10);",
+			"CALL DOLT_COMMIT('-Am', 'key a INT');",
+			"ALTER TABLE t MODIFY COLUMN a BIGINT;",
+			"CALL DOLT_COMMIT('-am', 'key a BIGINT');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:                           "SELECT * FROM dolt_diff('HEAD~1', 'HEAD', 't');",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "column a is int on the from side and bigint on the to side",
+				Expected:                        []sql.Row{},
+			},
+		},
+	},
+	{
+		Name: "widening a VARCHAR primary key column pairs rows by key",
+		SetUpScript: []string{
+			"CREATE TABLE t (a VARCHAR(20) PRIMARY KEY, v INT);",
+			"INSERT INTO t VALUES ('row1', 10);",
+			"CALL DOLT_COMMIT('-Am', 'key a VARCHAR(20)');",
+			"ALTER TABLE t MODIFY COLUMN a VARCHAR(30);",
+			"INSERT INTO t VALUES ('row2', 20);",
+			"UPDATE t SET v = 11 WHERE a = 'row1';",
+			"CALL DOLT_COMMIT('-am', 'key a VARCHAR(30)');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT diff_type, from_a, to_a, from_v, to_v FROM dolt_diff('HEAD~1', 'HEAD', 't') ORDER BY COALESCE(to_a, from_a);",
+				Expected: []sql.Row{{"modified", "row1", "row1", 10, 11}, {"added", nil, "row2", nil, 20}},
+			},
+		},
+	},
+	{
+		Name: "widening a VARCHAR column and promoting it to primary key pairs rows by the new key",
+		SetUpScript: []string{
+			"CREATE TABLE t (id INT PRIMARY KEY, code VARCHAR(20) NOT NULL, v INT);",
+			"INSERT INTO t VALUES (1, 'alpha', 10), (2, 'beta', 20);",
+			"CALL DOLT_COMMIT('-Am', 'key (id)');",
+			"ALTER TABLE t MODIFY COLUMN code VARCHAR(30) NOT NULL, DROP PRIMARY KEY, ADD PRIMARY KEY (code);",
+			"UPDATE t SET v = 11 WHERE code = 'alpha';",
+			"CALL DOLT_COMMIT('-am', 'widen code and promote to PK');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT diff_type, from_id, from_code, from_v, to_id, to_code, to_v FROM dolt_diff('HEAD~1', 'HEAD', 't');",
+				Expected: []sql.Row{{"modified", 1, "alpha", 10, 1, "alpha", 11}},
+			},
+		},
+	},
+	{
+		Name: "widening a VARCHAR primary key on a FULLTEXT table pairs rows",
+		SetUpScript: []string{
+			"CREATE TABLE t (a VARCHAR(20) PRIMARY KEY, b VARCHAR(100), FULLTEXT idx(b));",
+			"INSERT INTO t VALUES ('row1', 'hello world');",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"ALTER TABLE t MODIFY a VARCHAR(30);",
+			"UPDATE t SET b = 'goodbye world' WHERE a = 'row1';",
+			"CALL DOLT_COMMIT('-am', 'widen key on fulltext table');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT diff_type, from_a, from_b, to_a, to_b FROM dolt_diff('HEAD~1', 'HEAD', 't');",
+				Expected: []sql.Row{{"modified", "row1", "hello world", "row1", "goodbye world"}},
+			},
+			{
+				Query:    "SELECT diff_type, from_a, from_b, to_a, to_b FROM dolt_diff_t WHERE to_commit = HASHOF('HEAD');",
+				Expected: []sql.Row{{"modified", "row1", "hello world", "row1", "goodbye world"}},
+			},
+		},
+	},
+	{
+		Name: "changing the primary key on a FULLTEXT table warns in dolt_diff and dolt_diff_t",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT PRIMARY KEY, b INT NOT NULL, txt VARCHAR(100), FULLTEXT idx(txt));",
+			"INSERT INTO t VALUES (1, 10, 'one'), (2, 20, 'two');",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (a, b);",
+			"CALL DOLT_COMMIT_HASH_OUT(@keyChanged, '-am', 'change pk on fulltext table');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:                           "SELECT * FROM dolt_diff('HEAD~1', 'HEAD', 't');",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "fulltext, vector, or spatial index",
+				Expected:                        []sql.Row{},
+			},
+			{
+				Query:                           "SELECT * FROM dolt_diff_t WHERE to_commit = @keyChanged;",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "cannot render full diff",
+				Expected:                        []sql.Row{},
+			},
+			{
+				Query:                           "SELECT * FROM dolt_diff_t;",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "cannot render full diff",
+				Expected:                        []sql.Row{},
+			},
+		},
+	},
+	{
+		Name: "dolt_commit_diff_t join across column rename does not reuse stale cached schema",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT PRIMARY KEY, b INT NOT NULL, c INT);",
+			"INSERT INTO t VALUES (1, 10, 100);",
+			"CALL DOLT_COMMIT_HASH_OUT(@cA, '-Am', 'cA');",
+			"ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (b);",
+			"UPDATE t SET c = 101 WHERE b = 10;",
+			"CALL DOLT_COMMIT_HASH_OUT(@cB, '-am', 'cB');",
+			"ALTER TABLE t RENAME COLUMN c TO d;",
+			"CALL DOLT_COMMIT_HASH_OUT(@cC, '-am', 'cC');",
+			"CREATE TABLE tg (ord INT PRIMARY KEY, h VARCHAR(64));",
+			"INSERT INTO tg VALUES (1, @cB), (2, @cC);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT tg.ord, d.diff_type, d.to_d FROM tg JOIN dolt_commit_diff_t d ON d.to_commit = tg.h AND d.from_commit = @cA ORDER BY tg.ord;",
+				Expected: []sql.Row{{1, "modified", nil}, {2, "modified", 101}},
+			},
+			{
+				Query:    "SELECT tg.ord, d.diff_type, d.to_d FROM (SELECT ord, h FROM tg ORDER BY ord DESC) tg JOIN dolt_commit_diff_t d ON d.to_commit = tg.h AND d.from_commit = @cA ORDER BY tg.ord DESC;",
+				Expected: []sql.Row{{2, "modified", 101}, {1, "modified", nil}},
+			},
+		},
+	},
+	{
+		Name: "swapping column names, with or without moving the key, keeps each historical value",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT PRIMARY KEY, b INT);",
+			"INSERT INTO t VALUES (1, 10);",
+			"CALL DOLT_COMMIT('-Am', 'key (a)');",
+			"ALTER TABLE t RENAME COLUMN a TO x;",
+			"ALTER TABLE t RENAME COLUMN b TO a;",
+			"ALTER TABLE t RENAME COLUMN x TO b;",
+			"UPDATE t SET a = 11 WHERE b = 1;",
+			"INSERT INTO t (a, b) VALUES (20, 2);",
+			"CALL DOLT_COMMIT('-am', 'swap names');",
+			"CALL DOLT_CHECKOUT('-b', 'key_moved', 'HEAD~1');",
+			"ALTER TABLE t RENAME COLUMN a TO x;",
+			"ALTER TABLE t RENAME COLUMN b TO a;",
+			"ALTER TABLE t RENAME COLUMN x TO b;",
+			"ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (a);",
+			"UPDATE t SET b = 2 WHERE a = 10;",
+			"CALL DOLT_COMMIT('-am', 'swap names and key');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT diff_type, from_a, from_b, to_a, to_b FROM dolt_diff('main~1', 'main', 't') ORDER BY COALESCE(to_b, from_b);",
+				Expected: []sql.Row{{"modified", 1, 10, 11, 1}, {"added", nil, nil, 20, 2}},
+			},
+			{
+				Query:    "SELECT diff_type, from_a, from_b, to_a, to_b FROM dolt_diff('key_moved~1', 'key_moved', 't') ORDER BY COALESCE(to_a, from_a);",
+				Expected: []sql.Row{{"modified", 1, 10, 10, 2}},
+			},
+		},
+	},
 }
 
 var DiffStatTableFunctionScriptTests = []queries.ScriptTest{
@@ -2897,6 +3442,10 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 				Query:    "SELECT * from dolt_diff_stat('HEAD', 'HEAD~', 't');",
 				Expected: []sql.Row{{"t", nil, 2, 2, nil, nil, nil, nil, nil, nil, nil, nil}},
 			},
+			{
+				Query:    "SELECT diff_type, COUNT(*) from dolt_diff('HEAD~', 'HEAD', 't') GROUP BY diff_type ORDER BY diff_type;",
+				Expected: []sql.Row{{"added", 2}, {"removed", 2}},
+			},
 		},
 	},
 	{
@@ -2923,6 +3472,20 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 				ExpectedWarningsCount:           1,
 				ExpectedWarningMessageSubstring: "no row can pair across",
 				Expected:                        []sql.Row{{"t", 1, 2}},
+			},
+			{
+				Query:                           "SELECT diff_type, COUNT(*) FROM dolt_diff('HEAD~', 'HEAD', 't') GROUP BY diff_type ORDER BY diff_type;",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "no row can pair across",
+				Expected:                        []sql.Row{{"added", 2}, {"removed", 1}},
+			},
+			{
+				Query:                           "SELECT diff_type, COUNT(*) FROM dolt_diff('HEAD', 'HEAD~', 't') GROUP BY diff_type ORDER BY diff_type;",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "no row can pair across",
+				Expected:                        []sql.Row{{"added", 1}, {"removed", 2}},
 			},
 		},
 	},
@@ -3835,6 +4398,13 @@ var DiffSummaryTableFunctionScriptTests = []queries.ScriptTest{
 				ExpectedWarningsCount:           1,
 				ExpectedWarningMessageSubstring: "some rows have a duplicate or NULL primary key across the primary key change",
 				Expected:                        []sql.Row{{"t", 1, 1}},
+			},
+			{
+				Query:                           "SELECT diff_type, from_a, from_b, to_a, to_b FROM dolt_diff('HEAD~1', 'HEAD', 't') ORDER BY diff_type;",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "some rows have a duplicate or NULL primary key across the primary key change",
+				Expected:                        []sql.Row{{"added", nil, nil, 1, 10}, {"removed", 1, nil, nil, nil}},
 			},
 		},
 	},
@@ -5066,6 +5636,30 @@ var UnscopedDiffSystemTableScriptTests = []queries.ScriptTest{
 
 var ColumnDiffSystemTableScriptTests = []queries.ScriptTest{
 	{
+		Name: "primary key type change from INT to BIGINT does not fail dolt_column_diff",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT PRIMARY KEY, v INT);",
+			"INSERT INTO t VALUES (1, 10);",
+			"CALL DOLT_COMMIT('-Am', 'initial');",
+			"ALTER TABLE t MODIFY COLUMN a BIGINT;",
+			"UPDATE t SET v = 11 WHERE a = 1;",
+			"CALL DOLT_COMMIT('-am', 'widen pk to bigint');",
+			"INSERT INTO t VALUES (2, 20);",
+			"CALL DOLT_COMMIT('-am', 'after bigint');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: "SELECT table_name, column_name, diff_type FROM dolt_column_diff WHERE table_name = 't' ORDER BY column_name, diff_type;",
+				Expected: []sql.Row{
+					{"t", "a", "added"},
+					{"t", "a", "modified"},
+					{"t", "v", "added"},
+					{"t", "v", "modified"},
+				},
+			},
+		},
+	},
+	{
 		Name: "table changes - commit history",
 		SetUpScript: []string{
 			"create table modifiedTable (a int primary key, b int);",
@@ -6283,14 +6877,25 @@ var CommitDiffSystemTableScriptTests = []queries.ScriptTest{
 			"insert into t values (7, 8);",
 			"set @Commit4 = '';",
 			"CALL DOLT_COMMIT_HASH_OUT(@Commit4, '-am', 'adding more data');",
+
+			"update t set pk = 10 where c1 = 2;",
+			"CALL DOLT_COMMIT_HASH_OUT(@nonKeyUpdate, '-am', 'updating a non-key column');",
 		},
 		Assertions: []queries.ScriptTestAssertion{
 			{
-				Query:                           "select * from dolt_commit_diff_t where from_commit=@Commit1 and to_commit=@Commit4;",
+				Query:    "SELECT to_pk, to_c1, from_pk, from_c1, diff_type FROM dolt_commit_diff_t WHERE from_commit=@Commit4 AND to_commit=@nonKeyUpdate;",
+				Expected: []sql.Row{{10, 2, 1, 2, "modified"}},
+			},
+			{
+				Query:                           "SELECT to_pk, to_c1, from_pk, from_c1, diff_type FROM dolt_commit_diff_t WHERE from_commit=@Commit1 AND to_commit=@Commit2 ORDER BY diff_type, COALESCE(to_pk, from_pk);",
 				ExpectedWarning:                 1105,
 				ExpectedWarningsCount:           1,
-				ExpectedWarningMessageSubstring: "cannot render full diff between commits",
-				SkipResultsCheck:                true,
+				ExpectedWarningMessageSubstring: "no row can pair across",
+				Expected:                        []sql.Row{{1, 2, nil, nil, "added"}, {3, 4, nil, nil, "added"}, {5, 6, nil, nil, "added"}, {nil, nil, 1, 2, "removed"}, {nil, nil, 3, 4, "removed"}},
+			},
+			{
+				Query:    "SELECT to_pk, to_c1, from_pk, from_c1, diff_type FROM dolt_commit_diff_t WHERE from_commit=@Commit1 AND to_commit=@Commit4;",
+				Expected: []sql.Row{{5, 6, nil, nil, "added"}, {7, 8, nil, nil, "added"}},
 			},
 			{
 				Query:    "SELECT to_pk, to_c1, from_pk, from_c1, diff_type FROM DOLT_commit_DIFF_t where from_commit=@Commit3 and to_commit=@Commit4;",
@@ -6393,6 +6998,20 @@ var CommitDiffSystemTableScriptTests = []queries.ScriptTest{
 			{
 				Query:    "SELECT to_pk FROM dolt_commit_diff_t WHERE to_commit = (SELECT commit_hash FROM dolt_log WHERE 1 = 0) AND from_commit = HASHOF('HEAD~');",
 				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
+		Name:        "filtering commit diffs on a new key column returns all rows",
+		SetUpScript: addedPrimaryKeyColumnScript(),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT diff_type, from_a, from_v, to_a, to_v, to_c FROM dolt_commit_diff_t WHERE to_commit = @keyChanged AND from_commit = @beforeKeyChange ORDER BY to_a;",
+				Expected: []sql.Row{{"modified", 1, 10, 1, 11, 0}, {"modified", 2, 20, 2, 20, 0}},
+			},
+			{
+				Query:    "SELECT diff_type, from_a, from_v, to_a, to_v, to_c FROM dolt_commit_diff_t WHERE to_commit = @keyChanged AND from_commit = @beforeKeyChange AND to_c = 0 ORDER BY to_a;",
+				Expected: []sql.Row{{"modified", 1, 10, 1, 11, 0}, {"modified", 2, 20, 2, 20, 0}},
 			},
 		},
 	},

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/dolthub/go-mysql-server/sql"
@@ -633,10 +634,69 @@ type DiffPartition struct {
 	// fromSch and toSch are usually identical. It is the schema of the table at head.
 	toSch   schema.Schema
 	fromSch schema.Schema
-	ranges  []prolly.Range
+	ranges []prolly.Range
+	// rangeSch is the schema whose primary key orders ranges. It is nil
+	// when ranges is nil.
+	rangeSch schema.Schema
+	// plan holds the key-match plan computed by isDiffablePartition so
+	// newProllyDiffIter does not re-derive it.
+	plan *diff.KeyMatchPlan
+	// suppressWarnings disables unmatched-row warnings for internal callers
+	// such as dolt_column_diff.
+	suppressWarnings bool
+	// alignmentCache optionally caches the aligned maps across repeated
+	// iterator creations for the same table pair.
+	alignmentCache *AlignmentCache
 }
 
-func NewDiffPartition(to, from *doltdb.Table, toName, fromName string, toDate, fromDate *types.Timestamp, toSch, fromSch schema.Schema, ranges []prolly.Range) *DiffPartition {
+// AlignmentCache caches the most recent primary-key alignment keyed by both
+// sides' row-map and schema hashes so repeated lookups against the same commit
+// pair do not rekey the table on every iterator creation.
+type AlignmentCache struct {
+	mu          sync.Mutex
+	fromHash    hash.Hash
+	toHash      hash.Hash
+	fromSchHash hash.Hash
+	toSchHash   hash.Hash
+	aligned     diff.Alignment
+	valid       bool
+}
+
+// Align returns the cached alignment when both row-map and schema hashes match,
+// or computes and caches it via diff.AlignWithPlan.
+func (c *AlignmentCache) Align(ctx context.Context, plan diff.KeyMatchPlan, from, to prolly.Map, fromSch, toSch schema.Schema, fromSchHash, toSchHash hash.Hash) (diff.Alignment, error) {
+	var fh, th hash.Hash
+	if from.Node() != nil {
+		fh = from.HashOf()
+	}
+	if to.Node() != nil {
+		th = to.HashOf()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.valid && c.fromHash == fh && c.toHash == th && c.fromSchHash == fromSchHash && c.toSchHash == toSchHash {
+		return c.aligned, nil
+	}
+	aligned, err := diff.AlignWithPlan(ctx, plan, from, to, fromSch, toSch)
+	if err != nil {
+		return diff.Alignment{}, err
+	}
+	c.fromHash, c.toHash = fh, th
+	c.fromSchHash, c.toSchHash = fromSchHash, toSchHash
+	c.aligned, c.valid = aligned, true
+	return aligned, nil
+}
+
+// WithAlignmentCache attaches a shared AlignmentCache to dp.
+func (dp *DiffPartition) WithAlignmentCache(cache *AlignmentCache) *DiffPartition {
+	dp.alignmentCache = cache
+	return dp
+}
+
+// NewDiffPartition returns a sql.Partition that diffs to against from.
+// Optional ranges narrow the diff to rows whose key, encoded under the primary
+// key of rangeSch, falls in a range. Nil ranges diff every row.
+func NewDiffPartition(to, from *doltdb.Table, toName, fromName string, toDate, fromDate *types.Timestamp, toSch, fromSch schema.Schema, ranges []prolly.Range, rangeSch schema.Schema) *DiffPartition {
 	return &DiffPartition{
 		to:       to,
 		from:     from,
@@ -647,6 +707,7 @@ func NewDiffPartition(to, from *doltdb.Table, toName, fromName string, toDate, f
 		toSch:    toSch,
 		fromSch:  fromSch,
 		ranges:   ranges,
+		rangeSch: rangeSch,
 	}
 }
 
@@ -656,48 +717,58 @@ func (dp DiffPartition) Key() []byte {
 }
 
 func (dp DiffPartition) GetRowIter(ctx *sql.Context) (sql.RowIter, error) {
-	return newProllyDiffIter(ctx, dp, dp.fromSch, dp.toSch, dp.ranges)
+	iter, err := newProllyDiffIter(ctx, dp, dp.fromSch, dp.toSch, dp.ranges)
+	if schema.IsPrimaryKeyAlignmentError(err) {
+		if !dp.suppressWarnings {
+			dp.warnUnalignable(ctx, err)
+		}
+		return sql.RowsToRowIter(), nil
+	}
+	return iter, err
 }
 
-// isDiffablePartition checks if the commit pair for this partition is "diffable".
-//
-// simpleDiff is returned when [schema.ComparePrimaryKeys] does not return
-// [schema.PrimaryKeysDiffer]. fuzzyDiff is returned when the keys can still be
-// mapped by [schema.MapSchemaBasedOnTagAndName]. Neither is returned when the
-// partition cannot be diffed.
-func (dp *DiffPartition) isDiffablePartition(ctx *sql.Context) (simpleDiff bool, fuzzyDiff bool, err error) {
+func (dp DiffPartition) warnUnalignable(ctx *sql.Context, alignErr error) {
+	if alignErr != nil {
+		ctx.Warn(PrimaryKeyChangeWarningCode, PrimaryKeyChangeWarning+": %s", dp.fromName, dp.toName, alignErr.Error())
+		return
+	}
+	ctx.Warn(PrimaryKeyChangeWarningCode, PrimaryKeyChangeWarning, dp.fromName, dp.toName)
+}
+
+// isDiffablePartition reports whether the partition can be diffed and returns
+// the diff.KeyMatchPlan for newProllyDiffIter. When not diffable due to an
+// unalignable primary key change, alignErr holds the specific reason.
+func (dp DiffPartition) isDiffablePartition(ctx *sql.Context) (diff.KeyMatchPlan, error, bool, error) {
 	// dp.to is nil when a table has been deleted previously. In this case, we return
 	// false, to stop processing diffs, since that previously deleted table is considered
 	// a logically different table and we don't want to mix the diffs together.
 	if dp.to == nil {
-		return false, false, nil
+		return diff.KeyMatchPlan{}, nil, false, nil
 	}
 
 	// dp.from is nil when the to commit created a new table
 	if dp.from == nil {
-		return true, false, nil
+		return diff.KeyMatchPlan{Mode: diff.KeyMatchDirect}, nil, true, nil
 	}
 
 	fromSch, err := dp.from.GetSchema(ctx)
 	if err != nil {
-		return false, false, err
+		return diff.KeyMatchPlan{}, nil, false, err
 	}
 
 	toSch, err := dp.to.GetSchema(ctx)
 	if err != nil {
-		return false, false, err
+		return diff.KeyMatchPlan{}, nil, false, err
 	}
 
-	easyDiff := schema.ComparePrimaryKeys(fromSch, toSch) != schema.PrimaryKeysDiffer
-	if easyDiff {
-		return true, false, nil
+	plan, err := diff.PlanKeyMatch(fromSch, toSch)
+	if err != nil {
+		if schema.IsPrimaryKeyAlignmentError(err) {
+			return diff.KeyMatchPlan{}, err, false, nil
+		}
+		return diff.KeyMatchPlan{}, nil, false, err
 	}
-
-	_, _, err = schema.MapSchemaBasedOnTagAndName(fromSch, toSch)
-	if err == nil {
-		return false, true, nil
-	}
-	return false, false, nil
+	return plan, nil, true, nil
 }
 
 type partitionSelectFunc func(*sql.Context, DiffPartition) (bool, error)
@@ -739,7 +810,7 @@ type DiffPartitions struct {
 	selectFunc      partitionSelectFunc
 	tblName         doltdb.TableName
 	ranges          []prolly.Range
-	stopNext        bool
+	done            bool
 }
 
 // processCommit is called in a commit iteration loop. Adds partitions when it finds a commit and its parent that have
@@ -773,6 +844,7 @@ func (dps *DiffPartitions) processCommit(ctx *sql.Context, cmHash hash.Hash, cm 
 			fromSch:  dps.fromSch,
 			toSch:    dps.toSch,
 			ranges:   dps.ranges,
+			rangeSch: dps.toSch,
 		}
 		selected, err := dps.selectFunc(ctx, partition)
 
@@ -800,10 +872,9 @@ func (dps *DiffPartitions) processCommit(ctx *sql.Context, cmHash hash.Hash, cm 
 }
 
 func (dps *DiffPartitions) Next(ctx *sql.Context) (sql.Partition, error) {
-	if dps.stopNext {
+	if dps.done {
 		return nil, io.EOF
 	}
-
 	for {
 		cmHash, optCmt, _, _, err := dps.cmItr.Next(ctx)
 		if err != nil {
@@ -835,21 +906,18 @@ func (dps *DiffPartitions) Next(ctx *sql.Context) (sql.Partition, error) {
 
 		if next != nil {
 			// If we can't diff this commit with its parent, don't traverse any lower
-			simpleDiff, fuzzyDiff, err := next.isDiffablePartition(ctx)
+			plan, alignErr, isDiffable, err := next.isDiffablePartition(ctx)
 			if err != nil {
 				return nil, err
 			}
 
-			if !simpleDiff && !fuzzyDiff {
-				ctx.Warn(PrimaryKeyChangeWarningCode, PrimaryKeyChangeWarning, next.fromName, next.toName)
+			if !isDiffable {
+				dps.done = true
+				next.warnUnalignable(ctx, alignErr)
 				return nil, io.EOF
 			}
 
-			if !simpleDiff && fuzzyDiff {
-				ctx.Warn(PrimaryKeyChangeWarningCode, PrimaryKeyChangeWarning, next.fromName, next.toName)
-				dps.stopNext = true
-			}
-
+			next.plan = &plan
 			return *next, nil
 		}
 	}
