@@ -193,8 +193,8 @@ func (tf *QueryDiffTableFunction) Children() []sql.Node {
 func (tf *QueryDiffTableFunction) compareRows(ctx *sql.Context, pkOrds []int, row1, row2 sql.Row) (int, bool, error) {
 	var cmp int
 	var err error
-	for i, pkOrd := range pkOrds {
-		cmp, err = tf.schema1[i].Type.Compare(ctx, row1[pkOrd], row2[pkOrd])
+	for _, pkOrd := range pkOrds {
+		cmp, err = tf.schema1[pkOrd].Type.Compare(ctx, row1[pkOrd], row2[pkOrd])
 		if err != nil {
 			return 0, false, err
 		}
@@ -232,23 +232,25 @@ func (tf *QueryDiffTableFunction) RowIter(ctx *sql.Context, _ sql.Row) (sql.RowI
 	return tf.pkRowIter(ctx, iter1, iter2)
 }
 
-// keyedSchemasMatch reports whether |sch1| and |sch2| project the same
-// columns with the same types and primary key, ignoring which table or
-// database each column comes from. This lets queries over different tables or
-// databases be diffed by primary key.
+// keyedSchemasMatch reports whether |sch1| and |sch2| share a matching keyed
+// schema.
+//
+// Both schemas must have the same column count, case-insensitive names, types,
+// and primary key columns, with at least one primary key column, ignoring table
+// and database sources.
 func keyedSchemasMatch(sch1, sch2 sql.Schema) bool {
 	if len(sch1) != len(sch2) {
 		return false
 	}
-	hasPk := false
+	hasPK := false
 	for i := range sch1 {
 		c1, c2 := sch1[i], sch2[i]
 		if !strings.EqualFold(c1.Name, c2.Name) || c1.PrimaryKey != c2.PrimaryKey || !c1.Type.Equals(c2.Type) {
 			return false
 		}
-		hasPk = hasPk || c1.PrimaryKey
+		hasPK = hasPK || c1.PrimaryKey
 	}
-	return hasPk
+	return hasPK
 }
 
 // keylessRowIter uses the entire row for difference comparison
