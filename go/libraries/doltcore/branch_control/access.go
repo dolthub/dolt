@@ -242,10 +242,12 @@ func (tbl *Access) Delete(database string, branch string, user string, host stri
 	}
 }
 
-// deleteBranchAdminRows removes the admin rows whose database and branch expressions are exactly |database| and
-// |branch|, after folding, whatever their user and host. Returns whether any rows were removed. Requires external
-// synchronization handling, therefore manually manage the RWMutex.
+// deleteBranchAdminRows removes the admin rows for exactly the database |database| and the branch |branch|, whatever
+// their user and host. Their expressions are the escaped names, or the names themselves as in entries added before
+// names were escaped. Returns whether any rows were removed. Requires external synchronization handling, therefore
+// manually manage the RWMutex.
 func (tbl *Access) deleteBranchAdminRows(database string, branch string) bool {
+	escapedDatabase, escapedBranch, _, _ := foldRow(EscapeExpression(database), EscapeExpression(branch), "", "")
 	database, branch, _, _ = foldRow(database, branch, "", "")
 	var rows []AccessRow
 	for iter := tbl.Iter(); ; {
@@ -253,7 +255,9 @@ func (tbl *Access) deleteBranchAdminRows(database string, branch string) bool {
 		if !ok {
 			break
 		}
-		if row.Database == database && row.Branch == branch && row.Permissions.Consolidate() == Permissions_Admin {
+		if (row.Database == escapedDatabase || row.Database == database) &&
+			(row.Branch == escapedBranch || row.Branch == branch) &&
+			row.Permissions.Consolidate() == Permissions_Admin {
 			rows = append(rows, row)
 		}
 	}

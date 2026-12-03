@@ -85,6 +85,21 @@ func TestBranchAdmins(t *testing.T) {
 		assert.Empty(t, branchUsers(controller, "mydb", "feat"))
 	})
 
+	t.Run("RemoveBranchAdmins removes escaped and unescaped entries for names with wildcard characters", func(t *testing.T) {
+		controller, alice := newTest()
+		require.NoError(t, AddBranchAdmin(alice, "my_db", "feat_1"))
+		controller.Access.RWMutex.Lock()
+		controller.Access.Insert("my_db", "feat_1", "bob", "%", Permissions_Admin)
+		controller.Access.Insert(`my\_db`, "feat-1", "carol", "%", Permissions_Admin)
+		controller.Access.Insert("my_db", "feat_%", "dave", "%", Permissions_Admin)
+		controller.Access.RWMutex.Unlock()
+		require.NoError(t, RemoveBranchAdmins(alice, "my_db", "feat_1"))
+		assert.Empty(t, branchUsers(controller, `my\_db`, `feat\_1`))
+		assert.Empty(t, branchUsers(controller, "my_db", "feat_1"))
+		assert.Equal(t, []string{"carol"}, branchUsers(controller, `my\_db`, "feat-1"))
+		assert.Equal(t, []string{"dave"}, branchUsers(controller, "my_db", "feat_%"))
+	})
+
 	t.Run("RemoveBranchAdmins keeps other entries", func(t *testing.T) {
 		controller, alice := newTest()
 		controller.Access.RWMutex.Lock()
