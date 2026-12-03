@@ -379,8 +379,6 @@ func (t *TempTable) DropIndex(ctx *sql.Context, indexName string) error {
 		return err
 	}
 	t.table = newTable
-	// Publish the updated table to the write session so its editor doesn't
-	// replace it with the stale schema on the next write.
 	_, err = t.writeSession.FlushTable(ctx, doltdb.TableName{Name: t.tableName}, t.table)
 	return err
 }
@@ -400,8 +398,6 @@ func (t *TempTable) RenameIndex(ctx *sql.Context, fromIndexName string, toIndexN
 		return err
 	}
 	t.table = newTable
-	// Publish the updated table to the write session so its editor doesn't
-	// replace it with the stale schema on the next write.
 	_, err = t.writeSession.FlushTable(ctx, doltdb.TableName{Name: t.tableName}, t.table)
 	return err
 }
@@ -478,8 +474,6 @@ func (t *TempTable) CreateCheck(ctx *sql.Context, check *sql.CheckDefinition) er
 		return err
 	}
 	t.sch = sch
-	// Publish the updated table to the write session so its editor doesn't
-	// replace it with the stale schema on the next write.
 	_, err = t.writeSession.FlushTable(ctx, doltdb.TableName{Name: t.tableName}, t.table)
 	return err
 }
@@ -493,8 +487,6 @@ func (t *TempTable) DropCheck(ctx *sql.Context, chName string) error {
 	if err != nil {
 		return err
 	}
-	// Publish the updated table to the write session so its editor doesn't
-	// replace it with the stale schema on the next write.
 	_, err = t.writeSession.FlushTable(ctx, doltdb.TableName{Name: t.tableName}, t.table)
 	return err
 }
