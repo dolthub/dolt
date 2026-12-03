@@ -339,15 +339,12 @@ EOF
     dolt commit -m "test"
 
     # Create a mock SSH that logs the remote command and rewrites the
-    # custom dolt path back to the real binary so it can actually execute.
-    export REAL_DOLT_BIN="$(command -v dolt)"
-    [ -n "$REAL_DOLT_BIN" ]
-
+    # custom dolt path to the dolt on PATH so it can actually execute.
     cat > "$BATS_TEST_TMPDIR/mock_ssh_exec" <<'MOCK'
 #!/bin/bash
 COMMAND="${@: -1}"
 echo "$COMMAND" >> "$BATS_TEST_TMPDIR/exec_path.log"
-COMMAND=$(echo "$COMMAND" | sed "s|/nonsense/path/to/dolt|$REAL_DOLT_BIN|")
+COMMAND=$(echo "$COMMAND" | sed "s|/nonsense/path/to/dolt|dolt|")
 exec $COMMAND
 MOCK
     chmod +x "$BATS_TEST_TMPDIR/mock_ssh_exec"
