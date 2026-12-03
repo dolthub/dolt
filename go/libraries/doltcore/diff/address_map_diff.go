@@ -15,7 +15,6 @@
 package diff
 
 import (
-	"bytes"
 	"context"
 	"io"
 	"iter"
@@ -26,14 +25,6 @@ import (
 	"github.com/dolthub/dolt/go/store/prolly"
 	"github.com/dolthub/dolt/go/store/prolly/tree"
 )
-
-type byteOrder struct{}
-
-var _ tree.Ordering[[]byte] = byteOrder{}
-
-func (byteOrder) Compare(_ context.Context, left, right []byte) (int, error) {
-	return bytes.Compare(left, right), nil
-}
 
 // AddressMapDiff represents a single changed entry between two prolly.AddressMaps.
 type AddressMapDiff struct {
@@ -51,7 +42,7 @@ func DiffAddressMaps(ctx context.Context, from, to prolly.AddressMap) iter.Seq2[
 			return
 		}
 
-		differ, err := tree.DifferFromRoots[[]byte](ctx, from.NodeStore(), to.NodeStore(), from.Node(), to.Node(), byteOrder{}, false)
+		differ, err := tree.DifferFromRoots(ctx, from.NodeStore(), to.NodeStore(), from.Node(), to.Node(), prolly.Lexicographic{}, false)
 		if err != nil {
 			yield(AddressMapDiff{}, err)
 			return
