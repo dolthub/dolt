@@ -16,6 +16,7 @@ package branch_control
 
 import (
 	"math"
+	"strings"
 	"sync"
 	"unicode/utf8"
 
@@ -55,6 +56,24 @@ var indexPool = &sync.Pool{
 type MatchExpression struct {
 	CollectionIndex uint32  // CollectionIndex represents this expression's index in its parent slice.
 	SortOrders      []int32 // These are the sort orders that will be compared against when matching a given rune.
+}
+
+// EscapeExpression returns the expression that matches exactly |str|, by escaping the characters that expressions
+// otherwise treat as wildcards or as the escape character.
+func EscapeExpression(str string) string {
+	if !strings.ContainsAny(str, `\%_`) {
+		return str
+	}
+	var sb strings.Builder
+	sb.Grow(len(str))
+	for _, r := range str {
+		switch r {
+		case '\\', '%', '_':
+			sb.WriteRune('\\')
+		}
+		sb.WriteRune(r)
+	}
+	return sb.String()
 }
 
 // FoldExpression folds the given expression into its smallest form. Expressions have two wildcard operators:

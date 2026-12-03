@@ -273,7 +273,7 @@ func CheckAccessForBranch(ctx context.Context, database, branch string, flags Pe
 			continue
 		}
 		// Get the permissions for the branch, user, and host combination
-		_, perms := controller.Access.Match(database, b, user, host)
+		_, perms := controller.Access.MatchNames(database, b, user, host)
 		if perms&flags != flags {
 			return ErrIncorrectPermissions.New(user, host, b)
 		}
@@ -360,7 +360,7 @@ func CanDeleteBranch(ctx context.Context, branchName string) error {
 			continue
 		}
 		// Get the permissions for the branch, user, and host combination
-		_, perms := controller.Access.Match(database, b, user, host)
+		_, perms := controller.Access.MatchNames(database, b, user, host)
 		// If the user has the write or admin flags, then we allow access
 		if (perms&Permissions_Write != Permissions_Write) && (perms&Permissions_Admin != Permissions_Admin) {
 			return ErrCannotDeleteBranch.New(user, host, branchName)
@@ -371,7 +371,8 @@ func CanDeleteBranch(ctx context.Context, branchName string) error {
 
 // AddAdminForContext adds an entry in the access table for the user represented by the given context. If the
 // context is missing some functionality that is needed to perform the addition, such as a user or the Controller, then
-// this simply returns.
+// this simply returns. The entry matches exactly the database, branch and user, even if their names contain characters
+// that expressions treat as wildcards, and the host of the user's account.
 func AddAdminForContext(ctx context.Context, branchName string) error {
 	branchAwareSession := GetBranchAwareSession(ctx)
 	if branchAwareSession == nil {
@@ -387,13 +388,14 @@ func AddAdminForContext(ctx context.Context, branchName string) error {
 	database := getDatabaseNameOnly(branchAwareSession.GetCurrentDatabase())
 	// Check if we already have admin permissions for the given branch, as there's no need to do another insertion if so
 	controller.Access.RWMutex.RLock()
-	_, modPerms := controller.Access.Match(database, branchName, user, host)
+	_, modPerms := controller.Access.MatchNames(database, branchName, user, host)
 	controller.Access.RWMutex.RUnlock()
 	if modPerms&Permissions_Admin == Permissions_Admin {
 		return nil
 	}
 	controller.Access.RWMutex.Lock()
-	controller.Access.Insert(database, branchName, user, host, Permissions_Admin)
+	controller.Access.Insert(EscapeExpression(database), EscapeExpression(branchName), EscapeExpression(user), host,
+		Permissions_Admin)
 	controller.Access.RWMutex.Unlock()
 	return SaveData(ctx)
 }
