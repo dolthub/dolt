@@ -3660,6 +3660,183 @@ var SchemaChangeTestsForJsonConflicts = []MergeScriptTest{
 			},
 		},
 	},
+	// Reproduction from https://github.com/dolthub/dolt/issues/12260
+	{
+		Name: "json merge conflicts when both sides modify a key that is a prefix-sibling of an object one side edits",
+		AncSetUpScript: []string{
+			"set autocommit = 0;",
+			"CREATE table t (pk int primary key, j json);",
+			`INSERT into t values (1, '{"a": {"q": 1}, "ab": 0}');`,
+		},
+		LeftSetUpScript: []string{
+			`update t set j = JSON_SET(j, '$.ab', 1);`,
+		},
+		RightSetUpScript: []string{
+			`update t set j = JSON_SET(j, '$.ab', 2, '$.a.q', 2);`,
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select * from dolt_preview_merge_conflicts_summary('main', 'right');",
+				Expected: []sql.Row{{"t", uint64(1), uint64(0)}},
+			},
+			{
+				Query:    "call dolt_merge('right');",
+				Expected: []sql.Row{{"", 0, 1, "conflicts found"}},
+			},
+			{
+				Query:    "select base_j, our_j, their_j from dolt_conflicts_t;",
+				Expected: []sql.Row{{`{"a": {"q": 1}, "ab": 0}`, `{"a": {"q": 1}, "ab": 1}`, `{"a": {"q": 2}, "ab": 2}`}},
+			},
+		},
+	},
+	{
+		Name: "json merge combines disjoint edits to an object and its prefix-sibling",
+		AncSetUpScript: []string{
+			"set autocommit = 0;",
+			"CREATE table t (pk int primary key, j json);",
+			`INSERT into t values (1, '{"a": {"q": 1}, "ab": 0}');`,
+		},
+		LeftSetUpScript: []string{
+			`update t set j = JSON_SET(j, '$.ab', 1);`,
+		},
+		RightSetUpScript: []string{
+			`update t set j = JSON_SET(j, '$.a.q', 2);`,
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('right');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "select j from t;",
+				Expected: []sql.Row{{`{"a": {"q": 2}, "ab": 1}`}},
+			},
+		},
+	},
+	{
+		Name: "json merge conflict on a deeply nested key reports the whole documents",
+		AncSetUpScript: []string{
+			"set autocommit = 0;",
+			"CREATE table t (pk int primary key, j json);",
+			`INSERT into t values (1, '{"m": {"i": {"v": "o"}}, "x": 0}');`,
+		},
+		LeftSetUpScript: []string{
+			`update t set j = JSON_SET(j, '$.m.i.v', "l", '$.x', 1);`,
+		},
+		RightSetUpScript: []string{
+			`update t set j = JSON_SET(j, '$.m.i.v', "r");`,
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select * from dolt_preview_merge_conflicts_summary('main', 'right');",
+				Expected: []sql.Row{{"t", uint64(1), uint64(0)}},
+			},
+			{
+				Query:    "call dolt_merge('right');",
+				Expected: []sql.Row{{"", 0, 1, "conflicts found"}},
+			},
+			{
+				Query:    "select base_j, our_j, their_j from dolt_conflicts_t;",
+				Expected: []sql.Row{{`{"m": {"i": {"v": "o"}}, "x": 0}`, `{"m": {"i": {"v": "l"}}, "x": 1}`, `{"m": {"i": {"v": "r"}}, "x": 0}`}},
+			},
+		},
+	},
+	{
+		Name: "json merge keeps the removal of two array elements",
+		AncSetUpScript: []string{
+			"set autocommit = 0;",
+			"CREATE table t (pk int primary key, j json);",
+			`INSERT into t values (1, '{"a": [1, 2, 3, 4], "x": 0}');`,
+		},
+		LeftSetUpScript: []string{
+			`update t set j = JSON_SET(j, '$.x', 1);`,
+		},
+		RightSetUpScript: []string{
+			`update t set j = JSON_REMOVE(j, '$.a[3]', '$.a[2]');`,
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('right');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "select j from t;",
+				Expected: []sql.Row{{`{"a": [1, 2], "x": 1}`}},
+			},
+		},
+	},
+	{
+		Name: "json merge keeps an emptied array",
+		AncSetUpScript: []string{
+			"set autocommit = 0;",
+			"CREATE table t (pk int primary key, j json);",
+			`INSERT into t values (1, '{"a": [1, 2, 3], "x": 0}');`,
+		},
+		LeftSetUpScript: []string{
+			`update t set j = JSON_SET(j, '$.x', 1);`,
+		},
+		RightSetUpScript: []string{
+			`update t set j = JSON_SET(j, '$.a', JSON_ARRAY());`,
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('right');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "select j from t;",
+				Expected: []sql.Row{{`{"a": [], "x": 1}`}},
+			},
+		},
+	},
+	{
+		Name: "json merge keeps an append to an empty array",
+		AncSetUpScript: []string{
+			"set autocommit = 0;",
+			"CREATE table t (pk int primary key, j json);",
+			`INSERT into t values (1, '{"a": [], "x": 0}');`,
+		},
+		LeftSetUpScript: []string{
+			`update t set j = JSON_SET(j, '$.x', 1);`,
+		},
+		RightSetUpScript: []string{
+			`update t set j = JSON_ARRAY_APPEND(j, '$.a', 1);`,
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('right');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "select j from t;",
+				Expected: []sql.Row{{`{"a": [1], "x": 1}`}},
+			},
+		},
+	},
+	{
+		Name: "json merge keeps an append to a nested empty array",
+		AncSetUpScript: []string{
+			"set autocommit = 0;",
+			"CREATE table t (pk int primary key, j json);",
+			`INSERT into t values (1, '{"a": [[]], "x": 0}');`,
+		},
+		LeftSetUpScript: []string{
+			`update t set j = JSON_SET(j, '$.x', 1);`,
+		},
+		RightSetUpScript: []string{
+			`update t set j = JSON_ARRAY_APPEND(j, '$.a[0]', 1);`,
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('right');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "select j from t;",
+				Expected: []sql.Row{{`{"a": [[1]], "x": 1}`}},
+			},
+		},
+	},
 }
 
 // These tests are not run because they cause panics during set-up.

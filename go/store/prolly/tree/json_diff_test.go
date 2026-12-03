@@ -276,39 +276,42 @@ func runTest(t *testing.T, test JsonDiffTest) {
 	}
 }
 
-func TestCompareJsonDiffKeys(t *testing.T) {
-	// path builds a diff key from a sequence of object keys (string) and array indexes (int).
-	path := func(elements ...interface{}) []byte {
-		key := jsonLocationKey{byte(startOfValue)}
-		for _, element := range elements {
-			switch e := element.(type) {
-			case string:
-				key = key.appendObjectKeyString(e)
-			case int:
-				key = key.appendArrayIndex(e)
-			}
+// jsonDiffKey builds a diff key from a sequence of object keys (string) and array indexes (int).
+func jsonDiffKey(elements ...interface{}) []byte {
+	key := jsonLocationKey{byte(startOfValue)}
+	for _, element := range elements {
+		switch e := element.(type) {
+		case string:
+			key = key.appendObjectKeyString(e)
+		case int:
+			key = key.appendArrayIndex(e)
 		}
-		return key
 	}
+	return key
+}
 
+func TestCompareJsonDiffKeys(t *testing.T) {
 	// Each path must sort strictly before all of the paths that follow it.
 	ordered := [][]byte{
-		path(),
-		path("a"),
-		path("a", 1),
-		path("a", 2),
-		path("a", 10),
-		path("a", 240),
-		path("a", 241),
-		path("a", 300),
-		path("a", 3000),
-		path("a", 70000),
-		path("a", "q"),
-		path("a", "q", 0),
-		path("a1"),
-		path("ab"),
-		path("ab", "a"),
-		path("b"),
+		jsonDiffKey(),
+		jsonDiffKey(""),
+		jsonDiffKey("", "q"),
+		jsonDiffKey("a"),
+		jsonDiffKey("a", 1),
+		jsonDiffKey("a", 2),
+		jsonDiffKey("a", 10),
+		jsonDiffKey("a", 240),
+		jsonDiffKey("a", 241),
+		jsonDiffKey("a", 300),
+		jsonDiffKey("a", 3000),
+		jsonDiffKey("a", 70000),
+		jsonDiffKey("a", "q"),
+		jsonDiffKey("a", "q", 0),
+		jsonDiffKey("a1"),
+		jsonDiffKey("ab"),
+		jsonDiffKey("ab", "a"),
+		jsonDiffKey("a\u00e9"),
+		jsonDiffKey("b"),
 	}
 	for i, left := range ordered {
 		for j, right := range ordered {
@@ -364,5 +367,28 @@ func TestJsonDiffEmitsKeysInComparatorOrder(t *testing.T) {
 			}
 			require.Equal(t, 305, count)
 		})
+	}
+}
+
+func TestJsonKeyArrayParent(t *testing.T) {
+	tests := []struct {
+		key            []byte
+		parent         []byte
+		isArrayElement bool
+	}{
+		{key: jsonDiffKey()},
+		{key: jsonDiffKey("a")},
+		{key: jsonDiffKey("a", "b")},
+		{key: jsonDiffKey(0), parent: jsonDiffKey(), isArrayElement: true},
+		{key: jsonDiffKey("a", 1), parent: jsonDiffKey("a"), isArrayElement: true},
+		{key: jsonDiffKey("a", 300), parent: jsonDiffKey("a"), isArrayElement: true},
+		{key: jsonDiffKey("a", 1, "b")},
+		{key: jsonDiffKey("a", 1, 2), parent: jsonDiffKey("a", 1), isArrayElement: true},
+		{key: jsonDiffKey("", 0), parent: jsonDiffKey(""), isArrayElement: true},
+	}
+	for _, test := range tests {
+		parent, isArrayElement := JsonKeyArrayParent(test.key)
+		assert.Equal(t, test.isArrayElement, isArrayElement, "key %v", test.key)
+		assert.Equal(t, test.parent, parent, "key %v", test.key)
 	}
 }
