@@ -248,6 +248,18 @@ func dumpSchemaElements(ctx *sql.Context, eng *engine.SqlEngine, root doltdb.Roo
 	return nil
 }
 
+// writeWithDelimiter writes |stmt| under a custom delimiter, so that semicolons in a BEGIN ... END body do not split
+// it when the dump is loaded. The delimiter is |base|, suffixed as needed so that it does not appear anywhere in
+// |stmt|, compared case-insensitively.
+func writeWithDelimiter(writer io.Writer, base, stmt string) error {
+	upper := strings.ToUpper(stmt)
+	delim := base
+	for i := 1; strings.Contains(upper, delim); i++ {
+		delim = fmt.Sprintf("%s_%d", base, i)
+	}
+	return iohelp.WriteLine(writer, fmt.Sprintf("delimiter %s\n%s;\n%s\ndelimiter ;", delim, stmt, delim))
+}
+
 func dumpProcedures(sqlCtx *sql.Context, engine *engine.SqlEngine, root doltdb.RootValue, writer io.WriteCloser) (rerr error) {
 	_, _, ok, err := doltdb.GetTableInsensitive(sqlCtx, root, doltdb.TableName{Name: doltdb.ProceduresTableName})
 	if err != nil {
@@ -298,17 +310,7 @@ func dumpProcedures(sqlCtx *sql.Context, engine *engine.SqlEngine, root doltdb.R
 			return err
 		}
 
-		err = iohelp.WriteLine(writer, "delimiter END_PROCEDURE")
-		if err != nil {
-			return err
-		}
-
-		err = iohelp.WriteLine(writer, fmt.Sprintf("%s;", row[stmtColIdx]))
-		if err != nil {
-			return err
-		}
-
-		err = iohelp.WriteLine(writer, "END_PROCEDURE\ndelimiter ;")
+		err = writeWithDelimiter(writer, "END_PROCEDURE", fmt.Sprintf("%s", row[stmtColIdx]))
 		if err != nil {
 			return err
 		}
@@ -386,19 +388,7 @@ func dumpTriggers(sqlCtx *sql.Context, engine *engine.SqlEngine, root doltdb.Roo
 			return fmt.Errorf("unexpected type for doltdb.SchemasTablesFragmentCol, expected string, got %T", row[fragColIdx])
 		}
 
-		// A trigger body can be a BEGIN ... END block containing semicolons, so change the delimiter the same way
-		// procedures are dumped. Otherwise the statement is split at the first semicolon when the dump is loaded.
-		err = iohelp.WriteLine(writer, "delimiter END_TRIGGER")
-		if err != nil {
-			return err
-		}
-
-		err = iohelp.WriteLine(writer, fmt.Sprintf("%s;", fragCol))
-		if err != nil {
-			return err
-		}
-
-		err = iohelp.WriteLine(writer, "END_TRIGGER\ndelimiter ;")
+		err = writeWithDelimiter(writer, "END_TRIGGER", fragCol)
 		if err != nil {
 			return err
 		}
