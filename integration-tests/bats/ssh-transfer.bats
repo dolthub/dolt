@@ -21,7 +21,7 @@ exec $COMMAND 2> >(tee -a "$BATS_TEST_TMPDIR/transfer_stderr.log" >&2)
 EOF
     chmod +x "$BATS_TEST_TMPDIR/mock_ssh"
 
-    export DOLT_SSH_COMMAND="$BATS_TEST_TMPDIR/mock_ssh"
+    export DOLT_SSH_COMMAND="$(scriptcommand "$BATS_TEST_TMPDIR/mock_ssh")"
 }
 
 teardown() {
@@ -311,7 +311,7 @@ COMMAND="${@: -1}"
 exec $COMMAND 2>/dev/null
 EOF
     chmod +x "$BATS_TEST_TMPDIR/custom_ssh"
-    export DOLT_SSH_COMMAND="$BATS_TEST_TMPDIR/custom_ssh"
+    export DOLT_SSH_COMMAND="$(scriptcommand "$BATS_TEST_TMPDIR/custom_ssh")"
 
     mkdir "repo_env_test"
     cd "repo_env_test"
@@ -339,20 +339,17 @@ EOF
     dolt commit -m "test"
 
     # Create a mock SSH that logs the remote command and rewrites the
-    # custom dolt path back to the real binary so it can actually execute.
-    export REAL_DOLT_BIN="$(command -v dolt)"
-    [ -n "$REAL_DOLT_BIN" ]
-
+    # custom dolt path to the dolt on PATH so it can actually execute.
     cat > "$BATS_TEST_TMPDIR/mock_ssh_exec" <<'MOCK'
 #!/bin/bash
 COMMAND="${@: -1}"
 echo "$COMMAND" >> "$BATS_TEST_TMPDIR/exec_path.log"
-COMMAND=$(echo "$COMMAND" | sed "s|/nonsense/path/to/dolt|$REAL_DOLT_BIN|")
+COMMAND=$(echo "$COMMAND" | sed "s|/nonsense/path/to/dolt|dolt|")
 exec $COMMAND
 MOCK
     chmod +x "$BATS_TEST_TMPDIR/mock_ssh_exec"
 
-    export DOLT_SSH_COMMAND="$BATS_TEST_TMPDIR/mock_ssh_exec"
+    export DOLT_SSH_COMMAND="$(scriptcommand "$BATS_TEST_TMPDIR/mock_ssh_exec")"
     export DOLT_SSH_EXEC_PATH="/nonsense/path/to/dolt"
 
     cd ..
@@ -564,7 +561,7 @@ MOCK
     dolt add .
     dolt commit -m "initial bare test"
 
-    dolt backup add bac1 "file://$BATS_TEST_TMPDIR/bare_backup"
+    dolt backup add bac1 "$(fileurl "$BATS_TEST_TMPDIR/bare_backup")"
     dolt backup sync bac1
 
     cd "$BATS_TEST_TMPDIR"
@@ -591,7 +588,7 @@ MOCK
     dolt add .
     dolt commit -m "initial"
 
-    dolt backup add bac1 "file://$BATS_TEST_TMPDIR/bare_pull_backup"
+    dolt backup add bac1 "$(fileurl "$BATS_TEST_TMPDIR/bare_pull_backup")"
     dolt backup sync bac1
 
     cd "$BATS_TEST_TMPDIR"
@@ -623,7 +620,7 @@ MOCK
     dolt add .
     dolt commit -m "initial"
 
-    dolt backup add bac1 "file://$BATS_TEST_TMPDIR/bare_push_backup"
+    dolt backup add bac1 "$(fileurl "$BATS_TEST_TMPDIR/bare_push_backup")"
     dolt backup sync bac1
 
     cd "$BATS_TEST_TMPDIR"
@@ -683,10 +680,35 @@ MOCK
 
     # Restore from the bare repository using dolt backup restore.
     cd "$BATS_TEST_TMPDIR"
-    run dolt backup restore "file://$BATS_TEST_TMPDIR/empty_bare_target" bare_restored
+    run dolt backup restore "$(fileurl "$BATS_TEST_TMPDIR/empty_bare_target")" bare_restored
     [ "$status" -eq 0 ]
 
     cd "bare_restored"
+    run dolt sql -r csv -q "SELECT v FROM t WHERE id=1;"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "hello" ]] || false
+}
+
+@test "ssh-transfer: push to and clone from a path containing .." {
+    mkdir "repo_dotdot_src"
+    cd "repo_dotdot_src"
+    dolt init
+    dolt sql -q "CREATE TABLE t (id INT PRIMARY KEY, v TEXT);"
+    dolt sql -q "INSERT INTO t VALUES (1, 'hello');"
+    dolt add .
+    dolt commit -m "initial"
+
+    mkdir "$BATS_TEST_TMPDIR/dotdot_target"
+    dolt remote add bare "ssh://localhost$BATS_TEST_TMPDIR/repo_dotdot_src/../dotdot_target"
+    run dolt push bare main
+    [ "$status" -eq 0 ]
+    [ -f "$BATS_TEST_TMPDIR/dotdot_target/manifest" ] || false
+
+    cd "$BATS_TEST_TMPDIR"
+    run dolt clone "ssh://localhost$BATS_TEST_TMPDIR/repo_dotdot_src/../dotdot_target" dotdot_clone
+    [ "$status" -eq 0 ]
+
+    cd "dotdot_clone"
     run dolt sql -r csv -q "SELECT v FROM t WHERE id=1;"
     [ "$status" -eq 0 ]
     [[ "$output" =~ "hello" ]] || false

@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -277,9 +278,16 @@ func NewPushOpts[C doltdb.Context](ctx C, apr *argparser.ArgParseResults, rsr Re
 			return nil, nil, ErrAllFlagCannotBeUsedWithRefSpec.New()
 		}
 
-		refSpecNames := apr.Args[1:]
+		refSpecNames := slices.Clone(apr.Args[1:])
 		// validate given refSpec names
-		for _, refSpecName := range refSpecNames {
+		for i, refSpecName := range refSpecNames {
+			if src, dest, hasDest := strings.Cut(refSpecName, ":"); src == "HEAD" {
+				refSpecName = currentBranch.GetPath()
+				if hasDest {
+					refSpecName += ":" + dest
+				}
+				refSpecNames[i] = refSpecName
+			}
 			if len(refSpecName) == 0 {
 				return nil, nil, fmt.Errorf("%w: '%s'", ref.ErrInvalidRefSpec, refSpecName)
 			}
@@ -396,6 +404,9 @@ func getPushTargetFromRefSpec(refSpec ref.RefSpec, currentBranch ref.DoltRef, re
 		}
 		remoteRef, err = GetTrackingRef(dest, *remote)
 	case ref.TagRefType:
+		if !ref.IsValidTagName(dest.GetPath()) {
+			return nil, fmt.Errorf("%w: '%s'", doltdb.ErrInvTagName, dest.GetPath())
+		}
 		if setUpstream {
 			err = ErrCannotSetUpstreamForTag
 		}
@@ -503,7 +514,8 @@ func ParseRSFromArgs(remName string, args []string) ([]ref.RemoteRefSpec, error)
 		rsStr := args[i]
 		rs, err := ref.ParseRefSpec(rsStr)
 
-		if err != nil {
+		// A tag delete refspec is only meaningful for push.
+		if tagSpec, ok := rs.(ref.TagToTagRefSpec); err != nil || ok && tagSpec.SrcRef(nil) == ref.EmptyTagRef {
 			return nil, fmt.Errorf("%w: '%s'", ErrInvalidFetchSpec, rsStr)
 		}
 

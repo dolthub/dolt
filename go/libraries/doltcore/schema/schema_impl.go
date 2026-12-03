@@ -17,6 +17,7 @@ package schema
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -684,4 +685,52 @@ func (si schemaImpl) Copy() Schema {
 	si.checkCollection = si.checkCollection.Copy()
 
 	return &si
+}
+
+// ReplaceColumnTags implements Schema.
+func (si *schemaImpl) ReplaceColumnTags(mapping map[uint64]uint64) (Schema, error) {
+	cols := si.allCols.GetColumns()
+	for oldTag, newTag := range mapping {
+		if idx, ok := si.allCols.TagToIdx[oldTag]; ok {
+			cols[idx].Tag = newTag
+		}
+	}
+
+	seen := make(map[uint64]struct{}, len(cols))
+	for _, col := range cols {
+		if _, ok := seen[col.Tag]; ok {
+			return nil, ErrColTagCollision
+		}
+		seen[col.Tag] = struct{}{}
+	}
+
+	rebuilt, err := SchemaFromCols(NewColCollection(cols...))
+	if err != nil {
+		return nil, err
+	}
+	pkOrdinals := slices.Clone(si.pkOrdinals)
+	if len(pkOrdinals) != 0 {
+		if err = rebuilt.SetPkOrdinals(pkOrdinals); err != nil {
+			return nil, err
+		}
+	}
+
+	newSch := *si
+	rebuiltImpl := rebuilt.(*schemaImpl)
+	newSch.allCols = rebuiltImpl.allCols
+	newSch.pkCols = rebuiltImpl.pkCols
+	newSch.nonPKCols = rebuiltImpl.nonPKCols
+	newSch.pkOrdinals = rebuiltImpl.pkOrdinals
+	newSch.indexCollection = rebuiltImpl.indexCollection
+	newSch.checkCollection = si.checkCollection.Copy()
+	newSch.contentHashedFields = ReplaceTags(newSch.contentHashedFields, mapping)
+	newSch.keyColumnOrders = slices.Clone(newSch.keyColumnOrders)
+
+	for _, idx := range si.indexCollection.AllIndexes() {
+		ix := *idx.(*indexImpl)
+		ix.tags = ReplaceTags(ix.tags, mapping)
+		newSch.indexCollection.AddIndex(&ix)
+	}
+
+	return &newSch, nil
 }

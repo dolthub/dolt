@@ -10,7 +10,14 @@ setup() {
   #       mapped from their physical, directory name to a valid logical/SQL database name, we create a directory
   #       that contains hyphens and whitespace. We need to create the directory on disk *before* the remote-engine
   #       sql-server starts.
-  mkdir ' drop- me-2 ' && cd ' drop- me-2 '
+  # Windows drops trailing spaces from directory names, so only use a leading space there.
+  SPACED_DB=' drop- me-2 '
+  SPACED_DB_MIXED_CASE=' DrOp- mE-2 '
+  if [ "$IS_WINDOWS" == true ]; then
+    SPACED_DB=' drop- me-2'
+    SPACED_DB_MIXED_CASE=' DrOp- mE-2'
+  fi
+  mkdir "$SPACED_DB" && cd "$SPACED_DB"
   dolt init && cd ..
 }
 
@@ -178,28 +185,28 @@ EOF
 @test "undrop: undrop non-root database with hyphen allowed in its name" {
   setup_remote_server
   dolt sql << EOF
-use \` drop- me-2 \`;
+use \`$SPACED_DB\`;
 create table t1 (pk int primary key, c1 varchar(200));
 insert into t1 values (1, "one");
 call dolt_commit('-Am', 'creating table t1');
 EOF
   run dolt sql -q "show databases;"
   [ $status -eq 0 ]
-  [[ $output =~ " drop- me-2 " ]] || false
+  [[ $output =~ "$SPACED_DB" ]] || false
 
-  dolt sql -q "drop database \` drop- me-2 \`;"
+  dolt sql -q "drop database \`$SPACED_DB\`;"
   run dolt sql -q "show databases;"
   [ $status -eq 0 ]
-  [[ ! $output =~ " drop- me-2 " ]] || false
+  [[ ! $output =~ "$SPACED_DB" ]] || false
 
   # Call dolt_undrop() with non-matching case for the database name to
   # ensure dolt_undrop() works with case-insensitive database names.
-  dolt sql -q "call dolt_undrop(' DrOp- mE-2 ');"
+  dolt sql -q "call dolt_undrop('$SPACED_DB_MIXED_CASE');"
   run dolt sql -q "show databases;"
   [ $status -eq 0 ]
-  [[ $output =~ " drop- me-2 " ]] || false
+  [[ $output =~ "$SPACED_DB" ]] || false
 
-  run dolt sql -r csv -q "select * from \` drop- me-2 \`.t1;"
+  run dolt sql -r csv -q "select * from \`$SPACED_DB\`.t1;"
   [ $status -eq 0 ]
   [[ $output =~ "1,one" ]] || false
 }

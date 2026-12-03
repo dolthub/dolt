@@ -40,7 +40,6 @@ const (
 	DoltCommitOnTransactionCommit        = "dolt_transaction_commit"
 	DoltMultiBranchCommit                = "dolt_multi_branch_commit"
 	DoltCommitOnTransactionCommitMessage = "dolt_transaction_commit_message"
-	TransactionsDisabledSysVar           = "dolt_transactions_disabled"
 	ForceTransactionCommit               = "dolt_force_transaction_commit"
 	CurrentBatchModeKey                  = "batch_mode"
 	DoltOverrideSchema                   = "dolt_override_schema"
@@ -84,11 +83,6 @@ const (
 )
 
 const URLTemplateDatabasePlaceholder = "{database}"
-
-// DefineSystemVariablesForDB defines per database dolt-session variables in the engine as necessary
-func DefineSystemVariablesForDB(name string) {
-	DefineSystemVariablesForDBInRegistry(sql.SystemVariables, name)
-}
 
 // DefineSystemVariablesForDBInRegistry defines the variables for one database
 // in the supplied engine registry.
@@ -207,12 +201,6 @@ func GetBooleanSystemVar(ctx *sql.Context, varName string) (bool, error) {
 	}
 
 	return i8 == int8(1), nil
-}
-
-// IgnoreReplicationErrors returns true if the dolt_skip_replication_errors system variable is set to true, which means
-// that errors that occur during replication should be logged and ignored.
-func IgnoreReplicationErrors() bool {
-	return IgnoreReplicationErrorsWithRegistry(sql.SystemVariables)
 }
 
 // IgnoreReplicationErrorsWithRegistry reads the current value from the owning engine.

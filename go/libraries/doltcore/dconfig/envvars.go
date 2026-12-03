@@ -18,8 +18,6 @@ const (
 	EnvPassword                      = "DOLT_CLI_PASSWORD"
 	EnvUser                          = "DOLT_CLI_USER"
 	EnvSilenceUserReqForTesting      = "DOLT_SILENCE_USER_REQ_FOR_TESTING"
-	EnvOpenAiKey                     = "OPENAI_API_KEY"
-	EnvOrcaRouterKey                 = "ORCAROUTER_API_KEY"
 	EnvDoltRemotePassword            = "DOLT_REMOTE_PASSWORD"
 	EnvEditor                        = "EDITOR"
 	EnvSqlDebugLogVerbose            = "DOLT_SQL_DEBUG_LOG_VERBOSE"
@@ -39,7 +37,6 @@ const (
 	EnvDisableGcProcedure            = "DOLT_DISABLE_GC_PROCEDURE"
 	EnvEditTableBufferRows           = "DOLT_EDIT_TABLE_BUFFER_ROWS"
 	EnvDisableFixedAccess            = "DOLT_DISABLE_FIXED_ACCESS"
-	EnvDoltAssistAgree               = "DOLT_ASSIST_AGREE"
 	EnvDoltAuthorDate                = "DOLT_AUTHOR_DATE"
 	EnvDoltAuthorName                = "DOLT_AUTHOR_NAME"
 	EnvDoltAuthorEmail               = "DOLT_AUTHOR_EMAIL"
@@ -50,6 +47,9 @@ const (
 	EnvDoltRootHost                  = "DOLT_ROOT_HOST"
 	EnvDoltRootPassword              = "DOLT_ROOT_PASSWORD"
 	EnvDoltGCScheduler               = "DOLT_GC_SCHEDULER"
+
+	// EnvDisableVersionChecks disables out-of-date version check.
+	EnvDisableVersionChecks = "DOLT_DISABLE_VERSION_CHECKS"
 
 	// If set, must be "kill_connections" or "session_aware"
 	// Will go away after session_aware is made default-and-only.
@@ -69,4 +69,8 @@ const (
 	// from disk, such as bootstraping the journal file or loading
 	// a table file with tableFilePersister.Open.
 	EnvAssertNoTableFilesRead = "DOLT_TEST_ASSERT_NO_TABLE_FILES_READ"
+
+	// Used for tests. Make Dolt panic if opening a local database
+	// hits the singleton cache, since that path is already open.
+	EnvTestPanicOnSingletonHit = "DOLT_TEST_PANIC_ON_SINGLETON_HIT"
 )
