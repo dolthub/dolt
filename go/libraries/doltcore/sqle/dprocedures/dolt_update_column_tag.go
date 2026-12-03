@@ -23,7 +23,6 @@ import (
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
 	"github.com/dolthub/dolt/go/libraries/doltcore/branch_control"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
-	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
 )
 
@@ -57,19 +56,14 @@ func doltUpdateColumnTag(ctx *sql.Context, args ...string) (sql.RowIter, error) 
 		return nil, err
 	}
 
-	newSch, err := schema.WithUpdatedColumnTag(sch, columnName, tag)
-	if err != nil {
-		return nil, fmt.Errorf("failed to update column tag: %w", err)
+	col, ok := sch.GetAllCols().GetByName(columnName)
+	if !ok {
+		return nil, fmt.Errorf("failed to update column tag: column %q does not exist", columnName)
 	}
 
-	tbl, err = tbl.UpdateSchema(ctx, newSch)
+	root, err = doltdb.UpdateColumnTags(ctx, root, doltdb.TableName{Name: tName}, map[uint64]uint64{col.Tag: tag})
 	if err != nil {
-		return nil, fmt.Errorf("failed to update table schema: %w", err)
-	}
-
-	root, err = root.PutTable(ctx, doltdb.TableName{Name: tName}, tbl)
-	if err != nil {
-		return nil, fmt.Errorf("failed to put table in root: %w", err)
+		return nil, err
 	}
 
 	if err = doltSession.SetWorkingRoot(ctx, ctx.GetCurrentDatabase(), root); err != nil {

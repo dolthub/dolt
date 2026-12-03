@@ -134,48 +134,6 @@ func SchemaFromCols(allCols *ColCollection) (Schema, error) {
 	return sch, nil
 }
 
-// WithRemappedColumnTags returns a copy of |sch| with column and index tags rewritten via
-// |tagRemap|. Schema metadata and check constraints are preserved. An empty or nil |tagRemap|
-// still returns a fresh schema equivalent to |sch|.
-func WithRemappedColumnTags(sch Schema, tagRemap map[uint64]uint64) (Schema, error) {
-	allCols := sch.GetAllCols()
-	cols := allCols.GetColumns()
-	for oldTag, newTag := range tagRemap {
-		if idx, ok := allCols.TagToIdx[oldTag]; ok {
-			cols[idx].Tag = newTag
-		}
-	}
-
-	pkOrdinals := slices.Clone(sch.GetPkOrdinals())
-	newSch, err := NewSchema(NewColCollection(cols...), pkOrdinals, sch.GetCollation(), nil, sch.Checks().Copy())
-	if err != nil {
-		return nil, err
-	}
-	newSch.SetTargetRowSize(sch.GetTargetRowSize())
-	newSch.SetComment(sch.GetComment())
-
-	err = sch.Indexes().Iter(func(idx Index) (stop bool, err error) {
-		tags := RemapTags(idx.IndexedColumnTags(), tagRemap)
-		_, err = newSch.Indexes().AddIndexByColTags(idx.Name(), tags, idx.PrefixLengths(), idx.Properties())
-		return false, err
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	return newSch, nil
-}
-
-// WithUpdatedColumnTag returns a copy of |sch| with the tag of the column named |name| set to |tag|.
-// It returns an error if no column named |name| exists.
-func WithUpdatedColumnTag(sch Schema, name string, tag uint64) (Schema, error) {
-	col, ok := sch.GetAllCols().GetByName(name)
-	if !ok {
-		return nil, fmt.Errorf("column %q does not exist", name)
-	}
-	return WithRemappedColumnTags(sch, map[uint64]uint64{col.Tag: tag})
-}
-
 // SchemaFromColCollections creates a schema from the three collections.
 //
 // Deprecated: Use NewSchema instead.
@@ -727,4 +685,52 @@ func (si schemaImpl) Copy() Schema {
 	si.checkCollection = si.checkCollection.Copy()
 
 	return &si
+}
+
+// ReplaceColumnTags implements Schema.
+func (si *schemaImpl) ReplaceColumnTags(mapping map[uint64]uint64) (Schema, error) {
+	cols := si.allCols.GetColumns()
+	for oldTag, newTag := range mapping {
+		if idx, ok := si.allCols.TagToIdx[oldTag]; ok {
+			cols[idx].Tag = newTag
+		}
+	}
+
+	seen := make(map[uint64]struct{}, len(cols))
+	for _, col := range cols {
+		if _, ok := seen[col.Tag]; ok {
+			return nil, ErrColTagCollision
+		}
+		seen[col.Tag] = struct{}{}
+	}
+
+	rebuilt, err := SchemaFromCols(NewColCollection(cols...))
+	if err != nil {
+		return nil, err
+	}
+	pkOrdinals := slices.Clone(si.pkOrdinals)
+	if len(pkOrdinals) != 0 {
+		if err = rebuilt.SetPkOrdinals(pkOrdinals); err != nil {
+			return nil, err
+		}
+	}
+
+	newSch := *si
+	rebuiltImpl := rebuilt.(*schemaImpl)
+	newSch.allCols = rebuiltImpl.allCols
+	newSch.pkCols = rebuiltImpl.pkCols
+	newSch.nonPKCols = rebuiltImpl.nonPKCols
+	newSch.pkOrdinals = rebuiltImpl.pkOrdinals
+	newSch.indexCollection = rebuiltImpl.indexCollection
+	newSch.checkCollection = si.checkCollection.Copy()
+	newSch.contentHashedFields = ReplaceTags(newSch.contentHashedFields, mapping)
+	newSch.keyColumnOrders = slices.Clone(newSch.keyColumnOrders)
+
+	for _, idx := range si.indexCollection.AllIndexes() {
+		ix := *idx.(*indexImpl)
+		ix.tags = ReplaceTags(ix.tags, mapping)
+		newSch.indexCollection.AddIndex(&ix)
+	}
+
+	return &newSch, nil
 }

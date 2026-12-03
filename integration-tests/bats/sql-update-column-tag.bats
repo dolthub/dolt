@@ -67,9 +67,13 @@ teardown() {
     [[ "$output" =~ "failed to parse tag" ]] || false
 }
 
-@test "sql-update-column-tag: preserves indexes, check constraints, comment, and multi-column primary key" {
-    # See https://github.com/dolthub/dolt/issues/11007
+@test "sql-update-column-tag: preserves indexes, constraints, foreign keys, comment, and multi-column primary key" {
+    # https://github.com/dolthub/dolt/pull/11152
     dolt sql <<SQL
+CREATE TABLE regions (
+    code VARCHAR(8) PRIMARY KEY
+);
+INSERT INTO regions VALUES ('us'), ('eu');
 CREATE TABLE accounts (
     id INT NOT NULL,
     region VARCHAR(8) NOT NULL,
@@ -77,12 +81,16 @@ CREATE TABLE accounts (
     PRIMARY KEY (region, id),
     UNIQUE KEY email_unique (email),
     KEY id_idx (id),
-    CONSTRAINT email_format CHECK (email LIKE '%@%')
+    CONSTRAINT email_format CHECK (email LIKE '%@%'),
+    CONSTRAINT fk_accounts_region FOREIGN KEY (region) REFERENCES regions(code)
 ) COMMENT='application accounts';
 SQL
 
+    dolt sql -q "call dolt_update_column_tag('regions', 'code', 777);"
     dolt sql -q "call dolt_update_column_tag('accounts', 'id', 999);"
-    dolt sql -q "call dolt_update_column_tag('accounts', 'email', 888);"
+    dolt sql -q "call dolt_update_column_tag('accounts', 'region', 888);"
+    dolt sql -q "call dolt_update_column_tag('accounts', 'email', 666);"
+    dolt commit -Am "updated tags"
 
     run dolt sql -q "show create table accounts"
     [ "$status" -eq 0 ]
@@ -90,16 +98,22 @@ SQL
     [[ "$output" =~ "UNIQUE KEY \`email_unique\`" ]] || false
     [[ "$output" =~ "KEY \`id_idx\`" ]] || false
     [[ "$output" =~ "CONSTRAINT \`email_format\` CHECK" ]] || false
+    [[ "$output" =~ "CONSTRAINT \`fk_accounts_region\` FOREIGN KEY (\`region\`) REFERENCES \`regions\` (\`code\`)" ]] || false
     [[ "$output" =~ "COMMENT='application accounts'" ]] || false
 
     run dolt schema tags accounts
     [ "$status" -eq 0 ]
-    [[ "$output" =~ "999" ]] || false
-    [[ "$output" =~ "888" ]] || false
+    [[ "$output" =~ accounts.*id.*999 ]] || false
+    [[ "$output" =~ accounts.*region.*888 ]] || false
+    [[ "$output" =~ accounts.*email.*666 ]] || false
 
     run dolt sql -q "INSERT INTO accounts VALUES (1, 'us', 'no-at-sign')"
     [ "$status" -ne 0 ]
     [[ "$output" =~ "Check constraint" ]] || false
+
+    run dolt sql -q "INSERT INTO accounts VALUES (1, 'ap', 'alice@example.com')"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "Foreign key violation" ]] || false
 
     dolt sql -q "INSERT INTO accounts VALUES (1, 'us', 'alice@example.com')"
     run dolt sql -q "INSERT INTO accounts VALUES (2, 'eu', 'alice@example.com')"
@@ -107,6 +121,10 @@ SQL
     [[ "$output" =~ "duplicate" ]] || false
 
     dolt sql -q "INSERT INTO accounts VALUES (1, 'eu', 'bob@example.com')"
+
+    run dolt sql -q "DELETE FROM regions WHERE code = 'us'"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "Foreign key violation" ]] || false
 
     run dolt sql -r csv -q "SELECT region, id FROM accounts ORDER BY region, id"
     [ "$status" -eq 0 ]

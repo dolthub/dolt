@@ -23,7 +23,6 @@ import (
 	"github.com/dolthub/dolt/go/cmd/dolt/errhand"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
-	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/libraries/utils/argparser"
 )
 
@@ -62,6 +61,7 @@ func (cmd UpdateTagCmd) ArgParser() *argparser.ArgParser {
 	return cli.CreateUpdateTagArgParser()
 }
 
+// Exec implements [cli.Command].
 func (cmd UpdateTagCmd) Exec(ctx context.Context, commandStr string, args []string, dEnv *env.DoltEnv, cliCtx cli.CliContext) int {
 	ap := cmd.ArgParser()
 	help, usage := cli.HelpAndUsagePrinters(cli.CommandDocsForCommandString(commandStr, updateTagDocs, ap))
@@ -98,19 +98,14 @@ func (cmd UpdateTagCmd) Exec(ctx context.Context, commandStr string, args []stri
 		return commands.HandleVErrAndExitCode(errhand.BuildDError("failed to get schema").Build(), usage)
 	}
 
-	newSch, err := schema.WithUpdatedColumnTag(sch, columnName, tag)
+	col, ok := sch.GetAllCols().GetByName(columnName)
+	if !ok {
+		return commands.HandleVErrAndExitCode(errhand.BuildDError("column %q does not exist", columnName).Build(), usage)
+	}
+
+	root, err = doltdb.UpdateColumnTags(ctx, root, doltdb.TableName{Name: tName}, map[uint64]uint64{col.Tag: tag})
 	if err != nil {
 		return commands.HandleVErrAndExitCode(errhand.BuildDError("failed to update column tag").AddCause(err).Build(), usage)
-	}
-
-	tbl, err = tbl.UpdateSchema(ctx, newSch)
-	if err != nil {
-		return commands.HandleVErrAndExitCode(errhand.BuildDError("failed to update table schema").AddCause(err).Build(), usage)
-	}
-
-	root, err = root.PutTable(ctx, doltdb.TableName{Name: tName}, tbl)
-	if err != nil {
-		return commands.HandleVErrAndExitCode(errhand.BuildDError("failed to put table in root").AddCause(err).Build(), usage)
 	}
 
 	verr = commands.UpdateWorkingWithVErr(dEnv, root)

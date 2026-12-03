@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math/rand"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/dolthub/dolt/go/store/types"
@@ -76,17 +77,18 @@ func (tm TagMapping) Size() int {
 	return len(tm)
 }
 
-// RemapTags returns a new slice with each entry of |tags| replaced by its value in
-// |remap|, or kept unchanged when absent. The result is always a fresh allocation that
-// the caller may mutate.
-func RemapTags(tags []uint64, remap map[uint64]uint64) []uint64 {
-	out := make([]uint64, len(tags))
-	copy(out, tags)
-	if len(remap) == 0 {
+// ReplaceTags returns a copy of |tags| with each entry replaced according to
+// |mapping| (old tag to new tag), leaving unmapped entries unchanged.
+//
+// Returning a fresh copy avoids mutating slices shared by immutable schemas
+// and foreign key definitions.
+func ReplaceTags(tags []uint64, mapping map[uint64]uint64) []uint64 {
+	out := slices.Clone(tags)
+	if len(mapping) == 0 {
 		return out
 	}
-	for i, t := range tags {
-		if newTag, ok := remap[t]; ok {
+	for i, tag := range out {
+		if newTag, ok := mapping[tag]; ok {
 			out[i] = newTag
 		}
 	}

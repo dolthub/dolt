@@ -339,38 +339,13 @@ func updateRootWithNewColumnTag(ctx context.Context, root doltdb.RootValue, tabl
 		return nil, err
 	}
 
-	if _, ok := sch.GetAllCols().GetByName(columnName); !ok {
+	col, ok := sch.GetAllCols().GetByName(columnName)
+	if !ok {
 		// If a matching column doesn't exist on the target table, just skip it
 		return root, nil
 	}
 
-	// Update the column tag in the schema
-	updatedSchema, err := schema.WithUpdatedColumnTag(sch, columnName, tag)
-	if err != nil {
-		return nil, err
-	}
-
-	// Push the updated table schema to a new root
-	return updateTableSchema(ctx, root, tableName, updatedSchema)
-}
-
-// updateTableSchema returns a new RootValue, based on |root|, where |tableName| has been updated to have schema |sch|.
-func updateTableSchema(ctx context.Context, root doltdb.RootValue, tableName string, sch schema.Schema) (doltdb.RootValue, error) {
-	// Put the updated table schemas
-	tbl, ok, err := root.GetTable(ctx, doltdb.TableName{Name: tableName})
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("table %s not found", tableName)
-	}
-
-	tbl, err = tbl.UpdateSchema(ctx, sch)
-	if err != nil {
-		return nil, err
-	}
-
-	return root.PutTable(ctx, doltdb.TableName{Name: tableName}, tbl)
+	return doltdb.UpdateColumnTags(ctx, root, doltdb.TableName{Name: tableName}, map[uint64]uint64{col.Tag: tag})
 }
 
 // tagMapping is a map of column tags to the table and column name that uses that tag.
