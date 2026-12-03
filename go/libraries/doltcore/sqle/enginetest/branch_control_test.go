@@ -1759,7 +1759,7 @@ var BranchControlTests = []BranchControlTest{
 			},
 			{
 				Query:       "INSERT INTO dolt_branch_control VALUES ('nodb', 'main', 'u1', '%', 'write');",
-				ExpectedErr: branch_control.ErrNoSuchBranch,
+				ExpectedErr: branch_control.ErrNoSuchDatabase,
 			},
 			{
 				// Users who may not add the entry learn nothing about which branches exist
@@ -1807,6 +1807,77 @@ var BranchControlTests = []BranchControlTest{
 					{"%", "nope", "u1"},
 					{"mydb", "nope%", "u1"},
 				},
+			},
+		},
+	},
+	{
+		Name: "Entries for exactly one database require the database to exist",
+		SetUpScript: []string{
+			"DELETE FROM dolt_branch_control WHERE user = '%';",
+			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
+			"CREATE DATABASE olddb;",
+			"CREATE USER alice@localhost;",
+			"GRANT ALL ON *.* TO alice@localhost;",
+			"INSERT INTO dolt_branch_control VALUES ('olddb', 'main', 'alice', 'localhost', 'admin');",
+			"INSERT INTO dolt_branch_control VALUES ('olddb', '%', 'bob', 'localhost', 'write');",
+			// Entries for database patterns do not refer to any one database, so they are kept
+			"INSERT INTO dolt_branch_control VALUES ('%', 'main', 'dave', 'localhost', 'admin');",
+			"INSERT INTO dolt_branch_control VALUES ('olddb%', '%', 'erin', 'localhost', 'write');",
+		},
+		Assertions: []BranchControlTestAssertion{
+			{
+				Query:       "INSERT INTO dolt_branch_control VALUES ('newdb', '%', 'bob', 'localhost', 'write');",
+				ExpectedErr: branch_control.ErrNoSuchDatabase,
+			},
+			{
+				Query:       "INSERT INTO dolt_branch_control VALUES ('newdb', 'main', 'bob', 'localhost', 'write');",
+				ExpectedErr: branch_control.ErrNoSuchDatabase,
+			},
+			{
+				Query:       "UPDATE dolt_branch_control SET `database` = 'newdb' WHERE user = 'bob';",
+				ExpectedErr: branch_control.ErrNoSuchDatabase,
+			},
+			{
+				Query:    "DROP DATABASE olddb;",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query: "SELECT `database`, user FROM dolt_branch_control WHERE user <> 'root' ORDER BY user;",
+				Expected: []sql.Row{
+					{"%", "dave"},
+					{"olddb%", "erin"},
+				},
+			},
+			{
+				Query:       "INSERT INTO dolt_branch_control VALUES ('olddb', '%', 'bob', 'localhost', 'write');",
+				ExpectedErr: branch_control.ErrNoSuchDatabase,
+			},
+			{
+				Query:    "CREATE DATABASE olddb;",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				User:        "alice",
+				Host:        "localhost",
+				Query:       "CREATE TABLE olddb.test (pk BIGINT PRIMARY KEY);",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				Query:    "INSERT INTO dolt_branch_control VALUES ('olddb', '%', 'bob', 'localhost', 'write');",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				// Undropping a database does not restore the entries that dropping it removed
+				Query:    "DROP DATABASE olddb;",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "CALL DOLT_UNDROP('olddb');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_branch_control WHERE `database` = 'olddb';",
+				Expected: []sql.Row{},
 			},
 		},
 	},

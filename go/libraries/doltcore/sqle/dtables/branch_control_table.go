@@ -182,12 +182,12 @@ func (tbl BranchControlTable) StatementComplete(ctx *sql.Context) error {
 func (tbl BranchControlTable) Insert(ctx *sql.Context, row sql.Row) error {
 	database := strings.ToLower(branch_control.FoldExpression(row[0].(string)))
 	branch := strings.ToLower(branch_control.FoldExpression(row[1].(string)))
-	return withBranchOf(ctx, database, branch, func(errNoBranch error) error {
-		return tbl.insertRow(ctx, row, errNoBranch)
+	return withReferents(ctx, database, branch, func(errMissing error) error {
+		return tbl.insertRow(ctx, row, errMissing)
 	})
 }
 
-func (tbl BranchControlTable) insertRow(ctx *sql.Context, row sql.Row, errNoBranch error) error {
+func (tbl BranchControlTable) insertRow(ctx *sql.Context, row sql.Row, errMissing error) error {
 	tbl.RWMutex.Lock()
 	defer tbl.RWMutex.Unlock()
 
@@ -218,8 +218,8 @@ func (tbl BranchControlTable) insertRow(ctx *sql.Context, row sql.Row, errNoBran
 		}
 	}
 
-	if errNoBranch != nil {
-		return errNoBranch
+	if errMissing != nil {
+		return errMissing
 	}
 
 	// We check if we're inserting a subset (or exact match) of an already-existing row. We only consider this a subset
@@ -249,12 +249,12 @@ func (tbl BranchControlTable) Update(ctx *sql.Context, old sql.Row, new sql.Row)
 	if oldDatabase == newDatabase && oldBranch == newBranch {
 		return tbl.updateRow(ctx, old, new, nil)
 	}
-	return withBranchOf(ctx, newDatabase, newBranch, func(errNoBranch error) error {
-		return tbl.updateRow(ctx, old, new, errNoBranch)
+	return withReferents(ctx, newDatabase, newBranch, func(errMissing error) error {
+		return tbl.updateRow(ctx, old, new, errMissing)
 	})
 }
 
-func (tbl BranchControlTable) updateRow(ctx *sql.Context, old sql.Row, new sql.Row, errNoBranch error) error {
+func (tbl BranchControlTable) updateRow(ctx *sql.Context, old sql.Row, new sql.Row, errMissing error) error {
 	tbl.RWMutex.Lock()
 	defer tbl.RWMutex.Unlock()
 
@@ -325,8 +325,8 @@ func (tbl BranchControlTable) updateRow(ctx *sql.Context, old sql.Row, new sql.R
 		}
 	}
 
-	if errNoBranch != nil {
-		return errNoBranch
+	if errMissing != nil {
+		return errMissing
 	}
 	tbl.delete(oldDatabase, oldBranch, oldUser, oldHost)
 	tbl.insert(newDatabase, newBranch, newUser, newHost, newPerms)
@@ -367,12 +367,13 @@ func (tbl BranchControlTable) Close(context *sql.Context) error {
 	return branch_control.SaveData(context)
 }
 
-// withBranchOf runs |f|, which adds a row with the folded expressions |database| and |branch|. If they match exactly
-// one database and branch, then |f| runs while no branch with that name can be created or deleted, and |errNoBranch|
-// is the error to return if the branch does not exist. Rows for exactly one branch must not outlive it, or they would
-// apply to a later branch with its name. Otherwise |errNoBranch| is nil.
-func withBranchOf(ctx *sql.Context, database, branch string, f func(errNoBranch error) error) error {
-	if !branch_control.IsExactExpression(database) || !branch_control.IsExactExpression(branch) {
+// withReferents runs |f|, which adds a row with the folded expressions |database| and |branch|. A row whose database
+// expression matches exactly one database refers to that database, and if its branch expression also matches exactly
+// one branch, to that branch. Such rows must not outlive what they refer to, or they would apply to a later database or
+// branch with its name. So |f| runs while what the row refers to can be neither created nor deleted, and |errMissing|
+// is the error to return if it does not exist. Otherwise |errMissing| is nil.
+func withReferents(ctx *sql.Context, database, branch string, f func(errMissing error) error) error {
+	if !branch_control.IsExactExpression(database) {
 		return f(nil)
 	}
 	sess, ok := ctx.Session.(*dsess.DoltSession)
@@ -380,18 +381,32 @@ func withBranchOf(ctx *sql.Context, database, branch string, f func(errNoBranch 
 		// Not a SQL session, such as when loading the table
 		return f(nil)
 	}
-	dbName, branchName := branch_control.UnescapeExpression(database), branch_control.UnescapeExpression(branch)
-	errNoBranch := branch_control.ErrNoSuchBranch.New(dbName, branchName)
-	db, ok := sess.Provider().BaseDatabase(ctx, dbName)
-	if !ok {
-		return f(errNoBranch)
-	}
-	return sess.BranchOps().WithBranchLocked(ctx, dbName, db.DbData().Ddb, branchName, func(exists bool) error {
-		if exists {
+	dbName := branch_control.UnescapeExpression(database)
+	exactBranch := branch_control.IsExactExpression(branch)
+	branchName := branch_control.UnescapeExpression(branch)
+	withDatabase := func() error {
+		return sess.Provider().WithDatabaseLocked(ctx, dbName, func(db dsess.SqlDatabase) error {
+			if db == nil {
+				return f(branch_control.ErrNoSuchDatabase.New(dbName))
+			}
+			if !exactBranch {
+				return f(nil)
+			}
+			_, exists, err := db.DbData().Ddb.HasBranch(ctx, branchName)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				return f(branch_control.ErrNoSuchBranch.New(dbName, branchName))
+			}
 			return f(nil)
-		}
-		return f(errNoBranch)
-	})
+		})
+	}
+	if !exactBranch {
+		return withDatabase()
+	}
+	// Lock the branch first, as BranchOps may use the provider while holding its locks.
+	return sess.BranchOps().WithBranchLocked(ctx, dbName, branchName, withDatabase)
 }
 
 // insert adds the row, which must not exist, and records how to undo it. Assumes that the expressions have already
