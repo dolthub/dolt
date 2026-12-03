@@ -2711,7 +2711,10 @@ func (i *markAndSweeper) SaveHashes(ctx context.Context, toVisit hash.HashSet) e
 
 		found := 0
 		var addErr error
-		err = i.src.getManyCompressed(ctx, toVisit, func(ctx context.Context, tc ToChunker) {
+		// The callback ignores its per-read context, which is canceled when
+		// this read returns. incrementalGcc.addChunk can start a table file
+		// write that outlives the read, so it gets SaveHashes's |ctx|.
+		err = i.src.getManyCompressed(ctx, toVisit, func(_ context.Context, tc ToChunker) {
 			mu.Lock()
 			defer mu.Unlock()
 			if addErr != nil {
