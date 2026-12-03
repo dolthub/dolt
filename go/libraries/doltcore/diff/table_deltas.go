@@ -16,6 +16,7 @@ package diff
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -82,6 +83,11 @@ type TableDeltaSummary struct {
 	FromTableName doltdb.TableName
 	ToTableName   doltdb.TableName
 	AlterStmts    []string
+	// Unmatched reports why a primary key change left rows unmatched.
+	Unmatched UnmatchedFlags
+	// RekeyErr records a primary key rekey error when data changes could not
+	// be verified across an incompatible key change.
+	RekeyErr error
 }
 
 // IsAdd returns true if the table was added between the fromRoot and toRoot.
@@ -681,10 +687,25 @@ func isTableDataEmpty(ctx context.Context, table *doltdb.Table) (bool, error) {
 
 // GetSummary returns a summary of the table delta.
 func (td TableDelta) GetSummary(ctx context.Context) (*TableDeltaSummary, error) {
-	dataChange, err := td.HasDataChanged(ctx)
+	changed, err := td.HasDataChanged(ctx)
 	if err != nil {
 		return nil, err
 	}
+	return td.summaryWithDataChange(ctx, dataChangeResult{changed: changed})
+}
+
+// GetRekeyedSummary returns a summary of the table delta, rekeying rows across
+// primary key changes so key-only rewrites are not reported as data changes.
+func (td TableDelta) GetRekeyedSummary(ctx context.Context) (*TableDeltaSummary, error) {
+	dc, err := td.dataChange(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return td.summaryWithDataChange(ctx, dc)
+}
+
+func (td TableDelta) summaryWithDataChange(ctx context.Context, dc dataChangeResult) (*TableDeltaSummary, error) {
+	dataChange := dc.changed
 
 	// Dropping a table is always a schema change, and also a data change if the table contained data
 	if td.IsDrop() {
@@ -717,6 +738,8 @@ func (td TableDelta) GetSummary(ctx context.Context) (*TableDeltaSummary, error)
 			DataChange:    dataChange,
 			SchemaChange:  true,
 			DiffType:      DiffTypeRenamed,
+			Unmatched:     dc.unmatched,
+			RekeyErr:      dc.rekeyErr,
 		}, nil
 	}
 
@@ -732,7 +755,62 @@ func (td TableDelta) GetSummary(ctx context.Context) (*TableDeltaSummary, error)
 		DataChange:    dataChange,
 		SchemaChange:  schemaChange,
 		DiffType:      DiffTypeModified,
+		Unmatched:     dc.unmatched,
+		RekeyErr:      dc.rekeyErr,
 	}, nil
+}
+
+type dataChangeResult struct {
+	changed   bool
+	unmatched UnmatchedFlags
+	rekeyErr  error
+}
+
+// dataChange reports whether |td| has row changes, any UnmatchedFlags, and any
+// primary key rekey error when data changes could not be verified.
+func (td TableDelta) dataChange(ctx context.Context) (dataChangeResult, error) {
+	if td.FromTable == nil || td.ToTable == nil || schema.ComparePrimaryKeys(td.FromSch, td.ToSch) != schema.PrimaryKeysDiffer {
+		changed, err := td.HasDataChanged(ctx)
+		return dataChangeResult{changed: changed}, err
+	}
+
+	// A primary key change alone changes the row hash, so the rows are compared
+	// keyed by one primary key. Prolly maps with the same rows have the same
+	// hash, and an unmatched row cannot exist unchanged on the other side.
+	fromRows, toRows, err := td.GetRowData(ctx)
+	if err != nil {
+		return dataChangeResult{}, err
+	}
+	fromCount, err := fromRows.Count()
+	if err != nil {
+		return dataChangeResult{}, err
+	}
+	toCount, err := toRows.Count()
+	if err != nil {
+		return dataChangeResult{}, err
+	}
+	if fromCount == 0 && toCount == 0 {
+		return dataChangeResult{}, nil
+	}
+
+	rekeyedFrom, rekeyedTo, fromUnmatched, toUnmatched, _, _, unmatched, err := rekeyIndexes(ctx, fromRows, toRows, td.FromSch, td.ToSch)
+	if errors.Is(err, ErrPrimaryKeySetChanged) {
+		return dataChangeResult{changed: true, rekeyErr: err}, nil
+	} else if err != nil {
+		return dataChangeResult{}, err
+	}
+	if fromUnmatched != nil || toUnmatched != nil {
+		return dataChangeResult{changed: true, unmatched: unmatched}, nil
+	}
+	fromMap, err := durable.ProllyMapFromIndex(rekeyedFrom)
+	if err != nil {
+		return dataChangeResult{}, err
+	}
+	toMap, err := durable.ProllyMapFromIndex(rekeyedTo)
+	if err != nil {
+		return dataChangeResult{}, err
+	}
+	return dataChangeResult{changed: !fromMap.HashOf().Equal(toMap.HashOf())}, nil
 }
 
 // GetRowData returns the table's row data at the fromRoot and toRoot, or an empty map if the table did not exist.
