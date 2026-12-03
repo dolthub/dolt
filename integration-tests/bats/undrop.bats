@@ -13,9 +13,11 @@ setup() {
   # Windows drops trailing spaces from directory names, so only use a leading space there.
   SPACED_DB=' drop- me-2 '
   SPACED_DB_MIXED_CASE=' DrOp- mE-2 '
+  SPACED_ROOT_DB=' test- db-1 '
   if [ "$IS_WINDOWS" == true ]; then
     SPACED_DB=' drop- me-2'
     SPACED_DB_MIXED_CASE=' DrOp- mE-2'
+    SPACED_ROOT_DB=' test- db-1'
   fi
   mkdir "$SPACED_DB" && cd "$SPACED_DB"
   dolt init && cd ..
@@ -75,7 +77,7 @@ teardown() {
   setup_remote_server
   # Create a new Dolt database directory to use as a root database
   # NOTE: We use hyphens here to test how db dirs are renamed.
-  mkdir ' test- db-1 ' && cd ' test- db-1 '
+  mkdir "$SPACED_ROOT_DB" && cd "$SPACED_ROOT_DB"
   dolt init
   # Create some data and a commit in the database
   dolt sql << EOF
@@ -115,7 +117,7 @@ EOF
   setup_remote_server
   # Create a new Dolt database directory to use as a root database
   # NOTE: We use hyphens here to test how db dirs are renamed.
-  mkdir ' test- db-1 ' && cd ' test- db-1 '
+  mkdir "$SPACED_ROOT_DB" && cd "$SPACED_ROOT_DB"
   dolt init
 
   # Create some data and a commit in the database
@@ -126,24 +128,24 @@ call dolt_commit('-Am', 'creating table t1');
 EOF
   run dolt sql -q "show databases;"
   [ $status -eq 0 ]
-  [[ $output =~ " test- db-1 " ]] || false
+  [[ $output =~ "$SPACED_ROOT_DB" ]] || false
 
   # Drop the root database
-  dolt sql -q "drop database \` test- db-1 \`;"
+  dolt sql -q "drop database \`$SPACED_ROOT_DB\`;"
   run dolt sql -q "show databases;"
   [ $status -eq 0 ]
-  [[ ! $output =~ " test- db-1 " ]] || false
+  [[ ! $output =~ "$SPACED_ROOT_DB" ]] || false
 
-  # Undrop the ' test- db-1 ' database
+  # Undrop the spaced root database
   # NOTE: After being undropped, the database is no longer the root database,
   #       but contained in a subdirectory like a non-root database.
-  dolt sql -q "call dolt_undrop(' test- db-1 ');"
+  dolt sql -q "call dolt_undrop('$SPACED_ROOT_DB');"
   run dolt sql -q "show databases;"
   [ $status -eq 0 ]
-  [[ $output =~ " test- db-1 " ]] || false
+  [[ $output =~ "$SPACED_ROOT_DB" ]] || false
 
   # Sanity check querying some data
-  run dolt sql -r csv -q "select * from \` test- db-1 \`.t1;"
+  run dolt sql -r csv -q "select * from \`$SPACED_ROOT_DB\`.t1;"
   [ $status -eq 0 ]
   [[ $output =~ "1,one" ]] || false
 }
