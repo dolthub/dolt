@@ -337,7 +337,9 @@ func (itr prollyDiffIter) getDiffTableRow(ctx context.Context, dif tree.Diff) (r
 	}
 
 	idx = fLen + 2 + tLen
-	row[idx] = itr.fromCm.name
+	if itr.fromCm.name != "" {
+		row[idx] = itr.fromCm.name
+	}
 	row[idx+1] = maybeTime(itr.fromCm.ts)
 	row[idx+2] = diffTypeString(dif)
 
