@@ -129,13 +129,13 @@ func (b *branchOpsTest) users(database, branch string) []string {
 func TestBranchOps(t *testing.T) {
 	admin := CreateBranchOptions{GrantAdmin: true}
 
-	t.Run("creating a branch removes the admin entries left for its name", func(t *testing.T) {
+	t.Run("creating a branch removes the entries left for its name", func(t *testing.T) {
 		b := newBranchOpsTest(t)
 		b.insert("mydb", "feat", "alice", branch_control.Permissions_Admin)
 		b.insert("mydb", "feat", "carol", branch_control.Permissions_Write)
 		b.insert("%", "feat", "dave", branch_control.Permissions_Admin)
 		require.NoError(t, b.create(b.ctx("bob"), "FEAT", admin))
-		assert.ElementsMatch(t, []string{"bob", "carol"}, b.users("mydb", "feat"))
+		assert.Equal(t, []string{"bob"}, b.users("mydb", "feat"))
 		assert.Equal(t, []string{"dave"}, b.users("%", "feat"))
 	})
 
@@ -155,12 +155,29 @@ func TestBranchOps(t *testing.T) {
 		assert.ElementsMatch(t, []string{"alice", "bob"}, b.users("mydb", "feat"))
 	})
 
-	t.Run("deleting a branch removes its admin entries", func(t *testing.T) {
+	t.Run("deleting a branch removes its entries", func(t *testing.T) {
 		b := newBranchOpsTest(t)
 		require.NoError(t, b.create(b.ctx("alice"), "feat", admin))
 		b.insert("mydb", "feat", "carol", branch_control.Permissions_Write)
+		b.insert("mydb", "feat%", "dave", branch_control.Permissions_Write)
 		require.NoError(t, b.delete(b.ctx("alice"), "feat"))
-		assert.Equal(t, []string{"carol"}, b.users("mydb", "feat"))
+		assert.Empty(t, b.users("mydb", "feat"))
+		assert.Equal(t, []string{"dave"}, b.users("mydb", "feat%"))
+	})
+
+	t.Run("WithBranchLocked reports whether the branch exists", func(t *testing.T) {
+		b := newBranchOpsTest(t)
+		exists := func(branch string) bool {
+			var result bool
+			require.NoError(t, b.ops.WithBranchLocked(b.ctx("alice"), "mydb/main", b.dbData.Ddb, branch, func(exists bool) error {
+				result = exists
+				return nil
+			}))
+			return result
+		}
+		assert.False(t, exists("feat"))
+		require.NoError(t, b.create(b.ctx("alice"), "feat", CreateBranchOptions{}))
+		assert.True(t, exists("FEAT"))
 	})
 
 	t.Run("deleting a case variant keeps the entries of the remaining branch", func(t *testing.T) {
@@ -258,6 +275,9 @@ func TestBranchOpsLocks(t *testing.T) {
 		}},
 		{"DeleteReplicatedBranch", []string{"SRC"}, func(b *branchOpsTest, ctx *sql.Context) error {
 			return b.ops.DeleteReplicatedBranch(ctx, "mydb", b.dbData.Ddb, "src")
+		}},
+		{"WithBranchLocked", []string{"SRC"}, func(b *branchOpsTest, ctx *sql.Context) error {
+			return b.ops.WithBranchLocked(ctx, "mydb", b.dbData.Ddb, "src", func(bool) error { return nil })
 		}},
 	}
 	for _, op := range ops {

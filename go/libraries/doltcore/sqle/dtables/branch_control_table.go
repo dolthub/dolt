@@ -24,6 +24,7 @@ import (
 	"github.com/dolthub/vitess/go/sqltypes"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/branch_control"
+	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/index"
 )
 
@@ -179,6 +180,14 @@ func (tbl BranchControlTable) StatementComplete(ctx *sql.Context) error {
 
 // Insert implements the interface sql.RowInserter.
 func (tbl BranchControlTable) Insert(ctx *sql.Context, row sql.Row) error {
+	database := strings.ToLower(branch_control.FoldExpression(row[0].(string)))
+	branch := strings.ToLower(branch_control.FoldExpression(row[1].(string)))
+	return withBranchOf(ctx, database, branch, func(errNoBranch error) error {
+		return tbl.insertRow(ctx, row, errNoBranch)
+	})
+}
+
+func (tbl BranchControlTable) insertRow(ctx *sql.Context, row sql.Row, errNoBranch error) error {
 	tbl.RWMutex.Lock()
 	defer tbl.RWMutex.Unlock()
 
@@ -209,6 +218,10 @@ func (tbl BranchControlTable) Insert(ctx *sql.Context, row sql.Row) error {
 		}
 	}
 
+	if errNoBranch != nil {
+		return errNoBranch
+	}
+
 	// We check if we're inserting a subset (or exact match) of an already-existing row. We only consider this a subset
 	// if the permissions are the exact same as the existing ones (restrictions and supersets are allowed). If they are,
 	// we deny the insertion as the existing row will already match against ALL possible values for this row without any
@@ -229,6 +242,19 @@ func (tbl BranchControlTable) Insert(ctx *sql.Context, row sql.Row) error {
 
 // Update implements the interface sql.RowUpdater.
 func (tbl BranchControlTable) Update(ctx *sql.Context, old sql.Row, new sql.Row) error {
+	oldDatabase := strings.ToLower(branch_control.FoldExpression(old[0].(string)))
+	oldBranch := strings.ToLower(branch_control.FoldExpression(old[1].(string)))
+	newDatabase := strings.ToLower(branch_control.FoldExpression(new[0].(string)))
+	newBranch := strings.ToLower(branch_control.FoldExpression(new[1].(string)))
+	if oldDatabase == newDatabase && oldBranch == newBranch {
+		return tbl.updateRow(ctx, old, new, nil)
+	}
+	return withBranchOf(ctx, newDatabase, newBranch, func(errNoBranch error) error {
+		return tbl.updateRow(ctx, old, new, errNoBranch)
+	})
+}
+
+func (tbl BranchControlTable) updateRow(ctx *sql.Context, old sql.Row, new sql.Row, errNoBranch error) error {
 	tbl.RWMutex.Lock()
 	defer tbl.RWMutex.Unlock()
 
@@ -299,6 +325,9 @@ func (tbl BranchControlTable) Update(ctx *sql.Context, old sql.Row, new sql.Row)
 		}
 	}
 
+	if errNoBranch != nil {
+		return errNoBranch
+	}
 	tbl.delete(oldDatabase, oldBranch, oldUser, oldHost)
 	tbl.insert(newDatabase, newBranch, newUser, newHost, newPerms)
 	return nil
@@ -336,6 +365,33 @@ func (tbl BranchControlTable) Delete(ctx *sql.Context, row sql.Row) error {
 // Close implements the interface sql.Closer.
 func (tbl BranchControlTable) Close(context *sql.Context) error {
 	return branch_control.SaveData(context)
+}
+
+// withBranchOf runs |f|, which adds a row with the folded expressions |database| and |branch|. If they match exactly
+// one database and branch, then |f| runs while no branch with that name can be created or deleted, and |errNoBranch|
+// is the error to return if the branch does not exist. Rows for exactly one branch must not outlive it, or they would
+// apply to a later branch with its name. Otherwise |errNoBranch| is nil.
+func withBranchOf(ctx *sql.Context, database, branch string, f func(errNoBranch error) error) error {
+	if !branch_control.IsExactExpression(database) || !branch_control.IsExactExpression(branch) {
+		return f(nil)
+	}
+	sess, ok := ctx.Session.(*dsess.DoltSession)
+	if !ok {
+		// Not a SQL session, such as when loading the table
+		return f(nil)
+	}
+	dbName, branchName := branch_control.UnescapeExpression(database), branch_control.UnescapeExpression(branch)
+	errNoBranch := branch_control.ErrNoSuchBranch.New(dbName, branchName)
+	db, ok := sess.Provider().BaseDatabase(ctx, dbName)
+	if !ok {
+		return f(errNoBranch)
+	}
+	return sess.BranchOps().WithBranchLocked(ctx, dbName, db.DbData().Ddb, branchName, func(exists bool) error {
+		if exists {
+			return f(nil)
+		}
+		return f(errNoBranch)
+	})
 }
 
 // insert adds the row, which must not exist, and records how to undo it. Assumes that the expressions have already
