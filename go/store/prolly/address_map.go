@@ -144,6 +144,53 @@ func (c AddressMap) IterAllBytes(ctx context.Context, cb func(name []byte, addre
 	return nil
 }
 
+// IterKeyRange calls |cb| with the name and address of every entry whose key is
+// in the half-open range [start, stop), in key order. An empty |start| starts
+// from the beginning of the map; an empty |stop| iterates through the end of
+// the map. Iteration stops early if |cb| returns true or a non-nil error.
+// The name is a string copy that the caller may retain.
+func (c AddressMap) IterKeyRange(ctx context.Context, start, stop string, cb func(name string, address hash.Hash) (bool, error)) error {
+	return c.IterKeyRangeBytes(ctx, []byte(start), []byte(stop), func(name []byte, addr hash.Hash) (bool, error) {
+		return cb(string(name), addr)
+	})
+}
+
+// IterKeyRangeBytes is like IterKeyRange but passes each name as raw bytes
+// instead of a string, avoiding a copy per entry.
+//
+// The name passed to |cb| is only valid for the duration of the call, so a
+// caller that needs to retain it must copy it first.
+func (c AddressMap) IterKeyRangeBytes(ctx context.Context, start, stop []byte, cb func(name []byte, address hash.Hash) (bool, error)) error {
+	iter, err := c.addresses.IterKeyRange(ctx, stringSlice(start), stringSlice(stop))
+	if err != nil {
+		return err
+	}
+
+	var n stringSlice
+	var a address
+	for {
+		n, a, err = iter.Next(ctx)
+		if err == io.EOF {
+			break
+		}
+
+		if err != nil {
+			return err
+		}
+
+		done, err := cb(n, hash.New(a))
+		if err != nil {
+			return err
+		}
+
+		if done {
+			break
+		}
+	}
+
+	return nil
+}
+
 func (c AddressMap) Editor() AddressMapEditor {
 	return AddressMapEditor{
 		addresses: c.addresses.Mutate(),
