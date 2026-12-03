@@ -328,6 +328,18 @@ func jsonDiffKeyElementLen(key []byte) int {
 	return i
 }
 
+// JsonKeyArrayParent returns the key of the array holding the value at |key|, if that value is an array element.
+func JsonKeyArrayParent(key []byte) (parent []byte, isArrayElement bool) {
+	lastElementStart := 0
+	for i := 0; i < len(key); i += jsonDiffKeyElementLen(key[i:]) {
+		lastElementStart = i
+	}
+	if lastElementStart == 0 || key[lastElementStart] != beginArrayKey {
+		return nil, false
+	}
+	return key[:lastElementStart], true
+}
+
 func JsonKeysModifySameArray(leftKey, rightKey []byte) bool {
 	i := 0
 	for i < len(leftKey) && i < len(rightKey) && leftKey[i] == rightKey[i] {
