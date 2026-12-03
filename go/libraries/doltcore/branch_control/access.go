@@ -83,6 +83,13 @@ func (tbl *Access) MatchNames(database string, branch string, user string, host 
 	return tbl.Match(EscapeExpression(database), EscapeExpression(branch), EscapeExpression(user), host)
 }
 
+// MatchExpressionsForUser is Match for the expressions |database| and |branch|, for the name of a user rather than an
+// expression, so that an entry must cover every database and branch that the expressions match. |host| is the host of
+// the user's account. Requires external synchronization handling, therefore manually manage the RWMutex.
+func (tbl *Access) MatchExpressionsForUser(database string, branch string, user string, host string) (bool, Permissions) {
+	return tbl.Match(database, branch, EscapeExpression(user), host)
+}
+
 // MatchIgnoringRow returns whether any entries match the given database, branch, user, and host, along with their
 // permissions. This will match subsets against their superset as well. If `rowToIgnore` is >= 0, then that row is
 // ignored from the match results. Requires external synchronization handling, therefore manually manage the RWMutex.

@@ -1498,6 +1498,24 @@ var BranchControlTests = []BranchControlTest{
 				Query:       "CALL DOLT_BRANCH('-D', 'feat-1');",
 				ExpectedErr: branch_control.ErrCannotDeleteBranch,
 			},
+			{
+				User:     "al_ice",
+				Host:     "localhost",
+				Query:    `INSERT INTO dolt_branch_control VALUES ('mydb', 'feat\\_1', 'bob', '%', 'write');`,
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				User:        "al_ice",
+				Host:        "localhost",
+				Query:       "INSERT INTO dolt_branch_control VALUES ('mydb', 'feat_1', 'bob', '%', 'write');",
+				ExpectedErr: branch_control.ErrInsertingAccessRow,
+			},
+			{
+				User:     "al_ice",
+				Host:     "localhost",
+				Query:    `INSERT INTO dolt_branch_namespace_control VALUES ('mydb', 'feat\\_1', 'bob', '%');`,
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
 		},
 	},
 	{
