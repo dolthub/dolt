@@ -782,6 +782,7 @@ SQL
     [ "${#lines[@]}" -eq 3 ]
 }
 
+# bats test_tags=no_lambda
 @test "sql-load-data: load data local from the interactive shell" {
     skiponwindows "Need to install expect and make this script work on windows."
     printf '1,1\n' > a.csv
