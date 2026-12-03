@@ -351,6 +351,10 @@ MOCK
 
     export DOLT_SSH_COMMAND="$(scriptcommand "$BATS_TEST_TMPDIR/mock_ssh_exec")"
     export DOLT_SSH_EXEC_PATH="/nonsense/path/to/dolt"
+    # Git Bash would otherwise rewrite this to C:/Program Files/Git/nonsense/... when starting dolt.exe.
+    if [ "$IS_WINDOWS" == true ]; then
+        export MSYS2_ENV_CONV_EXCL="DOLT_SSH_EXEC_PATH"
+    fi
 
     cd ..
     run dolt clone "ssh://localhost$BATS_TEST_TMPDIR/repo_exec_path" repo_exec_clone
