@@ -349,9 +349,9 @@ func decodeTableNameForAddressMap(encodedName []byte, schemaName string) (string
 	return "", false
 }
 
-// schemaKeyRange returns the half-open [start, stop) key range in an address map
+// SchemaKeyRange returns the half-open [start, stop) key range in an address map
 // covering all tables belonging to |schemaName|.
-func schemaKeyRange(schemaName string) (start, stop []byte) {
+func SchemaKeyRange(schemaName string) (start, stop []byte) {
 	if schemaName == "" {
 		return []byte{1}, nil
 	}
@@ -376,7 +376,7 @@ func (m fbTableMap) Get(ctx context.Context, name string) (hash.Hash, error) {
 }
 
 func (m fbTableMap) Iter(ctx context.Context, cb func(string, hash.Hash) (bool, error)) error {
-	start, stop := schemaKeyRange(m.schemaName)
+	start, stop := SchemaKeyRange(m.schemaName)
 	return m.AddressMap.IterKeyRangeBytes(ctx, start, stop, func(n []byte, a hash.Hash) (bool, error) {
 		name, ok := decodeTableNameForAddressMap(n, m.schemaName)
 		if !ok {
