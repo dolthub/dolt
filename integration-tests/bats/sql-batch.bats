@@ -180,3 +180,72 @@ SQL
   [ "$status" -eq 0 ]
   [[ "$output" =~ "$EXPECTED" ]] || false
 }
+
+@test "sql-batch: backslash commands run and report errors in batch mode" {
+    # https://github.com/dolthub/dolt/issues/12065
+    for input in '\notacommand' '\notacommand; select 1'; do
+        run bash -c "printf '%s\n' '$input' | dolt sql"
+        [ "$status" -eq 1 ]
+        [[ "$output" =~ "Unknown command: \\notacommand." ]] || false
+        [[ ! "$output" =~ "syntax error" ]] || false
+        [[ ! "$output" =~ "| 1 |" ]] || false
+    done
+
+    for cmd in '\edit' '\pager' '\g' '\G'; do
+        run bash -c "printf '%s\n' '$cmd' | dolt sql"
+        [ "$status" -eq 1 ]
+        [[ "$output" =~ "$cmd runs only in the interactive shell" ]] || false
+    done
+
+    run bash -c "printf '%s\n' 'create table MARK (pk int primary key); \\ls' | dolt sql"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "Tables in working set:" ]] || false
+    [[ "$output" =~ "MARK" ]] || false
+
+    run bash -c "printf '%s\n' '\\ls' '\\status' | dolt sql"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "Tables in working set:" ]] || false
+    [[ "$output" =~ "MARK" ]] || false
+    [[ "$output" =~ "On branch" ]] || false
+
+    run bash -c "printf '%s\n' 'select 7 as seven; \\ls' | dolt sql"
+    [ "$status" -eq 0 ]
+    [[ "${lines[1]}" =~ "seven" ]] || false
+    [[ "$output" =~ "Tables in working set:" ]] || false
+}
+
+@test "sql-batch: mid-statement backslash commands, clear, and hash comments" {
+    # https://github.com/dolthub/dolt/issues/12065
+    dolt sql -q "create table MARK (pk int primary key)"
+
+    run bash -c "printf '%s\n' 'select 42 as answer # ; \\ls' ';' | dolt sql"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "42" ]] || false
+    [[ ! "$output" =~ "Tables in working set" ]] || false
+
+    for input in $'select 41 + 1 as answer \\ls\n;' $'select 41 + 1 as answer\n\\ls\n;'; do
+        run bash -c "printf '%s\n' \"\$1\" | dolt sql" _ "$input"
+        [ "$status" -eq 0 ]
+        [[ "${lines[0]}" =~ "Tables in working set:" ]] || false
+        [[ "$output" =~ "MARK" ]] || false
+        [[ "$output" =~ "| 42     |" ]] || false
+    done
+
+    run bash -c "printf '%s\n' 'select 41 + 1 as answer' '\\y' ';' | dolt sql"
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ "Unknown command: \\y." ]] || false
+    [[ ! "$output" =~ "syntax error" ]] || false
+
+    run bash -c "printf 'select 1 as\\\\nope\nx;\n' | dolt sql -c"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "Unknown command: \\nope." ]] || false
+    [[ "$output" =~ "| x |" ]] || false
+    [[ ! "$output" =~ "asx" ]] || false
+
+    run bash -c "printf '%s\n' 'select 5,' '\\c' 'select 6 as six;' | dolt sql"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "| six |" ]] || false
+    [[ "$output" =~ "| 6   |" ]] || false
+    [[ ! "$output" =~ "| 5" ]] || false
+    [[ ! "$output" =~ "syntax error" ]] || false
+}
