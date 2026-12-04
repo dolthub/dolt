@@ -21,7 +21,12 @@ if { [ -d "$WINDOWS_BASE_DIR"/Windows/System32 ] && [ "$IS_WSL" == false ]; } ||
     if [ ! -d "$WINDOWS_BASE_DIR"/batstmp ]; then
         mkdir "$WINDOWS_BASE_DIR"/batstmp
     fi
-    BATS_TMPDIR=`TMPDIR="$WINDOWS_BASE_DIR"/batstmp mktemp -d -t dolt-bats-tests-XXXXXX`
+    # Several helpers source this file. Create the temp dir only once, so paths already built from
+    # BATS_TMPDIR, such as DOLT_ROOT_PATH in common.bash, stay valid.
+    if [ -z "${WINDOWS_BATS_TMPDIR:-}" ]; then
+        WINDOWS_BATS_TMPDIR=`TMPDIR="$WINDOWS_BASE_DIR"/batstmp mktemp -d -t dolt-bats-tests-XXXXXX`
+    fi
+    BATS_TMPDIR=$WINDOWS_BATS_TMPDIR
     export BATS_TMPDIR
     nativepath() {
         wslpath -w "$1"
