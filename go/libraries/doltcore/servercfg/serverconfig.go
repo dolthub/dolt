@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/sirupsen/logrus"
 )
 
 var DefaultUnixSocketFilePath = DefaultMySQLUnixSocketFilePath
@@ -122,6 +123,10 @@ type ClusterRemotesAPIConfig interface {
 	TLSKey() string
 	TLSCert() string
 	TLSCA() string
+	// TLSMinVersion and TLSCipherSuites are the cluster remotesapi listener's equivalents of
+	// ServerConfig.TLSMinVersion and ServerConfig.TLSCipherSuites.
+	TLSMinVersion() string
+	TLSCipherSuites() []string
 	ServerNameURLMatches() []string
 	ServerNameDNSMatches() []string
 }
@@ -194,8 +199,8 @@ type ServerConfig interface {
 	// TLSMinVersion returns the minimum TLS version string configured for the listener (e.g. "1.2", "1.3"),
 	// or "" to use Go's default.
 	TLSMinVersion() string
-	// TLSCipherSuites returns the list of configured TLS 1.2 cipher suite names (Go crypto/tls names),
-	// or nil to use Go's default.
+	// TLSCipherSuites returns the list of enabled TLS 1.2 cipher suite names (Go crypto/tls names),
+	// or nil to use Go's default. Order is ignored; crypto/tls chooses its own preference order.
 	TLSCipherSuites() []string
 	// MaxLoggedQueryLen is the max length of queries written to the logs.  Queries longer than this number are truncated.
 	// If this value is 0 then the query is not truncated and will be written to the logs in its entirety.  If the value
@@ -216,6 +221,10 @@ type ServerConfig interface {
 	MetricsTLSCert() string
 	MetricsTLSKey() string
 	MetricsTLSCA() string
+	// MetricsTLSMinVersion and MetricsTLSCipherSuites are the metrics listener's equivalents of
+	// TLSMinVersion and TLSCipherSuites.
+	MetricsTLSMinVersion() string
+	MetricsTLSCipherSuites() []string
 	MetricsJwksConfig() *JwksConfig
 	MetricsJWTRequiredForLocalhost() bool
 
@@ -342,10 +351,12 @@ func ValidateConfig(config ServerConfig) error {
 	if config.RequireSecureTransport() && config.TLSCert() == "" && config.TLSKey() == "" {
 		return fmt.Errorf("require_secure_transport can only be `true` when a tls_key and tls_cert are provided.")
 	}
-	if _, err := parseTLSMinVersion(config.TLSMinVersion()); err != nil {
+	tlsEnabled := config.TLSCert() != "" || config.TLSKey() != ""
+	if err := validateTLSPolicy("listener", tlsEnabled, config.TLSMinVersion(), config.TLSCipherSuites()); err != nil {
 		return err
 	}
-	if _, err := parseTLSCipherSuites(config.TLSCipherSuites()); err != nil {
+	metricsTLSEnabled := config.MetricsTLSCert() != "" || config.MetricsTLSKey() != ""
+	if err := validateTLSPolicy("metrics", metricsTLSEnabled, config.MetricsTLSMinVersion(), config.MetricsTLSCipherSuites()); err != nil {
 		return err
 	}
 	return ValidateClusterConfig(config.ClusterConfig())
@@ -465,6 +476,10 @@ func ValidateClusterConfig(config ClusterConfig) error {
 	}
 	if config.RemotesAPIConfig().TLSKey() != "" && config.RemotesAPIConfig().TLSCert() == "" {
 		return fmt.Errorf("cluster: remotesapi: tls_cert: must supply a tls_cert if you supply a tls_key")
+	}
+	rcfg := config.RemotesAPIConfig()
+	if err := validateTLSPolicy("cluster: remotesapi", rcfg.TLSKey() != "", rcfg.TLSMinVersion(), rcfg.TLSCipherSuites()); err != nil {
+		return err
 	}
 	return nil
 }
@@ -598,30 +613,62 @@ func parseTLSCipherSuites(names []string) ([]uint16, error) {
 	return ids, nil
 }
 
+// validateTLSPolicy validates the tls_min_version and tls_cipher_suites settings of a listener. They are only
+// meaningful when TLS is enabled on that listener.
+func validateTLSPolicy(section string, tlsEnabled bool, minVersion string, cipherSuites []string) error {
+	if !tlsEnabled && (strings.TrimSpace(minVersion) != "" || len(cipherSuites) > 0) {
+		return fmt.Errorf("%s: tls_min_version and tls_cipher_suites can only be set when a tls_key and tls_cert are provided", section)
+	}
+	if _, err := parseTLSMinVersion(minVersion); err != nil {
+		return fmt.Errorf("%s: %w", section, err)
+	}
+	if _, err := parseTLSCipherSuites(cipherSuites); err != nil {
+		return fmt.Errorf("%s: %w", section, err)
+	}
+	return nil
+}
+
+// ApplyTLSPolicy sets |tlsCfg|'s MinVersion and CipherSuites from a listener's tls_min_version and
+// tls_cipher_suites settings. |section| names the listener in errors and warnings.
+func ApplyTLSPolicy(tlsCfg *tls.Config, section string, minVersion string, cipherSuites []string) error {
+	v, err := parseTLSMinVersion(minVersion)
+	if err != nil {
+		return fmt.Errorf("%s: %w", section, err)
+	}
+	suites, err := parseTLSCipherSuites(cipherSuites)
+	if err != nil {
+		return fmt.Errorf("%s: %w", section, err)
+	}
+	if v == tls.VersionTLS13 && len(suites) > 0 {
+		logrus.Warnf("%s: tls_cipher_suites has no effect when tls_min_version is 1.3", section)
+	}
+	tlsCfg.MinVersion = v
+	tlsCfg.CipherSuites = suites
+	return nil
+}
+
 // LoadTLSConfig loads the certificate chain from config.TLSKey() and config.TLSCert() and returns
 // a *tls.Config configured for its use. Returns `nil` if key and cert are `""`.
 func LoadTLSConfig(cfg ServerConfig) (*tls.Config, error) {
-	minVersion, err := parseTLSMinVersion(cfg.TLSMinVersion())
-	if err != nil {
-		return nil, err
-	}
-	cipherSuites, err := parseTLSCipherSuites(cfg.TLSCipherSuites())
-	if err != nil {
-		return nil, err
-	}
-
 	tlsCfg, err := getTLSConfig(cfg.TLSCert(), cfg.TLSKey(), cfg.CACert(), cfg.RequireClientCert())
 	if err != nil || tlsCfg == nil {
 		return tlsCfg, err
 	}
-
-	tlsCfg.MinVersion = minVersion
-	tlsCfg.CipherSuites = cipherSuites
+	if err := ApplyTLSPolicy(tlsCfg, "listener", cfg.TLSMinVersion(), cfg.TLSCipherSuites()); err != nil {
+		return nil, err
+	}
 	return tlsCfg, nil
 }
 
 func LoadMetricsTLSConfig(cfg ServerConfig) (*tls.Config, error) {
-	return getTLSConfig(cfg.MetricsTLSCert(), cfg.MetricsTLSKey(), cfg.MetricsTLSCA(), false)
+	tlsCfg, err := getTLSConfig(cfg.MetricsTLSCert(), cfg.MetricsTLSKey(), cfg.MetricsTLSCA(), false)
+	if err != nil || tlsCfg == nil {
+		return tlsCfg, err
+	}
+	if err := ApplyTLSPolicy(tlsCfg, "metrics", cfg.MetricsTLSMinVersion(), cfg.MetricsTLSCipherSuites()); err != nil {
+		return nil, err
+	}
+	return tlsCfg, nil
 }
 
 // CheckForUnixSocket evaluates ServerConfig for whether the unix socket is to be used or not.

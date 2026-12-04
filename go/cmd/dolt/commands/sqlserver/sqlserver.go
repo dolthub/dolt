@@ -143,9 +143,9 @@ SUPPORTED CONFIG FILE FIELDS:
 
 {{.EmphasisLeft}}listener.tls_key{{.EmphasisRight}}: The path to the TLS key used for secure transport.
 
-{{.EmphasisLeft}}listener.tls_min_version{{.EmphasisRight}}: The minimum TLS version accepted by the server ("1.2" or "1.3"). Defaults to Go's crypto/tls default.
+{{.EmphasisLeft}}listener.tls_min_version{{.EmphasisRight}}: The minimum TLS version accepted by the server ("1.2" or "1.3"). Defaults to "1.2". Requires listener.tls_key and listener.tls_cert.
 
-{{.EmphasisLeft}}listener.tls_cipher_suites{{.EmphasisRight}}: A list of TLS 1.2 cipher suite names (Go crypto/tls names) offered by the server. Defaults to Go's crypto/tls default.
+{{.EmphasisLeft}}listener.tls_cipher_suites{{.EmphasisRight}}: A list of TLS 1.2 cipher suite names (Go crypto/tls names) enabled on the server. Order is ignored. Has no effect on TLS 1.3 connections. Defaults to Go's crypto/tls default. Requires listener.tls_key and listener.tls_cert.
 
 {{.EmphasisLeft}}remotesapi.port{{.EmphasisRight}}: A port to listen for remote API operations on. If set to a positive integer, this server will accept connections from clients to clone, pull, etc. databases being served.
 

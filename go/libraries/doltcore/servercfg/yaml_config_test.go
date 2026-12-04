@@ -19,6 +19,8 @@ import (
 	"net"
 	"testing"
 
+	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v2"
@@ -811,6 +813,109 @@ listener:
 		})
 		require.Error(t, err)
 	})
+}
+
+func TestYAMLConfigTLSPolicyRequiresTLS(t *testing.T) {
+	const clusterPrefix = `
+cluster:
+  standby_remotes:
+  - name: standby
+    remote_url_template: http://localhost:50051/{database}
+  remotesapi:
+    port: 50051
+`
+	cases := []struct {
+		name   string
+		config string
+		errMsg string
+	}{
+		{"listener min version", "listener:\n  tls_min_version: \"1.3\"\n", "listener: tls_min_version"},
+		{"listener cipher suites", "listener:\n  tls_cipher_suites: [TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256]\n", "listener: tls_min_version"},
+		{"metrics min version", "metrics:\n  host: localhost\n  port: 9091\n  tls_min_version: \"1.3\"\n", "metrics: tls_min_version"},
+		{"metrics cipher suites", "metrics:\n  host: localhost\n  port: 9091\n  tls_cipher_suites: [TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256]\n", "metrics: tls_min_version"},
+		{"cluster min version", clusterPrefix + "    tls_min_version: \"1.3\"\n", "cluster: remotesapi: tls_min_version"},
+		{"cluster cipher suites", clusterPrefix + "    tls_cipher_suites: [TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256]\n", "cluster: remotesapi: tls_min_version"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := NewYamlConfig([]byte(tc.config))
+			require.NoError(t, err)
+			err = ValidateConfig(*cfg)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.errMsg)
+		})
+	}
+}
+
+func TestYAMLConfigMetricsAndClusterTLSPolicy(t *testing.T) {
+	cfg, err := NewYamlConfig([]byte(`
+metrics:
+  host: localhost
+  port: 9091
+  tls_key: testdata/selfsigned_key.pem
+  tls_cert: testdata/selfsigned_cert.pem
+  tls_min_version: "1.2"
+  tls_cipher_suites:
+    - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+cluster:
+  standby_remotes:
+  - name: standby
+    remote_url_template: http://localhost:50051/{database}
+  remotesapi:
+    port: 50051
+    tls_key: testdata/selfsigned_key.pem
+    tls_cert: testdata/selfsigned_cert.pem
+    tls_min_version: "1.3"
+`))
+	require.NoError(t, err)
+	require.NoError(t, ValidateConfig(*cfg))
+
+	assert.Equal(t, "1.2", cfg.MetricsTLSMinVersion())
+	assert.Equal(t, []string{"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"}, cfg.MetricsTLSCipherSuites())
+	metricsTLS, err := LoadMetricsTLSConfig(*cfg)
+	require.NoError(t, err)
+	require.NotNil(t, metricsTLS)
+	assert.Equal(t, uint16(tls.VersionTLS12), metricsTLS.MinVersion)
+	assert.Equal(t, []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256}, metricsTLS.CipherSuites)
+
+	rcfg := cfg.ClusterConfig().RemotesAPIConfig()
+	assert.Equal(t, "1.3", rcfg.TLSMinVersion())
+	assert.Nil(t, rcfg.TLSCipherSuites())
+
+	t.Run("invalid cluster cipher suite rejected", func(t *testing.T) {
+		cfg, err := NewYamlConfig([]byte(`
+cluster:
+  standby_remotes:
+  - name: standby
+    remote_url_template: http://localhost:50051/{database}
+  remotesapi:
+    port: 50051
+    tls_key: testdata/selfsigned_key.pem
+    tls_cert: testdata/selfsigned_cert.pem
+    tls_cipher_suites: [TLS_NOT_A_REAL_CIPHER_SUITE]
+`))
+		require.NoError(t, err)
+		err = ValidateConfig(*cfg)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "cluster: remotesapi")
+		assert.Contains(t, err.Error(), "TLS_NOT_A_REAL_CIPHER_SUITE")
+	})
+}
+
+func TestApplyTLSPolicyWarnsOnCipherSuitesWithTLS13(t *testing.T) {
+	hook := logtest.NewGlobal()
+	defer logrus.StandardLogger().ReplaceHooks(make(logrus.LevelHooks))
+
+	var tlsCfg tls.Config
+	require.NoError(t, ApplyTLSPolicy(&tlsCfg, "listener", "1.3", []string{"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"}))
+	assert.Equal(t, uint16(tls.VersionTLS13), tlsCfg.MinVersion)
+	require.Len(t, hook.Entries, 1)
+	assert.Equal(t, logrus.WarnLevel, hook.LastEntry().Level)
+	assert.Contains(t, hook.LastEntry().Message, "tls_cipher_suites has no effect")
+
+	hook.Reset()
+	require.NoError(t, ApplyTLSPolicy(&tlsCfg, "listener", "1.2", []string{"TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"}))
+	assert.Empty(t, hook.Entries)
 }
 
 func TestYAMLConfigMetrics(t *testing.T) {

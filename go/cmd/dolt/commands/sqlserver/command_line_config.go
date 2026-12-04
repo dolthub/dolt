@@ -343,7 +343,7 @@ func (cfg *commandLineServerConfig) TLSMinVersion() string {
 	return ""
 }
 
-// TLSCipherSuites returns the list of configured TLS 1.2 cipher suite names, or nil if unset.
+// TLSCipherSuites returns the list of enabled TLS 1.2 cipher suite names, or nil if unset.
 func (cfg *commandLineServerConfig) TLSCipherSuites() []string {
 	return nil
 }
@@ -392,6 +392,14 @@ func (cfg *commandLineServerConfig) MetricsTLSKey() string {
 
 func (cfg *commandLineServerConfig) MetricsTLSCA() string {
 	return ""
+}
+
+func (cfg *commandLineServerConfig) MetricsTLSMinVersion() string {
+	return ""
+}
+
+func (cfg *commandLineServerConfig) MetricsTLSCipherSuites() []string {
+	return nil
 }
 
 func (cfg *commandLineServerConfig) MetricsJwksConfig() *servercfg.JwksConfig {
