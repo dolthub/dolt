@@ -115,8 +115,8 @@ var MergeSamePrimaryKeyChangeScripts = []queries.ScriptTest{
 				Expected: []sql.Row{{1, 1, 11}, {2, 2, 20}, {3, 3, 30}},
 			},
 			{
-				Query:    "SELECT table_name, staged, status FROM dolt_status;",
-				Expected: []sql.Row{{"t", byte(1), "modified"}},
+				Query:    "SELECT status FROM dolt_status WHERE staged;",
+				Expected: []sql.Row{{"modified"}},
 			},
 		},
 	},

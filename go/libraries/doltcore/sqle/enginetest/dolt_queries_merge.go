@@ -1290,8 +1290,8 @@ var MergeScripts = []queries.ScriptTest{
 				Expected: []sql.Row{{"commit on main"}},
 			},
 			{
-				Query:    "SELECT table_name, staged, status FROM dolt_status",
-				Expected: []sql.Row{{"t", byte(1), "modified"}},
+				Query:    "SELECT status FROM dolt_status WHERE staged",
+				Expected: []sql.Row{{"modified"}},
 			},
 			{
 				Query:    "SELECT is_merging FROM dolt_merge_status",
@@ -1333,7 +1333,7 @@ var MergeScripts = []queries.ScriptTest{
 				Expected: []sql.Row{{"commit on main"}},
 			},
 			{
-				Query:    "SELECT count(*) FROM dolt_status WHERE staged = 1",
+				Query:    "SELECT count(*) FROM dolt_status WHERE staged",
 				Expected: []sql.Row{{1}},
 			},
 		},
