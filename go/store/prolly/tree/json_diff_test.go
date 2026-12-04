@@ -16,6 +16,7 @@ package tree
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -272,5 +273,122 @@ func runTest(t *testing.T, test JsonDiffTest) {
 			actual := actualDiffs[i]
 			require.True(t, diffsEqual(expected, actual), fmt.Sprintf("Expected: %v\nActual: %v", expected, actual))
 		}
+	}
+}
+
+// jsonDiffKey builds a diff key from a sequence of object keys (string) and array indexes (int).
+func jsonDiffKey(elements ...interface{}) []byte {
+	key := jsonLocationKey{byte(startOfValue)}
+	for _, element := range elements {
+		switch e := element.(type) {
+		case string:
+			key = key.appendObjectKeyString(e)
+		case int:
+			key = key.appendArrayIndex(e)
+		}
+	}
+	return key
+}
+
+func TestCompareJsonDiffKeys(t *testing.T) {
+	// Each path must sort strictly before all of the paths that follow it.
+	ordered := [][]byte{
+		jsonDiffKey(),
+		jsonDiffKey(""),
+		jsonDiffKey("", "q"),
+		jsonDiffKey("a"),
+		jsonDiffKey("a", 1),
+		jsonDiffKey("a", 2),
+		jsonDiffKey("a", 10),
+		jsonDiffKey("a", 240),
+		jsonDiffKey("a", 241),
+		jsonDiffKey("a", 300),
+		jsonDiffKey("a", 3000),
+		jsonDiffKey("a", 70000),
+		jsonDiffKey("a", "q"),
+		jsonDiffKey("a", "q", 0),
+		jsonDiffKey("a1"),
+		jsonDiffKey("ab"),
+		jsonDiffKey("ab", "a"),
+		jsonDiffKey("a\u00e9"),
+		jsonDiffKey("b"),
+	}
+	for i, left := range ordered {
+		for j, right := range ordered {
+			assert.Equal(t, cmp.Compare(i, j), CompareJsonDiffKeys(left, right), "comparing %v and %v", left, right)
+		}
+	}
+}
+
+func TestJsonDiffEmitsKeysInComparatorOrder(t *testing.T) {
+	ctx := context.Background()
+	ns := NewTestNodeStore()
+
+	array := func(value int) types.JsonArray {
+		result := make(types.JsonArray, 300)
+		for i := range result {
+			result[i] = float64(value)
+		}
+		return result
+	}
+	document := func(value int) types.JsonObject {
+		return types.JsonObject{
+			"a":   types.JsonObject{"b": float64(value), "q": array(value)},
+			"a1":  float64(value),
+			"ab":  float64(value),
+			"abc": types.JsonObject{"a": float64(value)},
+			"b":   float64(value),
+		}
+	}
+	from, to := document(1), document(2)
+
+	indexed, err := NewIndexedJsonDiffer(ctx,
+		newIndexedJsonDocumentFromValue(t, ctx, ns, from),
+		newIndexedJsonDocumentFromValue(t, ctx, ns, to))
+	require.NoError(t, err)
+	inMemory, err := NewJsonDiffer(ctx, types.JSONDocument{Val: from}, types.JSONDocument{Val: to})
+	require.NoError(t, err)
+
+	for name, differ := range map[string]JsonDiffer{"indexed": indexed, "in memory": inMemory} {
+		t.Run(name, func(t *testing.T) {
+			var previous []byte
+			count := 0
+			for {
+				diff, err := differ.Next(ctx)
+				if err == io.EOF {
+					break
+				}
+				require.NoError(t, err)
+				if previous != nil {
+					require.Negative(t, CompareJsonDiffKeys(previous, diff.Key), "%v was emitted before %v", previous, diff.Key)
+				}
+				previous = bytes.Clone(diff.Key)
+				count++
+			}
+			require.Equal(t, 305, count)
+		})
+	}
+}
+
+func TestJsonKeyArrayParent(t *testing.T) {
+	tests := []struct {
+		key            []byte
+		parent         []byte
+		isArrayElement bool
+	}{
+		{key: jsonDiffKey()},
+		{key: jsonDiffKey("a")},
+		{key: jsonDiffKey("a", "b")},
+		{key: jsonDiffKey(0), parent: jsonDiffKey(), isArrayElement: true},
+		{key: jsonDiffKey("a", 1), parent: jsonDiffKey("a"), isArrayElement: true},
+		{key: jsonDiffKey("a", 300), parent: jsonDiffKey("a"), isArrayElement: true},
+		{key: jsonDiffKey("a", 1, "b")},
+		{key: jsonDiffKey("a", 1, 2), parent: jsonDiffKey("a", 1), isArrayElement: true},
+		{key: jsonDiffKey("", 0), parent: jsonDiffKey(""), isArrayElement: true},
+	}
+	for _, test := range tests {
+		parent, isArrayElement := JsonKeyArrayParent(test.key)
+		assert.Equal(t, test.isArrayElement, isArrayElement, "key %v", test.key)
+		assert.Equal(t, test.parent, parent, "key %v", test.key)
 	}
 }

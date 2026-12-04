@@ -2958,13 +2958,40 @@ func MergeJSON(ctx context.Context, ns tree.NodeStore, baseJson, leftJson, right
 		merged = tree.NewIndexedJsonDocument(root, ns)
 	}
 
+	// Removals from one array arrive in ascending index order; applying them highest first keeps the indexes valid.
+	var pendingArrayRemovals [][]byte
+	var pendingArray []byte
+	applyPendingArrayRemovals := func() error {
+		for i := len(pendingArrayRemovals) - 1; i >= 0; i-- {
+			var err error
+			merged, _, err = merged.RemoveWithKey(ctx, pendingArrayRemovals[i])
+			if err != nil {
+				return err
+			}
+		}
+		pendingArrayRemovals = pendingArrayRemovals[:0]
+		pendingArray = nil
+		return nil
+	}
+
 	for {
 		threeWayDiff, err := threeWayDiffer.Next(ctx)
 		if err == io.EOF {
+			if err = applyPendingArrayRemovals(); err != nil {
+				return types.JSONDocument{}, true, err
+			}
 			return merged, false, nil
 		}
 		if err != nil {
 			return types.JSONDocument{}, true, err
+		}
+
+		isRemoval := threeWayDiff.Op == tree.DiffOpRightDelete || threeWayDiff.Op == tree.DiffOpConvergentDelete
+		array, isArrayElement := tree.JsonKeyArrayParent(threeWayDiff.Key)
+		if len(pendingArrayRemovals) > 0 && !(isRemoval && isArrayElement && bytes.Equal(array, pendingArray)) {
+			if err = applyPendingArrayRemovals(); err != nil {
+				return types.JSONDocument{}, true, err
+			}
 		}
 
 		switch threeWayDiff.Op {
@@ -2974,6 +3001,12 @@ func MergeJSON(ctx context.Context, ns tree.NodeStore, baseJson, leftJson, right
 				return types.JSONDocument{}, true, err
 			}
 		case tree.DiffOpRightDelete, tree.DiffOpConvergentDelete:
+			if isArrayElement {
+				key := bytes.Clone(threeWayDiff.Key)
+				pendingArrayRemovals = append(pendingArrayRemovals, key)
+				pendingArray = key[:len(array)]
+				continue
+			}
 			merged, _, err = merged.RemoveWithKey(ctx, threeWayDiff.Key)
 			if err != nil {
 				return types.JSONDocument{}, true, err

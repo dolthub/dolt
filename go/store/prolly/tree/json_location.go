@@ -16,6 +16,7 @@ package tree
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -197,21 +198,23 @@ func jsonPathFromKey(pathKey []byte) (path jsonLocation) {
 		key:     bytes.Clone(pathKey),
 		offsets: []int{},
 	}
-	i := 1
-	for i < len(pathKey) {
-		if pathKey[i] == beginObjectKey {
-			ret.offsets = append(ret.offsets, i)
-			i += 1
-		} else if pathKey[i] == beginArrayKey {
-			ret.offsets = append(ret.offsets, i)
-			i += 1
-			i += varIntLength(pathKey[i])
-		} else {
-			i += 1
-		}
+	for i := 1; i < len(pathKey); i = jsonPathElementEnd(pathKey, i) {
+		ret.offsets = append(ret.offsets, i)
 	}
-	ret.offsets = append(ret.offsets, i)
+	ret.offsets = append(ret.offsets, len(pathKey))
 	return ret
+}
+
+// jsonPathElementEnd returns the offset just past the path element that starts at |key|[|start|].
+func jsonPathElementEnd(key []byte, start int) int {
+	if key[start] == beginArrayKey && start+1 < len(key) {
+		return min(start+1+varIntLength(key[start+1]), len(key))
+	}
+	i := start + 1
+	for i < len(key) && key[i] != beginObjectKey && key[i] != beginArrayKey {
+		i++
+	}
+	return i
 }
 
 // toMysqlJsonPath generates the string used by MySQL JSON functions to refer to this JSON path.
@@ -297,6 +300,35 @@ func unescapeKey(key []byte) []byte {
 // Example: $.a is a prefix of $.a.b, but not $.aa
 func IsJsonKeyPrefix(path, prefix []byte) bool {
 	return bytes.HasPrefix(path, prefix) && (path[len(prefix)] == beginArrayKey || path[len(prefix)] == beginObjectKey)
+}
+
+// CompareJsonDiffKeys compares two keys produced by JsonDiffer (a leading type byte followed by a sequence of path elements)
+// in the order that JsonDiffer emits them: element by element, rather than byte by byte. A plain byte comparison
+// disagrees with the emission order when one object key is a prefix of another, because the 0xFF separator that follows
+// the shorter key sorts after any UTF-8 byte: "$.a.q" is emitted before "$.ab", but bytes.Compare orders it after.
+// IndexedJsonDiffer walks documents in the order given by compareJsonLocations, so the two orders must agree.
+func CompareJsonDiffKeys(left, right []byte) int {
+	l, r := 0, 0
+	for l < len(left) && r < len(right) {
+		lEnd, rEnd := jsonPathElementEnd(left, l), jsonPathElementEnd(right, r)
+		if c := bytes.Compare(left[l:lEnd], right[r:rEnd]); c != 0 {
+			return c
+		}
+		l, r = lEnd, rEnd
+	}
+	return cmp.Compare(len(left)-l, len(right)-r)
+}
+
+// JsonKeyArrayParent returns the key of the array holding the value at |key|, if that value is an array element.
+func JsonKeyArrayParent(key []byte) (parent []byte, isArrayElement bool) {
+	lastElementStart := 0
+	for i := 0; i < len(key); i = jsonPathElementEnd(key, i) {
+		lastElementStart = i
+	}
+	if lastElementStart == 0 || key[lastElementStart] != beginArrayKey {
+		return nil, false
+	}
+	return key[:lastElementStart], true
 }
 
 func JsonKeysModifySameArray(leftKey, rightKey []byte) bool {
