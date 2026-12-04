@@ -2381,6 +2381,31 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 		},
 	},
 	{
+		Name: "keyless table with a duplicate row",
+		SetUpScript: []string{
+			"create table t (id int, c1 varchar(20));",
+			"insert into t values (1, 'one');",
+			"call dolt_add('.')",
+			"set @Commit1 = '';",
+			"call dolt_commit_hash_out(@Commit1, '-am', 'inserting 1 into table t');",
+
+			// insert the same row again
+			"insert into t values (1, 'one');",
+			"set @Commit2 = '';",
+			"call dolt_commit_hash_out(@Commit2, '-am', 'inserting a duplicate of 1 into table t');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT * from dolt_diff_stat(@Commit1, @Commit2, 't');",
+				Expected: []sql.Row{{"t", nil, 1, 0, nil, nil, nil, nil, nil, nil, nil, nil}},
+			},
+			{
+				Query:    "SELECT * from dolt_diff_stat(@Commit2, @Commit1, 't');",
+				Expected: []sql.Row{{"t", nil, 0, 1, nil, nil, nil, nil, nil, nil, nil, nil}},
+			},
+		},
+	},
+	{
 		Name: "basic case with multiple tables",
 		SetUpScript: []string{
 			"set @Commit0 = HashOf('HEAD');",
