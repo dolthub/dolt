@@ -7465,13 +7465,8 @@ var QueryDiffTableScriptTests = []queries.ScriptTest{
 				Expected: []sql.Row{},
 			},
 			{
-				Query: "SELECT * FROM dolt_query_diff('SELECT * FROM t', 'SELECT * FROM tt');",
-				Expected: []sql.Row{
-					{1, 1, nil, nil, "deleted"},
-					{2, 2, nil, nil, "deleted"},
-					{nil, nil, 1, 1, "added"},
-					{nil, nil, 2, 3, "added"},
-				},
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM t', 'SELECT * FROM tt');",
+				Expected: []sql.Row{{2, 2, 2, 3, "modified"}},
 			},
 			{
 				Query:    "COMMIT;",
@@ -7572,6 +7567,85 @@ var QueryDiffTableScriptTests = []queries.ScriptTest{
 					'SELECT SUM(d) AS total FROM t AS OF HEAD',
 					'SELECT SUM(d) AS total FROM t');`,
 				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/11621
+		Name: "dolt_query_diff across tables and databases with matching keyed schemas",
+		SetUpScript: []string{
+			"CREATE TABLE t (i INT PRIMARY KEY, j INT NOT NULL);",
+			"INSERT INTO t VALUES (1, 1), (2, 2), (3, 3);",
+			"CREATE TABLE tt (i INT PRIMARY KEY, j INT);",
+			"INSERT INTO tt VALUES (1, 1), (2, 3), (4, 4);",
+			"CREATE TABLE tt_null (i INT PRIMARY KEY, j INT);",
+			"INSERT INTO tt_null VALUES (1, 1), (2, NULL), (3, 3);",
+			"CREATE TABLE tt_bigint (i INT PRIMARY KEY, j BIGINT);",
+			"INSERT INTO tt_bigint VALUES (1, 1);",
+			"CREATE TABLE t_keyless (i INT, j INT);",
+			"INSERT INTO t_keyless VALUES (1, 1), (2, 2);",
+			"CREATE TABLE tt_keyless (i INT, j INT);",
+			"INSERT INTO tt_keyless VALUES (1, 1), (2, 3);",
+			"CREATE TABLE t_comp (a INT, b INT, v INT, PRIMARY KEY (a, b));",
+			"INSERT INTO t_comp VALUES (1, 1, 10), (1, 2, 20), (2, 1, 30);",
+			"CREATE TABLE tt_comp (a INT, b INT, v INT, PRIMARY KEY (a, b));",
+			"INSERT INTO tt_comp VALUES (1, 1, 10), (1, 2, 25), (2, 2, 40);",
+			"CREATE TABLE t_nonlead (v VARCHAR(20), i INT PRIMARY KEY);",
+			"INSERT INTO t_nonlead VALUES ('a', 2), ('b', 10);",
+			"CREATE TABLE tt_nonlead (v VARCHAR(20), i INT PRIMARY KEY);",
+			"INSERT INTO tt_nonlead VALUES ('c', 10);",
+			"CREATE DATABASE otherdb;",
+			"CREATE TABLE otherdb.t (i INT PRIMARY KEY, j INT);",
+			"INSERT INTO otherdb.t VALUES (1, 1), (2, 5), (3, 3);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM t', 'SELECT * FROM tt');",
+				Expected: []sql.Row{{2, 2, 2, 3, "modified"}, {3, 3, nil, nil, "deleted"}, {nil, nil, 4, 4, "added"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM t', 'SELECT * FROM otherdb.t');",
+				Expected: []sql.Row{{2, 2, 2, 5, "modified"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM t a', 'SELECT * FROM t b WHERE i < 3');",
+				Expected: []sql.Row{{3, 3, nil, nil, "deleted"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM t', 'SELECT * FROM tt_null');",
+				Expected: []sql.Row{{2, 2, 2, nil, "modified"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM t_comp', 'SELECT * FROM tt_comp');",
+				Expected: []sql.Row{{1, 2, 20, 1, 2, 25, "modified"}, {2, 1, 30, nil, nil, nil, "deleted"}, {nil, nil, nil, 2, 2, 40, "added"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM t_nonlead', 'SELECT * FROM tt_nonlead');",
+				Expected: []sql.Row{{"a", 2, nil, nil, "deleted"}, {"b", 10, "c", 10, "modified"}},
+			},
+			{
+				// Different column names fall back to a keyless diff.
+				Query:    "SELECT * FROM dolt_query_diff('SELECT i, j FROM t WHERE i = 1', 'SELECT i, j AS k FROM tt WHERE i = 1');",
+				Expected: []sql.Row{{1, 1, nil, nil, "deleted"}, {nil, nil, 1, 1, "added"}},
+			},
+			{
+				// Different column types fall back to a keyless diff.
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM t WHERE i = 1', 'SELECT * FROM tt_bigint');",
+				Expected: []sql.Row{{1, 1, nil, nil, "deleted"}, {nil, nil, 1, 1, "added"}},
+			},
+			{
+				// Keyed vs keyless tables fall back to a keyless diff.
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM t WHERE i = 1', 'SELECT * FROM tt_keyless WHERE i = 1');",
+				Expected: []sql.Row{{1, 1, nil, nil, "deleted"}, {nil, nil, 1, 1, "added"}},
+			},
+			{
+				// Projections without a primary key fall back to a keyless diff.
+				Query:    "SELECT * FROM dolt_query_diff('SELECT j FROM t WHERE i < 3', 'SELECT j FROM tt WHERE i < 3');",
+				Expected: []sql.Row{{1, nil, "deleted"}, {2, nil, "deleted"}, {nil, 1, "added"}, {nil, 3, "added"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM t_keyless', 'SELECT * FROM tt_keyless');",
+				Expected: []sql.Row{{1, 1, nil, nil, "deleted"}, {2, 2, nil, nil, "deleted"}, {nil, nil, 1, 1, "added"}, {nil, nil, 2, 3, "added"}},
 			},
 		},
 	},
