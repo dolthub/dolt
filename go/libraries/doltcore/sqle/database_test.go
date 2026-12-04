@@ -22,9 +22,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
+	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/durable"
 	"github.com/dolthub/dolt/go/libraries/doltcore/dtestutils"
+	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
+	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/resolve"
 	"github.com/dolthub/dolt/go/libraries/doltcore/table/editor"
+	"github.com/dolthub/dolt/go/store/types"
 )
 
 func testKeyFunc(t *testing.T, keyFunc func(string) (bool, string), testVal string, expectedIsKey bool, expectedDBName string) {
@@ -105,4 +110,58 @@ END`
 		require.NoError(t, err)
 		assert.False(t, needsReload)
 	})
+}
+
+func TestGetDoltDBTableInsensitiveWithRootExplicitSchema(t *testing.T) {
+	ctx := context.Background()
+	dEnv := dtestutils.CreateTestEnv()
+	defer dEnv.Close()
+
+	db, err := NewDatabase(ctx, "dolt", dEnv.DbData(ctx), editor.Options{})
+	require.NoError(t, err)
+
+	_, sqlCtx, err := NewTestEngine(dEnv, ctx, db)
+	require.NoError(t, err)
+
+	prevUseSearchPath := resolve.UseSearchPath
+	resolve.UseSearchPath = true
+	defer func() {
+		resolve.UseSearchPath = prevUseSearchPath
+	}()
+
+	roots, err := dEnv.Roots(ctx)
+	require.NoError(t, err)
+
+	colColl := schema.NewColCollection(schema.NewColumn("pk", 1, types.IntKind, true))
+	sch, err := schema.SchemaFromCols(colColl)
+	require.NoError(t, err)
+
+	rowData, err := durable.NewEmptyPrimaryIndex(ctx, roots.Working.VRW(), roots.Working.NodeStore(), sch)
+	require.NoError(t, err)
+
+	tbl, err := doltdb.NewTable(ctx, roots.Working.VRW(), roots.Working.NodeStore(), sch, rowData, nil, nil)
+	require.NoError(t, err)
+
+	root, err := roots.Working.CreateDatabaseSchema(ctx, schema.DatabaseSchema{Name: "s"})
+	require.NoError(t, err)
+	root, err = root.CreateDatabaseSchema(ctx, schema.DatabaseSchema{Name: "MixedSchema"})
+	require.NoError(t, err)
+	root, err = root.PutTable(ctx, doltdb.TableName{Schema: "s", Name: "p"}, tbl)
+	require.NoError(t, err)
+	root, err = root.PutTable(ctx, doltdb.TableName{Schema: "MixedSchema", Name: "Parent"}, tbl)
+	require.NoError(t, err)
+
+	resolver := db.GetTableResolver()
+
+	trueName, resolvedTbl, found, err := resolver.ResolveTableInsensitive(sqlCtx, root, doltdb.TableName{Schema: "s", Name: "P"})
+	require.NoError(t, err)
+	require.True(t, found)
+	require.NotNil(t, resolvedTbl)
+	require.Equal(t, doltdb.TableName{Schema: "s", Name: "p"}, trueName)
+
+	trueName, resolvedTbl, found, err = resolver.ResolveTableInsensitive(sqlCtx, root, doltdb.TableName{Schema: "MixedSchema", Name: "parent"})
+	require.NoError(t, err)
+	require.True(t, found)
+	require.NotNil(t, resolvedTbl)
+	require.Equal(t, doltdb.TableName{Schema: "MixedSchema", Name: "Parent"}, trueName)
 }
