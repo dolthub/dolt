@@ -734,3 +734,7 @@ func (e emptyRevisionDatabaseProvider) EngineOverrides() sql.EngineOverrides {
 func (e emptyRevisionDatabaseProvider) TxLocks() keymutex.Keymutex {
 	return keymutex.NewMapped()
 }
+
+func (e emptyRevisionDatabaseProvider) BranchOps() *BranchOps {
+	return NewBranchOps()
+}

@@ -61,7 +61,7 @@ func CheckAccessForDb(ctx context.Context, db SqlDatabase, flags branch_control.
 			continue
 		}
 		// Get the permissions for the branch, user, and host combination
-		_, perms := controller.Access.Match(dbName, b, user, host)
+		_, perms := controller.Access.MatchNames(dbName, b, user, host)
 		// If either the flags match or the user is an admin for this branch, then we allow access
 		if (perms&flags != flags) && (perms&branch_control.Permissions_Admin != branch_control.Permissions_Admin) {
 			return branch_control.ErrIncorrectPermissions.New(user, host, b)

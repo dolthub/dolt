@@ -1445,6 +1445,213 @@ var BranchControlTests = []BranchControlTest{
 		},
 	},
 	{
+		Name: "Recreated branch does not inherit the entries of a deleted branch",
+		SetUpScript: []string{
+			"DELETE FROM dolt_branch_control WHERE user = '%';",
+			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
+			"CREATE TABLE test (pk BIGINT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'setup');",
+			"CREATE USER alice@localhost;",
+			"GRANT ALL ON *.* TO alice@localhost;",
+			"CREATE USER bob@localhost;",
+			"GRANT ALL ON *.* TO bob@localhost;",
+		},
+		Assertions: []BranchControlTestAssertion{
+			{
+				User:     "alice",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('feat');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				User:     "alice",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('-D', 'feat');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_branch_control WHERE branch = 'feat';",
+				Expected: []sql.Row{},
+			},
+			{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('feat');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query: "SELECT * FROM dolt_branch_control WHERE branch = 'feat';",
+				Expected: []sql.Row{
+					{"mydb", "feat", "bob", "localhost", "admin"},
+				},
+			},
+			{
+				User:        "alice",
+				Host:        "localhost",
+				Query:       "INSERT INTO `mydb/feat`.test VALUES (1);",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "alice",
+				Host:        "localhost",
+				Query:       "CALL DOLT_BRANCH('-D', 'feat');",
+				ExpectedErr: branch_control.ErrCannotDeleteBranch,
+			},
+			{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('-m', 'feat', 'feat2');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query: "SELECT * FROM dolt_branch_control WHERE branch LIKE 'feat%';",
+				Expected: []sql.Row{
+					{"mydb", "feat2", "bob", "localhost", "admin"},
+				},
+			},
+		},
+	},
+	{
+		Name: "Creating a branch removes leftover entries for its name",
+		SetUpScript: []string{
+			"DELETE FROM dolt_branch_control WHERE user = '%';",
+			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
+			"CREATE TABLE test (pk BIGINT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'setup');",
+			"CALL DOLT_BRANCH('src');",
+			"CREATE USER alice@localhost;",
+			"GRANT ALL ON *.* TO alice@localhost;",
+			"CREATE USER bob@localhost;",
+			"GRANT ALL ON *.* TO bob@localhost;",
+			"INSERT INTO dolt_branch_control VALUES ('%', 'src', 'bob', 'localhost', 'write');",
+			// Entries left behind by deleted branches, before deletion removed them.
+			"INSERT INTO dolt_branch_control VALUES ('mydb', 'b1', 'alice', 'localhost', 'admin');",
+			"INSERT INTO dolt_branch_control VALUES ('mydb', 'b2', 'alice', 'localhost', 'admin');",
+			"INSERT INTO dolt_branch_control VALUES ('mydb', 'b3', 'alice', 'localhost', 'admin');",
+			"INSERT INTO dolt_branch_control VALUES ('mydb', 'b4', 'alice', 'localhost', 'admin');",
+			// Only admin entries scoped to the branch are removed: others may be granted before a branch is created.
+			"INSERT INTO dolt_branch_control VALUES ('%', 'b1', 'alice', 'localhost', 'admin');",
+			"INSERT INTO dolt_branch_control VALUES ('mydb', 'b1', 'carol', 'localhost', 'write');",
+		},
+		Assertions: []BranchControlTestAssertion{
+			{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('b1');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('-c', 'src', 'b2');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "CALL DOLT_CHECKOUT('-b', 'b3');",
+				Expected: []sql.Row{{0, "Switched to branch 'b3'"}},
+			},
+			{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('-m', 'src', 'b4');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query: "SELECT * FROM dolt_branch_control WHERE branch LIKE 'b%' ORDER BY branch, `database`;",
+				Expected: []sql.Row{
+					{"%", "b1", "alice", "localhost", "admin"},
+					{"mydb", "b1", "bob", "localhost", "admin"},
+					{"mydb", "b1", "carol", "localhost", "write"},
+					{"mydb", "b2", "bob", "localhost", "admin"},
+					{"mydb", "b3", "bob", "localhost", "admin"},
+					{"mydb", "b4", "bob", "localhost", "admin"},
+				},
+			},
+			{
+				User:        "alice",
+				Host:        "localhost",
+				Query:       "INSERT INTO `mydb/b2`.test VALUES (1);",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+		},
+	},
+	{
+		Name: "Creator admin entries match only the created branch",
+		SetUpScript: []string{
+			"DELETE FROM dolt_branch_control WHERE user = '%';",
+			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
+			"CREATE TABLE test (pk BIGINT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'setup');",
+			"CREATE USER al_ice@localhost;",
+			"GRANT ALL ON *.* TO al_ice@localhost;",
+			"CREATE USER 'al-ice'@localhost;",
+			"GRANT ALL ON *.* TO 'al-ice'@localhost;",
+			"INSERT INTO dolt_branch_control VALUES ('mydb', 'main', 'al_ice', 'localhost', 'write');",
+		},
+		Assertions: []BranchControlTestAssertion{
+			{
+				User:     "al_ice",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('feat_1');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "CALL DOLT_BRANCH('feat-1');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query: "SELECT * FROM dolt_branch_control WHERE branch LIKE 'feat%';",
+				Expected: []sql.Row{
+					{"mydb", `feat\_1`, `al\_ice`, "localhost", "admin"},
+				},
+			},
+			{
+				User:     "al_ice",
+				Host:     "localhost",
+				Query:    "INSERT INTO `mydb/feat_1`.test VALUES (1);",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				User:        "al_ice",
+				Host:        "localhost",
+				Query:       "INSERT INTO `mydb/feat-1`.test VALUES (1);",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "al-ice",
+				Host:        "localhost",
+				Query:       "INSERT INTO `mydb/feat_1`.test VALUES (1);",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "al_ice",
+				Host:        "localhost",
+				Query:       "CALL DOLT_BRANCH('-D', 'feat-1');",
+				ExpectedErr: branch_control.ErrCannotDeleteBranch,
+			},
+			{
+				User:     "al_ice",
+				Host:     "localhost",
+				Query:    `INSERT INTO dolt_branch_control VALUES ('mydb', 'feat\\_1', 'bob', '%', 'write');`,
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				User:        "al_ice",
+				Host:        "localhost",
+				Query:       "INSERT INTO dolt_branch_control VALUES ('mydb', 'feat_1', 'bob', '%', 'write');",
+				ExpectedErr: branch_control.ErrInsertingAccessRow,
+			},
+			{
+				User:     "al_ice",
+				Host:     "localhost",
+				Query:    `INSERT INTO dolt_branch_namespace_control VALUES ('mydb', 'feat\\_1', 'bob', '%');`,
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+		},
+	},
+	{
 		Name: "Proper database scoping",
 		SetUpScript: []string{
 			"DELETE FROM dolt_branch_control WHERE user = '%';",

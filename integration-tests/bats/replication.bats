@@ -216,6 +216,39 @@ teardown() {
     [[ ! "$output" =~ "feature" ]] || false
 }
 
+@test "replication: pulled branch creations and deletions remove admin entries for their names" {
+    cd repo1
+    dolt push remote1 feature
+    # An admin entry of the local feature branch, and one left behind by a deleted new_feature branch
+    dolt sql -q "insert into dolt_branch_control values ('repo1', 'feature', 'olduser', '%', 'admin')"
+    dolt sql -q "insert into dolt_branch_control values ('repo1', 'new_feature', 'olduser', '%', 'admin')"
+    # Entries that are not admin entries scoped to exactly one branch are kept
+    dolt sql -q "insert into dolt_branch_control values ('repo1', 'new_feature', 'reader', '%', 'read')"
+    dolt sql -q "insert into dolt_branch_control values ('%', 'new_feature', 'anydb', '%', 'admin')"
+
+    cd ..
+    dolt clone file://./rem1 repo2
+    cd repo2
+    dolt branch new_feature
+    dolt push origin new_feature
+    dolt push origin :feature
+
+    cd ../repo1
+    dolt config --local --add sqlserver.global.dolt_read_replica_remote remote1
+    dolt config --local --add sqlserver.global.dolt_replicate_all_heads 1
+    run dolt sql -q "select name from dolt_branches order by name" -r csv
+    [ "$status" -eq 0 ]
+    [ "${lines[1]}" = "main" ]
+    [ "${lines[2]}" = "new_feature" ]
+    [ "${#lines[@]}" -eq 3 ]
+
+    run dolt sql -q "select * from dolt_branch_control where branch like '%feature' order by user" -r csv
+    [ "$status" -eq 0 ]
+    [ "${lines[1]}" = "%,new_feature,anydb,%,admin" ]
+    [ "${lines[2]}" = "repo1,new_feature,reader,%,read" ]
+    [ "${#lines[@]}" -eq 3 ]
+}
+
 # Asserts that when a branch is deleted and a tag is created and they have the same name,
 # the replica is able to correctly apply both changes.
 @test "replication: pull branch delete and tag create with same name on read" {

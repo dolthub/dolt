@@ -337,7 +337,7 @@ func startRebase(ctx *sql.Context, upstreamPoint string, commitBecomesEmptyHandl
 	// happens with a detached HEAD, but Dolt doesn't support that, we use a temporary branch.
 	rebaseWorkingBranch := doltdb.RebaseWorkingBranchPrefix + rebaseBranch
 	var rsc doltdb.ReplicationStatusController
-	err = actions.CreateBranchWithStartPt(ctx, dbData, rebaseWorkingBranch, upstreamPoint, false, &rsc)
+	err = createBranch(ctx, ctx.GetCurrentDatabase(), dbData, rebaseWorkingBranch, upstreamPoint, false, &rsc)
 	if err != nil {
 		return err
 	}
@@ -506,7 +506,7 @@ func abortRebase(ctx *sql.Context) error {
 	if err != nil {
 		return err
 	}
-	err = actions.DeleteBranch(ctx, dbData, headRef.GetPath(), actions.DeleteOptions{
+	err = doltSession.BranchOps().DeleteBranch(ctx, ctx.GetCurrentDatabase(), dbData, headRef.GetPath(), actions.DeleteOptions{
 		Force:                      true,
 		AllowDeletingCurrentBranch: true,
 	}, &rsc)
@@ -812,7 +812,7 @@ func continueRebase(ctx *sql.Context) rebaseResult {
 	//       branch and updates the working root and staged root for the working set. We may be able
 	//       to fix this race condition by changing doltdb.NewBranchAtCommit to use
 	//       database.CommitDatasets, since it updates branch heads and working sets atomically.
-	err = copyABranch(ctx, dbData, rebaseWorkingBranch, rebaseBranch, true, false, nil)
+	err = copyABranch(ctx, ctx.GetCurrentDatabase(), dbData, rebaseWorkingBranch, rebaseBranch, true, false, nil)
 	if err != nil {
 		return newRebaseError(err)
 	}
@@ -856,7 +856,7 @@ func continueRebase(ctx *sql.Context) rebaseResult {
 		return newRebaseError(fmt.Errorf("unable to lookup dbdata"))
 	}
 
-	err = actions.DeleteBranch(ctx, dbData, rebaseWorkingBranch, actions.DeleteOptions{
+	err = doltSession.BranchOps().DeleteBranch(ctx, ctx.GetCurrentDatabase(), dbData, rebaseWorkingBranch, actions.DeleteOptions{
 		Force: true,
 	}, nil)
 	if err != nil {

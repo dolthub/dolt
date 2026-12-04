@@ -187,7 +187,7 @@ func (tbl BranchNamespaceControlTable) Insert(ctx *sql.Context, row sql.Row) err
 		insertHost := branchAwareSession.GetHost()
 		// As we've folded the branch expression, we can use it directly as though it were a normal branch name to
 		// determine if the user attempting the insertion has permission to perform the insertion.
-		_, modPerms := tbl.Access().Match(database, branch, insertUser, insertHost)
+		_, modPerms := tbl.Access().MatchExpressionsForUser(database, branch, insertUser, insertHost)
 		if modPerms&branch_control.Permissions_Admin != branch_control.Permissions_Admin {
 			return branch_control.ErrInsertingNamespaceRow.New(insertUser, insertHost, database, branch, user, host)
 		}
@@ -235,14 +235,14 @@ func (tbl BranchNamespaceControlTable) Update(ctx *sql.Context, old sql.Row, new
 		if !branch_control.HasDatabasePrivileges(branchAwareSession, oldDatabase) {
 			// As we've folded the branch expression, we can use it directly as though it were a normal branch name to
 			// determine if the user attempting the update has permission to perform the update on the old branch name.
-			_, modPerms := tbl.Access().Match(oldDatabase, oldBranch, insertUser, insertHost)
+			_, modPerms := tbl.Access().MatchExpressionsForUser(oldDatabase, oldBranch, insertUser, insertHost)
 			if modPerms&branch_control.Permissions_Admin != branch_control.Permissions_Admin {
 				return branch_control.ErrUpdatingRow.New(insertUser, insertHost, oldDatabase, oldBranch, oldUser, oldHost)
 			}
 		}
 		if !branch_control.HasDatabasePrivileges(branchAwareSession, newDatabase) {
 			// Similar to the block above, we check if the user has permission to use the new branch name
-			_, modPerms := tbl.Access().Match(newDatabase, newBranch, insertUser, insertHost)
+			_, modPerms := tbl.Access().MatchExpressionsForUser(newDatabase, newBranch, insertUser, insertHost)
 			if modPerms&branch_control.Permissions_Admin != branch_control.Permissions_Admin {
 				return branch_control.ErrUpdatingToRow.
 					New(insertUser, insertHost, oldDatabase, oldBranch, oldUser, oldHost, newDatabase, newBranch)
@@ -280,7 +280,7 @@ func (tbl BranchNamespaceControlTable) Delete(ctx *sql.Context, row sql.Row) err
 		insertHost := branchAwareSession.GetHost()
 		// As we've folded the branch expression, we can use it directly as though it were a normal branch name to
 		// determine if the user attempting the deletion has permission to perform the deletion.
-		_, modPerms := tbl.Access().Match(database, branch, insertUser, insertHost)
+		_, modPerms := tbl.Access().MatchExpressionsForUser(database, branch, insertUser, insertHost)
 		if modPerms&branch_control.Permissions_Admin != branch_control.Permissions_Admin {
 			return branch_control.ErrDeletingRow.New(insertUser, insertHost, database, branch, user, host)
 		}
