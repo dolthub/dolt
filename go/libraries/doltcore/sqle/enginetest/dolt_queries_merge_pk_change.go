@@ -644,4 +644,23 @@ var MergeSamePrimaryKeyChangeScripts = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		Name: "rekey ancestor: promoted nullable varchar primary key widened with same collation",
+		SetUpScript: samePkChangeSetup(
+			"CREATE TABLE t (a INT NOT NULL, b VARCHAR(10), v INT, PRIMARY KEY (a));",
+			[]string{"INSERT INTO t VALUES (1, 'one', 10), (2, 'two', 20);"},
+			"ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (b), MODIFY COLUMN b VARCHAR(20) NOT NULL;",
+			nil,
+			[]string{"UPDATE t SET v = 11 WHERE b = 'one';"}),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('feature');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "SELECT * FROM t ORDER BY a;",
+				Expected: []sql.Row{{1, "one", 11}, {2, "two", 20}},
+			},
+		},
+	},
 }
