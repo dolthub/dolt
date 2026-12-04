@@ -207,7 +207,8 @@ func validateDoltMergeArgs(apr *argparser.ArgParseResults, usage cli.UsagePrinte
 		return HandleVErrAndExitCode(errhand.BuildDError(ErrConflictingFlags, cli.FFOnlyParam, cli.SquashParam).Build(), usage)
 	}
 	if apr.ContainsAll(cli.SquashParam, cli.CommitFlag) {
-		return HandleVErrAndExitCode(errhand.BuildDError(ErrConflictingFlags, cli.SquashParam, cli.CommitFlag).Build(), usage)
+		verr := errhand.BuildDError(ErrConflictingFlags, cli.SquashParam, cli.CommitFlag).Build()
+		return HandleVErrAndExitCode(verr, usage)
 	}
 
 	// This command may create a commit, so we need user identity
@@ -399,7 +400,8 @@ func printMergeStats(fastForward bool,
 		}
 	}
 
-	if !apr.ContainsAny(cli.NoCommitFlag, cli.SquashParam, cli.NoFFParam) && !fastForward && noConflicts {
+	if !apr.ContainsAny(cli.NoCommitFlag, cli.SquashParam, cli.NoFFParam) &&
+		!fastForward && noConflicts {
 		commit, err := getCommitInfo(sqlCtx, queryist, "HEAD")
 		if err != nil {
 			cli.Println("merge finished, but failed to get commit info")

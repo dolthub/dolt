@@ -102,7 +102,8 @@ func (cmd PullCmd) Exec(ctx context.Context, commandStr string, args []string, d
 		return HandleVErrAndExitCode(verr, usage)
 	}
 	if apr.ContainsAll(cli.SquashParam, cli.CommitFlag) {
-		verr := errhand.VerboseErrorFromError(errors.New(fmt.Sprintf(ErrConflictingFlags, cli.SquashParam, cli.CommitFlag)))
+		conflictErr := errors.New(fmt.Sprintf(ErrConflictingFlags, cli.SquashParam, cli.CommitFlag))
+		verr := errhand.VerboseErrorFromError(conflictErr)
 		return HandleVErrAndExitCode(verr, usage)
 	}
 	if apr.Contains(cli.RebaseParam) && apr.ContainsAny(cli.SquashParam, cli.NoFFParam, cli.FFOnlyParam, cli.NoCommitFlag) {

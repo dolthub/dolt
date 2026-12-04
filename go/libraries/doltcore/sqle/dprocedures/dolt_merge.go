@@ -128,7 +128,9 @@ func doDoltMerge(ctx *sql.Context, args []string) (string, int, int, string, err
 		return "", noConflictsOrViolations, threeWayMerge, "", fmt.Errorf("error: Flags '--%s' and '--%s' cannot be used together", cli.FFOnlyParam, cli.SquashParam)
 	}
 	if apr.ContainsAll(cli.SquashParam, cli.CommitFlag) {
-		return "", noConflictsOrViolations, threeWayMerge, "", fmt.Errorf("error: Flags '--%s' and '--%s' cannot be used together", cli.SquashParam, cli.CommitFlag)
+		err := fmt.Errorf("error: Flags '--%s' and '--%s' cannot be used together",
+			cli.SquashParam, cli.CommitFlag)
+		return "", noConflictsOrViolations, threeWayMerge, "", err
 	}
 
 	ws, err := sess.WorkingSet(ctx, dbName)

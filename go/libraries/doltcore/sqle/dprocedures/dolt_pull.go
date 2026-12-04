@@ -103,7 +103,9 @@ func doDoltPull(ctx *sql.Context, args []string) (int, int, string, error) {
 		return noConflictsOrViolations, threeWayMerge, "", fmt.Errorf("error: Flags '--%s' and '--%s' cannot be used together", cli.FFOnlyParam, cli.SquashParam)
 	}
 	if apr.ContainsAll(cli.SquashParam, cli.CommitFlag) {
-		return noConflictsOrViolations, threeWayMerge, "", fmt.Errorf("error: Flags '--%s' and '--%s' cannot be used together", cli.SquashParam, cli.CommitFlag)
+		err := fmt.Errorf("error: Flags '--%s' and '--%s' cannot be used together",
+			cli.SquashParam, cli.CommitFlag)
+		return noConflictsOrViolations, threeWayMerge, "", err
 	}
 	if apr.Contains(cli.RebaseParam) {
 		if apr.Contains(cli.SquashParam) {
