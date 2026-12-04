@@ -15,6 +15,8 @@
 package servercfg
 
 import (
+	"crypto/tls"
+	"net"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -469,6 +471,8 @@ func TestYAMLConfigDefaults(t *testing.T) {
 	assert.Equal(t, uint64(DefaultMaxConnections), cfg.MaxConnections())
 	assert.Equal(t, "", cfg.TLSKey())
 	assert.Equal(t, "", cfg.TLSCert())
+	assert.Equal(t, "", cfg.TLSMinVersion())
+	assert.Nil(t, cfg.TLSCipherSuites())
 	assert.Equal(t, false, cfg.RequireSecureTransport())
 	assert.Equal(t, false, cfg.AllowCleartextPasswords())
 	assert.Equal(t, false, cfg.DisableClientMultiStatements())
@@ -550,6 +554,263 @@ listener:
 	require.NoError(t, err)
 	err = ValidateConfig(cfg)
 	assert.Error(t, err)
+}
+
+func TestYAMLConfigTLSMinVersionAndCipherSuites(t *testing.T) {
+	t.Run("defaults leave MinVersion and CipherSuites unset", func(t *testing.T) {
+		cfg, err := NewYamlConfig([]byte(`
+listener:
+  tls_key: testdata/selfsigned_key.pem
+  tls_cert: testdata/selfsigned_cert.pem
+`))
+		require.NoError(t, err)
+		require.NoError(t, ValidateConfig(*cfg))
+		assert.Equal(t, "", cfg.TLSMinVersion())
+		assert.Nil(t, cfg.TLSCipherSuites())
+
+		tlsCfg, err := LoadTLSConfig(*cfg)
+		require.NoError(t, err)
+		require.NotNil(t, tlsCfg)
+		assert.Equal(t, uint16(0), tlsCfg.MinVersion)
+		assert.Nil(t, tlsCfg.CipherSuites)
+	})
+
+	t.Run("valid tls_min_version values", func(t *testing.T) {
+		cases := []struct {
+			yamlVal  string
+			expected uint16
+		}{
+			{`"1.2"`, tls.VersionTLS12},
+			{`1.2`, tls.VersionTLS12},
+			{`"TLSv1.2"`, tls.VersionTLS12},
+			{`"1.3"`, tls.VersionTLS13},
+			{`1.3`, tls.VersionTLS13},
+			{`"TLSv1.3"`, tls.VersionTLS13},
+		}
+		for _, tc := range cases {
+			t.Run(tc.yamlVal, func(t *testing.T) {
+				cfg, err := NewYamlConfig([]byte(`
+listener:
+  tls_key: testdata/selfsigned_key.pem
+  tls_cert: testdata/selfsigned_cert.pem
+  tls_min_version: ` + tc.yamlVal + `
+`))
+				require.NoError(t, err)
+				require.NoError(t, ValidateConfig(*cfg))
+
+				tlsCfg, err := LoadTLSConfig(*cfg)
+				require.NoError(t, err)
+				require.NotNil(t, tlsCfg)
+				assert.Equal(t, tc.expected, tlsCfg.MinVersion)
+			})
+		}
+	})
+
+	t.Run("invalid tls_min_version rejected", func(t *testing.T) {
+		for _, bad := range []string{`"1.0"`, `"1.1"`, `"1.4"`, `"SSLv3"`, `"invalid"`} {
+			t.Run(bad, func(t *testing.T) {
+				cfg, err := NewYamlConfig([]byte(`
+listener:
+  tls_key: testdata/selfsigned_key.pem
+  tls_cert: testdata/selfsigned_cert.pem
+  tls_min_version: ` + bad + `
+`))
+				require.NoError(t, err)
+				err = ValidateConfig(*cfg)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "tls_min_version")
+
+				_, err = LoadTLSConfig(*cfg)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "tls_min_version")
+			})
+		}
+	})
+
+	t.Run("valid tls_cipher_suites mapped and deduplicated", func(t *testing.T) {
+		cfg, err := NewYamlConfig([]byte(`
+listener:
+  tls_key: testdata/selfsigned_key.pem
+  tls_cert: testdata/selfsigned_cert.pem
+  tls_min_version: "1.2"
+  tls_cipher_suites:
+    - TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+    - TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+    - TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+`))
+		require.NoError(t, err)
+		require.NoError(t, ValidateConfig(*cfg))
+
+		tlsCfg, err := LoadTLSConfig(*cfg)
+		require.NoError(t, err)
+		require.NotNil(t, tlsCfg)
+		assert.Equal(t, uint16(tls.VersionTLS12), tlsCfg.MinVersion)
+		assert.Equal(t, []uint16{
+			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+		}, tlsCfg.CipherSuites)
+	})
+
+	t.Run("empty tls_cipher_suites uses default", func(t *testing.T) {
+		cfg, err := NewYamlConfig([]byte(`
+listener:
+  tls_key: testdata/selfsigned_key.pem
+  tls_cert: testdata/selfsigned_cert.pem
+  tls_cipher_suites: []
+`))
+		require.NoError(t, err)
+		require.NoError(t, ValidateConfig(*cfg))
+		assert.Nil(t, cfg.TLSCipherSuites())
+
+		tlsCfg, err := LoadTLSConfig(*cfg)
+		require.NoError(t, err)
+		require.NotNil(t, tlsCfg)
+		assert.Nil(t, tlsCfg.CipherSuites)
+	})
+
+	t.Run("unknown tls_cipher_suites rejected", func(t *testing.T) {
+		cfg, err := NewYamlConfig([]byte(`
+listener:
+  tls_key: testdata/selfsigned_key.pem
+  tls_cert: testdata/selfsigned_cert.pem
+  tls_cipher_suites:
+    - TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+    - TLS_NOT_A_REAL_CIPHER_SUITE
+`))
+		require.NoError(t, err)
+		err = ValidateConfig(*cfg)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "TLS_NOT_A_REAL_CIPHER_SUITE")
+
+		_, err = LoadTLSConfig(*cfg)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "TLS_NOT_A_REAL_CIPHER_SUITE")
+	})
+
+	t.Run("TLS 1.3 cipher suite rejected in tls_cipher_suites", func(t *testing.T) {
+		cfg, err := NewYamlConfig([]byte(`
+listener:
+  tls_key: testdata/selfsigned_key.pem
+  tls_cert: testdata/selfsigned_cert.pem
+  tls_cipher_suites:
+    - TLS_AES_128_GCM_SHA256
+`))
+		require.NoError(t, err)
+		err = ValidateConfig(*cfg)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "TLS 1.3")
+
+		_, err = LoadTLSConfig(*cfg)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "TLS 1.3")
+	})
+
+	t.Run("insecure cipher suite rejected", func(t *testing.T) {
+		insecureSuites := tls.InsecureCipherSuites()
+		require.NotEmpty(t, insecureSuites)
+		badName := insecureSuites[0].Name
+
+		cfg, err := NewYamlConfig([]byte(`
+listener:
+  tls_key: testdata/selfsigned_key.pem
+  tls_cert: testdata/selfsigned_cert.pem
+  tls_cipher_suites:
+    - ` + badName + `
+`))
+		require.NoError(t, err)
+		err = ValidateConfig(*cfg)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), badName)
+	})
+
+	t.Run("handshake enforces tls_min_version and tls_cipher_suites", func(t *testing.T) {
+		doHandshake := func(serverCfg, clientCfg *tls.Config) (tls.ConnectionState, error) {
+			sConn, cConn := net.Pipe()
+			defer sConn.Close()
+			defer cConn.Close()
+
+			serverErrCh := make(chan error, 1)
+			go func() {
+				srv := tls.Server(sConn, serverCfg.Clone())
+				serverErrCh <- srv.Handshake()
+			}()
+
+			cli := tls.Client(cConn, clientCfg)
+			clientErr := cli.Handshake()
+			if clientErr != nil {
+				_ = cConn.Close()
+			}
+			serverErr := <-serverErrCh
+			if clientErr != nil {
+				return tls.ConnectionState{}, clientErr
+			}
+			if serverErr != nil {
+				return tls.ConnectionState{}, serverErr
+			}
+			return cli.ConnectionState(), nil
+		}
+
+		// Server requires TLS 1.3
+		cfg13, err := NewYamlConfig([]byte(`
+listener:
+  tls_key: testdata/selfsigned_key.pem
+  tls_cert: testdata/selfsigned_cert.pem
+  tls_min_version: "1.3"
+`))
+		require.NoError(t, err)
+		srvTLS13, err := LoadTLSConfig(*cfg13)
+		require.NoError(t, err)
+
+		// TLS 1.2-only client must be rejected
+		_, err = doHandshake(srvTLS13, &tls.Config{
+			InsecureSkipVerify: true,
+			MinVersion:         tls.VersionTLS12,
+			MaxVersion:         tls.VersionTLS12,
+		})
+		require.Error(t, err)
+
+		// TLS 1.3 client must succeed
+		state, err := doHandshake(srvTLS13, &tls.Config{
+			InsecureSkipVerify: true,
+			MinVersion:         tls.VersionTLS13,
+			MaxVersion:         tls.VersionTLS13,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, uint16(tls.VersionTLS13), state.Version)
+
+		// Server restricts TLS 1.2 cipher suites to a single RSA GCM suite
+		cfg12, err := NewYamlConfig([]byte(`
+listener:
+  tls_key: testdata/selfsigned_key.pem
+  tls_cert: testdata/selfsigned_cert.pem
+  tls_min_version: "1.2"
+  tls_cipher_suites:
+    - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+`))
+		require.NoError(t, err)
+		srvTLS12, err := LoadTLSConfig(*cfg12)
+		require.NoError(t, err)
+
+		// Client offering only the allowed suite succeeds
+		state, err = doHandshake(srvTLS12, &tls.Config{
+			InsecureSkipVerify: true,
+			MinVersion:         tls.VersionTLS12,
+			MaxVersion:         tls.VersionTLS12,
+			CipherSuites:       []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, uint16(tls.VersionTLS12), state.Version)
+		assert.Equal(t, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, state.CipherSuite)
+
+		// Client offering only a disallowed suite is rejected
+		_, err = doHandshake(srvTLS12, &tls.Config{
+			InsecureSkipVerify: true,
+			MinVersion:         tls.VersionTLS12,
+			MaxVersion:         tls.VersionTLS12,
+			CipherSuites:       []uint16{tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384},
+		})
+		require.Error(t, err)
+	})
 }
 
 func TestYAMLConfigMetrics(t *testing.T) {

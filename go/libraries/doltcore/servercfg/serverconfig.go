@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -190,6 +191,12 @@ type ServerConfig interface {
 	// enabled, a client certificate is always required, and if a CA cert is also configured, then the client cert
 	// will also be verified. Enabling this option also means that non-TLS connections are not allowed.
 	RequireClientCert() bool
+	// TLSMinVersion returns the minimum TLS version string configured for the listener (e.g. "1.2", "1.3"),
+	// or "" to use Go's default.
+	TLSMinVersion() string
+	// TLSCipherSuites returns the list of configured TLS 1.2 cipher suite names (Go crypto/tls names),
+	// or nil to use Go's default.
+	TLSCipherSuites() []string
 	// MaxLoggedQueryLen is the max length of queries written to the logs.  Queries longer than this number are truncated.
 	// If this value is 0 then the query is not truncated and will be written to the logs in its entirety.  If the value
 	// is less than 0 then the queries will be omitted from the logs completely
@@ -334,6 +341,12 @@ func ValidateConfig(config ServerConfig) error {
 	}
 	if config.RequireSecureTransport() && config.TLSCert() == "" && config.TLSKey() == "" {
 		return fmt.Errorf("require_secure_transport can only be `true` when a tls_key and tls_cert are provided.")
+	}
+	if _, err := parseTLSMinVersion(config.TLSMinVersion()); err != nil {
+		return err
+	}
+	if _, err := parseTLSCipherSuites(config.TLSCipherSuites()); err != nil {
+		return err
 	}
 	return ValidateClusterConfig(config.ClusterConfig())
 }
@@ -535,10 +548,76 @@ func getTLSConfig(cert, key, ca string, requireClientCert bool) (*tls.Config, er
 	}, nil
 }
 
+func parseTLSMinVersion(v string) (uint16, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0, nil
+	}
+	switch strings.ToLower(v) {
+	case "1.2", "tlsv1.2":
+		return tls.VersionTLS12, nil
+	case "1.3", "tlsv1.3":
+		return tls.VersionTLS13, nil
+	default:
+		return 0, fmt.Errorf("invalid tls_min_version %q: supported values are \"1.2\" and \"1.3\"", v)
+	}
+}
+
+func parseTLSCipherSuites(names []string) ([]uint16, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+
+	tls12Suites := make(map[string]uint16)
+	tls13OnlySuites := make(map[string]struct{})
+	for _, cs := range tls.CipherSuites() {
+		if slices.Contains(cs.SupportedVersions, tls.VersionTLS12) {
+			tls12Suites[cs.Name] = cs.ID
+		} else if slices.Contains(cs.SupportedVersions, tls.VersionTLS13) {
+			tls13OnlySuites[cs.Name] = struct{}{}
+		}
+	}
+
+	ids := make([]uint16, 0, len(names))
+	seen := make(map[uint16]struct{}, len(names))
+	for _, rawName := range names {
+		name := strings.TrimSpace(rawName)
+		if id, ok := tls12Suites[name]; ok {
+			if _, dup := seen[id]; !dup {
+				seen[id] = struct{}{}
+				ids = append(ids, id)
+			}
+			continue
+		}
+		if _, isTLS13 := tls13OnlySuites[name]; isTLS13 {
+			return nil, fmt.Errorf("invalid tls_cipher_suites entry %q: TLS 1.3 cipher suites are not configurable", rawName)
+		}
+		return nil, fmt.Errorf("unknown or unsupported tls_cipher_suites entry %q", rawName)
+	}
+
+	return ids, nil
+}
+
 // LoadTLSConfig loads the certificate chain from config.TLSKey() and config.TLSCert() and returns
 // a *tls.Config configured for its use. Returns `nil` if key and cert are `""`.
 func LoadTLSConfig(cfg ServerConfig) (*tls.Config, error) {
-	return getTLSConfig(cfg.TLSCert(), cfg.TLSKey(), cfg.CACert(), cfg.RequireClientCert())
+	minVersion, err := parseTLSMinVersion(cfg.TLSMinVersion())
+	if err != nil {
+		return nil, err
+	}
+	cipherSuites, err := parseTLSCipherSuites(cfg.TLSCipherSuites())
+	if err != nil {
+		return nil, err
+	}
+
+	tlsCfg, err := getTLSConfig(cfg.TLSCert(), cfg.TLSKey(), cfg.CACert(), cfg.RequireClientCert())
+	if err != nil || tlsCfg == nil {
+		return tlsCfg, err
+	}
+
+	tlsCfg.MinVersion = minVersion
+	tlsCfg.CipherSuites = cipherSuites
+	return tlsCfg, nil
 }
 
 func LoadMetricsTLSConfig(cfg ServerConfig) (*tls.Config, error) {

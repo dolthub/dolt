@@ -99,6 +99,10 @@ type ListenerYAMLConfig struct {
 	// RequireClientCert enables a mode where all clients must present a certificate. If a CA
 	// cert is also provided, the client cert will also be verified.
 	RequireClientCert *bool `yaml:"require_client_cert,omitempty" minver:"1.78.3"`
+	// TLSMinVersion is the minimum TLS version accepted by the server (e.g. "1.2" or "1.3").
+	TLSMinVersion *string `yaml:"tls_min_version,omitempty" minver:"TBD"`
+	// TLSCipherSuites is the list of Go crypto/tls TLS 1.2 cipher suite names offered by the server.
+	TLSCipherSuites []string `yaml:"tls_cipher_suites,omitempty" minver:"TBD"`
 	// AllowCleartextPasswords enables use of cleartext passwords.
 	AllowCleartextPasswords *bool `yaml:"allow_cleartext_passwords,omitempty"`
 	// Socket is unix socket file path
@@ -236,6 +240,8 @@ func ServerConfigAsYAMLConfig(cfg ServerConfig) *YAMLConfig {
 			TLSKey:                  nillableStrPtr(cfg.TLSKey()),
 			TLSCert:                 nillableStrPtr(cfg.TLSCert()),
 			RequireSecureTransport:  nillableBoolPtr(cfg.RequireSecureTransport()),
+			TLSMinVersion:           nillableStrPtr(cfg.TLSMinVersion()),
+			TLSCipherSuites:         cfg.TLSCipherSuites(),
 			AllowCleartextPasswords: nillableBoolPtr(cfg.AllowCleartextPasswords()),
 			Socket:                  nillableStrPtr(cfg.Socket()),
 		},
@@ -966,6 +972,22 @@ func (cfg YAMLConfig) RequireSecureTransport() bool {
 		return false
 	}
 	return *cfg.ListenerConfig.RequireSecureTransport
+}
+
+// TLSMinVersion returns the minimum TLS version string configured for the listener, or "" if unset.
+func (cfg YAMLConfig) TLSMinVersion() string {
+	if cfg.ListenerConfig.TLSMinVersion == nil {
+		return ""
+	}
+	return *cfg.ListenerConfig.TLSMinVersion
+}
+
+// TLSCipherSuites returns the list of configured TLS 1.2 cipher suite names, or nil if unset.
+func (cfg YAMLConfig) TLSCipherSuites() []string {
+	if len(cfg.ListenerConfig.TLSCipherSuites) == 0 {
+		return nil
+	}
+	return cfg.ListenerConfig.TLSCipherSuites
 }
 
 // MaxLoggedQueryLen is the max length of queries written to the logs.  Queries longer than this number are truncated.
