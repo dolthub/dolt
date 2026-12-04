@@ -1107,6 +1107,7 @@ SQL
 
 # bats test_tags=no_lambda
 @test "sql-shell: printed query time is accurate" {
+    skiponwindows "expect is not installed on Windows"
     expect -c '
 set timeout 2
 spawn dolt sql
