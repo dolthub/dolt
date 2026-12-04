@@ -101,6 +101,7 @@ func diffProllyTrees(ctx context.Context, ch chan DiffStatProgress, keyless bool
 	if err != nil {
 		return err
 	}
+	vMapping = storedValueMapping(fromSch, toSch, vMapping)
 
 	var f, t prolly.Map
 	if from != nil {
@@ -160,6 +161,27 @@ func diffProllyTrees(ctx context.Context, ch chan DiffStatProgress, keyless bool
 		return err
 	}
 	return nil
+}
+
+// storedValueMapping converts logical value-column ordinals to the stored
+// ordinals used by value tuple descriptors. Virtual columns are not stored in
+// value tuples, so they are omitted from the mapping.
+func storedValueMapping(fromSch, toSch schema.Schema, mapping val.OrdinalMapping) val.OrdinalMapping {
+	fromCols, toCols := fromSch.GetNonPKCols(), toSch.GetNonPKCols()
+	storedMapping := make(val.OrdinalMapping, 0, fromCols.StoredSize())
+	for i, j := range mapping {
+		if fromCols.GetByIndex(i).Virtual {
+			continue
+		}
+		if j >= 0 && j < toCols.Size() {
+			if storedIdx, ok := toCols.StoredIndexByTag(toCols.GetByIndex(j).Tag); ok {
+				storedMapping = append(storedMapping, storedIdx)
+				continue
+			}
+		}
+		storedMapping = append(storedMapping, -1)
+	}
+	return storedMapping
 }
 
 func reportPkChanges(ctx context.Context, vMapping val.OrdinalMapping, fromD, toD *val.TupleDesc, change tree.Diff, ch chan<- DiffStatProgress) error {
