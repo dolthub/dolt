@@ -341,6 +341,7 @@ func (h *commithook) attemptHeartbeat(ctx context.Context) {
 		cs := datas.ChunkStoreFromDatabase(datasDB)
 		hbCtx, cancel := context.WithTimeout(ctx, timeout)
 		var ok bool
+		// This is the round trip heartbeat. Setting head to itself is always a no-op.
 		ok, err = cs.Commit(hbCtx, head, head)
 		cancel()
 		if err == nil && !ok {
@@ -516,8 +517,8 @@ func (h *commithook) openDestDB(ctx context.Context) (*doltdb.DoltDB, error) {
 	return h.destDBF(openCtx)
 }
 
-// closeDestDBWithLock closes |destDB| after a failed push so the next attempt reopens the standby's database.
-// The caller must hold h.mu.
+// closeDestDBWithLock closes |destDB| if it is still h.destDB, so the next push
+// or heartbeat reopens the standby's database. The caller must hold h.mu.
 func (h *commithook) closeDestDBWithLock(destDB *doltdb.DoltDB) {
 	if h.destDB == destDB {
 		h.destDB = nil
