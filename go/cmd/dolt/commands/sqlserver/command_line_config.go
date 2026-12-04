@@ -338,6 +338,16 @@ func (cfg *commandLineServerConfig) RequireSecureTransport() bool {
 	return cfg.requireSecureTransport
 }
 
+// TLSMinVersion returns the minimum TLS version string configured for the listener, or "" if unset.
+func (cfg *commandLineServerConfig) TLSMinVersion() string {
+	return ""
+}
+
+// TLSCipherSuites returns the list of enabled TLS 1.2 cipher suite names, or nil if unset.
+func (cfg *commandLineServerConfig) TLSCipherSuites() []string {
+	return nil
+}
+
 // MaxLoggedQueryLen is the max length of queries written to the logs.  Queries longer than this number are truncated.
 // If this value is 0 then the query is not truncated and will be written to the logs in its entirety.  If the value
 // is less than 0 then the queries will be omitted from the logs completely
@@ -382,6 +392,14 @@ func (cfg *commandLineServerConfig) MetricsTLSKey() string {
 
 func (cfg *commandLineServerConfig) MetricsTLSCA() string {
 	return ""
+}
+
+func (cfg *commandLineServerConfig) MetricsTLSMinVersion() string {
+	return ""
+}
+
+func (cfg *commandLineServerConfig) MetricsTLSCipherSuites() []string {
+	return nil
 }
 
 func (cfg *commandLineServerConfig) MetricsJwksConfig() *servercfg.JwksConfig {

@@ -99,6 +99,10 @@ type ListenerYAMLConfig struct {
 	// RequireClientCert enables a mode where all clients must present a certificate. If a CA
 	// cert is also provided, the client cert will also be verified.
 	RequireClientCert *bool `yaml:"require_client_cert,omitempty" minver:"1.78.3"`
+	// TLSMinVersion is the minimum TLS version accepted by the server (e.g. "1.2" or "1.3").
+	TLSMinVersion *string `yaml:"tls_min_version,omitempty" minver:"TBD"`
+	// TLSCipherSuites is the list of Go crypto/tls TLS 1.2 cipher suite names enabled on the server.
+	TLSCipherSuites []string `yaml:"tls_cipher_suites,omitempty" minver:"TBD"`
 	// AllowCleartextPasswords enables use of cleartext passwords.
 	AllowCleartextPasswords *bool `yaml:"allow_cleartext_passwords,omitempty"`
 	// Socket is unix socket file path
@@ -118,6 +122,8 @@ type MetricsYAMLConfig struct {
 	TlsCert                 *string           `yaml:"tls_cert,omitempty" minver:"1.78.2"`
 	TlsKey                  *string           `yaml:"tls_key,omitempty" minver:"1.78.2"`
 	TlsCa                   *string           `yaml:"tls_ca,omitempty" minver:"1.78.2"`
+	TLSMinVersion           *string           `yaml:"tls_min_version,omitempty" minver:"TBD"`
+	TLSCipherSuites         []string          `yaml:"tls_cipher_suites,omitempty" minver:"TBD"`
 	Jwks                    *JwksConfig       `yaml:"jwks,omitempty" minver:"1.79.0"`
 	JWTRequiredForLocalhost *bool             `yaml:"jwt_required_for_localhost,omitempty" minver:"1.79.0"`
 }
@@ -236,6 +242,8 @@ func ServerConfigAsYAMLConfig(cfg ServerConfig) *YAMLConfig {
 			TLSKey:                  nillableStrPtr(cfg.TLSKey()),
 			TLSCert:                 nillableStrPtr(cfg.TLSCert()),
 			RequireSecureTransport:  nillableBoolPtr(cfg.RequireSecureTransport()),
+			TLSMinVersion:           nillableStrPtr(cfg.TLSMinVersion()),
+			TLSCipherSuites:         cfg.TLSCipherSuites(),
 			AllowCleartextPasswords: nillableBoolPtr(cfg.AllowCleartextPasswords()),
 			Socket:                  nillableStrPtr(cfg.Socket()),
 		},
@@ -248,6 +256,8 @@ func ServerConfigAsYAMLConfig(cfg ServerConfig) *YAMLConfig {
 			TlsCert:                 ptr(cfg.MetricsTLSCert()),
 			TlsKey:                  ptr(cfg.MetricsTLSKey()),
 			TlsCa:                   ptr(cfg.MetricsTLSCA()),
+			TLSMinVersion:           nillableStrPtr(cfg.MetricsTLSMinVersion()),
+			TLSCipherSuites:         cfg.MetricsTLSCipherSuites(),
 			Jwks:                    cfg.MetricsJwksConfig(),
 			JWTRequiredForLocalhost: ptr(cfg.MetricsJWTRequiredForLocalhost()),
 		},
@@ -281,6 +291,9 @@ func clusterConfigAsYAMLConfig(config ClusterConfig) *ClusterYAMLConfig {
 			TLSCA_:     config.RemotesAPIConfig().TLSCA(),
 			URLMatches: config.RemotesAPIConfig().ServerNameURLMatches(),
 			DNSMatches: config.RemotesAPIConfig().ServerNameDNSMatches(),
+
+			TLSMinVersion_:   nillableStrPtr(config.RemotesAPIConfig().TLSMinVersion()),
+			TLSCipherSuites_: config.RemotesAPIConfig().TLSCipherSuites(),
 		},
 	}
 }
@@ -816,6 +829,20 @@ func (cfg YAMLConfig) MetricsTLSCA() string {
 	return *cfg.MetricsConfig.TlsCa
 }
 
+func (cfg YAMLConfig) MetricsTLSMinVersion() string {
+	if cfg.MetricsConfig.TLSMinVersion == nil {
+		return ""
+	}
+	return *cfg.MetricsConfig.TLSMinVersion
+}
+
+func (cfg YAMLConfig) MetricsTLSCipherSuites() []string {
+	if len(cfg.MetricsConfig.TLSCipherSuites) == 0 {
+		return nil
+	}
+	return cfg.MetricsConfig.TLSCipherSuites
+}
+
 func (cfg YAMLConfig) MetricsJwksConfig() *JwksConfig {
 	return cfg.MetricsConfig.Jwks
 }
@@ -968,6 +995,22 @@ func (cfg YAMLConfig) RequireSecureTransport() bool {
 	return *cfg.ListenerConfig.RequireSecureTransport
 }
 
+// TLSMinVersion returns the minimum TLS version string configured for the listener, or "" if unset.
+func (cfg YAMLConfig) TLSMinVersion() string {
+	if cfg.ListenerConfig.TLSMinVersion == nil {
+		return ""
+	}
+	return *cfg.ListenerConfig.TLSMinVersion
+}
+
+// TLSCipherSuites returns the list of enabled TLS 1.2 cipher suite names, or nil if unset.
+func (cfg YAMLConfig) TLSCipherSuites() []string {
+	if len(cfg.ListenerConfig.TLSCipherSuites) == 0 {
+		return nil
+	}
+	return cfg.ListenerConfig.TLSCipherSuites
+}
+
 // MaxLoggedQueryLen is the max length of queries written to the logs.  Queries longer than this number are truncated.
 // If this value is 0 then the query is not truncated and will be written to the logs in its entirety.  If the value
 // is less than 0 then the queries will be omitted from the logs completely
@@ -1102,6 +1145,9 @@ type ClusterRemotesAPIYAMLConfig struct {
 	TLSCA_     string   `yaml:"tls_ca"`
 	URLMatches []string `yaml:"server_name_urls"`
 	DNSMatches []string `yaml:"server_name_dns"`
+
+	TLSMinVersion_   *string  `yaml:"tls_min_version,omitempty" minver:"TBD"`
+	TLSCipherSuites_ []string `yaml:"tls_cipher_suites,omitempty" minver:"TBD"`
 }
 
 func (c ClusterRemotesAPIYAMLConfig) Address() string {
@@ -1122,6 +1168,20 @@ func (c ClusterRemotesAPIYAMLConfig) TLSCert() string {
 
 func (c ClusterRemotesAPIYAMLConfig) TLSCA() string {
 	return c.TLSCA_
+}
+
+func (c ClusterRemotesAPIYAMLConfig) TLSMinVersion() string {
+	if c.TLSMinVersion_ == nil {
+		return ""
+	}
+	return *c.TLSMinVersion_
+}
+
+func (c ClusterRemotesAPIYAMLConfig) TLSCipherSuites() []string {
+	if len(c.TLSCipherSuites_) == 0 {
+		return nil
+	}
+	return c.TLSCipherSuites_
 }
 
 func (c ClusterRemotesAPIYAMLConfig) ServerNameURLMatches() []string {
