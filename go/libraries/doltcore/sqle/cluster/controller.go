@@ -766,7 +766,7 @@ func (c *Controller) GetClusterStatus() []clusterdb.ReplicaStatus {
 	c.mu.Unlock()
 	ret := make([]clusterdb.ReplicaStatus, len(commithooks))
 	for i, c := range commithooks {
-		lag, lastUpdate, currentErrorStr := c.status()
+		lag, lastUpdate, lastContact, currentErrorStr := c.status()
 		ret[i] = clusterdb.ReplicaStatus{
 			Database:       c.dbname,
 			Remote:         c.remotename,
@@ -774,6 +774,7 @@ func (c *Controller) GetClusterStatus() []clusterdb.ReplicaStatus {
 			Epoch:          epoch,
 			ReplicationLag: lag,
 			LastUpdate:     lastUpdate,
+			LastContact:    lastContact,
 			CurrentError:   currentErrorStr,
 		}
 	}
