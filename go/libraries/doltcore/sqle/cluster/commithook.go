@@ -101,6 +101,9 @@ type commithook struct {
 	probeBudget time.Duration
 	// heartbeatTimeout bounds each heartbeat RPC. It is overridable in tests.
 	heartbeatTimeout time.Duration
+	// destDBOpenTimeout bounds opening the standby's database. It is
+	// overridable in tests.
+	destDBOpenTimeout time.Duration
 	// nowFunc returns the current time. It is time.Now in production and is
 	// overridable in tests to make probe scheduling deterministic.
 	nowFunc func() time.Time
@@ -111,6 +114,12 @@ var errDestDBRootHashMoved error = errors.New("cluster/commithook: standby repli
 var errHeartbeatRejected error = errors.New("standby did not accept the heartbeat commit")
 
 const defaultHeartbeatTimeout = 5 * time.Second
+
+// Opening the standby can take longer than a heartbeat, for example to
+// connect across regions, but an open that does not finish in this time is
+// treated as failed so that it cannot hang the replicate thread.
+const defaultDestDBOpenTimeout = 1 * time.Minute
+
 const heartbeatFailureLogInterval = 1 * time.Minute
 
 const logFieldThread = "thread"
@@ -129,6 +138,7 @@ func newCommitHook(lgr *logrus.Logger, remotename, remoteurl, dbname string, rol
 	ret.tempDir = tempDir
 	ret.nowFunc = time.Now
 	ret.heartbeatTimeout = defaultHeartbeatTimeout
+	ret.destDBOpenTimeout = defaultDestDBOpenTimeout
 	ret.cond = sync.NewCond(&ret.mu)
 	return &ret
 }
@@ -320,10 +330,7 @@ func (h *commithook) attemptHeartbeat(ctx context.Context) {
 	h.mu.Unlock()
 	var err error
 	if destDB == nil {
-		// As in attemptReplicate, opening the standby is not bounded by
-		// the heartbeat timeout: connecting can take longer than one
-		// heartbeat, and we must let it finish to ever reconnect.
-		destDB, err = h.destDBF(ctx)
+		destDB, err = h.openDestDB(ctx)
 		if err != nil {
 			destDB = nil
 			err = fmt.Errorf("error fetching destDB: %w", err)
@@ -441,7 +448,7 @@ func (h *commithook) attemptReplicate(ctx context.Context) {
 	if destDB == nil {
 		lgr.Tracef("cluster/commithook: attempting to fetch destDB.")
 		var err error
-		destDB, err = h.destDBF(sqlCtx)
+		destDB, err = h.openDestDB(sqlCtx)
 		if err != nil {
 			h.mu.Lock()
 			h.currentError = new(string)
@@ -499,6 +506,14 @@ func (h *commithook) attemptReplicate(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// openDestDB opens the standby's database, bounded by h.destDBOpenTimeout
+// rather than the heartbeat timeout. Call it without holding h.mu.
+func (h *commithook) openDestDB(ctx context.Context) (*doltdb.DoltDB, error) {
+	openCtx, cancel := context.WithTimeout(ctx, h.destDBOpenTimeout)
+	defer cancel()
+	return h.destDBF(openCtx)
 }
 
 // closeDestDBWithLock closes |destDB| after a failed push so the next attempt reopens the standby's database.

@@ -424,6 +424,29 @@ func TestCommitHookHeartbeatFailureLogging(t *testing.T) {
 	requireLogs(logrus.WarnLevel, "heartbeat to standby failed", "connection reset")
 }
 
+// TestCommitHookHeartbeatOpenTimeout checks that an open of the standby
+// that does not finish is ended by the open timeout and reported.
+func TestCommitHookHeartbeatOpenTimeout(t *testing.T) {
+	ctx := context.Background()
+	lgr, _ := logtest.NewNullLogger()
+	clock := &fakeClock{t: time.Unix(1_000_000, 0)}
+	var openErr error
+	hook := heartbeatTestHook(t, lgr, clock, &openErr)
+	hook.destDBOpenTimeout = 10 * time.Millisecond
+	hook.destDBF = func(ctx context.Context) (*doltdb.DoltDB, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	hook.mu.Lock()
+	defer hook.mu.Unlock()
+
+	hook.attemptHeartbeat(ctx)
+	require.NotNil(t, hook.currentError)
+	require.Contains(t, *hook.currentError, "error fetching destDB")
+	require.Contains(t, *hook.currentError, context.DeadlineExceeded.Error())
+	require.Nil(t, hook.destDB)
+}
+
 func statusWithLock(h *commithook) (*time.Duration, *time.Time, *time.Time, *string) {
 	h.mu.Unlock()
 	defer h.mu.Lock()
