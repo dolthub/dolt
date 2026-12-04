@@ -389,6 +389,23 @@ SQL
     [[ "$output" =~ "test1" ]] || false
 }
 
+@test "merge: ff merge summary with virtual column before stored column" {
+    dolt sql -q "CREATE TABLE virtual_merge_test (a INT PRIMARY KEY, g INT AS (a+1) VIRTUAL, x INT); INSERT INTO virtual_merge_test(a,x) VALUES (1,0);"
+    dolt add virtual_merge_test
+    dolt commit -m "add virtual merge test"
+
+    dolt checkout -b virtual_merge_branch
+    dolt sql -q "UPDATE virtual_merge_test SET x = 1"
+    dolt add virtual_merge_test
+    dolt commit -m "update stored column"
+
+    dolt checkout main
+    run dolt merge virtual_merge_branch
+    log_status_eq 0
+    [[ "$output" =~ "Fast-forward" ]] || false
+    [[ "$output" =~ "virtual_merge_test" ]] || false
+}
+
 @test "merge: ff merge doesn't stomp working changes" {
     dolt checkout -b merge_branch
     dolt SQL -q "INSERT INTO test1 values (0,1,2)"

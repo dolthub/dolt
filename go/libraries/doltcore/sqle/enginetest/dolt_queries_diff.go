@@ -2406,6 +2406,21 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 		},
 	},
 	{
+		Name: "virtual column before modified stored column",
+		SetUpScript: []string{
+			"create table t (a int primary key, g int as (a+1) virtual, x int);",
+			"insert into t(a, x) values (1, 0);",
+			"call dolt_commit('-Am', 'base');",
+			"update t set x = 1;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT * from dolt_diff_stat('HEAD', 'WORKING', 't');",
+				Expected: []sql.Row{{"t", 0, 0, 0, 1, 0, 0, 1, 1, 1, 3, 3}},
+			},
+		},
+	},
+	{
 		Name: "basic case with multiple tables",
 		SetUpScript: []string{
 			"set @Commit0 = HashOf('HEAD');",
