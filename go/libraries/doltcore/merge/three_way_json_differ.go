@@ -30,9 +30,7 @@ type ThreeWayJsonDiffer struct {
 	leftCurrentDiff, rightCurrentDiff *tree.JsonDiff
 	leftIsDone, rightIsDone           bool
 	ns                                tree.NodeStore
-	// lastConvergentKey is the key of the last edit both sides made, used to catch a one-sided edit to an array
-	// that both sides also edited the same way.
-	lastConvergentKey []byte
+	lastConvergentKey                 []byte
 }
 
 type ThreeWayJsonDiff struct {
@@ -52,7 +50,6 @@ func (differ *ThreeWayJsonDiffer) Next(ctx context.Context) (ThreeWayJsonDiff, e
 		}
 
 		if differ.rightIsDone {
-			// Remaining left diffs don't affect the merge unless they change an array both sides edited.
 			if differ.leftCurrentDiff != nil && differ.editsArrayBothSidesEdited(differ.leftCurrentDiff.Key) {
 				return ThreeWayJsonDiff{Op: tree.DiffOpDivergentModifyConflict}, nil
 			}
@@ -106,7 +103,6 @@ func (differ *ThreeWayJsonDiffer) Next(ctx context.Context) (ThreeWayJsonDiff, e
 				differ.rightCurrentDiff = nil
 				return result, nil
 			}
-			// left side was modified. We don't need to do anything with this diff.
 			if differ.editsArrayBothSidesEdited(leftKey) {
 				return ThreeWayJsonDiff{Op: tree.DiffOpDivergentModifyConflict}, nil
 			}
@@ -207,9 +203,7 @@ func (differ *ThreeWayJsonDiffer) processRightSideOnlyDiff() ThreeWayJsonDiff {
 	}
 }
 
-// editsArrayBothSidesEdited reports whether a one-sided edit at |key| changes an array that both sides also edited
-// the same way. The two sides then leave the array with different values, which is a conflict like any other
-// divergent change to an array.
+// editsArrayBothSidesEdited reports whether a one-sided edit at |key| is in an array both sides edited the same way.
 func (differ *ThreeWayJsonDiffer) editsArrayBothSidesEdited(key []byte) bool {
 	return differ.lastConvergentKey != nil && tree.JsonKeysModifySameArray(differ.lastConvergentKey, key)
 }

@@ -2958,9 +2958,7 @@ func MergeJSON(ctx context.Context, ns tree.NodeStore, baseJson, leftJson, right
 		merged = tree.NewIndexedJsonDocument(root, ns)
 	}
 
-	// Removed array elements are named by their index in the base array, and removing one shifts every element
-	// after it. A run of removals from the same array arrives in ascending index order, so it is held back and
-	// applied from the highest index down, which leaves each remaining index pointing at the element it names.
+	// Removals from one array arrive in ascending index order; applying them highest first keeps the indexes valid.
 	var pendingArrayRemovals [][]byte
 	var pendingArray []byte
 	applyPendingArrayRemovals := func() error {
