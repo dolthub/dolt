@@ -25,7 +25,7 @@ jobs:
         id: shards
         working-directory: ./integration-tests/bats
         env:
-          BATS_SHARDS: 4
+          BATS_SHARDS: 8
         run: |
           python3 - <<'EOF' >> "$GITHUB_OUTPUT"
           import glob, json, os, re
