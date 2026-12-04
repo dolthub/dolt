@@ -70,6 +70,9 @@ var _ servercfg.ServerConfig = (*commandLineServerConfig)(nil)
 // MCPPort returns nil for command-line config, which does not persist MCP settings.
 func (cfg *commandLineServerConfig) MCPPort() *int { return nil }
 
+// MCPHost returns nil for command-line config.
+func (cfg *commandLineServerConfig) MCPHost() *string { return nil }
+
 // MCPUser returns nil for command-line config.
 func (cfg *commandLineServerConfig) MCPUser() *string { return nil }
 
@@ -198,7 +201,7 @@ func NewCommandLineConfig(creds *cli.UserPassword, apr *argparser.ArgParseResult
 	if maxWaitConnsTimeoutStr, ok := apr.GetValue(maxWaitConsTimeoutFlag); ok {
 		maxWaitConnsTimeout, err := time.ParseDuration(maxWaitConnsTimeoutStr)
 		if err != nil {
-			return nil, fmt.Errorf("invalid duration value for --max-wait-connections-timeout '%s'", maxWaitConnsTimeoutStr)
+			return nil, fmt.Errorf("invalid duration value for --max-connections-timeout '%s'", maxWaitConnsTimeoutStr)
 		}
 		config.withMaxWaitConnectionsTimeout(maxWaitConnsTimeout)
 	}
@@ -455,6 +458,14 @@ func (cfg *commandLineServerConfig) WithHost(host string) *commandLineServerConf
 func (cfg *commandLineServerConfig) WithPort(port int) *commandLineServerConfig {
 	cfg.port = port
 	cfg.valuesSet[servercfg.PortKey] = struct{}{}
+	return cfg
+}
+
+// WithBranchActivityTracking updates whether branch activity is tracked and returns the called
+// `*commandLineServerConfig`, which is useful for chaining calls.
+func (cfg *commandLineServerConfig) WithBranchActivityTracking(enabled bool) *commandLineServerConfig {
+	cfg.branchActivityTracking = enabled
+	cfg.valuesSet[servercfg.BranchActivityTrackingKey] = struct{}{}
 	return cfg
 }
 

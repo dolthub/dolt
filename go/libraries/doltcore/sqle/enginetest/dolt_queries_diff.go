@@ -2113,6 +2113,50 @@ on a.to_pk = b.to_pk;`,
 			},
 		},
 	},
+	{
+		Name: "dolt_diff with subquery arguments",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk int primary key, c1 varchar(100));",
+			"INSERT INTO t VALUES (1, 'a');",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"UPDATE t SET c1 = 'b' WHERE pk = 1;",
+			"CALL DOLT_COMMIT('-am', 'change');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT to_pk, to_c1, from_c1 FROM dolt_diff((SELECT commit_hash FROM dolt_log ORDER BY date DESC LIMIT 1 OFFSET 1), (SELECT commit_hash FROM dolt_log ORDER BY date DESC LIMIT 1), 't');",
+				Expected: []sql.Row{{1, "b", "a"}},
+			},
+			{
+				Query:    "SELECT to_pk, to_c1, from_c1 FROM dolt_diff((SELECT commit_hash FROM dolt_log WHERE NOW() IS NOT NULL ORDER BY date DESC LIMIT 1 OFFSET 1), (SELECT commit_hash FROM dolt_log WHERE NOW() IS NOT NULL ORDER BY date DESC LIMIT 1), 't');",
+				Expected: []sql.Row{{1, "b", "a"}},
+			},
+			{
+				Query:       "SELECT to_pk FROM dolt_diff((SELECT commit_hash FROM dolt_log), 'HEAD', 't');",
+				ExpectedErr: sql.ErrExpectedSingleRow,
+			},
+			{
+				Query:          "SELECT to_pk FROM dolt_diff((SELECT commit_hash FROM dolt_log WHERE 1 = 0), 'HEAD', 't');",
+				ExpectedErrStr: "received '<nil>' when expecting commit hash string",
+			},
+			{
+				Query:       "SELECT * FROM t WHERE EXISTS (SELECT to_pk FROM dolt_diff((SELECT commit_hash FROM dolt_log WHERE message = t.c1 LIMIT 1), 'HEAD', 't'));",
+				ExpectedErr: dtablefunctions.ErrInvalidNonLiteralArgument,
+			},
+			{
+				Query:       "SELECT to_pk FROM dolt_diff(CAST((SELECT 1) AS CHAR), 'HEAD', 't');",
+				ExpectedErr: dtablefunctions.ErrInvalidNonLiteralArgument,
+			},
+			{
+				Query:       "SELECT to_pk FROM dolt_diff(CONCAT((SELECT commit_hash FROM dolt_log LIMIT 1), '~1'), 'HEAD', 't');",
+				ExpectedErr: dtablefunctions.ErrInvalidNonLiteralArgument,
+			},
+			{
+				Query:       "PREPARE diff_subq_stmt FROM 'SELECT to_pk FROM dolt_diff((SELECT commit_hash FROM dolt_log LIMIT 1 OFFSET ?), ''HEAD'', ''t'')';",
+				ExpectedErr: dtablefunctions.ErrInvalidNonLiteralArgument,
+			},
+		},
+	},
 }
 
 var DiffStatTableFunctionScriptTests = []queries.ScriptTest{
@@ -6091,6 +6135,34 @@ var CommitDiffSystemTableScriptTests = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		Name: "dolt_commit_diff filtered by subqueries",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk int primary key, c1 varchar(100));",
+			"INSERT INTO t VALUES (1, 'a');",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"UPDATE t SET c1 = 'b' WHERE pk = 1;",
+			"CALL DOLT_COMMIT('-am', 'change');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT to_pk FROM dolt_commit_diff_t WHERE to_commit = (SELECT commit_hash FROM dolt_log ORDER BY date DESC LIMIT 1) AND from_commit = (SELECT commit_hash FROM dolt_log ORDER BY date DESC LIMIT 1 OFFSET 1);",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "SELECT d.to_pk FROM dolt_commit_diff_t d WHERE d.to_commit = (SELECT commit_hash FROM dolt_log ORDER BY date DESC LIMIT 1) AND d.from_commit = HASHOF('HEAD~');",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:       "SELECT to_pk FROM dolt_commit_diff_t WHERE to_commit = (SELECT commit_hash FROM dolt_log) AND from_commit = HASHOF('HEAD~');",
+				ExpectedErr: sql.ErrExpectedSingleRow,
+			},
+			{
+				Query:    "SELECT to_pk FROM dolt_commit_diff_t WHERE to_commit = (SELECT commit_hash FROM dolt_log WHERE 1 = 0) AND from_commit = HASHOF('HEAD~');",
+				Expected: []sql.Row{},
+			},
+		},
+	},
 }
 
 var SchemaDiffTableFunctionScriptTests = []queries.ScriptTest{
@@ -7378,6 +7450,102 @@ var QueryDiffTableScriptTests = []queries.ScriptTest{
 			},
 			{
 				Query:    "COMMIT;",
+				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/12262
+		Name: "case-only text changes under case-insensitive collation and decimal NULL transitions are modified",
+		SetUpScript: []string{
+			`CREATE TABLE t (
+				id INT PRIMARY KEY,
+				s VARCHAR(20) COLLATE utf8mb4_0900_ai_ci,
+				x TEXT,
+				n DECIMAL(5,2)
+			);`,
+			`INSERT INTO t VALUES
+				(1, 'a', REPEAT('a', 2048), NULL),
+				(2, 'same', NULL, 1.5),
+				(3, 'same', 'same', NULL),
+				(4, 'same', REPEAT('a', 2048), NULL),
+				(5, 'same', NULL, NULL);`,
+			"CALL dolt_commit('-Am', 'c1');",
+			"UPDATE t SET s = 'A', n = 2 WHERE id = 1;",
+			"UPDATE t SET n = NULL WHERE id = 2;",
+			"UPDATE t SET n = 1.5 WHERE id = 3;",
+			"UPDATE t SET x = CONCAT('A', SUBSTRING(x, 2)) WHERE id = 4;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: `SELECT to_id, diff_type FROM dolt_query_diff(
+					'SELECT id, s FROM t AS OF HEAD WHERE id = 1',
+					'SELECT id, s FROM t WHERE id = 1');`,
+				Expected: []sql.Row{{1, "modified"}},
+			},
+			{
+				Query: `SELECT to_id, diff_type FROM dolt_query_diff(
+					'SELECT id, s, x, n FROM t AS OF HEAD',
+					'SELECT id, s, x, n FROM t');`,
+				Expected: []sql.Row{{1, "modified"}, {2, "modified"}, {3, "modified"}, {4, "modified"}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/12262
+		Name: "rows with equal decimal, json, out-of-band text, varbinary, binary, and blob values are not reported as modified",
+		SetUpScript: []string{
+			`CREATE TABLE t (
+				id INT PRIMARY KEY,
+				n INT,
+				d DECIMAL(5,2),
+				j JSON,
+				s TEXT,
+				v VARBINARY(5),
+				b BINARY(5),
+				x BLOB
+			);`,
+			`INSERT INTO t VALUES
+				(1, 1, 1.5, '{"a": 1}', REPEAT('a', 2048), 'a', 'a', 'a'),
+				(2, 2, 2.5, '{"a": 2}', REPEAT('b', 2048), 'b', 'b', 'b');`,
+			"CALL dolt_commit('-Am', 'c1');",
+			"UPDATE t SET n = 5 WHERE id = 2;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: `SELECT to_id, diff_type FROM dolt_query_diff(
+					'SELECT id, n, d FROM t AS OF HEAD', 'SELECT id, n, d FROM t');`,
+				Expected: []sql.Row{{2, "modified"}},
+			},
+			{
+				Query: `SELECT to_id, diff_type FROM dolt_query_diff(
+					'SELECT id, n, j FROM t AS OF HEAD', 'SELECT id, n, j FROM t');`,
+				Expected: []sql.Row{{2, "modified"}},
+			},
+			{
+				Query: `SELECT to_id, diff_type FROM dolt_query_diff(
+					'SELECT id, n, s FROM t AS OF HEAD', 'SELECT id, n, s FROM t');`,
+				Expected: []sql.Row{{2, "modified"}},
+			},
+			{
+				Query: `SELECT to_id, diff_type FROM dolt_query_diff(
+					'SELECT id, n, v FROM t AS OF HEAD', 'SELECT id, n, v FROM t');`,
+				Expected: []sql.Row{{2, "modified"}},
+			},
+			{
+				Query: `SELECT to_id, diff_type FROM dolt_query_diff(
+					'SELECT id, n, b FROM t AS OF HEAD', 'SELECT id, n, b FROM t');`,
+				Expected: []sql.Row{{2, "modified"}},
+			},
+			{
+				Query: `SELECT to_id, diff_type FROM dolt_query_diff(
+					'SELECT id, n, x FROM t AS OF HEAD', 'SELECT id, n, x FROM t');`,
+				Expected: []sql.Row{{2, "modified"}},
+			},
+			{
+				Query: `SELECT * FROM dolt_query_diff(
+					'SELECT SUM(d) AS total FROM t AS OF HEAD',
+					'SELECT SUM(d) AS total FROM t');`,
 				Expected: []sql.Row{},
 			},
 		},

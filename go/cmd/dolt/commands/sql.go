@@ -26,9 +26,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/abiosoft/readline"
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/ishell"
+	"github.com/dolthub/readline"
 	"github.com/dolthub/vitess/go/vt/sqlparser"
 	"github.com/dolthub/vitess/go/vt/vterrors"
 	"github.com/fatih/color"
@@ -112,11 +112,6 @@ const (
 # Statements must be terminated with ';'.
 # "exit" or "quit" (or Ctrl-D) to exit. "\help" for help.`
 )
-
-// TODO: get rid of me, use a real integration point to define system variables
-func init() {
-	dsqle.AddDoltSystemVariables()
-}
 
 type SqlCmd struct {
 	VersionStr string
@@ -334,7 +329,7 @@ func restrictLoadFileToWorkingDirectory(ctx *sql.Context) error {
 	if err != nil {
 		wd = "/dev/null"
 	}
-	return dsqle.AssignSystemVariables(ctx, map[string]any{"secure_file_priv": wd})
+	return ctx.SystemVariables().AssignValues(ctx, map[string]any{"secure_file_priv": wd})
 }
 
 // handleLegacyArguments is a temporary function to parse args, and print a error and explanation when the old form is provided.

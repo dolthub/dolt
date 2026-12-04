@@ -74,6 +74,7 @@ const (
 	DefaultMetricsHost               = ""
 	DefaultMetricsPort               = -1
 	DefaultMCPPort                   = 7007
+	DefaultMCPHost                   = "localhost"
 	DefaultAllowCleartextPasswords   = false
 	DefaultMySQLUnixSocketFilePath   = "/tmp/mysql.sock"
 	DefaultMaxLoggedQueryLen         = 0
@@ -235,6 +236,8 @@ type ServerConfig interface {
 	RemotesapiReadOnly() *bool
 	// MCPPort returns the port for the MCP HTTP server if configured.
 	MCPPort() *int
+	// MCPHost returns the host the MCP HTTP server binds to if configured.
+	MCPHost() *string
 	// MCPUser returns the SQL user MCP should connect as if configured.
 	MCPUser() *string
 	// MCPPassword returns the SQL password MCP should use if configured.
@@ -475,11 +478,9 @@ func ConnectionString(config ServerConfig, database string) string {
 // ConfigInfo returns a summary of some of the config which contains some of the more important information
 func ConfigInfo(config ServerConfig) string {
 	socket := ""
+	// An invalid socket setting is reported when the server starts; this summary just leaves it out.
 	sock, useSock, err := CheckForUnixSocket(config)
-	if err != nil {
-		panic(err)
-	}
-	if useSock {
+	if err == nil && useSock {
 		socket = fmt.Sprintf(`|S="%v"`, sock)
 	}
 	return fmt.Sprintf(`HP="%v:%v"|T="%v"|R="%v"|L="%v"%s`, config.Host(), config.Port(),

@@ -427,3 +427,23 @@ DELIM
     [[ "$output" =~ "\`c1\` varchar(200)" ]] || false
     [[ "$output" =~ "\`c30\` varchar(200)" ]] || false
 }
+
+@test "schema-import: missing operation flag lists every operation" {
+    run dolt schema import --pks=pk test 1pk5col-ints.csv
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ "Must provide exactly one of the operation flags '--create', '--update', or '--replace'" ]] || false
+}
+
+@test "schema-import: usage only shows supported options" {
+    run dolt schema import --help
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "--create|--update|--replace" ]] || false
+    [[ "$output" =~ "[--float-threshold <float>]" ]] || false
+    [[ "$output" =~ "[--delim <delimiter>] --pks <field>" ]] || false
+    [[ ! "$output" =~ "[--force]" ]] || false
+    [[ ! "$output" =~ "--lower|--upper" ]] || false
+
+    run dolt schema import --force -c --pks=pk test 1pk5col-ints.csv
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "unknown option" ]] || false
+}

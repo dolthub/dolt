@@ -20,6 +20,7 @@ import (
 
 	"github.com/dolthub/go-mysql-server/enginetest/queries"
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/go-mysql-server/sql/plan"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 )
@@ -720,6 +721,41 @@ var StatBranchTests = []queries.ScriptTest{
 					{"xy", "primary", uint64(6)},
 					{"xy", "y", uint64(6)},
 				},
+			},
+		},
+	},
+	{
+		Name: "filtered join uses index statistics from the requested branch",
+		SetUpScript: []string{
+			"CREATE TABLE items (id INT PRIMARY KEY, category INT, sku INT, INDEX by_category_sku(category, sku), INDEX by_sku(sku))",
+			"CREATE TABLE attributes (id INT PRIMARY KEY, item_id INT, INDEX(item_id))",
+			"CALL dolt_commit('-Am', 'empty tables')",
+			"CALL dolt_checkout('-b', 'feature/stats')",
+			"INSERT INTO attributes WITH RECURSIVE ids(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM ids WHERE n < 299) " +
+				"SELECT n, n % 30 FROM ids",
+			"INSERT INTO items SELECT id, id % 3, id % 2 FROM attributes WHERE id < 30",
+			"CALL dolt_commit('-am', 'populate feature')",
+			"ANALYZE TABLE items, attributes",
+			"CALL dolt_checkout('main')",
+			"ANALYZE TABLE items, attributes",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				// We expect MergeJoin when the analyzer is using the correct statistics
+				Query:     "SELECT COUNT(*) FROM `mydb/feature/stats`.items i JOIN `mydb/feature/stats`.attributes a ON i.id = a.item_id WHERE i.category = 1 AND i.sku = 1",
+				Expected:  []sql.Row{{50}},
+				JoinTypes: []plan.JoinType{plan.JoinTypeMerge},
+			},
+			{
+				Query:           "SELECT id FROM `mydb/feature/stats`.items WHERE category = 1 AND sku = 1",
+				Expected:        []sql.Row{{1}, {7}, {13}, {19}, {25}},
+				ExpectedIndexes: []string{"by_category_sku"},
+			},
+			{
+				// The feature histogram for sku ends at 1, so by_sku can rule out all rows.
+				Query:           "SELECT id FROM `mydb/feature/stats`.items WHERE category = 1 AND sku = 9",
+				Expected:        []sql.Row{},
+				ExpectedIndexes: []string{"by_sku"},
 			},
 		},
 	},
