@@ -108,11 +108,15 @@ var MergeSamePrimaryKeyChangeScripts = []queries.ScriptTest{
 		Assertions: []queries.ScriptTestAssertion{
 			{
 				Query:    "CALL DOLT_MERGE('feature', '--squash');",
-				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+				Expected: []sql.Row{{"", 0, 0, "merge successful"}},
 			},
 			{
 				Query:    "SELECT * FROM t ORDER BY a;",
 				Expected: []sql.Row{{1, 1, 11}, {2, 2, 20}, {3, 3, 30}},
+			},
+			{
+				Query:    "SELECT table_name, staged, status FROM dolt_status;",
+				Expected: []sql.Row{{"t", byte(1), "modified"}},
 			},
 		},
 	},

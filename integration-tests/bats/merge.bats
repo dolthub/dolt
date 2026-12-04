@@ -241,6 +241,37 @@ SQL
     [[ "$output" =~ \|[[:space:]]+0[[:space:]]+\| ]] || false
 }
 
+@test "merge: squash merge with --no-commit" {
+    dolt checkout -b merge_branch
+    dolt sql -q "INSERT INTO test1 values (0,1,2)"
+    dolt commit -Am "add pk 0 to test1"
+
+    dolt checkout main
+    dolt sql -q "INSERT INTO test1 values (1,2,3)"
+    dolt commit -Am "add pk 1 to test1"
+
+    run dolt merge --squash merge_branch --no-commit
+    log_status_eq 0
+    [[ "$output" =~ "Squash" ]] || false
+
+    run dolt log -n 1
+    log_status_eq 0
+    [[ "$output" =~ "add pk 1 to test1" ]] || false
+
+    run dolt status
+    log_status_eq 0
+    [[ "$output" =~ "test1" ]] || false
+}
+
+@test "merge: squash conflicts with --commit" {
+    dolt branch merge_branch
+
+    run dolt merge --squash --commit merge_branch
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "--squash" ]] || false
+    [[ "$output" =~ "--commit" ]] || false
+}
+
 @test "merge: squash merge" {
     dolt checkout -b merge_branch
     dolt sql -q "INSERT INTO test1 values (0,1,2)"
@@ -258,15 +289,20 @@ SQL
     [[ "$output" =~ "test2" ]] || false
     [[ ! "$output" =~ "test1" ]] || false
 
-    run dolt merge --squash merge_branch --no-commit
+    run dolt merge --squash merge_branch
     log_status_eq 0
     [[ "$output" =~ "Squash" ]] || false
     [[ ! "$output" =~ "Fast-forward" ]] || false
+
+    run dolt log -n 1
+    log_status_eq 0
+    [[ "$output" =~ "add pk 1 to test1" ]] || false
 
     run dolt status
     log_status_eq 0
     [[ "$output" =~ "test2" ]] || false
     [[ "$output" =~ "test1" ]] || false
+    [[ ! "$output" =~ "still merging" ]] || false
 
     dolt add .
     dolt commit -m "squash merge"

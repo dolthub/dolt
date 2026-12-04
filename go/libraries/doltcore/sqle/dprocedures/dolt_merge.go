@@ -127,6 +127,9 @@ func doDoltMerge(ctx *sql.Context, args []string) (string, int, int, string, err
 	if apr.ContainsAll(cli.FFOnlyParam, cli.SquashParam) {
 		return "", noConflictsOrViolations, threeWayMerge, "", fmt.Errorf("error: Flags '--%s' and '--%s' cannot be used together", cli.FFOnlyParam, cli.SquashParam)
 	}
+	if apr.ContainsAll(cli.SquashParam, cli.CommitFlag) {
+		return "", noConflictsOrViolations, threeWayMerge, "", fmt.Errorf("error: Flags '--%s' and '--%s' cannot be used together", cli.SquashParam, cli.CommitFlag)
+	}
 
 	ws, err := sess.WorkingSet(ctx, dbName)
 	if err != nil {
@@ -210,7 +213,7 @@ func doDoltMerge(ctx *sql.Context, args []string) (string, int, int, string, err
 // fast-forward, no fast-forward, merge commit, and merging into working set.
 // Returns a new WorkingSet, whether there were merge conflicts, and whether a
 // fast-forward was performed. This commits the working set if merge is successful and
-// 'no-commit' flag is not defined.
+// neither 'no-commit' nor 'squash' is defined.
 // TODO FF merging commit with constraint violations requires `constraint verify`
 func performMerge(
 	ctx *sql.Context,
@@ -234,6 +237,9 @@ func performMerge(
 	if ws.MergeActive() {
 		return ws, "", noConflictsOrViolations, threeWayMerge, "", doltdb.ErrMergeActive
 	}
+
+	// Like git, a squash merge only stages its changes and never creates a commit.
+	noCommit = noCommit || spec.Squash
 
 	if len(spec.StompedTblNames) != 0 {
 		return ws, "", noConflictsOrViolations, threeWayMerge, "", fmt.Errorf("error: local changes would be stomped by merge:\n\t%s\n Please commit your changes before you merge.", strings.Join(doltdb.FlattenTableNames(spec.StompedTblNames), "\n\t"))

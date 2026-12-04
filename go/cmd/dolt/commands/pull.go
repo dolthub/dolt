@@ -101,6 +101,10 @@ func (cmd PullCmd) Exec(ctx context.Context, commandStr string, args []string, d
 		verr := errhand.VerboseErrorFromError(errors.New(fmt.Sprintf(ErrConflictingFlags, cli.FFOnlyParam, cli.SquashParam)))
 		return HandleVErrAndExitCode(verr, usage)
 	}
+	if apr.ContainsAll(cli.SquashParam, cli.CommitFlag) {
+		verr := errhand.VerboseErrorFromError(errors.New(fmt.Sprintf(ErrConflictingFlags, cli.SquashParam, cli.CommitFlag)))
+		return HandleVErrAndExitCode(verr, usage)
+	}
 	if apr.Contains(cli.RebaseParam) && apr.ContainsAny(cli.SquashParam, cli.NoFFParam, cli.FFOnlyParam, cli.NoCommitFlag) {
 		var conflicting string
 		switch {
@@ -249,7 +253,7 @@ func (cmd PullCmd) Exec(ctx context.Context, commandStr string, args []string, d
 			fastFwd := getFastforward(row, dprocedures.PullProcFFIndex)
 
 			var success int
-			if apr.Contains(cli.NoCommitFlag) {
+			if apr.ContainsAny(cli.NoCommitFlag, cli.SquashParam) {
 				success = printMergeStats(fastFwd, apr, queryist.Queryist, queryist.Context, usage, headHash, remoteHash, "HEAD", "STAGED")
 			} else {
 				success = printMergeStats(fastFwd, apr, queryist.Queryist, queryist.Context, usage, headHash, remoteHash, "HEAD", remoteRef)
