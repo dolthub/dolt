@@ -355,9 +355,12 @@ func ValidateConfig(config ServerConfig) error {
 	if err := validateTLSPolicy("listener", tlsEnabled, config.TLSMinVersion(), config.TLSCipherSuites()); err != nil {
 		return err
 	}
-	metricsTLSEnabled := config.MetricsTLSCert() != "" || config.MetricsTLSKey() != ""
-	if err := validateTLSPolicy("metrics", metricsTLSEnabled, config.MetricsTLSMinVersion(), config.MetricsTLSCipherSuites()); err != nil {
-		return err
+	// The metrics TLS settings are only read when the metrics listener is enabled.
+	if config.MetricsHost() != "" && config.MetricsPort() > 0 {
+		metricsTLSEnabled := config.MetricsTLSCert() != "" || config.MetricsTLSKey() != ""
+		if err := validateTLSPolicy("metrics", metricsTLSEnabled, config.MetricsTLSMinVersion(), config.MetricsTLSCipherSuites()); err != nil {
+			return err
+		}
 	}
 	return ValidateClusterConfig(config.ClusterConfig())
 }
