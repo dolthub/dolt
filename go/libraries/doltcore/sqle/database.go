@@ -1028,10 +1028,8 @@ func (db Database) GetDoltDBTableInsensitiveWithRoot(ctx *sql.Context, root dolt
 }
 
 func (db Database) getDoltDBTableInsensitiveWithRoot(ctx *sql.Context, root doltdb.RootValue, tblName doltdb.TableName, readNonlocalTables readNonlocalTablesFlag) (trueTableName doltdb.TableName, table *doltdb.Table, found bool, err error) {
-	tblName = tblName.ToLower()
-
 	if readNonlocalTables {
-		trueTableName, nonlocalTable, exists, err := db.getNonlocalDoltDBTable(ctx, root, tblName)
+		trueTableName, nonlocalTable, exists, err := db.getNonlocalDoltDBTable(ctx, root, tblName.ToLower())
 		if err != nil {
 			return doltdb.TableName{}, nil, false, err
 		}
@@ -1040,8 +1038,7 @@ func (db Database) getDoltDBTableInsensitiveWithRoot(ctx *sql.Context, root dolt
 		}
 	}
 
-	trueTableName, table, found, err = db.tableInsensitive(ctx, root, tblName)
-	return trueTableName, table, found, err
+	return db.resolveUserTable(ctx, root, tblName)
 }
 
 func (db Database) getDoltDBTableWithRoot(ctx *sql.Context, root doltdb.RootValue, tblName doltdb.TableName, readNonlocalTables readNonlocalTablesFlag) (table *doltdb.Table, found bool, err error) {

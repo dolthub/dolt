@@ -42,14 +42,18 @@ func GetReferencedForeignKeys(ctx *sql.Context, root doltdb.RootValue, databaseN
 			toReturn[i] = sql.ForeignKeyConstraint{
 				Name:           fk.Name,
 				Database:       databaseName,
-				Table:          fk.TableName.Name, // TODO: schema name
+				SchemaName:     fk.TableName.Schema,
+				Table:          fk.TableName.Name,
 				Columns:        fk.UnresolvedFKDetails.TableColumns,
 				ParentDatabase: databaseName,
-				ParentTable:    fk.ReferencedTableName.Name, // TODO: schema name
+				ParentSchema:   fk.ReferencedTableName.Schema,
+				ParentTable:    fk.ReferencedTableName.Name,
 				ParentColumns:  fk.UnresolvedFKDetails.ReferencedTableColumns,
 				OnUpdate:       sqlutil.ToReferentialAction(fk.OnUpdate),
 				OnDelete:       sqlutil.ToReferentialAction(fk.OnDelete),
 				IsResolved:     fk.IsResolved(),
+				IsNotValid:     fk.IsNotValid,
+				MatchType:      sql.ForeignKeyMatchType(fk.MatchType),
 			}
 			continue
 		}
