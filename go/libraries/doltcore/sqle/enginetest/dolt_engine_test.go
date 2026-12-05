@@ -1751,20 +1751,20 @@ func TestDoltRemote(t *testing.T) {
 
 // https://github.com/dolthub/dolt/issues/11387
 func TestDoltPullUpdatesAutoIncrementGlobalState(t *testing.T) {
-	testDoltRemoteAutoIncrementGlobalState(t, []string{
+	testDoltRemoteAutoIncrementGlobalState(t, "dolt_pull updates auto increment global state", []string{
 		"call dolt_pull('origin','main');",
 	})
 }
 
 // https://github.com/dolthub/dolt/issues/11387
 func TestDoltFetchMergeUpdatesAutoIncrementGlobalState(t *testing.T) {
-	testDoltRemoteAutoIncrementGlobalState(t, []string{
+	testDoltRemoteAutoIncrementGlobalState(t, "fast-forward dolt_merge after dolt_fetch updates auto increment global state", []string{
 		"call dolt_fetch('origin');",
 		"call dolt_merge('origin/main');",
 	})
 }
 
-func testDoltRemoteAutoIncrementGlobalState(t *testing.T, updateWorkingSetQueries []string) {
+func testDoltRemoteAutoIncrementGlobalState(t *testing.T, name string, updateWorkingSetQueries []string) {
 	h := newDoltHarness(t)
 	h.UseLocalFileSystem()
 	defer h.Close()
@@ -1773,10 +1773,6 @@ func testDoltRemoteAutoIncrementGlobalState(t *testing.T, updateWorkingSetQuerie
 	require.NoError(t, err)
 	defer engine.Close()
 
-	ctx := enginetest.NewContextWithClient(h, sql.Client{
-		User:    "root",
-		Address: "localhost",
-	})
 	remoteURL := "file://" + filepath.ToSlash(filepath.Join(t.TempDir(), "remote"))
 	setupQueries := []string{
 		fmt.Sprintf("call dolt_remote('add','origin','%s');", remoteURL),
@@ -1790,12 +1786,21 @@ func testDoltRemoteAutoIncrementGlobalState(t *testing.T, updateWorkingSetQuerie
 		"use other;",
 	}
 	setupQueries = append(setupQueries, updateWorkingSetQueries...)
-	for _, query := range setupQueries {
-		enginetest.RunQueryWithContext(t, engine, h, ctx, query)
-	}
 
-	enginetest.TestQueryWithContext(t, ctx, engine, h, "insert into test(v) values (1);", nil, nil, nil, nil)
-	enginetest.TestQueryWithContext(t, ctx, engine, h, "select * from test order by pk;", []sql.Row{{1, 1}, {2, 1}}, nil, nil, nil)
+	enginetest.TestScriptWithEngine(t, engine, h, queries.ScriptTest{
+		Name:        name,
+		SetUpScript: setupQueries,
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "insert into test(v) values (1);",
+				Expected: []sql.Row{{gmstypes.OkResult{RowsAffected: 1, InsertID: 2}}},
+			},
+			{
+				Query:    "select * from test order by pk;",
+				Expected: []sql.Row{{1, 1}, {2, 1}},
+			},
+		},
+	})
 }
 
 func TestDoltUndrop(t *testing.T) {
