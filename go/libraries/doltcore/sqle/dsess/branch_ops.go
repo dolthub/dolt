@@ -180,22 +180,16 @@ func (b *BranchOps) DeleteReplicatedBranch(ctx *sql.Context, dbName string, ddb 
 	return nil
 }
 
-// WithBranchLocked runs |f| with whether the database |dbName| has the branch |branch|, while no branch with that
-// name can be created or deleted. Entries for exactly one branch are added to dolt_branch_control through it, and only
-// if the branch exists, so that they cannot outlive their branch.
-func (b *BranchOps) WithBranchLocked(ctx *sql.Context, dbName string, ddb *doltdb.DoltDB, branch string, f func(exists bool) error) error {
-	dbName = baseDbName(dbName)
-	unlock, err := b.lock(ctx, dbName, branch)
+// WithBranchLocked runs |f| while no branch named |branch| of the database |dbName| can be created or deleted.
+// Entries for exactly one branch are added to dolt_branch_control through it, and only if the branch exists, so that
+// they cannot outlive their branch.
+func (b *BranchOps) WithBranchLocked(ctx *sql.Context, dbName string, branch string, f func() error) error {
+	unlock, err := b.lock(ctx, baseDbName(dbName), branch)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-
-	_, exists, err := ddb.HasBranch(ctx, branch)
-	if err != nil {
-		return err
-	}
-	return f(exists)
+	return f()
 }
 
 // lock locks the names |branches| of the database |dbName|, and returns the function that unlocks them.

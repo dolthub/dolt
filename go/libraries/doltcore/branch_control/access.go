@@ -249,16 +249,35 @@ func (tbl *Access) Delete(database string, branch string, user string, host stri
 func (tbl *Access) deleteBranchRows(database string, branch string) bool {
 	lowerDatabase, lowerBranch := strings.ToLower(database), strings.ToLower(branch)
 	database, branch, _, _ = foldRow(database, branch, "", "")
+	return tbl.deleteRows(func(row AccessRow) bool {
+		exact := matchesExactly(row.Database, lowerDatabase) && matchesExactly(row.Branch, lowerBranch)
+		legacyAdmin := row.Database == database && row.Branch == branch && row.Permissions.Consolidate() == Permissions_Admin
+		return exact || legacyAdmin
+	})
+}
+
+// deleteDatabaseRows removes the rows whose database expression matches exactly |database|, whatever their branch,
+// user, host and permissions. Admin rows whose database expression is the name itself, as AddBranchAdmin added before
+// it escaped names, are removed too. Returns whether any rows were removed. Requires external synchronization handling,
+// therefore manually manage the RWMutex.
+func (tbl *Access) deleteDatabaseRows(database string) bool {
+	lowerDatabase := strings.ToLower(database)
+	database, _, _, _ = foldRow(database, "", "", "")
+	return tbl.deleteRows(func(row AccessRow) bool {
+		legacyAdmin := row.Database == database && row.Permissions.Consolidate() == Permissions_Admin
+		return matchesExactly(row.Database, lowerDatabase) || legacyAdmin
+	})
+}
+
+// deleteRows removes the rows for which |match| returns true, and returns whether any rows were removed.
+func (tbl *Access) deleteRows(match func(AccessRow) bool) bool {
 	var rows []AccessRow
 	for iter := tbl.Iter(); ; {
 		row, ok := iter.Next()
 		if !ok {
 			break
 		}
-		exact := IsExactExpression(row.Database) && IsExactExpression(row.Branch) &&
-			UnescapeExpression(row.Database) == lowerDatabase && UnescapeExpression(row.Branch) == lowerBranch
-		legacyAdmin := row.Database == database && row.Branch == branch && row.Permissions.Consolidate() == Permissions_Admin
-		if exact || legacyAdmin {
+		if match(row) {
 			rows = append(rows, row)
 		}
 	}
@@ -266,6 +285,11 @@ func (tbl *Access) deleteBranchRows(database string, branch string) bool {
 		tbl.Delete(row.Database, row.Branch, row.User, row.Host)
 	}
 	return len(rows) > 0
+}
+
+// matchesExactly returns whether the folded expression |expr| matches exactly the lowercase name |name|.
+func matchesExactly(expr string, name string) bool {
+	return IsExactExpression(expr) && UnescapeExpression(expr) == name
 }
 
 // foldRow folds the expressions of a row as they are stored in the table.

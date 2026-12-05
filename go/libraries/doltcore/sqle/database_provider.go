@@ -28,6 +28,7 @@ import (
 	"github.com/dolthub/go-mysql-server/sql"
 
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
+	"github.com/dolthub/dolt/go/libraries/doltcore/branch_control"
 	"github.com/dolthub/dolt/go/libraries/doltcore/dbfactory"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
@@ -888,6 +889,7 @@ func (p *DoltDatabaseProvider) createDatabase(ctx *sql.Context, name string, col
 		return err
 	}
 
+	removedEntries := p.removeDatabaseEntries(ctx, name)
 	err = p.registerNewDatabase(ctx, name, newEnv)
 	if err != nil {
 		return err
@@ -900,6 +902,12 @@ func (p *DoltDatabaseProvider) createDatabase(ctx *sql.Context, name string, col
 	// We need to unlock the provider early to avoid a deadlock with the commit
 	needUnlock = false
 	p.mu.Unlock()
+
+	if removedEntries {
+		if err = branch_control.SaveData(ctx); err != nil {
+			return err
+		}
+	}
 
 	err = commitTransaction(ctx, sess, &rsc)
 	if err != nil {
@@ -1190,9 +1198,37 @@ func (p *DoltDatabaseProvider) cloneDatabaseFromRemote(
 		return err
 	}
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.registerNewDatabase(ctx, dbName, dEnv)
+	removedEntries, err := func() (bool, error) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		removed := p.removeDatabaseEntries(ctx, dbName)
+		return removed, p.registerNewDatabase(ctx, dbName, dEnv)
+	}()
+	if err != nil || !removedEntries {
+		return err
+	}
+	return branch_control.SaveData(ctx)
+}
+
+// removeDatabaseEntries removes the dolt_branch_control entries for exactly the database |name|, when it is dropped,
+// and again before a new database with the name is registered, in case some were left from before entries required
+// their database. Undropping a database does not remove entries, and does not restore the ones its drop removed. A
+// standby is left alone, as its branch control is replicated from the primary. Must be called with the provider's
+// mutex locked, so that WithDatabaseLocked cannot add an entry for a database that is being dropped. Returns whether
+// any entries were removed, which the caller saves with branch_control.SaveData after unlocking, as saving can wait for
+// standbys to acknowledge it.
+func (p *DoltDatabaseProvider) removeDatabaseEntries(ctx *sql.Context, name string) bool {
+	if *p.isStandby {
+		return false
+	}
+	return branch_control.RemoveDatabaseEntries(ctx, name)
+}
+
+// WithDatabaseLocked implements dsess.DoltDatabaseProvider.
+func (p *DoltDatabaseProvider) WithDatabaseLocked(ctx *sql.Context, name string, f func(db dsess.SqlDatabase) error) error {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return f(p.databases[doltdb.NewDbKey(name)])
 }
 
 // DropDatabase implements the sql.MutableDatabaseProvider interface
@@ -1206,6 +1242,7 @@ func (p *DoltDatabaseProvider) DropDatabase(ctx *sql.Context, name string) error
 	var dbLoc filesys.Filesys
 	var dbKey doltdb.DbKey
 	var dropDbLoc string
+	var removedEntries bool
 	err := func() error {
 		p.mu.Lock()
 		defer p.mu.Unlock()
@@ -1234,6 +1271,7 @@ func (p *DoltDatabaseProvider) DropDatabase(ctx *sql.Context, name string) error
 		for _, ddb := range db.DoltDatabases() {
 			delete(p.createdDBs, ddb)
 		}
+		removedEntries = p.removeDatabaseEntries(ctx, name)
 		return nil
 	}()
 	if err != nil {
@@ -1282,6 +1320,12 @@ func (p *DoltDatabaseProvider) DropDatabase(ctx *sql.Context, name string) error
 	err = p.droppedDatabaseManager.DropDatabase(ctx, name, dropDbLoc)
 	if err != nil {
 		retErr = errors.Join(retErr, err)
+	}
+
+	if removedEntries {
+		if err = branch_control.SaveData(ctx); err != nil {
+			retErr = errors.Join(retErr, err)
+		}
 	}
 
 	return retErr
