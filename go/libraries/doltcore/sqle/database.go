@@ -2369,8 +2369,7 @@ func (db Database) CreateTemporaryTable(ctx *sql.Context, tableName string, pkSc
 		return err
 	}
 
-	ds.AddTemporaryTable(ctx, databaseName, tmp)
-	return nil
+	return ds.AddTemporaryTable(ctx, databaseName, tmp)
 }
 
 // SupportsDatabaseSchemas implements sql.SchemaDatabase
