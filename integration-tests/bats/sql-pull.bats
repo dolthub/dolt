@@ -216,9 +216,24 @@ SQL
 
     run dolt log
     [ "$status" -eq 0 ]
-    [[ "$output" =~ "Merge branch" ]] || false
+    [[ ! "$output" =~ "Merge branch" ]] || false
     [[ ! "$output" =~ "Second commit" ]] || false
     [[ ! "$output" =~ "First commit" ]] || false
+
+    run dolt log -n 1
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "commit 1" ]] || false
+
+    run dolt sql -q "select table_name from dolt_status where staged = 1" -r csv
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "t1" ]] || false
+}
+
+@test "sql-pull: dolt_pull --squash conflicts with --commit" {
+    cd repo2
+    run dolt sql -q "CALL dolt_pull('--squash', '--commit', 'origin')"
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ "Flags '--squash' and '--commit' cannot be used together" ]] || false
 }
 
 @test "sql-pull: dolt_pull --noff flag" {

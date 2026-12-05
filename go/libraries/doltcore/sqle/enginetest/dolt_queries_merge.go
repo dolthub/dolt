@@ -1268,6 +1268,91 @@ var MergeScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "CALL DOLT_MERGE --squash on diverged branches stages changes without committing",
+		SetUpScript: []string{
+			"CREATE TABLE t (id varchar(10) primary key);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"CALL DOLT_BRANCH('b', 'main');",
+			"CALL DOLT_CHECKOUT('b');",
+			"INSERT INTO t VALUES ('b');",
+			"CALL DOLT_COMMIT('-Am', 'commit on b');",
+			"CALL DOLT_CHECKOUT('main');",
+			"INSERT INTO t VALUES ('m');",
+			"CALL DOLT_COMMIT('-Am', 'commit on main');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('--squash', 'b')",
+				Expected: []sql.Row{{"", 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "SELECT message FROM dolt_log LIMIT 1",
+				Expected: []sql.Row{{"commit on main"}},
+			},
+			{
+				Query:    "SELECT status FROM dolt_status WHERE staged",
+				Expected: []sql.Row{{"modified"}},
+			},
+			{
+				Query:    "SELECT is_merging FROM dolt_merge_status",
+				Expected: []sql.Row{{false}},
+			},
+			{
+				Query:    "SELECT * FROM t ORDER BY id",
+				Expected: []sql.Row{{"b"}, {"m"}},
+			},
+			{
+				Query:    "CALL DOLT_COMMIT('-m', 'squashed b')",
+				Expected: []sql.Row{{doltCommit}},
+			},
+			{
+				Query:    "SELECT count(*) FROM dolt_commit_ancestors WHERE commit_hash = DOLT_HASHOF('HEAD')",
+				Expected: []sql.Row{{1}},
+			},
+		},
+	},
+	{
+		Name: "CALL DOLT_MERGE --squash with --message on diverged branches does not commit",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk int primary key);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"CALL DOLT_CHECKOUT('-b', 'b');",
+			"INSERT INTO t VALUES (1);",
+			"CALL DOLT_COMMIT('-Am', 'commit on b');",
+			"CALL DOLT_CHECKOUT('main');",
+			"INSERT INTO t VALUES (2);",
+			"CALL DOLT_COMMIT('-Am', 'commit on main');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('--squash', '-m', 'ignored message', 'b')",
+				Expected: []sql.Row{{"", 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "SELECT message FROM dolt_log LIMIT 1",
+				Expected: []sql.Row{{"commit on main"}},
+			},
+			{
+				Query:    "SELECT count(*) FROM dolt_status WHERE staged",
+				Expected: []sql.Row{{1}},
+			},
+		},
+	},
+	{
+		Name: "CALL DOLT_MERGE --squash conflicts with --commit",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk int primary key);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"CALL DOLT_BRANCH('b');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "CALL DOLT_MERGE('--squash', '--commit', 'b')",
+				ExpectedErrStr: "error: Flags '--squash' and '--commit' cannot be used together",
+			},
+		},
+	},
+	{
 		Name: "CALL DOLT_MERGE ff",
 		SetUpScript: []string{
 			"CREATE TABLE test (pk int primary key)",
