@@ -406,7 +406,7 @@ func executeFFMerge(ctx *sql.Context, dbName string, squash bool, ws *doltdb.Wor
 	}
 
 	sess := dsess.DSessFromSess(ctx.Session)
-	if err := sess.MergeGlobals(ctx, dbName, stagedRoot); err != nil {
+	if err := sess.MergeGlobals(ctx, dbName, workingRoot); err != nil {
 		return ws, err
 	}
 
@@ -624,6 +624,10 @@ func mergeRootToWorking(
 	ws = ws.WithWorkingRoot(working)
 	if !merged.HasMergeArtifacts() && !force {
 		ws = ws.WithStagedRoot(staged)
+	}
+
+	if err := dSess.MergeGlobals(ctx, dbName, working); err != nil {
+		return ws, err
 	}
 
 	err = dSess.SetWorkingSet(ctx, dbName, ws)
