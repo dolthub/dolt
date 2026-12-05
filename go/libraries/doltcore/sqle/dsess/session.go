@@ -616,6 +616,11 @@ func (d *DoltSession) StartTransaction(ctx *sql.Context, tCharacteristic sql.Tra
 	// this now to avoid seeding the session state with stale data in some cases. The duplication is harmless since the
 	// code below cannot error. Setting it drops any branch states loaded by the replication updates in the block above.
 	ctx.SetTransaction(tx)
+	tx.tempTableRoots, err = d.snapshotTemporaryTableRoots(ctx)
+	if err != nil {
+		ctx.SetTransaction(nil)
+		return nil, err
+	}
 	d.notifyDoltgresTransactionStarted()
 
 	// Set session vars for every DB in this session using their current branch head
@@ -1157,18 +1162,39 @@ func (d *DoltSession) newPendingCommit(ctx *sql.Context, dbName string, branchSt
 // Rollback rolls the given transaction back
 func (d *DoltSession) Rollback(ctx *sql.Context, tx sql.Transaction) error {
 	d.notifyDoltgresTransactionRolledBack()
+	// Rollback also cleans up failed autocommit statements. Only explicit transactions restore temporary tables.
+	restoreTempTables := ctx.GetIgnoreAutoCommit()
+	if !restoreTempTables {
+		autocommit, err := isSessionAutocommit(ctx)
+		if err != nil {
+			return err
+		}
+		restoreTempTables = !autocommit
+	}
+
 	// Drop the branch states and let a new transaction begin next statement.
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	states := &d.noTxBranches
+	var tempTableRoots tempTableRoots
 	if dtx, ok := tx.(*DoltTransaction); ok {
 		states = &dtx.branches
+		tempTableRoots = dtx.tempTableRoots
 	}
-	if err := (*states).checkNoOpenWriters(); err != nil {
+	err := func() error {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if err := (*states).checkNoOpenWriters(); err != nil {
+			return err
+		}
+		*states = newBranchStates()
+		return nil
+	}()
+	if err != nil {
 		return err
 	}
-	*states = newBranchStates()
-	return nil
+	if !restoreTempTables {
+		return nil
+	}
+	return d.restoreTemporaryTableRoots(ctx, tempTableRoots)
 }
 
 // VisitGCRoots invokes the provided keep function for every root in this session for the database named.
@@ -1248,6 +1274,29 @@ func (d *DoltSession) VisitGCRoots(ctx context.Context, dbName string, keep func
 	if has {
 		keep(h)
 	}
+
+	keepTempTableRoots := func(roots tempTableRoots) error {
+		for key, rv := range roots {
+			if doltdb.NewDbKey(key.db) != dbKey {
+				continue
+			}
+			start, ok := dtx.dbStartPoints[dbKey]
+			if !ok {
+				return fmt.Errorf("database %s unknown to transaction", dbName)
+			}
+			// Like a savepoint's branch roots, temporary table roots live only in memory.
+			h, err := start.db.RootValueGCHash(ctx, rv)
+			if err != nil {
+				return err
+			}
+			keep(h)
+		}
+		return nil
+	}
+	if err := keepTempTableRoots(dtx.tempTableRoots); err != nil {
+		return err
+	}
+
 	for _, savepoint := range dtx.savepoints {
 		for key, rv := range savepoint.roots {
 			if key.Db != dbKey {
@@ -1263,6 +1312,9 @@ func (d *DoltSession) VisitGCRoots(ctx context.Context, dbName string, keep func
 				return err
 			}
 			keep(h)
+		}
+		if err := keepTempTableRoots(savepoint.tempTableRoots); err != nil {
+			return err
 		}
 	}
 
@@ -1341,7 +1393,12 @@ func (d *DoltSession) CreateSavepoint(ctx *sql.Context, tx sql.Transaction, save
 		}
 	}
 
-	dtx.CreateSavepoint(savepointName, roots, dirtyBranches)
+	tempTableRoots, err := d.snapshotTemporaryTableRoots(ctx)
+	if err != nil {
+		return err
+	}
+
+	dtx.CreateSavepoint(savepointName, roots, dirtyBranches, tempTableRoots)
 	if lifecycle, ok := d.DoltgresSessObj.(DoltgresTransactionLifecycle); ok {
 		lifecycle.DoltgresSavepointCreated(savepointName)
 	}
@@ -1394,6 +1451,9 @@ func (d *DoltSession) RollbackToSavepoint(ctx *sql.Context, tx sql.Transaction, 
 			return err
 		}
 		branch.dirty = point.dirtyBranches[key]
+	}
+	if err := d.restoreTemporaryTableRoots(ctx, point.tempTableRoots); err != nil {
+		return err
 	}
 	if lifecycle, ok := d.DoltgresSessObj.(DoltgresTransactionLifecycle); ok {
 		lifecycle.DoltgresSavepointRolledBack(savepointName)
@@ -2005,6 +2065,53 @@ type GCRootedTable interface {
 	GCRoots(ctx context.Context, ddb *doltdb.DoltDB) ([]hash.Hash, error)
 }
 
+// TemporaryTableRooter exposes the roots containing a temporary table's contents so transactions can snapshot and
+// restore them.
+type TemporaryTableRooter interface {
+	TemporaryTableRoot(ctx *sql.Context) (doltdb.RootValue, error)
+	InitialTemporaryTableRoot() doltdb.RootValue
+	RestoreTemporaryTableRoot(ctx *sql.Context, root doltdb.RootValue) error
+}
+
+func (d *DoltSession) snapshotTemporaryTableRoots(ctx *sql.Context) (tempTableRoots, error) {
+	roots := make(tempTableRoots)
+	for db, tables := range d.tempTables {
+		for name, tbl := range tables {
+			rooter, ok := tbl.(TemporaryTableRooter)
+			if !ok {
+				return nil, fmt.Errorf("temporary table %s does not provide a transaction root", tbl.Name())
+			}
+			root, err := rooter.TemporaryTableRoot(ctx)
+			if err != nil {
+				return nil, err
+			}
+			roots[tempTableKey{db: db, name: name}] = root
+		}
+	}
+	return roots, nil
+}
+
+func (d *DoltSession) restoreTemporaryTableRoots(ctx *sql.Context, roots tempTableRoots) error {
+	for db, tables := range d.tempTables {
+		for name, tbl := range tables {
+			rooter, ok := tbl.(TemporaryTableRooter)
+			if !ok {
+				return fmt.Errorf("temporary table %s does not provide a transaction root", tbl.Name())
+			}
+			root, ok := roots[tempTableKey{db: db, name: name}]
+			if !ok {
+				// CREATE TEMPORARY TABLE is not transactional: a table created after the snapshot remains, but it
+				// returns to its empty initial state.
+				root = rooter.InitialTemporaryTableRoot()
+			}
+			if err := rooter.RestoreTemporaryTableRoot(ctx, root); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (d *DoltSession) AddTemporaryTable(ctx *sql.Context, db string, tbl sql.Table) {
 	db = strings.ToLower(db)
 	if _, exists := d.tempTables[db]; !exists {
@@ -2014,7 +2121,19 @@ func (d *DoltSession) AddTemporaryTable(ctx *sql.Context, db string, tbl sql.Tab
 }
 
 func (d *DoltSession) DropTemporaryTable(ctx *sql.Context, db, name string) {
-	delete(d.tempTables[strings.ToLower(db)], strings.ToLower(name))
+	db = strings.ToLower(db)
+	name = strings.ToLower(name)
+	delete(d.tempTables[db], name)
+
+	// DROP TEMPORARY TABLE is not transactional. Remove its snapshots so recreating the name in this transaction
+	// does not restore the dropped table's contents into the new table.
+	key := tempTableKey{db: db, name: name}
+	if dtx, ok := d.GetTransaction().(*DoltTransaction); ok {
+		delete(dtx.tempTableRoots, key)
+		for i := range dtx.savepoints {
+			delete(dtx.savepoints[i].tempTableRoots, key)
+		}
+	}
 }
 
 func (d *DoltSession) GetTemporaryTable(ctx *sql.Context, db, name string) (sql.Table, bool) {

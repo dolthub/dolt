@@ -65,9 +65,18 @@ type DoltTransaction struct {
 	branches           *branchStates
 	dbStartPoints      map[doltdb.DbKey]dbRoot
 	savepoints         []savepoint
+	tempTableRoots     tempTableRoots
 	postgresSavepoints bool
 	tCharacteristic    sql.TransactionCharacteristic
 }
+
+// tempTableKey matches DoltSession.tempTables keys exactly. The database key may be revision-qualified.
+type tempTableKey struct {
+	db   string
+	name string
+}
+
+type tempTableRoots map[tempTableKey]doltdb.RootValue
 
 type dbRoot struct {
 	db       *doltdb.DoltDB
@@ -76,9 +85,10 @@ type dbRoot struct {
 }
 
 type savepoint struct {
-	roots         map[doltdb.QualifiedDbKey]doltdb.RootValue
-	name          string
-	dirtyBranches map[doltdb.QualifiedDbKey]bool
+	roots          map[doltdb.QualifiedDbKey]doltdb.RootValue
+	name           string
+	dirtyBranches  map[doltdb.QualifiedDbKey]bool
+	tempTableRoots tempTableRoots
 }
 
 func NewDoltTransaction(
@@ -845,13 +855,13 @@ func (tx *DoltTransaction) validateWorkingSetForCommit(ctx *sql.Context, working
 // CreateSavepoint creates a new savepoint with the name and roots given. In
 // PostgreSQL mode a repeated name shadows the older savepoint until release;
 // the default MySQL mode replaces it.
-func (tx *DoltTransaction) CreateSavepoint(name string, roots map[doltdb.QualifiedDbKey]doltdb.RootValue, dirtyBranches map[doltdb.QualifiedDbKey]bool) {
+func (tx *DoltTransaction) CreateSavepoint(name string, roots map[doltdb.QualifiedDbKey]doltdb.RootValue, dirtyBranches map[doltdb.QualifiedDbKey]bool, tempTableRoots tempTableRoots) {
 	if !tx.postgresSavepoints {
 		if existing := tx.findSavepoint(name); existing >= 0 {
 			tx.savepoints = append(tx.savepoints[:existing], tx.savepoints[existing+1:]...)
 		}
 	}
-	tx.savepoints = append(tx.savepoints, savepoint{name: name, roots: roots, dirtyBranches: dirtyBranches})
+	tx.savepoints = append(tx.savepoints, savepoint{name: name, roots: roots, dirtyBranches: dirtyBranches, tempTableRoots: tempTableRoots})
 }
 
 // findSavepoint returns the index of the savepoint with the name given, or -1 if it doesn't exist

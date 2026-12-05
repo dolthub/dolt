@@ -44,7 +44,8 @@ type TempTable struct {
 	table *doltdb.Table
 	sch   schema.Schema
 
-	ddb *doltdb.DoltDB
+	ddb         *doltdb.DoltDB
+	initialRoot doltdb.RootValue
 	// writeSession owns |ed|.
 	writeSession dsess.WriteSession
 	ed           dsess.TableWriter
@@ -63,6 +64,7 @@ var _ sql.CheckAlterableTable = &TempTable{}
 var _ sql.StatisticsTable = &TempTable{}
 var _ sql.AutoIncrementTable = &TempTable{}
 var _ dsess.GCRootedTable = &TempTable{}
+var _ dsess.TemporaryTableRooter = &TempTable{}
 
 func NewTempTable(
 	ctx *sql.Context,
@@ -144,13 +146,14 @@ func NewTempTable(
 	}
 
 	tempTable := &TempTable{
-		tableName: name,
-		dbName:    db,
-		pkSch:     pkSch,
-		table:     tbl,
-		sch:       sch,
-		ddb:       ddb,
-		opts:      opts,
+		tableName:   name,
+		dbName:      db,
+		pkSch:       pkSch,
+		table:       tbl,
+		sch:         sch,
+		ddb:         ddb,
+		initialRoot: newRoot,
+		opts:        opts,
 	}
 
 	tempTable.writeSession = writer.NewDetachedWriteSession(db, newWs, ait, setTempTableRoot(tempTable), opts)
@@ -164,13 +167,6 @@ func NewTempTable(
 
 func setTempTableRoot(t *TempTable) func(ctx *sql.Context, dbName string, newRoot doltdb.RootValue) error {
 	return func(ctx *sql.Context, dbName string, newRoot doltdb.RootValue) error {
-		newTable, _, err := newRoot.GetTable(ctx, doltdb.TableName{Name: t.tableName})
-		if err != nil {
-			return err
-		}
-
-		t.table = newTable
-
 		sess := dsess.DSessFromSess(ctx.Session)
 
 		dbState, ok, err := sess.LookupDbState(ctx, t.dbName)
@@ -189,22 +185,37 @@ func setTempTableRoot(t *TempTable) func(ctx *sql.Context, dbName string, newRoo
 		if ws == nil {
 			return doltdb.ErrOperationNotSupportedInDetachedHead
 		}
-		newWs := ws.WithWorkingRoot(newRoot)
 
-		ait, err := dsess.NewAutoIncrementTracker(ctx, t.dbName, newWs)
-		if err != nil {
-			return err
-		}
-
-		writeSession := writer.NewDetachedWriteSession(t.dbName, newWs, ait, setTempTableRoot(t), t.opts)
-		ed, err := writeSession.GetTableWriter(ctx, doltdb.TableName{Name: t.tableName})
-		if err != nil {
-			return err
-		}
-		t.writeSession, t.ed = writeSession, ed
-
-		return nil
+		return resetTempTableRoot(t, ctx, ws, newRoot)
 	}
+}
+
+func resetTempTableRoot(t *TempTable, ctx *sql.Context, ws *doltdb.WorkingSet, newRoot doltdb.RootValue) error {
+	newTable, _, err := newRoot.GetTable(ctx, doltdb.TableName{Name: t.tableName})
+	if err != nil {
+		return err
+	}
+
+	t.table = newTable
+	t.sch, err = newTable.GetSchema(ctx)
+	if err != nil {
+		return err
+	}
+
+	newWs := ws.WithWorkingRoot(newRoot)
+	ait, err := dsess.NewAutoIncrementTracker(ctx, t.dbName, newWs)
+	if err != nil {
+		return err
+	}
+
+	writeSession := writer.NewDetachedWriteSession(t.dbName, newWs, ait, setTempTableRoot(t), t.opts)
+	ed, err := writeSession.GetTableWriter(ctx, doltdb.TableName{Name: t.tableName})
+	if err != nil {
+		return err
+	}
+	t.writeSession, t.ed = writeSession, ed
+
+	return nil
 }
 
 // GCRoots implements dsess.GCRootedTable. The write session's root is the base for the next write, and it lags
@@ -221,7 +232,73 @@ func (t *TempTable) GCRoots(ctx context.Context, ddb *doltdb.DoltDB) ([]hash.Has
 	if err != nil {
 		return nil, err
 	}
-	return []hash.Hash{rootHash, tableHash}, nil
+	initialRootHash, err := t.ddb.RootValueGCHash(ctx, t.initialRoot)
+	if err != nil {
+		return nil, err
+	}
+	return []hash.Hash{rootHash, tableHash, initialRootHash}, nil
+}
+
+// TemporaryTableRoot implements dsess.TemporaryTableRooter.
+func (t *TempTable) TemporaryTableRoot(ctx *sql.Context) (doltdb.RootValue, error) {
+	if err := t.writeSession.MaterializePending(ctx); err != nil {
+		return nil, err
+	}
+	return t.writeSession.GetWorkingSet().WorkingRoot(), nil
+}
+
+// InitialTemporaryTableRoot implements dsess.TemporaryTableRooter.
+func (t *TempTable) InitialTemporaryTableRoot() doltdb.RootValue {
+	return t.initialRoot
+}
+
+// RestoreTemporaryTableRoot implements dsess.TemporaryTableRooter.
+func (t *TempTable) RestoreTemporaryTableRoot(ctx *sql.Context, root doltdb.RootValue) error {
+	root, err := t.rootWithCurrentAutoIncrementValue(ctx, root)
+	if err != nil {
+		return err
+	}
+	return resetTempTableRoot(t, ctx, t.writeSession.GetWorkingSet(), root)
+}
+
+// rootWithCurrentAutoIncrementValue carries this table's current AUTO_INCREMENT counter into |root|. Like the
+// counter of a regular InnoDB table, it is not rolled back with the rows it generated.
+func (t *TempTable) rootWithCurrentAutoIncrementValue(ctx *sql.Context, root doltdb.RootValue) (doltdb.RootValue, error) {
+	hasAutoIncrement, err := t.table.HasSequenceState(ctx)
+	if err != nil || !hasAutoIncrement {
+		return root, err
+	}
+
+	tableName := doltdb.TableName{Name: t.tableName}
+	rootTable, ok, err := root.GetTable(ctx, tableName)
+	if err != nil || !ok {
+		return root, err
+	}
+	rootSchema, err := rootTable.GetSchema(ctx)
+	if err != nil {
+		return root, err
+	}
+	if !schema.HasAutoIncrement(rootSchema) {
+		return root, nil
+	}
+
+	currentValue, err := t.table.GetAutoIncrementValue(ctx)
+	if err != nil {
+		return root, err
+	}
+	rootValue, err := rootTable.GetAutoIncrementValue(ctx)
+	if err != nil {
+		return root, err
+	}
+	if currentValue == rootValue {
+		return root, nil
+	}
+
+	rootTable, err = rootTable.SetAutoIncrementValue(ctx, currentValue)
+	if err != nil {
+		return root, err
+	}
+	return root.PutTable(ctx, tableName, rootTable)
 }
 
 func (t *TempTable) RowCount(ctx *sql.Context) (uint64, bool, error) {

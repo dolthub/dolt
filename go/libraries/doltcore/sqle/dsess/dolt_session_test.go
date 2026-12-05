@@ -238,9 +238,9 @@ func TestDoltTransactionRepeatedSavepointNames(t *testing.T) {
 	secondDirty := map[doltdb.QualifiedDbKey]bool{
 		doltdb.NewQualifiedDbKey("mydb/other"): true,
 	}
-	tx.CreateSavepoint("same", first, firstDirty)
-	tx.CreateSavepoint("child", map[doltdb.QualifiedDbKey]doltdb.RootValue{}, nil)
-	tx.CreateSavepoint("same", second, secondDirty)
+	tx.CreateSavepoint("same", first, firstDirty, nil)
+	tx.CreateSavepoint("child", map[doltdb.QualifiedDbKey]doltdb.RootValue{}, nil, nil)
+	tx.CreateSavepoint("same", second, secondDirty, nil)
 	assert.Equal(t, second, tx.RollbackToSavepoint("same").roots)
 	assert.Equal(t, secondDirty, tx.RollbackToSavepoint("same").dirtyBranches)
 	assert.True(t, tx.ClearSavepoint("same"))
@@ -255,12 +255,12 @@ func TestDoltTransactionDefaultSavepointSemantics(t *testing.T) {
 		doltdb.NewQualifiedDbKey("first/main"): nil,
 	}, map[doltdb.QualifiedDbKey]bool{
 		doltdb.NewQualifiedDbKey("mydb/main"): true,
-	})
+	}, nil)
 	tx.CreateSavepoint("same", map[doltdb.QualifiedDbKey]doltdb.RootValue{
 		doltdb.NewQualifiedDbKey("second/main"): nil,
 	}, map[doltdb.QualifiedDbKey]bool{
 		doltdb.NewQualifiedDbKey("mydb/other"): true,
-	})
+	}, nil)
 	assert.Equal(t, map[doltdb.QualifiedDbKey]doltdb.RootValue{
 		doltdb.NewQualifiedDbKey("second/main"): nil,
 	}, tx.RollbackToSavepoint("SAME").roots)
