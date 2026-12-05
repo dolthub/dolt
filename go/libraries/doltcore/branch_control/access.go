@@ -242,12 +242,12 @@ func (tbl *Access) Delete(database string, branch string, user string, host stri
 	}
 }
 
-// deleteBranchAdminRows removes the admin rows for exactly the database |database| and the branch |branch|, whatever
-// their user and host. Their expressions are the escaped names, or the names themselves as in entries added before
-// names were escaped. Returns whether any rows were removed. Requires external synchronization handling, therefore
-// manually manage the RWMutex.
-func (tbl *Access) deleteBranchAdminRows(database string, branch string) bool {
-	escapedDatabase, escapedBranch, _, _ := foldRow(EscapeExpression(database), EscapeExpression(branch), "", "")
+// deleteBranchRows removes the rows whose database and branch expressions match exactly |database| and |branch|,
+// whatever their user, host and permissions. Admin rows whose expressions are the names themselves, as AddBranchAdmin
+// added before it escaped names, are removed too. Returns whether any rows were removed. Requires external
+// synchronization handling, therefore manually manage the RWMutex.
+func (tbl *Access) deleteBranchRows(database string, branch string) bool {
+	lowerDatabase, lowerBranch := strings.ToLower(database), strings.ToLower(branch)
 	database, branch, _, _ = foldRow(database, branch, "", "")
 	var rows []AccessRow
 	for iter := tbl.Iter(); ; {
@@ -255,9 +255,10 @@ func (tbl *Access) deleteBranchAdminRows(database string, branch string) bool {
 		if !ok {
 			break
 		}
-		if (row.Database == escapedDatabase || row.Database == database) &&
-			(row.Branch == escapedBranch || row.Branch == branch) &&
-			row.Permissions.Consolidate() == Permissions_Admin {
+		exact := IsExactExpression(row.Database) && IsExactExpression(row.Branch) &&
+			UnescapeExpression(row.Database) == lowerDatabase && UnescapeExpression(row.Branch) == lowerBranch
+		legacyAdmin := row.Database == database && row.Branch == branch && row.Permissions.Consolidate() == Permissions_Admin
+		if exact || legacyAdmin {
 			rows = append(rows, row)
 		}
 	}

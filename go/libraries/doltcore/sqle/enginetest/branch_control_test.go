@@ -1512,7 +1512,7 @@ var BranchControlTests = []BranchControlTest{
 		},
 	},
 	{
-		Name: "Creating a branch removes leftover entries for its name",
+		Name: "Recreated branches do not keep the entries of deleted branches",
 		SetUpScript: []string{
 			"DELETE FROM dolt_branch_control WHERE user = '%';",
 			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
@@ -1524,14 +1524,21 @@ var BranchControlTests = []BranchControlTest{
 			"CREATE USER bob@localhost;",
 			"GRANT ALL ON *.* TO bob@localhost;",
 			"INSERT INTO dolt_branch_control VALUES ('%', 'src', 'bob', 'localhost', 'write');",
-			// Entries left behind by deleted branches, before deletion removed them.
+			"CALL DOLT_BRANCH('b1');",
+			"CALL DOLT_BRANCH('b2');",
+			"CALL DOLT_BRANCH('b3');",
+			"CALL DOLT_BRANCH('b4');",
 			"INSERT INTO dolt_branch_control VALUES ('mydb', 'b1', 'alice', 'localhost', 'admin');",
 			"INSERT INTO dolt_branch_control VALUES ('mydb', 'b2', 'alice', 'localhost', 'admin');",
 			"INSERT INTO dolt_branch_control VALUES ('mydb', 'b3', 'alice', 'localhost', 'admin');",
 			"INSERT INTO dolt_branch_control VALUES ('mydb', 'b4', 'alice', 'localhost', 'admin');",
-			// Only admin entries scoped to the branch are removed: others may be granted before a branch is created.
-			"INSERT INTO dolt_branch_control VALUES ('%', 'b1', 'alice', 'localhost', 'admin');",
 			"INSERT INTO dolt_branch_control VALUES ('mydb', 'b1', 'carol', 'localhost', 'write');",
+			// Entries for patterns do not refer to any one branch, so they are kept.
+			"INSERT INTO dolt_branch_control VALUES ('%', 'b1', 'alice', 'localhost', 'admin');",
+			"CALL DOLT_BRANCH('-D', 'b1');",
+			"CALL DOLT_BRANCH('-D', 'b2');",
+			"CALL DOLT_BRANCH('-D', 'b3');",
+			"CALL DOLT_BRANCH('-D', 'b4');",
 		},
 		Assertions: []BranchControlTestAssertion{
 			{
@@ -1563,7 +1570,6 @@ var BranchControlTests = []BranchControlTest{
 				Expected: []sql.Row{
 					{"%", "b1", "alice", "localhost", "admin"},
 					{"mydb", "b1", "bob", "localhost", "admin"},
-					{"mydb", "b1", "carol", "localhost", "write"},
 					{"mydb", "b2", "bob", "localhost", "admin"},
 					{"mydb", "b3", "bob", "localhost", "admin"},
 					{"mydb", "b4", "bob", "localhost", "admin"},
@@ -1658,6 +1664,9 @@ var BranchControlTests = []BranchControlTest{
 			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
 			"CREATE USER testuser@localhost;",
 			"GRANT ALL ON *.* TO testuser@localhost;",
+			"CALL DOLT_BRANCH('a');",
+			"CALL DOLT_BRANCH('b');",
+			"CALL DOLT_BRANCH('c');",
 			"INSERT INTO dolt_branch_control VALUES ('mydb', 'a', 'testuser', 'localhost', 'admin');",
 			"INSERT INTO dolt_branch_control VALUES ('mydb', 'a', 'u1', '%', 'write'), ('mydb', 'b', 'u1', '%', 'write');",
 		},
@@ -1734,11 +1743,78 @@ var BranchControlTests = []BranchControlTest{
 		},
 	},
 	{
+		Name: "Entries for exactly one branch require the branch to exist",
+		SetUpScript: []string{
+			"DELETE FROM dolt_branch_control WHERE user = '%';",
+			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
+			"CREATE USER bob@localhost;",
+			"GRANT ALL ON *.* TO bob@localhost;",
+			"CALL DOLT_BRANCH('feat');",
+			"CALL DOLT_BRANCH('feat_1');",
+		},
+		Assertions: []BranchControlTestAssertion{
+			{
+				Query:       "INSERT INTO dolt_branch_control VALUES ('mydb', 'nope', 'u1', '%', 'write');",
+				ExpectedErr: branch_control.ErrNoSuchBranch,
+			},
+			{
+				Query:       "INSERT INTO dolt_branch_control VALUES ('nodb', 'main', 'u1', '%', 'write');",
+				ExpectedErr: branch_control.ErrNoSuchBranch,
+			},
+			{
+				// Users who may not add the entry learn nothing about which branches exist
+				User:        "bob",
+				Host:        "localhost",
+				Query:       "INSERT INTO dolt_branch_control VALUES ('mydb', 'nope', 'u1', '%', 'write');",
+				ExpectedErr: branch_control.ErrInsertingAccessRow,
+			},
+			{
+				Query:    "INSERT INTO dolt_branch_control VALUES ('mydb', 'nope%', 'u1', '%', 'write'), ('%', 'nope', 'u1', '%', 'write');",
+				Expected: []sql.Row{{types.NewOkResult(2)}},
+			},
+			{
+				Query:    "INSERT INTO dolt_branch_control VALUES ('MyDB', 'FEAT', 'u1', '%', 'write');",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    `INSERT INTO dolt_branch_control VALUES ('mydb', 'feat\\_1', 'u1', '%', 'write'), ('mydb', 'feat_2', 'u1', '%', 'write');`,
+				Expected: []sql.Row{{types.NewOkResult(2)}},
+			},
+			{
+				Query:       "UPDATE dolt_branch_control SET branch = 'missing' WHERE branch = 'feat' AND user = 'u1';",
+				ExpectedErr: branch_control.ErrNoSuchBranch,
+			},
+			{
+				Query:    "UPDATE dolt_branch_control SET permissions = 'admin' WHERE branch = 'feat' AND user = 'u1';",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, Info: plan.UpdateInfo{Matched: 1, Updated: 1}}}},
+			},
+			{
+				Query:       "INSERT INTO dolt_branch_control VALUES ('mydb', 'feat', 'u2', '%', 'write'), ('mydb', 'nope', 'u2', '%', 'write');",
+				ExpectedErr: branch_control.ErrNoSuchBranch,
+			},
+			{
+				Query:    "CALL DOLT_BRANCH('-D', 'feat');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "CALL DOLT_BRANCH('-D', 'feat_1');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query: "SELECT `database`, branch, user FROM dolt_branch_control WHERE user LIKE 'u%' ORDER BY branch, `database`;",
+				Expected: []sql.Row{
+					{"mydb", "feat_2", "u1"},
+					{"%", "nope", "u1"},
+					{"mydb", "nope%", "u1"},
+				},
+			},
+		},
+	},
+	{
 		Name: "Proper database scoping",
 		SetUpScript: []string{
 			"DELETE FROM dolt_branch_control WHERE user = '%';",
-			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin')," +
-				"('dba', 'main', 'testuser', 'localhost', 'write'), ('dbb', 'other', 'testuser', 'localhost', 'write');",
+			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
 			"CREATE DATABASE dba;", // Implicitly creates "main" branch
 			"CREATE DATABASE dbb;", // Implicitly creates "main" branch
 			"CREATE USER testuser@localhost;",
@@ -1747,6 +1823,8 @@ var BranchControlTests = []BranchControlTest{
 			"CALL DOLT_BRANCH('other');",
 			"USE dbb;",
 			"CALL DOLT_BRANCH('other');",
+			"INSERT INTO dolt_branch_control VALUES ('dba', 'main', 'testuser', 'localhost', 'write'), " +
+				"('dbb', 'other', 'testuser', 'localhost', 'write');",
 		},
 		Assertions: []BranchControlTestAssertion{
 			{
@@ -1862,6 +1940,11 @@ var BranchControlTests = []BranchControlTest{
 			// Currently, dolt system tables are scoped to the current database, so this is a workaround for that
 			"GRANT ALL ON mydb.* TO a@localhost;",
 			"GRANT ALL ON mydb.* TO b@localhost;",
+			"USE dba;",
+			"CALL DOLT_BRANCH('dummy1');",
+			"USE dbb;",
+			"CALL DOLT_BRANCH('dummy6');",
+			"USE mydb;",
 		},
 		Assertions: []BranchControlTestAssertion{
 			{

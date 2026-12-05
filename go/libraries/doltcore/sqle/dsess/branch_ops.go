@@ -28,14 +28,16 @@ import (
 	"github.com/dolthub/dolt/go/libraries/utils/keymutex"
 )
 
-// BranchOps creates, copies, renames and deletes the branches of a provider's databases, and keeps the admin entries
-// of dolt_branch_control in step with those branches. SQL code creates and deletes branches through BranchOps rather
+// BranchOps creates, copies, renames and deletes the branches of a provider's databases, and keeps the entries of
+// dolt_branch_control in step with those branches. SQL code creates and deletes branches through BranchOps rather
 // than through env/actions or doltdb.
 //
-// The creator of a branch becomes its admin through an entry scoped to exactly its database and name. That entry must
-// not outlive the branch, or it would make the creator an admin of any later branch with the same name. So such
-// entries are removed before a branch is created under a name that no branch has, and after the last branch with a
-// name is deleted. Names are compared ignoring case, as branch control does.
+// An entry for exactly one database and branch, such as the one that makes the creator of a branch its admin, refers
+// to that branch. It must not outlive the branch, or it would apply to any later branch with the same name. So such
+// entries can only be added while the branch exists, see WithBranchLocked, and they are removed after the last branch
+// with the name is deleted. They are also removed before a branch is created under a name that no branch has, as some
+// may be left from before entries required their branch, or by a branch deleted without BranchOps. Names are compared
+// ignoring case, as branch control does.
 //
 // Operations on the same database and branch name are serialized, so that their entry updates happen in the same
 // order as their branch updates.
@@ -79,7 +81,7 @@ func (b *BranchOps) CreateBranch(ctx *sql.Context, dbName string, ddb *doltdb.Do
 			return &doltdb.ExistingRefError{Ref: branchRef}
 		}
 	}
-	if err := removeAdminsOfUnusedName(ctx, dbName, ddb, branch); err != nil {
+	if err := removeEntriesOfUnusedName(ctx, dbName, ddb, branch); err != nil {
 		return err
 	}
 	if opts.AllowCaseConflict {
@@ -106,7 +108,7 @@ func (b *BranchOps) CopyBranch(ctx *sql.Context, dbName string, ddb *doltdb.Dolt
 	}
 	defer unlock()
 
-	if err := removeAdminsOfUnusedName(ctx, dbName, ddb, dest); err != nil {
+	if err := removeEntriesOfUnusedName(ctx, dbName, ddb, dest); err != nil {
 		return err
 	}
 	if err := actions.CopyBranchOnDB(ctx, ddb, src, dest, force, rsc); err != nil {
@@ -128,7 +130,7 @@ func (b *BranchOps) RenameBranch(ctx *sql.Context, dbName string, dbData env.DbD
 	}
 	defer unlock()
 
-	if err := removeAdminsOfUnusedName(ctx, dbName, dbData.Ddb, newBranch); err != nil {
+	if err := removeEntriesOfUnusedName(ctx, dbName, dbData.Ddb, newBranch); err != nil {
 		return err
 	}
 	if err := actions.RenameBranch(ctx, dbData, oldBranch, newBranch, force, rsc); err != nil {
@@ -137,7 +139,7 @@ func (b *BranchOps) RenameBranch(ctx *sql.Context, dbName string, dbData env.DbD
 	if err := branch_control.AddBranchAdmin(ctx, dbName, newBranch); err != nil {
 		return err
 	}
-	removeAdminsOfDeletedBranch(ctx, dbName, dbData.Ddb, oldBranch)
+	removeEntriesOfDeletedBranch(ctx, dbName, dbData.Ddb, oldBranch)
 	return nil
 }
 
@@ -157,7 +159,7 @@ func (b *BranchOps) DeleteBranch(ctx *sql.Context, dbName string, dbData env.DbD
 	if err := actions.DeleteBranch(ctx, dbData, branch, opts, rsc); err != nil {
 		return err
 	}
-	removeAdminsOfDeletedBranch(ctx, dbName, dbData.Ddb, branch)
+	removeEntriesOfDeletedBranch(ctx, dbName, dbData.Ddb, branch)
 	return nil
 }
 
@@ -174,8 +176,26 @@ func (b *BranchOps) DeleteReplicatedBranch(ctx *sql.Context, dbName string, ddb 
 	if err := ddb.DeleteBranch(ctx, ref.NewBranchRef(branch), nil); err != nil {
 		return err
 	}
-	removeAdminsOfDeletedBranch(ctx, dbName, ddb, branch)
+	removeEntriesOfDeletedBranch(ctx, dbName, ddb, branch)
 	return nil
+}
+
+// WithBranchLocked runs |f| with whether the database |dbName| has the branch |branch|, while no branch with that
+// name can be created or deleted. Entries for exactly one branch are added to dolt_branch_control through it, and only
+// if the branch exists, so that they cannot outlive their branch.
+func (b *BranchOps) WithBranchLocked(ctx *sql.Context, dbName string, ddb *doltdb.DoltDB, branch string, f func(exists bool) error) error {
+	dbName = baseDbName(dbName)
+	unlock, err := b.lock(ctx, dbName, branch)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	_, exists, err := ddb.HasBranch(ctx, branch)
+	if err != nil {
+		return err
+	}
+	return f(exists)
 }
 
 // lock locks the names |branches| of the database |dbName|, and returns the function that unlocks them.
@@ -202,21 +222,21 @@ func (b *BranchOps) lock(ctx *sql.Context, dbName string, branches ...string) (f
 	return func() { unlock(keys) }, nil
 }
 
-// removeAdminsOfUnusedName removes the admin entries for |branch| in |dbName| if no branch has that name, before a
-// branch with the name is created. Those entries were left by a deleted branch with the name.
-func removeAdminsOfUnusedName(ctx *sql.Context, dbName string, ddb *doltdb.DoltDB, branch string) error {
+// removeEntriesOfUnusedName removes the entries for exactly |branch| in |dbName| if no branch has that name, such as
+// before a branch with the name is created.
+func removeEntriesOfUnusedName(ctx *sql.Context, dbName string, ddb *doltdb.DoltDB, branch string) error {
 	_, exists, err := ddb.HasBranch(ctx, branch)
 	if err != nil || exists {
 		return err
 	}
-	return branch_control.RemoveBranchAdmins(ctx, dbName, branch)
+	return branch_control.RemoveBranchEntries(ctx, dbName, branch)
 }
 
-// removeAdminsOfDeletedBranch removes the admin entries for |branch| in |dbName| after the branch was deleted, unless
+// removeEntriesOfDeletedBranch removes the entries for exactly |branch| in |dbName| after the branch was deleted, unless
 // a branch with the same name ignoring case remains. This is best effort, as the branch is already gone, and the next
 // branch with the name removes the entries anyway.
-func removeAdminsOfDeletedBranch(ctx *sql.Context, dbName string, ddb *doltdb.DoltDB, branch string) {
-	if err := removeAdminsOfUnusedName(ctx, dbName, ddb, branch); err != nil {
+func removeEntriesOfDeletedBranch(ctx *sql.Context, dbName string, ddb *doltdb.DoltDB, branch string) {
+	if err := removeEntriesOfUnusedName(ctx, dbName, ddb, branch); err != nil {
 		ctx.GetLogger().Warnf("failed to remove the branch control entries of deleted branch %s: %v", branch, err)
 	}
 }

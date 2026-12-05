@@ -76,6 +76,42 @@ func EscapeExpression(str string) string {
 	return sb.String()
 }
 
+// IsExactExpression returns whether the expression |expr| matches exactly one string, as it has no unescaped wildcard
+// characters.
+func IsExactExpression(expr string) bool {
+	escaped := false
+	for _, r := range expr {
+		switch {
+		case escaped:
+			escaped = false
+		case r == '\\':
+			escaped = true
+		case r == '%' || r == '_':
+			return false
+		}
+	}
+	return true
+}
+
+// UnescapeExpression returns the string that the exact expression |expr| matches. See IsExactExpression.
+func UnescapeExpression(expr string) string {
+	if !strings.ContainsRune(expr, '\\') {
+		return expr
+	}
+	var sb strings.Builder
+	sb.Grow(len(expr))
+	escaped := false
+	for _, r := range expr {
+		if r == '\\' && !escaped {
+			escaped = true
+			continue
+		}
+		escaped = false
+		sb.WriteRune(r)
+	}
+	return sb.String()
+}
+
 // FoldExpression folds the given expression into its smallest form. Expressions have two wildcard operators:
 // '_' and '%'. '_' matches exactly one character, and it can be any character. '%' can match zero or more of any
 // character. Taking these two ops into account, the configurations "%_" and "_%" both resolve to matching one or more
