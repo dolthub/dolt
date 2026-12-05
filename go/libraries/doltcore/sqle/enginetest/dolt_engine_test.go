@@ -1764,6 +1764,14 @@ func TestDoltFetchMergeUpdatesAutoIncrementGlobalState(t *testing.T) {
 	})
 }
 
+// https://github.com/dolthub/dolt/issues/11387
+func TestDoltFetchNoFFMergeUpdatesAutoIncrementGlobalState(t *testing.T) {
+	testDoltRemoteAutoIncrementGlobalState(t, "no-ff dolt_merge after dolt_fetch updates auto increment global state", []string{
+		"call dolt_fetch('origin');",
+		"call dolt_merge('--no-ff','origin/main');",
+	})
+}
+
 func testDoltRemoteAutoIncrementGlobalState(t *testing.T, name string, updateWorkingSetQueries []string) {
 	h := newDoltHarness(t)
 	h.UseLocalFileSystem()
