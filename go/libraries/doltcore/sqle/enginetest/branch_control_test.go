@@ -1652,6 +1652,88 @@ var BranchControlTests = []BranchControlTest{
 		},
 	},
 	{
+		Name: "Failed statements leave dolt_branch_control unchanged",
+		SetUpScript: []string{
+			"DELETE FROM dolt_branch_control WHERE user = '%';",
+			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
+			"CREATE USER testuser@localhost;",
+			"GRANT ALL ON *.* TO testuser@localhost;",
+			"INSERT INTO dolt_branch_control VALUES ('mydb', 'a', 'testuser', 'localhost', 'admin');",
+			"INSERT INTO dolt_branch_control VALUES ('mydb', 'a', 'u1', '%', 'write'), ('mydb', 'b', 'u1', '%', 'write');",
+		},
+		Assertions: []BranchControlTestAssertion{
+			{
+				Query:       "INSERT INTO dolt_branch_control VALUES ('mydb', 'c', 'u1', '%', 'write'), ('mydb', 'a', 'u1', '%', 'write');",
+				ExpectedErr: sql.ErrPrimaryKeyViolation,
+			},
+			{
+				Query:    "SELECT branch, permissions FROM dolt_branch_control WHERE user = 'u1' ORDER BY branch;",
+				Expected: []sql.Row{{"a", "write"}, {"b", "write"}},
+			},
+			{
+				Query:       "UPDATE dolt_branch_control SET branch = 'c' WHERE user = 'u1';",
+				ExpectedErr: sql.ErrPrimaryKeyViolation,
+			},
+			{
+				Query:    "SELECT branch, permissions FROM dolt_branch_control WHERE user = 'u1' ORDER BY branch;",
+				Expected: []sql.Row{{"a", "write"}, {"b", "write"}},
+			},
+			{
+				User:        "testuser",
+				Host:        "localhost",
+				Query:       "DELETE FROM dolt_branch_control WHERE user = 'u1';",
+				ExpectedErr: branch_control.ErrDeletingRow,
+			},
+			{
+				Query:    "SELECT branch, permissions FROM dolt_branch_control WHERE user = 'u1' ORDER BY branch;",
+				Expected: []sql.Row{{"a", "write"}, {"b", "write"}},
+			},
+			{
+				// testuser may replace the row for a, but not the one for b
+				User:        "testuser",
+				Host:        "localhost",
+				Query:       "REPLACE INTO dolt_branch_control VALUES ('mydb', 'a', 'u1', '%', 'read'), ('mydb', 'b', 'u1', '%', 'read');",
+				ExpectedErr: branch_control.ErrInsertingAccessRow,
+			},
+			{
+				Query:    "SELECT branch, permissions FROM dolt_branch_control WHERE user = 'u1' ORDER BY branch;",
+				Expected: []sql.Row{{"a", "write"}, {"b", "write"}},
+			},
+			{
+				Query:    "INSERT IGNORE INTO dolt_branch_control VALUES ('mydb', 'c', 'u1', '%', 'write'), ('mydb', 'a', 'u1', '%', 'write');",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "SELECT branch, permissions FROM dolt_branch_control WHERE user = 'u1' ORDER BY branch;",
+				Expected: []sql.Row{{"a", "write"}, {"b", "write"}, {"c", "write"}},
+			},
+		},
+	},
+	{
+		Name: "Failed statements leave dolt_branch_namespace_control unchanged",
+		SetUpScript: []string{
+			"INSERT INTO dolt_branch_namespace_control VALUES ('mydb', 'a', 'u1', '%'), ('mydb', 'b', 'u1', '%');",
+		},
+		Assertions: []BranchControlTestAssertion{
+			{
+				Query:       "INSERT INTO dolt_branch_namespace_control VALUES ('mydb', 'c', 'u1', '%'), ('mydb', 'a', 'u1', '%');",
+				ExpectedErr: sql.ErrPrimaryKeyViolation,
+			},
+			{
+				Query:    "SELECT branch FROM dolt_branch_namespace_control WHERE user = 'u1' ORDER BY branch;",
+				Expected: []sql.Row{{"a"}, {"b"}},
+			},
+			{
+				Query:       "UPDATE dolt_branch_namespace_control SET branch = 'c' WHERE user = 'u1';",
+				ExpectedErr: sql.ErrPrimaryKeyViolation,
+			},
+			{
+				Query:    "SELECT branch FROM dolt_branch_namespace_control WHERE user = 'u1' ORDER BY branch;",
+				Expected: []sql.Row{{"a"}, {"b"}},
+			},
+		},
+	},
+	{
 		Name: "Proper database scoping",
 		SetUpScript: []string{
 			"DELETE FROM dolt_branch_control WHERE user = '%';",

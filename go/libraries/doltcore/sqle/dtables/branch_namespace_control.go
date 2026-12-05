@@ -64,6 +64,7 @@ var namespaceSchema = sql.Schema{
 // table.
 type BranchNamespaceControlTable struct {
 	*branch_control.Namespace
+	edits *statementEdits
 }
 
 var _ sql.Table = BranchNamespaceControlTable{}
@@ -78,7 +79,7 @@ var _ sql.RowDeleter = BranchNamespaceControlTable{}
 
 // NewBranchNamespaceControlTable returns a new BranchNamespaceControlTable.
 func NewBranchNamespaceControlTable(namespace *branch_control.Namespace) BranchNamespaceControlTable {
-	return BranchNamespaceControlTable{namespace}
+	return BranchNamespaceControlTable{Namespace: namespace, edits: &statementEdits{}}
 }
 
 // Name implements the interface sql.Table.
@@ -145,18 +146,24 @@ func (tbl BranchNamespaceControlTable) Deleter(context *sql.Context) sql.RowDele
 
 // StatementBegin implements the interface sql.TableEditor.
 func (tbl BranchNamespaceControlTable) StatementBegin(ctx *sql.Context) {
-	//TODO: will use the binlog to implement
+	tbl.RWMutex.Lock()
+	defer tbl.RWMutex.Unlock()
+	tbl.edits.clear()
 }
 
 // DiscardChanges implements the interface sql.TableEditor.
 func (tbl BranchNamespaceControlTable) DiscardChanges(ctx *sql.Context, errorEncountered error) error {
-	//TODO: will use the binlog to implement
+	tbl.RWMutex.Lock()
+	defer tbl.RWMutex.Unlock()
+	tbl.edits.undo()
 	return nil
 }
 
 // StatementComplete implements the interface sql.TableEditor.
 func (tbl BranchNamespaceControlTable) StatementComplete(ctx *sql.Context) error {
-	//TODO: will use the binlog to implement
+	tbl.RWMutex.Lock()
+	defer tbl.RWMutex.Unlock()
+	tbl.edits.clear()
 	return nil
 }
 
@@ -294,8 +301,8 @@ func (tbl BranchNamespaceControlTable) Close(context *sql.Context) error {
 	return branch_control.SaveData(context)
 }
 
-// insert adds the given branch, user, and host expression strings to the table. Assumes that the expressions have
-// already been folded.
+// insert adds the given branch, user, and host expression strings to the table, and records how to undo it. Assumes
+// that the expressions have already been folded.
 func (tbl BranchNamespaceControlTable) insert(ctx context.Context, database, branch, user, host string) error {
 	// If we already have this in the table, then we return a duplicate PK error
 	if tblIndex := tbl.GetIndex(database, branch, user, host); tblIndex != -1 {
@@ -323,11 +330,14 @@ func (tbl BranchNamespaceControlTable) insert(ctx context.Context, database, bra
 		User:     user,
 		Host:     host,
 	})
+	tbl.edits.record(func() {
+		_ = tbl.delete(ctx, database, branch, user, host)
+	})
 	return nil
 }
 
-// delete removes the given branch, user, and host expression strings from the table. Assumes that the expressions have
-// already been folded.
+// delete removes the given branch, user, and host expression strings from the table, and records how to undo it.
+// Assumes that the expressions have already been folded.
 func (tbl BranchNamespaceControlTable) delete(ctx context.Context, database, branch, user, host string) error {
 	// If we don't have this in the table, then we just return
 	tblIndex := tbl.GetIndex(database, branch, user, host)
@@ -357,5 +367,8 @@ func (tbl BranchNamespaceControlTable) delete(ctx context.Context, database, bra
 		tbl.Users[tblIndex].CollectionIndex = uint32(tblIndex)
 		tbl.Hosts[tblIndex].CollectionIndex = uint32(tblIndex)
 	}
+	tbl.edits.record(func() {
+		_ = tbl.insert(ctx, database, branch, user, host)
+	})
 	return nil
 }
