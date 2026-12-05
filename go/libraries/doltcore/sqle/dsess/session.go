@@ -1162,6 +1162,7 @@ func (d *DoltSession) newPendingCommit(ctx *sql.Context, dbName string, branchSt
 // Rollback rolls the given transaction back
 func (d *DoltSession) Rollback(ctx *sql.Context, tx sql.Transaction) error {
 	d.notifyDoltgresTransactionRolledBack()
+	// Rollback also cleans up failed autocommit statements. Only explicit transactions restore temporary tables.
 	restoreTempTables := ctx.GetIgnoreAutoCommit()
 	if !restoreTempTables {
 		autocommit, err := isSessionAutocommit(ctx)
