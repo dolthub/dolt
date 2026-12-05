@@ -100,9 +100,9 @@ type ListenerYAMLConfig struct {
 	// cert is also provided, the client cert will also be verified.
 	RequireClientCert *bool `yaml:"require_client_cert,omitempty" minver:"1.78.3"`
 	// TLSMinVersion is the minimum TLS version accepted by the server (e.g. "1.2" or "1.3").
-	TLSMinVersion *string `yaml:"tls_min_version,omitempty" minver:"TBD"`
+	TLSMinVersion *string `yaml:"tls_min_version,omitempty" minver:"2.8.0"`
 	// TLSCipherSuites is the list of Go crypto/tls TLS 1.2 cipher suite names enabled on the server.
-	TLSCipherSuites []string `yaml:"tls_cipher_suites,omitempty" minver:"TBD"`
+	TLSCipherSuites []string `yaml:"tls_cipher_suites,omitempty" minver:"2.8.0"`
 	// AllowCleartextPasswords enables use of cleartext passwords.
 	AllowCleartextPasswords *bool `yaml:"allow_cleartext_passwords,omitempty"`
 	// Socket is unix socket file path
@@ -122,8 +122,8 @@ type MetricsYAMLConfig struct {
 	TlsCert                 *string           `yaml:"tls_cert,omitempty" minver:"1.78.2"`
 	TlsKey                  *string           `yaml:"tls_key,omitempty" minver:"1.78.2"`
 	TlsCa                   *string           `yaml:"tls_ca,omitempty" minver:"1.78.2"`
-	TLSMinVersion           *string           `yaml:"tls_min_version,omitempty" minver:"TBD"`
-	TLSCipherSuites         []string          `yaml:"tls_cipher_suites,omitempty" minver:"TBD"`
+	TLSMinVersion           *string           `yaml:"tls_min_version,omitempty" minver:"2.8.0"`
+	TLSCipherSuites         []string          `yaml:"tls_cipher_suites,omitempty" minver:"2.8.0"`
 	Jwks                    *JwksConfig       `yaml:"jwks,omitempty" minver:"1.79.0"`
 	JWTRequiredForLocalhost *bool             `yaml:"jwt_required_for_localhost,omitempty" minver:"1.79.0"`
 }
@@ -1146,8 +1146,8 @@ type ClusterRemotesAPIYAMLConfig struct {
 	URLMatches []string `yaml:"server_name_urls"`
 	DNSMatches []string `yaml:"server_name_dns"`
 
-	TLSMinVersion_   *string  `yaml:"tls_min_version,omitempty" minver:"TBD"`
-	TLSCipherSuites_ []string `yaml:"tls_cipher_suites,omitempty" minver:"TBD"`
+	TLSMinVersion_   *string  `yaml:"tls_min_version,omitempty" minver:"2.8.0"`
+	TLSCipherSuites_ []string `yaml:"tls_cipher_suites,omitempty" minver:"2.8.0"`
 }
 
 func (c ClusterRemotesAPIYAMLConfig) Address() string {
