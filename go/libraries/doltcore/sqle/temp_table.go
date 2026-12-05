@@ -44,7 +44,8 @@ type TempTable struct {
 	table *doltdb.Table
 	sch   schema.Schema
 
-	ddb *doltdb.DoltDB
+	ddb         *doltdb.DoltDB
+	initialRoot doltdb.RootValue
 	// writeSession owns |ed|.
 	writeSession dsess.WriteSession
 	ed           dsess.TableWriter
@@ -145,13 +146,14 @@ func NewTempTable(
 	}
 
 	tempTable := &TempTable{
-		tableName: name,
-		dbName:    db,
-		pkSch:     pkSch,
-		table:     tbl,
-		sch:       sch,
-		ddb:       ddb,
-		opts:      opts,
+		tableName:   name,
+		dbName:      db,
+		pkSch:       pkSch,
+		table:       tbl,
+		sch:         sch,
+		ddb:         ddb,
+		initialRoot: newRoot,
+		opts:        opts,
 	}
 
 	tempTable.writeSession = writer.NewDetachedWriteSession(db, newWs, ait, setTempTableRoot(tempTable), opts)
@@ -230,7 +232,11 @@ func (t *TempTable) GCRoots(ctx context.Context, ddb *doltdb.DoltDB) ([]hash.Has
 	if err != nil {
 		return nil, err
 	}
-	return []hash.Hash{rootHash, tableHash}, nil
+	initialRootHash, err := t.ddb.RootValueGCHash(ctx, t.initialRoot)
+	if err != nil {
+		return nil, err
+	}
+	return []hash.Hash{rootHash, tableHash, initialRootHash}, nil
 }
 
 // TemporaryTableRoot implements dsess.TemporaryTableRooter.
@@ -239,6 +245,11 @@ func (t *TempTable) TemporaryTableRoot(ctx *sql.Context) (doltdb.RootValue, erro
 		return nil, err
 	}
 	return t.writeSession.GetWorkingSet().WorkingRoot(), nil
+}
+
+// InitialTemporaryTableRoot implements dsess.TemporaryTableRooter.
+func (t *TempTable) InitialTemporaryTableRoot() doltdb.RootValue {
+	return t.initialRoot
 }
 
 // RestoreTemporaryTableRoot implements dsess.TemporaryTableRooter.

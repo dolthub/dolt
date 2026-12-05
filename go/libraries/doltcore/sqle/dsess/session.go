@@ -2064,10 +2064,11 @@ type GCRootedTable interface {
 	GCRoots(ctx context.Context, ddb *doltdb.DoltDB) ([]hash.Hash, error)
 }
 
-// TemporaryTableRooter exposes the root containing a temporary table's current contents so transactions can
-// snapshot and restore them.
+// TemporaryTableRooter exposes the roots containing a temporary table's contents so transactions can snapshot and
+// restore them.
 type TemporaryTableRooter interface {
 	TemporaryTableRoot(ctx *sql.Context) (doltdb.RootValue, error)
+	InitialTemporaryTableRoot() doltdb.RootValue
 	RestoreTemporaryTableRoot(ctx *sql.Context, root doltdb.RootValue) error
 }
 
@@ -2090,76 +2091,36 @@ func (d *DoltSession) snapshotTemporaryTableRoots(ctx *sql.Context) (tempTableRo
 }
 
 func (d *DoltSession) restoreTemporaryTableRoots(ctx *sql.Context, roots tempTableRoots) error {
-	for key, root := range roots {
-		tbl, ok := d.tempTables[key.db][key.name]
-		if !ok {
-			continue
-		}
-		rooter, ok := tbl.(TemporaryTableRooter)
-		if !ok {
-			return fmt.Errorf("temporary table %s does not provide a transaction root", tbl.Name())
-		}
-		if err := rooter.RestoreTemporaryTableRoot(ctx, root); err != nil {
-			return err
+	for db, tables := range d.tempTables {
+		for name, tbl := range tables {
+			rooter, ok := tbl.(TemporaryTableRooter)
+			if !ok {
+				return fmt.Errorf("temporary table %s does not provide a transaction root", tbl.Name())
+			}
+			root, ok := roots[tempTableKey{db: db, name: name}]
+			if !ok {
+				// CREATE TEMPORARY TABLE is not transactional: a table created after the snapshot remains, but it
+				// returns to its empty initial state.
+				root = rooter.InitialTemporaryTableRoot()
+			}
+			if err := rooter.RestoreTemporaryTableRoot(ctx, root); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
-func (d *DoltSession) AddTemporaryTable(ctx *sql.Context, db string, tbl sql.Table) error {
+func (d *DoltSession) AddTemporaryTable(ctx *sql.Context, db string, tbl sql.Table) {
 	db = strings.ToLower(db)
-	name := strings.ToLower(tbl.Name())
-	key := tempTableKey{db: db, name: name}
-
-	var root doltdb.RootValue
-	rooter, ok := tbl.(TemporaryTableRooter)
-	if ok {
-		var err error
-		root, err = rooter.TemporaryTableRoot(ctx)
-		if err != nil {
-			return err
-		}
-	}
-
 	if _, exists := d.tempTables[db]; !exists {
 		d.tempTables[db] = make(map[string]sql.Table)
 	}
-	d.tempTables[db][name] = tbl
-
-	if !ok {
-		return nil
-	}
-	if dtx, ok := d.GetTransaction().(*DoltTransaction); ok {
-		if dtx.tempTableRoots == nil {
-			dtx.tempTableRoots = make(tempTableRoots)
-		}
-		if _, exists := dtx.tempTableRoots[key]; !exists {
-			dtx.tempTableRoots[key] = root
-		}
-		for i := range dtx.savepoints {
-			if dtx.savepoints[i].tempTableRoots == nil {
-				dtx.savepoints[i].tempTableRoots = make(tempTableRoots)
-			}
-			if _, exists := dtx.savepoints[i].tempTableRoots[key]; !exists {
-				dtx.savepoints[i].tempTableRoots[key] = root
-			}
-		}
-	}
-	return nil
+	d.tempTables[db][strings.ToLower(tbl.Name())] = tbl
 }
 
 func (d *DoltSession) DropTemporaryTable(ctx *sql.Context, db, name string) {
-	db = strings.ToLower(db)
-	name = strings.ToLower(name)
-	delete(d.tempTables[db], name)
-
-	key := tempTableKey{db: db, name: name}
-	if dtx, ok := d.GetTransaction().(*DoltTransaction); ok {
-		delete(dtx.tempTableRoots, key)
-		for i := range dtx.savepoints {
-			delete(dtx.savepoints[i].tempTableRoots, key)
-		}
-	}
+	delete(d.tempTables[strings.ToLower(db)], strings.ToLower(name))
 }
 
 func (d *DoltSession) GetTemporaryTable(ctx *sql.Context, db, name string) (sql.Table, bool) {

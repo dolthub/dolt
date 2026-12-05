@@ -100,12 +100,12 @@ var DoltTransactionTests = []queries.TransactionTest{
 		Name: "rollback does not reset a temporary table auto increment counter",
 		Assertions: []queries.ScriptTestAssertion{
 			{
-				Query:    "/* client a */ create temporary table t (id int primary key auto_increment)",
-				Expected: []sql.Row{{types.NewOkResult(0)}},
-			},
-			{
 				Query:    "/* client a */ start transaction",
 				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client a */ create temporary table t (id int primary key auto_increment)",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
 			},
 			{
 				Query:    "/* client a */ insert into t values (), ()",
