@@ -68,6 +68,35 @@ var DoltTransactionTests = []queries.TransactionTest{
 		},
 	},
 	{
+		Name: "rollback undoes writes to temporary tables in revision databases",
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "/* client a */ use `mydb/main`",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client a */ create temporary table t (id int primary key)",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:    "/* client a */ start transaction",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client a */ insert into t values (1)",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "/* client a */ rollback",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client a */ select * from t",
+				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
 		Name: "rollback does not reset a temporary table auto increment counter",
 		Assertions: []queries.ScriptTestAssertion{
 			{

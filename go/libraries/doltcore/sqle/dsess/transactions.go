@@ -70,8 +70,9 @@ type DoltTransaction struct {
 	tCharacteristic    sql.TransactionCharacteristic
 }
 
+// tempTableKey matches DoltSession.tempTables keys exactly. The database key may be revision-qualified.
 type tempTableKey struct {
-	db   doltdb.DbKey
+	db   string
 	name string
 }
 

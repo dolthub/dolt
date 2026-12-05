@@ -1276,7 +1276,7 @@ func (d *DoltSession) VisitGCRoots(ctx context.Context, dbName string, keep func
 
 	keepTempTableRoots := func(roots tempTableRoots) error {
 		for key, rv := range roots {
-			if key.db != dbKey {
+			if doltdb.NewDbKey(key.db) != dbKey {
 				continue
 			}
 			start, ok := dtx.dbStartPoints[dbKey]
@@ -2083,7 +2083,7 @@ func (d *DoltSession) snapshotTemporaryTableRoots(ctx *sql.Context) (tempTableRo
 			if err != nil {
 				return nil, err
 			}
-			roots[tempTableKey{db: doltdb.NewDbKey(db), name: name}] = root
+			roots[tempTableKey{db: db, name: name}] = root
 		}
 	}
 	return roots, nil
@@ -2091,7 +2091,7 @@ func (d *DoltSession) snapshotTemporaryTableRoots(ctx *sql.Context) (tempTableRo
 
 func (d *DoltSession) restoreTemporaryTableRoots(ctx *sql.Context, roots tempTableRoots) error {
 	for key, root := range roots {
-		tbl, ok := d.tempTables[string(key.db)][key.name]
+		tbl, ok := d.tempTables[key.db][key.name]
 		if !ok {
 			continue
 		}
@@ -2109,7 +2109,7 @@ func (d *DoltSession) restoreTemporaryTableRoots(ctx *sql.Context, roots tempTab
 func (d *DoltSession) AddTemporaryTable(ctx *sql.Context, db string, tbl sql.Table) error {
 	db = strings.ToLower(db)
 	name := strings.ToLower(tbl.Name())
-	key := tempTableKey{db: doltdb.NewDbKey(db), name: name}
+	key := tempTableKey{db: db, name: name}
 
 	var root doltdb.RootValue
 	rooter, ok := tbl.(TemporaryTableRooter)
@@ -2153,7 +2153,7 @@ func (d *DoltSession) DropTemporaryTable(ctx *sql.Context, db, name string) {
 	name = strings.ToLower(name)
 	delete(d.tempTables[db], name)
 
-	key := tempTableKey{db: doltdb.NewDbKey(db), name: name}
+	key := tempTableKey{db: db, name: name}
 	if dtx, ok := d.GetTransaction().(*DoltTransaction); ok {
 		delete(dtx.tempTableRoots, key)
 		for i := range dtx.savepoints {
