@@ -665,9 +665,18 @@ load_data_local_client() {
     # The client runs in a different directory than the server, and the file
     # exists only there.
     client_dir="$BATS_TMPDIR/load-data-local-cwd-$$"
+    # The SQL text needs the Windows form of the path, and Windows does not allow " in file names.
+    client_dir_in_sql="$client_dir"
+    quoted_file="it's \"quoted\".csv"
+    quoted_file_in_sql="it''s \"quoted\".csv"
+    if [ "$IS_WINDOWS" == true ]; then
+        client_dir_in_sql=$(cygpath -m "$client_dir")
+        quoted_file="it's quoted.csv"
+        quoted_file_in_sql="it''s quoted.csv"
+    fi
     mkdir -p "$client_dir/sub dir"
     printf '0,0,0\n' > "$client_dir/rel.csv"
-    printf '1,1,1\n' > "$client_dir/sub dir/it's \"quoted\".csv"
+    printf '1,1,1\n' > "$client_dir/sub dir/$quoted_file"
     printf '2,2,2\n' > "$client_dir/abs.csv"
     repo_dir="$PWD"
     cd "$client_dir"
@@ -677,8 +686,8 @@ load_data_local_client() {
     [[ $output =~ "LOAD DATA LOCAL INFILE is disabled" ]] || false
 
     load_data_local_client --local-infile -q "load data local infile 'rel.csv' into table t fields terminated by ','"
-    load_data_local_client --local-infile -q "load data local infile 'sub dir/it''s \"quoted\".csv' into table t fields terminated by ','"
-    load_data_local_client --local-infile -q "load data local infile '$client_dir/abs.csv' into table t fields terminated by ','"
+    load_data_local_client --local-infile -q "load data local infile 'sub dir/$quoted_file_in_sql' into table t fields terminated by ','"
+    load_data_local_client --local-infile -q "load data local infile '$client_dir_in_sql/abs.csv' into table t fields terminated by ','"
 
     cd "$repo_dir"
     run dolt sql -r csv -q "select * from t order by pk"
