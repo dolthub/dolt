@@ -29,6 +29,21 @@ teardown() {
     teardown_common
 }
 
+# Asserts only the file's owner can access it. Git Bash's stat reports made-up permission bits on Windows, so read the
+# ACL there instead: one entry, for the current user, and none inherited from the directory.
+assert_owner_only() {
+    if [ "$IS_WINDOWS" == true ]; then
+        run icacls "$(cygpath -w "$1")"
+        [ "$status" -eq 0 ]
+        [ "$(grep -c ':(' <<< "$output")" -eq 1 ]
+        [[ "$output" =~ "$USERNAME:(" ]] || false
+        [[ ! "$output" =~ "(I)" ]] || false
+    else
+        run stat "$1"
+        [[ "$output" =~ "-rw-------" ]] || false
+    fi
+}
+
 @test "profile: --profile exists and isn't empty" {
     cd defaultDB
     dolt sql -q "create table test (pk int primary key)"
@@ -181,8 +196,7 @@ teardown() {
     run dolt profile add --use-db altDB altTest
     [ "$status" -eq 0 ]
 
-    run stat "$BATS_TMPDIR/config-$$/.dolt/config_global.json"
-    [[ "$output" =~ "-rw-------" ]] || false
+    assert_owner_only "$BATS_TMPDIR/config-$$/.dolt/config_global.json"
 }
 
 @test "profile: dolt profile remove removes a profile" {
@@ -267,8 +281,7 @@ teardown() {
     run dolt profile remove altTest
     [ "$status" -eq 0 ]
 
-    run stat "$BATS_TMPDIR/config-$$/.dolt/config_global.json"
-    [[ "$output" =~ "-rw-------" ]] || false
+    assert_owner_only "$BATS_TMPDIR/config-$$/.dolt/config_global.json"
 }
 
 @test "profile: dolt profile lists all profiles" {
