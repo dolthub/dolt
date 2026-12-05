@@ -1749,6 +1749,55 @@ func TestDoltRemote(t *testing.T) {
 	RunDoltRemoteTests(t, h)
 }
 
+// https://github.com/dolthub/dolt/issues/11387
+func TestDoltPullUpdatesAutoIncrementGlobalState(t *testing.T) {
+	testDoltRemoteAutoIncrementGlobalState(t, []string{
+		"call dolt_pull('origin','main');",
+	})
+}
+
+// https://github.com/dolthub/dolt/issues/11387
+func TestDoltFetchMergeUpdatesAutoIncrementGlobalState(t *testing.T) {
+	testDoltRemoteAutoIncrementGlobalState(t, []string{
+		"call dolt_fetch('origin');",
+		"call dolt_merge('origin/main');",
+	})
+}
+
+func testDoltRemoteAutoIncrementGlobalState(t *testing.T, updateWorkingSetQueries []string) {
+	h := newDoltHarness(t)
+	h.UseLocalFileSystem()
+	defer h.Close()
+
+	engine, err := h.NewEngine(t)
+	require.NoError(t, err)
+	defer engine.Close()
+
+	ctx := enginetest.NewContextWithClient(h, sql.Client{
+		User:    "root",
+		Address: "localhost",
+	})
+	remoteURL := "file://" + filepath.ToSlash(filepath.Join(t.TempDir(), "remote"))
+	setupQueries := []string{
+		fmt.Sprintf("call dolt_remote('add','origin','%s');", remoteURL),
+		"create table test(pk int primary key auto_increment, v int);",
+		"call dolt_commit('-Am','initial commit');",
+		"call dolt_push('origin','main');",
+		fmt.Sprintf("call dolt_clone('%s','other');", remoteURL),
+		"insert into test(v) values (1);",
+		"call dolt_commit('-Am','insert commit');",
+		"call dolt_push('origin','main');",
+		"use other;",
+	}
+	setupQueries = append(setupQueries, updateWorkingSetQueries...)
+	for _, query := range setupQueries {
+		enginetest.RunQueryWithContext(t, engine, h, ctx, query)
+	}
+
+	enginetest.TestQueryWithContext(t, ctx, engine, h, "insert into test(v) values (1);", nil, nil, nil, nil)
+	enginetest.TestQueryWithContext(t, ctx, engine, h, "select * from test order by pk;", []sql.Row{{1, 1}, {2, 1}}, nil, nil, nil)
+}
+
 func TestDoltUndrop(t *testing.T) {
 	h := newDoltEnginetestHarness(t)
 	RunDoltUndropTests(t, h)
