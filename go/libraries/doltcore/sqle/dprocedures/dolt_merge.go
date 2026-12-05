@@ -405,6 +405,11 @@ func executeFFMerge(ctx *sql.Context, dbName string, squash bool, ws *doltdb.Wor
 		}
 	}
 
+	sess := dsess.DSessFromSess(ctx.Session)
+	if err := sess.MergeGlobals(ctx, dbName, stagedRoot); err != nil {
+		return ws, err
+	}
+
 	// TODO: This is all incredibly suspect, needs to be replaced with library code that is functional instead of
 	//  altering global state
 	if !squash {
@@ -424,7 +429,6 @@ func executeFFMerge(ctx *sql.Context, dbName string, squash bool, ws *doltdb.Wor
 	// Otherwise, we commit the transaction as well. This serves two purposes:
 	// 1) It marks the working set no longer dirty.
 	// 2) It starts a new transaction, so that the next statement sees the new HEAD we just merged.
-	sess := dsess.DSessFromSess(ctx.Session)
 	err = sess.SetWorkingSet(ctx, dbName, ws)
 	if err != nil {
 		return ws, err
