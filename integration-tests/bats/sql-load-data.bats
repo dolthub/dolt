@@ -635,7 +635,7 @@ lines terminated by '\n'
 
     if [ "$(id -u)" -ne 0 ]; then
         printf '0,0,0\n' > unreadable.csv
-        chmod 000 unreadable.csv
+        deny_all_access unreadable.csv
         run dolt sql --local-infile -q "load data local infile 'unreadable.csv' into table t fields terminated by ','"
         [ $status -ne 0 ]
         [[ $output =~ "unreadable.csv" ]] || false
