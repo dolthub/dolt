@@ -225,6 +225,43 @@ var DoltTransactionTests = []queries.TransactionTest{
 		},
 	},
 	{
+		Name: "rollback does not resurrect a recreated temporary table's dropped contents",
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "/* client a */ create temporary table t (id int primary key)",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:    "/* client a */ insert into t values (1)",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "/* client a */ start transaction",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client a */ drop temporary table t",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:    "/* client a */ create temporary table t (id int primary key)",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:    "/* client a */ insert into t values (2)",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "/* client a */ rollback",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client a */ select * from t",
+				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
 		Name: "rollback through two savepoints undoes writes to temporary tables",
 		Assertions: []queries.ScriptTestAssertion{
 			{

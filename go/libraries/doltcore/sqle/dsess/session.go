@@ -2120,7 +2120,19 @@ func (d *DoltSession) AddTemporaryTable(ctx *sql.Context, db string, tbl sql.Tab
 }
 
 func (d *DoltSession) DropTemporaryTable(ctx *sql.Context, db, name string) {
-	delete(d.tempTables[strings.ToLower(db)], strings.ToLower(name))
+	db = strings.ToLower(db)
+	name = strings.ToLower(name)
+	delete(d.tempTables[db], name)
+
+	// DROP TEMPORARY TABLE is not transactional. Remove its snapshots so recreating the name in this transaction
+	// does not restore the dropped table's contents into the new table.
+	key := tempTableKey{db: db, name: name}
+	if dtx, ok := d.GetTransaction().(*DoltTransaction); ok {
+		delete(dtx.tempTableRoots, key)
+		for i := range dtx.savepoints {
+			delete(dtx.savepoints[i].tempTableRoots, key)
+		}
+	}
 }
 
 func (d *DoltSession) GetTemporaryTable(ctx *sql.Context, db, name string) (sql.Table, bool) {
