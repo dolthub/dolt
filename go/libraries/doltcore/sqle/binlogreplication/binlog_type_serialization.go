@@ -553,26 +553,21 @@ func (t timeSerializer) serialize(ctx context.Context, typ sql.Type, value inter
 	hours := durationInSeconds / (60 * 60)
 	minutes := durationInSeconds / 60 % 60
 	seconds := durationInSeconds % 60
+	hms := hours<<12 | minutes<<6 | seconds
 
 	// Prepare the fractional seconds component first
 	// NOTE: Dolt always uses 6 digits of precision. When Dolt starts supporting other time precisions,
 	//       this code will need to change.
 	microseconds := durationInMicroseconds % 1_000_000
 	if negative && microseconds > 0 {
-		seconds++
-		if seconds == 60 {
-			seconds = 0
-			minutes += 1
-		}
-		if minutes == 60 {
-			minutes = 0
-			hours += 1
-		}
+		// MySQL negates the whole packed value (hms<<24 + microseconds), so the borrow from the fractional
+		// part increments the packed hour/minute/second integer, without carrying between those fields.
+		hms++
 		microseconds = 0x1000000 - microseconds
 	}
 
 	// Prepare the 3 byte hour/minute/second component
-	hms := hours<<12 | minutes<<6 | seconds + 0x800000
+	hms += 0x800000
 	if negative {
 		hms *= -1
 	}
@@ -767,6 +762,10 @@ func (y yearSerializer) serialize(ctx context.Context, typ sql.Type, value inter
 		return nil, fmt.Errorf("expected int16, but got %T", convertedValue)
 	}
 
+	// MySQL stores the zero year as 0, and every other year as its offset from 1900
+	if intValue == 0 {
+		return []byte{0}, nil
+	}
 	return []byte{byte(intValue - 1900)}, nil
 }
 

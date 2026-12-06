@@ -242,6 +242,30 @@ func TestYearSerializer(t *testing.T) {
 	typeId, metadata := s.metadata(nil, gmstypes.Year)
 	require.EqualValues(t, mysql.TypeYear, typeId)
 	require.EqualValues(t, 0, metadata)
+
+	// MySQL encodes the zero year as 0 and every other year as an offset from 1900.
+	for _, tc := range []struct {
+		year     int16
+		expected byte
+	}{
+		{year: 0, expected: 0x00},
+		{year: 1901, expected: 0x01},
+		{year: 2155, expected: 0xFF},
+	} {
+		t.Run(fmt.Sprintf("%d", tc.year), func(t *testing.T) {
+			tupleBuilder.PutYear(0, tc.year)
+			tuple, err := tupleBuilder.Build(context.Background(), buffPool)
+			require.NoError(t, err)
+
+			value, err := s.deserialize(nil, gmstypes.Year, tupleDesc, tuple, 0, nil)
+			require.NoError(t, err)
+			require.NotNil(t, value)
+
+			bytes, err := s.serialize(nil, gmstypes.Year, value, nil)
+			require.NoError(t, err)
+			require.Equal(t, []byte{tc.expected}, bytes)
+		})
+	}
 }
 
 func TestDatetimeSerializer(t *testing.T) {
@@ -731,6 +755,47 @@ func TestTimeSerializer(t *testing.T) {
 		require.EqualValues(t, mysql.TypeTime2, typeId)
 		require.EqualValues(t, 6, metadata)
 	})
+
+	// MySQL negates the whole packed value, ((hour<<12 | minute<<6 | second) << 24) + microseconds, so for
+	// negative times with a fraction the integer part is the packed hour/minute/second value plus one, with
+	// no carry between the fields.
+	for _, tc := range []struct {
+		name     string
+		duration time.Duration
+		expected []byte
+	}{
+		{name: "-00:00:59.500000", duration: -(59*time.Second + 500*time.Millisecond),
+			expected: []byte{0x7f, 0xff, 0xc4, 0xf8, 0x5e, 0xe0}},
+		{name: "-00:00:58.500000", duration: -(58*time.Second + 500*time.Millisecond),
+			expected: []byte{0x7f, 0xff, 0xc5, 0xf8, 0x5e, 0xe0}},
+		{name: "-10:20:59.000001", duration: -(10*time.Hour + 20*time.Minute + 59*time.Second + time.Microsecond),
+			expected: []byte{0x7f, 0x5a, 0xc4, 0xff, 0xff, 0xff}},
+		{name: "-00:59:59.000001", duration: -(59*time.Minute + 59*time.Second + time.Microsecond),
+			expected: []byte{0x7f, 0xf1, 0x04, 0xff, 0xff, 0xff}},
+		{name: "-12:59:59.999999", duration: -(12*time.Hour + 59*time.Minute + 59*time.Second + 999999*time.Microsecond),
+			expected: []byte{0x7f, 0x31, 0x04, 0xf0, 0xbd, 0xc1}},
+		{name: "12:59:59.999999", duration: 12*time.Hour + 59*time.Minute + 59*time.Second + 999999*time.Microsecond,
+			expected: []byte{0x80, 0xce, 0xfb, 0x0f, 0x42, 0x3f}},
+		{name: "-01:00:00.250000", duration: -(time.Hour + 250*time.Millisecond),
+			expected: []byte{0x7f, 0xef, 0xff, 0xfc, 0x2f, 0x70}},
+	} {
+		t.Run("6 Digit Precision: "+tc.name, func(t *testing.T) {
+			typ := gmstypes.Time
+			tupleDesc := val.NewTupleDescriptor(val.Type{Enc: val.TimeEnc})
+			tupleBuilder := val.NewTupleBuilder(tupleDesc, ns)
+			tupleBuilder.PutSqlTime(0, tc.duration.Microseconds())
+			tuple, err := tupleBuilder.Build(context.Background(), buffPool)
+			require.NoError(t, err)
+
+			value, err := s.deserialize(nil, typ, tupleDesc, tuple, 0, nil)
+			require.NoError(t, err)
+			require.NotNil(t, value)
+
+			bytes, err := s.serialize(nil, typ, value, nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.expected, bytes)
+		})
+	}
 }
 
 func TestIntegerSerializer(t *testing.T) {
