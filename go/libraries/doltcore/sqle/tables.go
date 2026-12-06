@@ -3008,12 +3008,17 @@ func (t *WritableDoltTable) createForeignKey(
 		refTableIndexName = refTableIndex.Name()
 	}
 
+	parentSchema := sqlFk.ParentSchema
+	if sqlFk.IsSelfReferential() && parentSchema == "" {
+		parentSchema = t.db.SchemaName()
+	}
+
 	return doltdb.ForeignKey{
 		Name:                   sqlFk.Name,
 		TableName:              doltdb.TableName{Name: sqlFk.Table, Schema: t.db.SchemaName()},
 		TableIndex:             tableIndexName,
 		TableColumns:           colTags,
-		ReferencedTableName:    doltdb.TableName{Name: sqlFk.ParentTable, Schema: sqlFk.ParentSchema},
+		ReferencedTableName:    doltdb.TableName{Name: sqlFk.ParentTable, Schema: parentSchema},
 		ReferencedTableIndex:   refTableIndexName,
 		ReferencedTableColumns: refColTags,
 		OnUpdate:               onUpdateRefAction,
@@ -3192,9 +3197,17 @@ func (t *WritableDoltTable) UpdateForeignKey(ctx *sql.Context, fkName string, sq
 		return sql.ErrForeignKeyNotFound.New(fkName, t.tableName)
 	}
 	fkc, _ = fkc.RemoveKeyByName(doltFk.Name, currentTblName)
+	parentSchema := sqlFk.ParentSchema
+	if parentSchema == "" {
+		parentSchema = doltFk.ReferencedTableName.Schema
+	}
+	if parentSchema == "" {
+		parentSchema = schemaName
+	}
+
 	doltFk.Name = sqlFk.Name
 	doltFk.TableName = tblName
-	doltFk.ReferencedTableName = doltdb.TableName{Name: sqlFk.ParentTable, Schema: schemaName}
+	doltFk.ReferencedTableName = doltdb.TableName{Name: sqlFk.ParentTable, Schema: parentSchema}
 	doltFk.UnresolvedFKDetails.TableColumns = sqlFk.Columns
 	doltFk.UnresolvedFKDetails.ReferencedTableColumns = sqlFk.ParentColumns
 
