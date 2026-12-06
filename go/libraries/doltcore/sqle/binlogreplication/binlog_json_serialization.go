@@ -19,7 +19,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
-	"sort"
 
 	"github.com/dolthub/go-mysql-server/sql"
 )
@@ -151,14 +150,10 @@ func encodeJsonObject(jsonObject map[string]any, largeEncoding bool) (typeId byt
 	var keysBuffer []byte
 	nextKeysOffset := calculateInitialObjectKeysOffset(len(jsonObject), largeEncoding)
 
-	// Sort the keys so that we can process the keys and values in a consistent order. MySQL seems to sort
-	// json keys internally first by length, then alphabetically, but correct replication doesn't seem to
-	// rely on matching that behavior.
-	sortedKeys := make([]string, 0, len(jsonObject))
-	for key := range jsonObject {
-		sortedKeys = append(sortedKeys, key)
-	}
-	sort.Strings(sortedKeys)
+	// MySQL sorts object keys by length and then byte-wise. Member lookup uses
+	// binary search over this ordering, so preserving it is required for
+	// replicated JSON objects to be searchable on a MySQL replica.
+	sortedKeys := sortedJsonObjectKeys(jsonObject)
 
 	// Process keys first, since value entry data depends on offsets that we don't know until we
 	// process all the keys.
@@ -172,7 +167,11 @@ func encodeJsonObject(jsonObject map[string]any, largeEncoding bool) (typeId byt
 		}
 
 		keyEntriesBuffer = appendForEncoding(keyEntriesBuffer, nextKeysOffset, largeEncoding)
-		keyEntriesBuffer = append(keyEntriesBuffer, byte(len(encodedValue)), byte(len(encodedValue)<<8))
+		var err error
+		keyEntriesBuffer, err = appendJsonObjectKeyLength(keyEntriesBuffer, key)
+		if err != nil {
+			return 0, nil, err
+		}
 		keysBuffer = append(keysBuffer, encodedValue...)
 		nextKeysOffset += uint32(len(encodedValue))
 	}

@@ -16,6 +16,7 @@ package binlogreplication
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"testing"
@@ -292,6 +293,42 @@ func TestJsonSerialization_VitessRoundTrip(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestJsonSerialization_ObjectKeyOrderAndLength(t *testing.T) {
+	t.Run("keys ordered by length then bytes", func(t *testing.T) {
+		var jsonObject map[string]any
+		require.NoError(t, json.Unmarshal([]byte(`{"a":"A","bb":"BB","c":"C"}`), &jsonObject))
+
+		_, encoded, err := encodeJsonObject(jsonObject, false)
+		require.NoError(t, err)
+		require.Equal(t, []string{"a", "c", "bb"}, decodeJsonObjectKeysForTest(t, encoded))
+	})
+
+	t.Run("key length uses both bytes", func(t *testing.T) {
+		longKey := generateLargeString(300)
+		jsonObject := map[string]any{longKey: "value"}
+
+		_, encoded, err := encodeJsonObject(jsonObject, false)
+		require.NoError(t, err)
+		require.Equal(t, []string{longKey}, decodeJsonObjectKeysForTest(t, encoded))
+	})
+}
+
+func decodeJsonObjectKeysForTest(t *testing.T, encodedObject []byte) []string {
+	t.Helper()
+	require.GreaterOrEqual(t, len(encodedObject), 4)
+	keyCount := int(binary.LittleEndian.Uint16(encodedObject[0:2]))
+	keys := make([]string, 0, keyCount)
+	for i := 0; i < keyCount; i++ {
+		entry := encodedObject[4+i*4:]
+		require.GreaterOrEqual(t, len(entry), 4)
+		keyOffset := int(binary.LittleEndian.Uint16(entry[0:2]))
+		keyLength := int(binary.LittleEndian.Uint16(entry[2:4]))
+		require.GreaterOrEqual(t, len(encodedObject), keyOffset+keyLength)
+		keys = append(keys, string(encodedObject[keyOffset:keyOffset+keyLength]))
+	}
+	return keys
 }
 
 func generateLargeString(length uint) (s string) {
