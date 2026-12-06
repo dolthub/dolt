@@ -1061,6 +1061,41 @@ func TestDecimalSerializer(t *testing.T) {
 		require.EqualValues(t, mysql.TypeNewDecimal, typeId)
 		require.EqualValues(t, 14<<8|4, metadata)
 	})
+
+	// When precision equals scale there are no integer digits, so MySQL writes no integer bytes at all.
+	for _, tc := range []struct {
+		precision uint8
+		scale     uint8
+		value     string
+		expected  []byte
+	}{
+		{precision: 4, scale: 4, value: "0.0425", expected: []byte{0x81, 0xA9}},
+		{precision: 4, scale: 4, value: "-0.0425", expected: []byte{0x7E, 0x56}},
+		{precision: 4, scale: 4, value: "0.9999", expected: []byte{0xA7, 0x0F}},
+		{precision: 1, scale: 1, value: "0.1", expected: []byte{0x81}},
+		{precision: 10, scale: 10, value: "0", expected: []byte{0x80, 0x00, 0x00, 0x00, 0x00}},
+		{precision: 30, scale: 30, value: "-0.000000000000000000000000000001", expected: []byte{
+			0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE}},
+		{precision: 5, scale: 0, value: "-12345", expected: []byte{0x7F, 0xCF, 0xC6}},
+	} {
+		t.Run(fmt.Sprintf("DECIMAL(%d,%d) %s", tc.precision, tc.scale, tc.value), func(t *testing.T) {
+			typ := gmstypes.MustCreateDecimalType(tc.precision, tc.scale)
+			tupleDesc, tupleBuilder := newTupleBuilderForEncoding(val.DecimalEnc)
+			dec, _, err := apd.NewFromString(tc.value)
+			require.NoError(t, err)
+			tupleBuilder.PutDecimal(0, dec)
+			tuple, err := tupleBuilder.Build(context.Background(), buffPool)
+			require.NoError(t, err)
+
+			value, err := s.deserialize(nil, typ, tupleDesc, tuple, 0, nil)
+			require.NoError(t, err)
+			require.NotNil(t, value)
+
+			bytes, err := s.serialize(nil, typ, value, nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.expected, bytes)
+		})
+	}
 }
 
 func TestBitSerializer(t *testing.T) {

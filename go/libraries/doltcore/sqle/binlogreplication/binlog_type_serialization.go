@@ -451,6 +451,10 @@ func (d decimalSerializer) serialize(ctx context.Context, typ sql.Type, value in
 		stringIntegerVal = absStringVal[:firstFractionalDigitIdx-1]
 		stringFractionalVal = absStringVal[firstFractionalDigitIdx:]
 	}
+	if numFullDigits == 0 {
+		// With no integer digits (e.g. DECIMAL(4,4)), the integer part is always "0" and MySQL doesn't encode it
+		stringIntegerVal = ""
+	}
 	for len(stringIntegerVal) < int(numFullDigits) {
 		stringIntegerVal = "0" + stringIntegerVal
 	}
