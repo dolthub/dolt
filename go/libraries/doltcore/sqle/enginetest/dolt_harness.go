@@ -93,6 +93,16 @@ func (d *DoltHarness) newBaseSession() *sql.BaseSession {
 	return sql.NewBaseSessionWithClientServerWithVariables("address", sql.Client{Address: "localhost", User: "root"}, 1, d.variables)
 }
 
+// writePrivilegeChecker checks the grant tables of the harness's current engine.
+func (d *DoltHarness) writePrivilegeChecker() dsess.WritePrivilegeChecker {
+	return sqle.NewWritePrivilegeChecker(func() *mysql_db.MySQLDb {
+		if d.engine == nil {
+			return nil
+		}
+		return d.engine.Analyzer.Catalog.MySQLDb
+	})
+}
+
 func (d *DoltHarness) Session() *dsess.DoltSession {
 	return d.session
 }
@@ -315,6 +325,7 @@ func (d *DoltHarness) NewEngine(t *testing.T) (enginetest.QueryEngine, error) {
 
 		d.session, err = dsess.NewDoltSession(d.newBaseSession(), d.provider, d.multiRepoEnv.Config(), d.branchControl, d.statsPro, writer.NewWriteSession, d.gcSafepointController, d.branchActivityTracker)
 		require.NoError(t, err)
+		d.session.SetWritePrivilegeChecker(d.writePrivilegeChecker())
 
 		if d.variables != nil {
 			e, err = enginetest.NewEngineWithVariables(t, d, d.provider, d.setupData, d.statsPro, d.variables)
@@ -348,6 +359,7 @@ func (d *DoltHarness) NewEngine(t *testing.T) (enginetest.QueryEngine, error) {
 			// Get a fresh session after running setup scripts, since some setup scripts can change the session state
 			d.session, err = dsess.NewDoltSession(d.newBaseSession(), d.provider, d.multiRepoEnv.Config(), d.branchControl, d.statsPro, writer.NewWriteSession, d.gcSafepointController, d.branchActivityTracker)
 			require.NoError(t, err)
+			d.session.SetWritePrivilegeChecker(d.writePrivilegeChecker())
 		}
 
 		e = e.WithBackgroundThreads(bThreads)
@@ -396,6 +408,7 @@ func (d *DoltHarness) NewEngine(t *testing.T) (enginetest.QueryEngine, error) {
 		// Get a fresh session after running setup scripts, since some setup scripts can change the session state
 		d.session, err = dsess.NewDoltSession(d.newBaseSession(), d.provider, d.multiRepoEnv.Config(), d.branchControl, d.statsPro, writer.NewWriteSession, nil, d.branchActivityTracker)
 		require.NoError(t, err)
+		d.session.SetWritePrivilegeChecker(d.writePrivilegeChecker())
 	}
 
 	if d.server {
@@ -482,8 +495,9 @@ func (d *DoltHarness) newSessionWithClient(client sql.Client) *dsess.DoltSession
 	pro := d.session.Provider()
 
 	dSession, err := dsess.NewDoltSession(sql.NewBaseSessionWithClientServerWithVariables("address", client, 1, d.variables), pro.(dsess.DoltDatabaseProvider), localConfig, d.branchControl, d.statsPro, writer.NewWriteSession, d.gcSafepointController, d.branchActivityTracker)
-	dSession.SetCurrentDatabase("mydb")
 	require.NoError(d.t, err)
+	dSession.SetCurrentDatabase("mydb")
+	dSession.SetWritePrivilegeChecker(d.writePrivilegeChecker())
 	return dSession
 }
 
@@ -515,6 +529,7 @@ func (d *DoltHarness) NewDatabases(names ...string) []sql.Database {
 	var err error
 	d.session, err = dsess.NewDoltSession(d.newBaseSession(), doltProvider, d.multiRepoEnv.Config(), d.branchControl, d.statsPro, writer.NewWriteSession, nil, d.branchActivityTracker)
 	require.NoError(d.t, err)
+	d.session.SetWritePrivilegeChecker(d.writePrivilegeChecker())
 
 	// TODO: the engine tests should do this for us
 	d.session.SetCurrentDatabase("mydb")
@@ -572,6 +587,7 @@ func (d *DoltHarness) NewReadOnlyEngine(provider sql.DatabaseProvider) (enginete
 	// reset the session as well since we have swapped out the database provider, which invalidates caching assumptions
 	d.session, err = dsess.NewDoltSession(d.newBaseSession(), readOnlyProvider, d.multiRepoEnv.Config(), d.branchControl, d.statsPro, writer.NewWriteSession, d.gcSafepointController, d.branchActivityTracker)
 	require.NoError(d.t, err)
+	d.session.SetWritePrivilegeChecker(d.writePrivilegeChecker())
 
 	return d.newEngineWithProvider(readOnlyProvider), nil
 }

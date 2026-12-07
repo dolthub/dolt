@@ -2829,6 +2829,357 @@ var BranchControlTests = []BranchControlTest{
 	},
 }
 
+// workingSetWriteProcedureCalls are calls of procedures that require branch_control write and a SQL write privilege:
+// they change the current branch's working set, or delete or overwrite a branch. They expect a committed table named
+// "test" and branches named "other" and "feature".
+var workingSetWriteProcedureCalls = []string{
+	"CALL DOLT_RESET('--hard');",
+	"CALL DOLT_RESET();",
+	"CALL DOLT_CLEAN();",
+	"CALL DOLT_STASH('push', 'stash1');",
+	"CALL DOLT_ADD('-A');",
+	"CALL DOLT_RM('test');",
+	"CALL DOLT_CHECKOUT('test');",
+	"CALL DOLT_CHECKOUT('other', '--', 'test');",
+	"CALL DOLT_REVERT('HEAD');",
+	"CALL DOLT_CHERRY_PICK('feature');",
+	"CALL DOLT_REBASE('-i', 'other');",
+	"CALL DOLT_SQUASH_HISTORY();",
+	"CALL DOLT_VERIFY_CONSTRAINTS();",
+	"CALL DOLT_CONFLICTS_RESOLVE('--ours', 'test');",
+	"CALL DOLT_BRANCH('-d', 'other');",
+	"CALL DOLT_BRANCH('-D', 'other');",
+	"CALL DOLT_BRANCH('-m', 'other', 'renamed');",
+	"CALL DOLT_BRANCH('-f', 'other', 'feature');",
+	"CALL DOLT_BRANCH('-c', '-f', 'feature', 'other');",
+	"CALL DOLT_CHECKOUT('-B', 'other');",
+}
+
+// mergeProcedureCalls are calls gated on branch_control merge, which need a SQL write privilege unless the caller is
+// limited to merge.
+var mergeProcedureCalls = []string{
+	"CALL DOLT_COMMIT('-am', 'commit pending row');",
+	"CALL DOLT_COMMIT_ALL('-am', 'commit pending row');",
+	"CALL DOLT_MERGE('feature');",
+}
+
+// deniedProcedureAssertions returns an assertion that each of |calls| fails for |user|@localhost with |errKind|.
+func deniedProcedureAssertions(user string, errKind *errors.Kind, calls []string) []BranchControlTestAssertion {
+	assertions := make([]BranchControlTestAssertion, len(calls))
+	for i, call := range calls {
+		assertions[i] = BranchControlTestAssertion{
+			User:        user,
+			Host:        "localhost",
+			Query:       call,
+			ExpectedErr: errKind,
+		}
+	}
+	return assertions
+}
+
+// procedureWritePrivilegeSetUp leaves an uncommitted row (2, 2) on main, a committed row (1, 1), a branch "other" at
+// the first commit and a branch "feature" with one more commit adding (3, 3).
+var procedureWritePrivilegeSetUp = []string{
+	"CREATE TABLE test (pk BIGINT PRIMARY KEY, v1 BIGINT);",
+	"INSERT INTO test VALUES (1, 1);",
+	"CALL DOLT_COMMIT('-Am', 'initial commit');",
+	"CALL DOLT_BRANCH('other');",
+	"CALL DOLT_CHECKOUT('-b', 'feature');",
+	"INSERT INTO test VALUES (3, 3);",
+	"CALL DOLT_COMMIT('-am', 'feature commit');",
+	"CALL DOLT_CHECKOUT('main');",
+	"INSERT INTO test VALUES (2, 2);",
+}
+
+var ProcedureWritePrivilegeTests = []BranchControlTest{
+	{
+		Name: "SELECT and EXECUTE with the default branch_control row cannot call write procedures",
+		SetUpScript: append(append([]string{}, procedureWritePrivilegeSetUp...),
+			"CREATE USER bob@localhost;",
+			"GRANT SELECT, EXECUTE ON mydb.* TO bob@localhost;",
+		),
+		Assertions: append(append(deniedProcedureAssertions("bob", sql.ErrPrivilegeCheckFailed, append(append([]string{}, workingSetWriteProcedureCalls...), mergeProcedureCalls...)),
+			BranchControlTestAssertion{
+				Query:    "SELECT * FROM test ORDER BY pk;",
+				Expected: []sql.Row{{1, 1}, {2, 2}},
+			},
+			BranchControlTestAssertion{
+				Query:    "SELECT name FROM dolt_branches ORDER BY name;",
+				Expected: []sql.Row{{"feature"}, {"main"}, {"other"}},
+			}),
+			// Creating a new branch and switching branches need no SQL write privilege.
+			BranchControlTestAssertion{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('bob1');",
+				Expected: []sql.Row{{0}},
+			},
+			BranchControlTestAssertion{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "CALL DOLT_CHECKOUT('-b', 'bob2');",
+				Expected: []sql.Row{{0, "Switched to branch 'bob2'"}},
+			},
+			BranchControlTestAssertion{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "CALL DOLT_CHECKOUT('main');",
+				Expected: []sql.Row{{0, "Switched to branch 'main'"}},
+			},
+		),
+	},
+	{
+		Name: "ALL on the database can call write procedures",
+		SetUpScript: append(append([]string{}, procedureWritePrivilegeSetUp...),
+			"CREATE USER alice@localhost;",
+			"GRANT ALL ON mydb.* TO alice@localhost;",
+		),
+		Assertions: []BranchControlTestAssertion{
+			{
+				User:     "alice",
+				Host:     "localhost",
+				Query:    "CALL DOLT_ADD('-A');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				User:     "alice",
+				Host:     "localhost",
+				Query:    "CALL DOLT_RESET('--hard');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				User:     "alice",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('-f', 'other', 'feature');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				User:     "alice",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('-D', 'other');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SELECT * FROM test ORDER BY pk;",
+				Expected: []sql.Row{{1, 1}},
+			},
+		},
+	},
+	{
+		Name: "INSERT on a single table satisfies the write privilege",
+		SetUpScript: append(append([]string{}, procedureWritePrivilegeSetUp...),
+			"CREATE TABLE other_table (pk BIGINT PRIMARY KEY);",
+			"CREATE USER erin@localhost;",
+			"GRANT SELECT, EXECUTE ON mydb.* TO erin@localhost;",
+			"GRANT INSERT ON mydb.other_table TO erin@localhost;",
+		),
+		Assertions: []BranchControlTestAssertion{
+			{
+				User:     "erin",
+				Host:     "localhost",
+				Query:    "CALL DOLT_RESET('--hard');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SELECT * FROM test ORDER BY pk;",
+				Expected: []sql.Row{{1, 1}},
+			},
+		},
+	},
+	{
+		Name: "write privileges granted through a role count",
+		SetUpScript: append(append([]string{}, procedureWritePrivilegeSetUp...),
+			"CREATE ROLE writer;",
+			"GRANT DELETE ON mydb.* TO writer;",
+			"CREATE USER dave@localhost;",
+			"GRANT SELECT, EXECUTE ON mydb.* TO dave@localhost;",
+		),
+		Assertions: []BranchControlTestAssertion{
+			{
+				User:        "dave",
+				Host:        "localhost",
+				Query:       "CALL DOLT_ADD('-A');",
+				ExpectedErr: sql.ErrPrivilegeCheckFailed,
+			},
+			{
+				Query:    "GRANT writer TO dave@localhost;",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				User:     "dave",
+				Host:     "localhost",
+				Query:    "CALL DOLT_ADD('-A');",
+				Expected: []sql.Row{{0}},
+			},
+		},
+	},
+	{
+		Name: "write privileges on another database do not count",
+		SetUpScript: append(append([]string{}, procedureWritePrivilegeSetUp...),
+			"CREATE DATABASE otherdb;",
+			"CREATE USER carol@localhost;",
+			"GRANT SELECT, EXECUTE ON mydb.* TO carol@localhost;",
+			"GRANT INSERT, UPDATE, DELETE ON otherdb.* TO carol@localhost;",
+		),
+		Assertions: []BranchControlTestAssertion{
+			{
+				User:        "carol",
+				Host:        "localhost",
+				Query:       "CALL DOLT_RESET('--hard');",
+				ExpectedErr: sql.ErrPrivilegeCheckFailed,
+			},
+		},
+	},
+	{
+		Name: "dolt_procedures_require_write_privilege disables the SQL write privilege check",
+		SetUpScript: append(append([]string{}, procedureWritePrivilegeSetUp...),
+			"CREATE USER bob@localhost;",
+			"GRANT SELECT, EXECUTE ON mydb.* TO bob@localhost;",
+		),
+		Assertions: []BranchControlTestAssertion{
+			{
+				Query:    "SELECT @@GLOBAL.dolt_procedures_require_write_privilege;",
+				Expected: []sql.Row{{int8(1)}},
+			},
+			{
+				User:        "bob",
+				Host:        "localhost",
+				Query:       "CALL DOLT_RESET('--hard');",
+				ExpectedErr: sql.ErrPrivilegeCheckFailed,
+			},
+			{
+				Query:    "SET GLOBAL dolt_procedures_require_write_privilege = 0;",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "CALL DOLT_RESET('--hard');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SELECT * FROM test ORDER BY pk;",
+				Expected: []sql.Row{{1, 1}},
+			},
+		},
+	},
+	{
+		Name: "an explicit merge row overrides the default row for a merge-only user",
+		SetUpScript: append(append([]string{}, procedureWritePrivilegeSetUp...),
+			"CALL DOLT_COMMIT('-am', 'commit pending row');",
+			"INSERT INTO dolt_branch_control VALUES ('mydb', 'main', 'merger', 'localhost', 'merge');",
+			"CREATE USER merger@localhost;",
+			"GRANT SELECT, EXECUTE ON mydb.* TO merger@localhost;",
+		),
+		Assertions: append(append(deniedProcedureAssertions("merger", branch_control.ErrIncorrectPermissions, []string{
+			"CALL DOLT_RESET('--hard', 'HEAD~1');",
+		}),
+			BranchControlTestAssertion{
+				User:     "merger",
+				Host:     "localhost",
+				Query:    "CALL DOLT_MERGE('feature');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			BranchControlTestAssertion{
+				Query:    "SELECT * FROM test ORDER BY pk;",
+				Expected: []sql.Row{{1, 1}, {2, 2}, {3, 3}},
+			},
+			// The default row gives merger write on other branches, which needs a SQL write privilege.
+			BranchControlTestAssertion{
+				User:     "merger",
+				Host:     "localhost",
+				Query:    "CALL DOLT_CHECKOUT('other');",
+				Expected: []sql.Row{{0, "Switched to branch 'other'"}},
+			}),
+			deniedProcedureAssertions("merger", sql.ErrPrivilegeCheckFailed, []string{
+				"CALL DOLT_MERGE('feature');",
+				"CALL DOLT_COMMIT('--allow-empty', '-m', 'empty');",
+			})...),
+	},
+	{
+		Name: "merge-only user can merge and commit without a SQL write privilege",
+		SetUpScript: []string{
+			"DELETE FROM dolt_branch_control WHERE user = '%';",
+			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
+			"INSERT INTO dolt_branch_control VALUES ('%', 'main', 'merger', 'localhost', 'merge');",
+			"INSERT INTO dolt_branch_control VALUES ('%', 'feature/%', 'merger', 'localhost', 'write');",
+			"CREATE USER merger@localhost;",
+			"GRANT SELECT, EXECUTE ON mydb.* TO merger@localhost;",
+			"CREATE TABLE test (pk BIGINT PRIMARY KEY, v1 BIGINT);",
+			"INSERT INTO test VALUES (1, 1);",
+			"CALL DOLT_COMMIT('-Am', 'initial commit');",
+			"CALL DOLT_CHECKOUT('-b', 'feature/conflict');",
+			"UPDATE test SET v1 = 100 WHERE pk = 1;",
+			"CALL DOLT_COMMIT('-am', 'conflicting commit');",
+			"CALL DOLT_CHECKOUT('main');",
+			"CALL DOLT_CHECKOUT('-b', 'feature/other');",
+			"UPDATE test SET v1 = 300 WHERE pk = 1;",
+			"CALL DOLT_COMMIT('-am', 'other conflicting commit');",
+			"CALL DOLT_CHECKOUT('main');",
+			"UPDATE test SET v1 = 200 WHERE pk = 1;",
+			"CALL DOLT_COMMIT('-am', 'main commit');",
+			"CALL DOLT_CHECKOUT('-b', 'feature/ff');",
+			"INSERT INTO test VALUES (2, 2);",
+			"CALL DOLT_COMMIT('-am', 'ff commit');",
+			"CALL DOLT_CHECKOUT('main');",
+		},
+		Assertions: append(append(deniedProcedureAssertions("merger", branch_control.ErrIncorrectPermissions, []string{
+			"CALL DOLT_RESET('--hard');",
+			"CALL DOLT_CLEAN();",
+			"CALL DOLT_STASH('push', 'stash1');",
+			"CALL DOLT_ADD('-A');",
+			"CALL DOLT_CONFLICTS_RESOLVE('--ours', 'test');",
+		}),
+			BranchControlTestAssertion{
+				User:     "merger",
+				Host:     "localhost",
+				Query:    "CALL DOLT_MERGE('feature/ff');",
+				Expected: []sql.Row{{doltCommit, 1, 0, "merge successful"}},
+			},
+			BranchControlTestAssertion{
+				User:     "merger",
+				Host:     "localhost",
+				Query:    "SET @@dolt_allow_commit_conflicts = 1;",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			BranchControlTestAssertion{
+				User:     "merger",
+				Host:     "localhost",
+				Query:    "CALL DOLT_MERGE('feature/conflict');",
+				Expected: []sql.Row{{"", 0, 1, "conflicts found"}},
+			},
+			BranchControlTestAssertion{
+				User:     "merger",
+				Host:     "localhost",
+				Query:    "CALL DOLT_CONFLICTS_RESOLVE('--ours', 'test');",
+				Expected: []sql.Row{{0}},
+			},
+			BranchControlTestAssertion{
+				User:     "merger",
+				Host:     "localhost",
+				Query:    "CALL DOLT_COMMIT('-am', 'resolved');",
+				Expected: []sql.Row{{doltCommit}},
+			},
+			BranchControlTestAssertion{
+				Query:    "SELECT * FROM test ORDER BY pk;",
+				Expected: []sql.Row{{1, 200}, {2, 2}},
+			},
+			// Write on feature/% without a SQL write privilege grants nothing, including merge and commit.
+			BranchControlTestAssertion{
+				User:     "merger",
+				Host:     "localhost",
+				Query:    "CALL DOLT_CHECKOUT('feature/other');",
+				Expected: []sql.Row{{0, "Switched to branch 'feature/other'"}},
+			}),
+			deniedProcedureAssertions("merger", sql.ErrPrivilegeCheckFailed, []string{
+				"CALL DOLT_RESET('--hard');",
+				"CALL DOLT_BRANCH('-d', 'feature/ff');",
+				"CALL DOLT_MERGE('main');",
+				"CALL DOLT_COMMIT('--allow-empty', '-m', 'empty');",
+			})...),
+	},
+}
+
 type databaseChangeRecordingSession struct {
 	sql.Session
 	changes []string
@@ -2908,7 +3259,15 @@ func TestDoltCommitAllChecksEveryBranch(t *testing.T) {
 }
 
 func TestBranchControl(t *testing.T) {
-	for _, test := range BranchControlTests {
+	runBranchControlTests(t, BranchControlTests)
+}
+
+func TestProcedureWritePrivileges(t *testing.T) {
+	runBranchControlTests(t, ProcedureWritePrivilegeTests)
+}
+
+func runBranchControlTests(t *testing.T, tests []BranchControlTest) {
+	for _, test := range tests {
 		harness := newDoltHarness(t)
 		defer harness.Close()
 		t.Run(test.Name, func(t *testing.T) {

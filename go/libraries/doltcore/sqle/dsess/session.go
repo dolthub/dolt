@@ -101,6 +101,9 @@ type DoltSession struct {
 	username              string
 	notices               []any // This is used by Doltgres to store notices. This is not used by Dolt.
 	branchActivityTracker *doltdb.BranchActivityTracker
+
+	// writePrivilegeChecker is consulted by CheckWritePrivilege. Nil allows every caller.
+	writePrivilegeChecker WritePrivilegeChecker
 }
 
 // GetSessionVariable consults DoltgreSQL's scoped PostgreSQL settings when
@@ -787,7 +790,7 @@ func (d *DoltSession) doltCommitBranchStates(
 			return err
 		}
 
-		if err := branch_control.CheckAccessForBranch(ctx, branch.dbState.dbName, branch.head, branch_control.Permissions_Merge); err != nil {
+		if err := CheckMergeAccessForBranch(ctx, branch.dbState.dbName, branch.head); err != nil {
 			return err
 		}
 		var err error
@@ -2351,6 +2354,11 @@ func (d *DoltSession) GetHost() string {
 // GetController implements the interface branch_control.Context.
 func (d *DoltSession) GetController() *branch_control.Controller {
 	return d.branchController
+}
+
+// SetWritePrivilegeChecker sets the checker that CheckWritePrivilege consults for this session. Nil allows every caller.
+func (d *DoltSession) SetWritePrivilegeChecker(checker WritePrivilegeChecker) {
+	d.writePrivilegeChecker = checker
 }
 
 // Implement sql.LifecycleAwareSession, allowing for GC safepoints to be aware of

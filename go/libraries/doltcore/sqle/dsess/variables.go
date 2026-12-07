@@ -60,6 +60,10 @@ const (
 	ShowSystemTables                     = "dolt_show_system_tables"
 	AllowCICreation                      = "dolt_allow_ci_creation"
 
+	// DoltProceduresRequireWritePrivilege makes procedures that need branch_control write also require a SQL
+	// INSERT, UPDATE or DELETE privilege on the database.
+	DoltProceduresRequireWritePrivilege = "dolt_procedures_require_write_privilege"
+
 	DoltClusterRoleVariable         = "dolt_cluster_role"
 	DoltClusterRoleEpochVariable    = "dolt_cluster_role_epoch"
 	DoltClusterAckWritesTimeoutSecs = "dolt_cluster_ack_writes_timeout_secs"

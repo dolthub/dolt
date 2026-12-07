@@ -24,7 +24,6 @@ import (
 	"github.com/dolthub/go-mysql-server/sql/types"
 
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
-	"github.com/dolthub/dolt/go/libraries/doltcore/branch_control"
 	"github.com/dolthub/dolt/go/libraries/doltcore/dconfig"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env/actions"
@@ -114,7 +113,7 @@ func doDoltCommitAll(ctx *sql.Context, args ...string) ([]sql.Row, error) {
 	pending := make([]*doltdb.PendingCommit, len(dbNames))
 	for i, dbName := range dbNames {
 		baseName, branch := doltdb.SplitRevisionDbName(dbName)
-		if err := branch_control.CheckAccessForBranch(ctx, baseName, branch, branch_control.Permissions_Merge); err != nil {
+		if err := dsess.CheckMergeAccessForBranch(ctx, baseName, branch); err != nil {
 			return nil, err
 		}
 		pending[i], err = prepareCommit(ctx, dbName, apr)
@@ -163,7 +162,7 @@ func doltCommitHashOut(ctx *sql.Context, outHash *string, args ...string) (sql.R
 // of the new commit (or the empty string if the commit was skipped), a boolean that indicates if creating the commit
 // was skipped (e.g. due to --skip-empty), and an error describing any error encountered.
 func doDoltCommit(ctx *sql.Context, args []string) (string, bool, error) {
-	if err := branch_control.CheckAccess(ctx, branch_control.Permissions_Merge); err != nil {
+	if err := dsess.CheckMergeAccess(ctx); err != nil {
 		return "", false, err
 	}
 	// Get the information for the sql context.
