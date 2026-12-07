@@ -7012,6 +7012,56 @@ var GeneratedColumnMergeTestScripts = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		Name: "virtual column preceding not-null column preserves null validation",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT PRIMARY KEY, g INT AS (a + 1) VIRTUAL, x INT NOT NULL, v INT);",
+			"INSERT INTO t (a, x, v) VALUES (1, 100, 10), (2, 200, 20);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"CALL DOLT_BRANCH('feature');",
+			"UPDATE t SET x = 101 WHERE a = 1;",
+			"CALL DOLT_COMMIT('-am', 'main');",
+			"CALL DOLT_CHECKOUT('feature');",
+			"UPDATE t SET v = NULL WHERE a = 1;",
+			"CALL DOLT_COMMIT('-am', 'feature');",
+			"CALL DOLT_CHECKOUT('main');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('feature');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "SELECT * FROM t ORDER BY a;",
+				Expected: []sql.Row{{1, 2, 101, nil}, {2, 3, 200, 20}},
+			},
+		},
+	},
+	{
+		Name: "virtual column preceding type-changed column converts merged values",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT PRIMARY KEY, g INT AS (a + 1) VIRTUAL, x BIGINT, v INT);",
+			"INSERT INTO t (a, x, v) VALUES (1, 100, 10);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"CALL DOLT_BRANCH('feature');",
+			"ALTER TABLE t MODIFY COLUMN v BIGINT;",
+			"CALL DOLT_COMMIT('-am', 'main');",
+			"CALL DOLT_CHECKOUT('feature');",
+			"INSERT INTO t (a, x, v) VALUES (2, 200, 20);",
+			"CALL DOLT_COMMIT('-am', 'feature');",
+			"CALL DOLT_CHECKOUT('main');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('feature');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "SELECT * FROM t ORDER BY a;",
+				Expected: []sql.Row{{1, 2, 100, 10}, {2, 3, 200, 20}},
+			},
+		},
+	},
 }
 
 var PreviewMergeConflictsFunctionScripts = []queries.ScriptTest{

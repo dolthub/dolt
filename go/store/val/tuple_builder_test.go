@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"math/rand"
 	"testing"
@@ -658,6 +659,83 @@ func TestTupleBuilderAdaptiveEncodings(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, largeByteArray, outBytes)
 			}
+		})
+	}
+}
+
+type failingValueStore struct {
+	*TestValueStore
+	readErr  error
+	writeErr error
+}
+
+func (f *failingValueStore) ReadBytes(ctx context.Context, h hash.Hash) ([]byte, error) {
+	if f.readErr != nil {
+		return nil, f.readErr
+	}
+	return f.TestValueStore.ReadBytes(ctx, h)
+}
+
+func (f *failingValueStore) WriteBytes(ctx context.Context, val []byte) (hash.Hash, error) {
+	if f.writeErr != nil {
+		return hash.Hash{}, f.writeErr
+	}
+	return f.TestValueStore.WriteBytes(ctx, val)
+}
+
+func TestTupleBuilder_BuildPermissive(t *testing.T) {
+	ctx := context.Background()
+	writeErr := errors.New("write failed")
+	readErr := errors.New("read failed")
+	large := make([]byte, DefaultTupleLengthTarget*3/4)
+	td := NewTupleDescriptor(
+		Type{Enc: BytesAdaptiveEnc, Nullable: true},
+		Type{Enc: BytesAdaptiveEnc, Nullable: true},
+	)
+
+	tests := []struct {
+		name     string
+		stageCol func(t *testing.T, tb *TupleBuilder, vs *failingValueStore)
+		wantErr  error
+	}{
+		{
+			name: "recycles on out-of-band conversion error",
+			stageCol: func(t *testing.T, tb *TupleBuilder, vs *failingValueStore) {
+				require.NoError(t, tb.PutAdaptiveBytesFromInline(ctx, 1, large))
+				vs.writeErr = writeErr
+			},
+			wantErr: writeErr,
+		},
+		{
+			name: "recycles on inline conversion error",
+			stageCol: func(t *testing.T, tb *TupleBuilder, vs *failingValueStore) {
+				tb.PutAdaptiveFromOutline(1, int64(DefaultTupleLengthTarget/2), hash.Hash{1})
+				vs.readErr = readErr
+			},
+			wantErr: readErr,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			vs := &failingValueStore{TestValueStore: &TestValueStore{}}
+			tb := NewTupleBuilder(td, vs)
+
+			require.NoError(t, tb.PutAdaptiveBytesFromInline(ctx, 0, large))
+			tc.stageCol(t, tb, vs)
+
+			_, err := tb.BuildPermissive(ctx, testPool)
+			require.ErrorIs(t, err, tc.wantErr)
+
+			vs.writeErr, vs.readErr = nil, nil
+			require.NoError(t, tb.PutAdaptiveBytesFromInline(ctx, 0, []byte("ok")))
+			tup, err := tb.BuildPermissive(ctx, testPool)
+			require.NoError(t, err)
+
+			got0, _, err := td.GetBytesAdaptiveValue(ctx, 0, vs, tup)
+			require.NoError(t, err)
+			require.Equal(t, []byte("ok"), got0)
+			require.True(t, td.IsNull(1, tup))
 		})
 	}
 }
