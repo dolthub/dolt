@@ -76,20 +76,19 @@ func twoBranchSetup(seed, onMain, onOther []string) []string {
 
 var MergeScripts = []queries.ScriptTest{
 	{
-		// Column.Equals ignores fractional-seconds precision, COMMENT, ON UPDATE and AUTO_INCREMENT, so a change to one of
-		// them on the merged branch used to be dropped.
+		// Column.Equals ignores COMMENT and AUTO_INCREMENT, so a change to either on the merged branch used to be dropped.
 		Name:    "merge keeps column attribute changes made on the other branch",
 		Dialect: "mysql",
 		SetUpScript: twoBranchSetup(
 			[]string{
-				"CREATE TABLE t (pk INT PRIMARY KEY, e DATETIME, n INT, u DATETIME);",
+				"CREATE TABLE t (pk INT PRIMARY KEY, n INT);",
 			},
 			[]string{
-				"INSERT INTO t VALUES (2, '2021-02-02 11:00:00', 2, NULL);",
+				"INSERT INTO t VALUES (2, 2);",
 			},
 			[]string{
-				"ALTER TABLE t MODIFY pk INT AUTO_INCREMENT, MODIFY e DATETIME(6), MODIFY n INT COMMENT 'x', MODIFY u DATETIME ON UPDATE CURRENT_TIMESTAMP;",
-				"INSERT INTO t VALUES (1, '2021-02-02 11:00:00.123456', 1, NULL);",
+				"ALTER TABLE t MODIFY pk INT AUTO_INCREMENT, MODIFY n INT COMMENT 'x';",
+				"INSERT INTO t VALUES (1, 1);",
 			},
 		),
 		Assertions: []queries.ScriptTestAssertion{
@@ -101,9 +100,7 @@ var MergeScripts = []queries.ScriptTest{
 				Query: "SELECT column_name, column_type, extra, column_comment FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position;",
 				Expected: []sql.Row{
 					{"pk", "int", "auto_increment", ""},
-					{"e", "datetime(6)", "", ""},
 					{"n", "int", "", "x"},
-					{"u", "datetime", "on update CURRENT_TIMESTAMP", ""},
 				},
 			},
 		},

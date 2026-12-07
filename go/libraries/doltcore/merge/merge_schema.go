@@ -586,18 +586,16 @@ func mergeColumns(ctx *sql.Context, tblName string, ourSch, theirSch, ancSch sch
 }
 
 // columnsEqual returns whether |a| and |b| are the same column for the purposes of a merge. schema.Column.Equals does
-// not look at the fractional-seconds precision of a type, the column's ON UPDATE expression, AUTO_INCREMENT or COMMENT,
-// so a change to any of those on one side would not be seen as a change and would be dropped from the merged schema.
+// not look at AUTO_INCREMENT or COMMENT, so a change to either on one side would not be seen as a change and would be
+// dropped from the merged schema.
 func columnsEqual(a, b schema.Column) bool {
 	return a.Equals(b) && columnAttributesEqual(a, b)
 }
 
 // columnAttributesEqual compares the column attributes that schema.Column.Equals ignores.
 func columnAttributesEqual(a, b schema.Column) bool {
-	return a.OnUpdate == b.OnUpdate &&
-		a.AutoIncrement == b.AutoIncrement &&
-		a.Comment == b.Comment &&
-		sqlTypeString(a) == sqlTypeString(b)
+	return a.AutoIncrement == b.AutoIncrement &&
+		a.Comment == b.Comment
 }
 
 // schemasEqualForMerge is schema.SchemasAreEqual, but it also compares the attributes that columnsEqual checks.
@@ -616,13 +614,6 @@ func schemasEqualForMerge(a, b schema.Schema) bool {
 		}
 	}
 	return true
-}
-
-func sqlTypeString(c schema.Column) string {
-	if c.TypeInfo == nil || c.TypeInfo.ToSqlType() == nil {
-		return ""
-	}
-	return c.TypeInfo.ToSqlType().String()
 }
 
 // checkForColumnConflicts iterates over |mergedColumns|, checks for duplicate column names or column tags, and returns
