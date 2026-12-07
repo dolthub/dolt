@@ -242,18 +242,17 @@ func (tbl *Access) Delete(database string, branch string, user string, host stri
 	}
 }
 
-// deleteBranchAdminRows removes the admin rows for exactly the database |database| and the branch |branch|, whatever
-// their user and host. Their expressions are the escaped names, or the names themselves as in entries added before
-// names were escaped. Returns whether any rows were removed. Requires external synchronization handling, therefore
-// manually manage the RWMutex.
-func (tbl *Access) deleteBranchAdminRows(database string, branch string) bool {
+// branchAdminRows returns the admin rows for exactly the database |database| and the branch |branch|, whatever their
+// user and host. Their expressions are the escaped names, or the names themselves as in entries added before names
+// were escaped. Requires external synchronization handling, therefore manually manage the RWMutex.
+func (tbl *Access) branchAdminRows(database string, branch string) []AccessRow {
 	escapedDatabase, escapedBranch, _, _ := foldRow(EscapeExpression(database), EscapeExpression(branch), "", "")
 	database, branch, _, _ = foldRow(database, branch, "", "")
 	var rows []AccessRow
 	for iter := tbl.Iter(); ; {
 		row, ok := iter.Next()
 		if !ok {
-			break
+			return rows
 		}
 		if (row.Database == escapedDatabase || row.Database == database) &&
 			(row.Branch == escapedBranch || row.Branch == branch) &&
@@ -261,8 +260,30 @@ func (tbl *Access) deleteBranchAdminRows(database string, branch string) bool {
 			rows = append(rows, row)
 		}
 	}
+}
+
+// deleteBranchAdminRows removes the rows of branchAdminRows. Returns whether any rows were removed. Requires external
+// synchronization handling, therefore manually manage the RWMutex.
+func (tbl *Access) deleteBranchAdminRows(database string, branch string) bool {
+	rows := tbl.branchAdminRows(database, branch)
 	for _, row := range rows {
 		tbl.Delete(row.Database, row.Branch, row.User, row.Host)
+	}
+	return len(rows) > 0
+}
+
+// copyBranchAdminRows adds an admin row for exactly the database |database| and the branch |to| for each row of
+// branchAdminRows for |from|, with the same user and host. A row with the same expressions is replaced, so that each
+// user is an admin of |to| at most once. Returns whether any rows were added. Requires external synchronization
+// handling, therefore manually manage the RWMutex.
+func (tbl *Access) copyBranchAdminRows(database string, from string, to string) bool {
+	rows := tbl.branchAdminRows(database, from)
+	for _, row := range rows {
+		db, branch, user, host := foldRow(EscapeExpression(database), EscapeExpression(to), row.User, row.Host)
+		if tbl.ExactMatch(db, branch, user, host) != nil {
+			tbl.Delete(db, branch, user, host)
+		}
+		tbl.Insert(db, branch, user, host, Permissions_Admin)
 	}
 	return len(rows) > 0
 }

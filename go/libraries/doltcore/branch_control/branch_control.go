@@ -424,6 +424,27 @@ func RemoveBranchAdmins(ctx context.Context, database string, branch string) err
 	return SaveData(ctx)
 }
 
+// CopyBranchAdmins makes the admins of |from| in |database|, through the entries that RemoveBranchAdmins would remove,
+// admins of |to| as well, through entries scoped to exactly |database| and |to| with the same user and host. Callers use
+// it to carry a branch's admins over to its new name when it is renamed.
+func CopyBranchAdmins(ctx context.Context, database string, from string, to string) error {
+	branchAwareSession := GetBranchAwareSession(ctx)
+	if branchAwareSession == nil {
+		return nil
+	}
+	controller := branchAwareSession.GetController()
+	if controller == nil {
+		return nil
+	}
+	controller.Access.RWMutex.Lock()
+	copied := controller.Access.copyBranchAdminRows(getDatabaseNameOnly(database), from, to)
+	controller.Access.RWMutex.Unlock()
+	if !copied {
+		return nil
+	}
+	return SaveData(ctx)
+}
+
 // GetBranchAwareSession returns the session contained within the context. If the context does NOT contain a session,
 // then nil is returned.
 func GetBranchAwareSession(ctx context.Context) Context {

@@ -489,8 +489,8 @@ func checkCanCreateBranch(ctx *sql.Context, branchName string, force bool) error
 	return nil
 }
 
-// createBranch creates |branchName| at |startPt|, overwriting an existing branch if |force| is set, and makes the current
-// user an admin of it.
+// createBranch creates |branchName| at |startPt|, overwriting an existing branch if |force| is set. The current user
+// becomes an admin of the branch only if no branch had its name.
 func createBranch(ctx *sql.Context, dbName string, dbData env.DbData[*sql.Context], branchName, startPt string, force bool, rsc *doltdb.ReplicationStatusController) error {
 	startCommit, err := actions.ResolveNewBranchStartPt(ctx, dbData, branchName, startPt, force)
 	if err != nil {
@@ -499,8 +499,8 @@ func createBranch(ctx *sql.Context, dbName string, dbData env.DbData[*sql.Contex
 	return createBranchAtCommit(ctx, dbName, dbData.Ddb, branchName, startCommit, force, rsc)
 }
 
-// createBranchAtCommit creates |branchName| at |commit|, overwriting an existing branch if |force| is set, and makes the
-// current user an admin of it.
+// createBranchAtCommit creates |branchName| at |commit|, overwriting an existing branch if |force| is set. The current
+// user becomes an admin of the branch only if no branch had its name.
 func createBranchAtCommit(ctx *sql.Context, dbName string, ddb *doltdb.DoltDB, branchName string, commit *doltdb.Commit, force bool, rsc *doltdb.ReplicationStatusController) error {
 	opts := dsess.CreateBranchOptions{Force: force, GrantAdmin: true}
 	err := dsess.DSessFromSess(ctx.Session).BranchOps().CreateBranch(ctx, dbName, ddb, branchName, commit, opts, rsc)
@@ -540,8 +540,8 @@ func createOrphanBranch(ctx *sql.Context, dbName string, dbData env.DbData[*sql.
 	return createBranchAtCommit(ctx, dbName, dbData.Ddb, branchName, orphan, force, rsc)
 }
 
-// copyBranch takes arguments from |apr| to create a branch from another branch. If |giveAdminPrivs| is true, then the
-// new branch will receive branch control admin privileges.
+// copyBranch takes arguments from |apr| to create a branch from another branch. If |giveAdminPrivs| is true and no
+// branch had the destination name, then the current user becomes a branch control admin of the new branch.
 func copyBranch(ctx *sql.Context, dbName string, dbData env.DbData[*sql.Context], apr *argparser.ArgParseResults, rsc *doltdb.ReplicationStatusController, giveAdminPrivs bool) error {
 	if apr.NArg() != 2 {
 		return InvalidArgErr
@@ -561,8 +561,8 @@ func copyBranch(ctx *sql.Context, dbName string, dbData env.DbData[*sql.Context]
 	return copyABranch(ctx, dbName, dbData, srcBr, destBr, force, giveAdminPrivs, rsc)
 }
 
-// copyABranch copies |srcBr| to |destBr|, forcing the copy if |force| is set, and giving branch control admin privileges
-// if |giveAdminPrivs| is set.
+// copyABranch copies |srcBr| to |destBr|, forcing the copy if |force| is set. If |giveAdminPrivs| is set and no branch
+// had the name |destBr|, the current user becomes a branch control admin of it.
 func copyABranch(ctx *sql.Context, dbName string, dbData env.DbData[*sql.Context], srcBr string, destBr string, force bool, giveAdminPrivs bool, rsc *doltdb.ReplicationStatusController) error {
 	if err := checkCanCreateBranch(ctx, destBr, force); err != nil {
 		return err

@@ -148,11 +148,17 @@ func TestBranchOps(t *testing.T) {
 		assert.Equal(t, []string{"alice"}, b.users("mydb", "feat"))
 	})
 
-	t.Run("overwriting an existing branch keeps its entries", func(t *testing.T) {
+	t.Run("overwriting an existing branch keeps its entries and grants nothing", func(t *testing.T) {
 		b := newBranchOpsTest(t)
 		require.NoError(t, b.create(b.ctx("alice"), "feat", admin))
 		require.NoError(t, b.create(b.ctx("bob"), "feat", CreateBranchOptions{Force: true, GrantAdmin: true}))
-		assert.ElementsMatch(t, []string{"alice", "bob"}, b.users("mydb", "feat"))
+		assert.Equal(t, []string{"alice"}, b.users("mydb", "feat"))
+	})
+
+	t.Run("forcing the creation of a new branch grants admin", func(t *testing.T) {
+		b := newBranchOpsTest(t)
+		require.NoError(t, b.create(b.ctx("bob"), "feat", CreateBranchOptions{Force: true, GrantAdmin: true}))
+		assert.Equal(t, []string{"bob"}, b.users("mydb", "feat"))
 	})
 
 	t.Run("deleting a branch removes its admin entries", func(t *testing.T) {
@@ -171,13 +177,35 @@ func TestBranchOps(t *testing.T) {
 		assert.Equal(t, []string{"alice"}, b.users("mydb", "feat"))
 	})
 
-	t.Run("renaming a branch moves its admin entries to the renamer", func(t *testing.T) {
+	t.Run("renaming a branch moves its admin entries to the new name", func(t *testing.T) {
 		b := newBranchOpsTest(t)
 		require.NoError(t, b.create(b.ctx("alice"), "feat", admin))
+		b.insert("mydb", "feat", "dave", branch_control.Permissions_Write)
 		b.insert("mydb", "feat2", "carol", branch_control.Permissions_Admin)
 		require.NoError(t, b.ops.RenameBranch(b.ctx("bob"), "mydb", b.dbData, "feat", "feat2", false, nil))
+		assert.Equal(t, []string{"dave"}, b.users("mydb", "feat"))
+		assert.Equal(t, []string{"alice"}, b.users("mydb", "feat2"))
+	})
+
+	t.Run("force renaming over an existing branch adds the admin entries to those of the new name", func(t *testing.T) {
+		b := newBranchOpsTest(t)
+		require.NoError(t, b.create(b.ctx("alice"), "feat", admin))
+		require.NoError(t, b.create(b.ctx("carol"), "feat2", admin))
+		b.insert("mydb", "feat2", "alice", branch_control.Permissions_Write)
+		require.NoError(t, b.ops.RenameBranch(b.ctx("bob"), "mydb", b.dbData, "feat", "feat2", true, nil))
 		assert.Empty(t, b.users("mydb", "feat"))
-		assert.Equal(t, []string{"bob"}, b.users("mydb", "feat2"))
+		assert.ElementsMatch(t, []string{"alice", "carol"}, b.users("mydb", "feat2"))
+		b.controller.Access.RWMutex.RLock()
+		_, perms := b.controller.Access.MatchNames("mydb", "feat2", "alice", "localhost")
+		b.controller.Access.RWMutex.RUnlock()
+		assert.Equal(t, branch_control.Permissions_Admin, perms&branch_control.Permissions_Admin)
+	})
+
+	t.Run("renaming a branch to a case variant keeps its admin entries", func(t *testing.T) {
+		b := newBranchOpsTest(t)
+		require.NoError(t, b.create(b.ctx("alice"), "feat", admin))
+		require.NoError(t, b.ops.RenameBranch(b.ctx("bob"), "mydb", b.dbData, "feat", "FEAT", false, nil))
+		assert.Equal(t, []string{"alice"}, b.users("mydb", "feat"))
 	})
 
 	t.Run("copying a branch removes the admin entries left for its name", func(t *testing.T) {
@@ -185,6 +213,19 @@ func TestBranchOps(t *testing.T) {
 		b.insert("mydb", "feat", "alice", branch_control.Permissions_Admin)
 		require.NoError(t, b.ops.CopyBranch(b.ctx("bob"), "mydb", b.dbData.Ddb, env.DefaultInitBranch, "feat", false, true, nil))
 		assert.Equal(t, []string{"bob"}, b.users("mydb", "feat"))
+	})
+
+	t.Run("force copying onto a new branch grants admin", func(t *testing.T) {
+		b := newBranchOpsTest(t)
+		require.NoError(t, b.ops.CopyBranch(b.ctx("bob"), "mydb", b.dbData.Ddb, env.DefaultInitBranch, "feat", true, true, nil))
+		assert.Equal(t, []string{"bob"}, b.users("mydb", "feat"))
+	})
+
+	t.Run("force copying onto an existing branch keeps its entries and grants nothing", func(t *testing.T) {
+		b := newBranchOpsTest(t)
+		require.NoError(t, b.create(b.ctx("alice"), "feat", admin))
+		require.NoError(t, b.ops.CopyBranch(b.ctx("bob"), "mydb", b.dbData.Ddb, env.DefaultInitBranch, "feat", true, true, nil))
+		assert.Equal(t, []string{"alice"}, b.users("mydb", "feat"))
 	})
 
 	t.Run("a replicated branch removes the admin entries left for its name", func(t *testing.T) {

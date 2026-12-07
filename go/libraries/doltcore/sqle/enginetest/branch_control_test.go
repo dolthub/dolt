@@ -1365,7 +1365,7 @@ var BranchControlTests = []BranchControlTest{
 		},
 	},
 	{
-		Name: "Renaming branch creates new entry",
+		Name: "Renaming branch does not make the renamer an admin",
 		SetUpScript: []string{
 			"DELETE FROM dolt_branch_control WHERE user = '%';",
 			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
@@ -1400,8 +1400,7 @@ var BranchControlTests = []BranchControlTest{
 				Host:  "localhost",
 				Query: "SELECT * FROM dolt_branch_control WHERE user = 'testuser';",
 				Expected: []sql.Row{
-					{"%", "otherbranch", "testuser", "localhost", "write"},  // Original entry remains
-					{"mydb", "newbranch", "testuser", "localhost", "admin"}, // New entry is scoped specifically to db
+					{"%", "otherbranch", "testuser", "localhost", "write"},
 				},
 			},
 		},
@@ -1566,7 +1565,6 @@ var BranchControlTests = []BranchControlTest{
 					{"mydb", "b1", "carol", "localhost", "write"},
 					{"mydb", "b2", "bob", "localhost", "admin"},
 					{"mydb", "b3", "bob", "localhost", "admin"},
-					{"mydb", "b4", "bob", "localhost", "admin"},
 				},
 			},
 			{
@@ -2907,8 +2905,172 @@ func TestDoltCommitAllChecksEveryBranch(t *testing.T) {
 	}
 }
 
+// overwritingBranchGrantsNothingTests checks that a user with only write permission who overwrites or renames a branch
+// does not become an admin of it, so that taking away their write permission takes away their access.
+func overwritingBranchGrantsNothingTests() []BranchControlTest {
+	ops := []struct {
+		name     string
+		setUp    []string
+		query    string
+		expected []sql.Row
+	}{
+		{"DOLT_BRANCH force create", []string{"CALL DOLT_BRANCH('target');"},
+			"CALL DOLT_BRANCH('-f', 'target', 'main');", []sql.Row{{0}}},
+		{"DOLT_BRANCH force orphan", []string{"CALL DOLT_BRANCH('target');"},
+			"CALL DOLT_BRANCH('--orphan', '-f', 'target');", []sql.Row{{0}}},
+		{"DOLT_BRANCH force copy", []string{"CALL DOLT_BRANCH('target');"},
+			"CALL DOLT_BRANCH('-c', '-f', 'main', 'target');", []sql.Row{{0}}},
+		{"DOLT_CHECKOUT force create", []string{"CALL DOLT_BRANCH('target');"},
+			"CALL DOLT_CHECKOUT('-B', 'target', 'main');", []sql.Row{{0, "Switched to branch 'target'"}}},
+		{"DOLT_BRANCH move", []string{"CALL DOLT_BRANCH('src');"},
+			"CALL DOLT_BRANCH('-m', 'src', 'target');", []sql.Row{{0}}},
+		{"DOLT_BRANCH force move", []string{"CALL DOLT_BRANCH('src');", "CALL DOLT_BRANCH('target');"},
+			"CALL DOLT_BRANCH('-m', '-f', 'src', 'target');", []sql.Row{{0}}},
+	}
+	grants := []struct {
+		name      string
+		setUp     []string
+		downgrade []string
+	}{
+		{
+			name:      "default entry",
+			downgrade: []string{"DELETE FROM dolt_branch_control WHERE user = '%';"},
+		},
+		{
+			name: "explicit entry",
+			setUp: []string{
+				"DELETE FROM dolt_branch_control WHERE user = '%';",
+				"INSERT INTO dolt_branch_control VALUES ('mydb', '%', 'bob', 'localhost', 'write');",
+			},
+			downgrade: []string{"DELETE FROM dolt_branch_control WHERE user = 'bob' AND branch = '%';"},
+		},
+	}
+	var tests []BranchControlTest
+	for _, op := range ops {
+		for _, grant := range grants {
+			setUp := []string{
+				"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
+				"CREATE TABLE test (pk BIGINT PRIMARY KEY);",
+				"CALL DOLT_COMMIT('-Am', 'setup');",
+				"CREATE USER bob@localhost;",
+				"GRANT ALL ON *.* TO bob@localhost;",
+			}
+			setUp = append(setUp, grant.setUp...)
+			setUp = append(setUp, op.setUp...)
+			assertions := []BranchControlTestAssertion{
+				{
+					User:     "bob",
+					Host:     "localhost",
+					Query:    op.query,
+					Expected: op.expected,
+				},
+				{
+					Query:    "SELECT * FROM dolt_branch_control WHERE branch IN ('src', 'target');",
+					Expected: []sql.Row{},
+				},
+			}
+			for _, query := range grant.downgrade {
+				assertions = append(assertions, BranchControlTestAssertion{
+					Query:    query,
+					Expected: []sql.Row{{types.NewOkResult(1)}},
+				})
+			}
+			assertions = append(assertions,
+				BranchControlTestAssertion{
+					Query:    "INSERT INTO dolt_branch_control VALUES ('%', '%', '%', '%', 'read');",
+					Expected: []sql.Row{{types.NewOkResult(1)}},
+				},
+				BranchControlTestAssertion{
+					User:     "bob",
+					Host:     "localhost",
+					Query:    "USE `mydb/target`;",
+					Expected: []sql.Row{},
+				},
+				BranchControlTestAssertion{
+					User:        "bob",
+					Host:        "localhost",
+					Query:       "CALL DOLT_RESET('--hard');",
+					ExpectedErr: branch_control.ErrIncorrectPermissions,
+				},
+				BranchControlTestAssertion{
+					User:        "bob",
+					Host:        "localhost",
+					Query:       "INSERT INTO dolt_branch_control VALUES ('mydb', 'target', 'bob', 'localhost', 'admin');",
+					ExpectedErr: branch_control.ErrInsertingAccessRow,
+				},
+			)
+			tests = append(tests, BranchControlTest{
+				Name:        op.name + " with " + grant.name,
+				SetUpScript: setUp,
+				Assertions:  assertions,
+			})
+		}
+	}
+	return append(tests, BranchControlTest{
+		Name: "Creating a new branch grants admin and renaming moves it",
+		SetUpScript: []string{
+			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
+			"CREATE TABLE test (pk BIGINT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'setup');",
+			"CREATE USER alice@localhost;",
+			"GRANT ALL ON *.* TO alice@localhost;",
+			"CREATE USER bob@localhost;",
+			"GRANT ALL ON *.* TO bob@localhost;",
+		},
+		Assertions: []BranchControlTestAssertion{
+			{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('b1');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('-f', 'b2');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('-c', '-f', 'main', 'b3');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "CALL DOLT_CHECKOUT('-B', 'b4');",
+				Expected: []sql.Row{{0, "Switched to branch 'b4'"}},
+			},
+			{
+				User:     "alice",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('-m', 'b1', 'b5');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query: "SELECT * FROM dolt_branch_control WHERE branch LIKE 'b%' ORDER BY branch;",
+				Expected: []sql.Row{
+					{"mydb", "b2", "bob", "localhost", "admin"},
+					{"mydb", "b3", "bob", "localhost", "admin"},
+					{"mydb", "b4", "bob", "localhost", "admin"},
+					{"mydb", "b5", "bob", "localhost", "admin"},
+				},
+			},
+		},
+	})
+}
+
 func TestBranchControl(t *testing.T) {
-	for _, test := range BranchControlTests {
+	runBranchControlTests(t, BranchControlTests)
+}
+
+func TestBranchControlOverwritingBranchGrantsNothing(t *testing.T) {
+	runBranchControlTests(t, overwritingBranchGrantsNothingTests())
+}
+
+func runBranchControlTests(t *testing.T, tests []BranchControlTest) {
+	for _, test := range tests {
 		harness := newDoltHarness(t)
 		defer harness.Close()
 		t.Run(test.Name, func(t *testing.T) {
