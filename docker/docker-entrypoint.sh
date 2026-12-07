@@ -379,7 +379,7 @@ wants_help() {
   local arg
   for arg; do
     case "$arg" in
-    -h|--help) return 0 ;;
+    -h|-help|--help) return 0 ;;
     esac
   done
   return 1

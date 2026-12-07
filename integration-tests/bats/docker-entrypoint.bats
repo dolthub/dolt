@@ -1349,6 +1349,10 @@ EOF
   [ $status -eq 0 ]
   [[ "$output" =~ "dolt sql-server - Start a MySQL-compatible server." ]] || false
 
+  run timeout 60 docker run --rm -e DOLT_SERVER_TIMEOUT=10 "$TEST_IMAGE" -help
+  [ $status -eq 0 ]
+  [[ "$output" =~ "dolt sql-server - Start a MySQL-compatible server." ]] || false
+
   run timeout 60 docker run --rm -e DOLT_SERVER_TIMEOUT=10 "$TEST_IMAGE" --version
   [ $status -eq 0 ]
   [[ "$output" =~ "dolt version" ]] || false
