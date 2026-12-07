@@ -213,8 +213,8 @@ github.com/dolthub/flatbuffers/v23 v23.3.3-dh.2 h1:u3PMzfF8RkKd3lB9pZ2bfn0qEG+1G
 github.com/dolthub/flatbuffers/v23 v23.3.3-dh.2/go.mod h1:mIEZOHnFx4ZMQeawhw9rhsj+0zwQj7adVsnBX7t+eKY=
 github.com/dolthub/go-icu-regex v0.0.0-20260610153742-72563bc7ca83 h1:FEMjCGEroDnY/BXyAffVZxUpXhP2GpoUJyyq5KaLn8c=
 github.com/dolthub/go-icu-regex v0.0.0-20260610153742-72563bc7ca83/go.mod h1:F3cnm+vMRK1HaU6+rNqQrOCyR03HHhR1GWG2gnPOqaE=
-github.com/dolthub/go-mysql-server v0.20.1-0.20261204225830-7d4864597635 h1:TLVaCvQC5MUNbfz+Thb10MBsN1PmApOIVRRZL23Dx4U=
-github.com/dolthub/go-mysql-server v0.20.1-0.20261204225830-7d4864597635/go.mod h1:vPyp0ZSbH9mGnmOJKUQi5kua9snxZZ/7ySoeGK6eKUY=
+github.com/dolthub/go-mysql-server v0.20.1-0.20261207170653-7c0cab5d9e86 h1:nL6PZNPkBi5d0H6CL4YGJ8gha/hIVqFmfG7m4p9ykn8=
+github.com/dolthub/go-mysql-server v0.20.1-0.20261207170653-7c0cab5d9e86/go.mod h1:vPyp0ZSbH9mGnmOJKUQi5kua9snxZZ/7ySoeGK6eKUY=
 github.com/dolthub/gozstd v0.0.0-20240423170813-23a2903bca63 h1:OAsXLAPL4du6tfbBgK0xXHZkOlos63RdKYS3Sgw/dfI=
 github.com/dolthub/gozstd v0.0.0-20240423170813-23a2903bca63/go.mod h1:lV7lUeuDhH5thVGDCKXbatwKy2KW80L4rMT46n+Y2/Q=
 github.com/dolthub/ishell v0.0.0-20261202005506-c5766d7c6533 h1:jFUJ0deHAi2pN1oZGVdaspUZRg4qrEPvKdmUm9nUxjw=
