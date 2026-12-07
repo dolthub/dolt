@@ -584,8 +584,8 @@ or check the docs for questions about usage.`)
 }
 
 // resolveDataDirDeeply goes through three levels of resolution for the data directory. The simple case is to look at
-// the --data-dir flag which was provide before the sub-command. When runing sql-server, the data directory can also
-// be specificed in the arguments after the sub-command, and the config file. This method will ensure there is only
+// the --data-dir flag which was provide before the sub-command. When running sql-server, the data directory can also
+// be specified in the arguments after the sub-command, and the config file. This method will ensure there is only
 // one of these three options specified, and return it as an absolute path. If there is an error, or if there are multiple
 // options specified, an error is returned.
 func resolveDataDirDeeply(gArgs *argparser.ArgParseResults, subCmd string, remainingArgs []string, cwdFs filesys.Filesys) (dataDir string, err error) {
