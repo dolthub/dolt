@@ -417,15 +417,6 @@ NOT_VALID_REPO_ERROR="The current directory is not a valid dolt repository."
     [[ "$output" =~ "Unknown Command notarealcommand" ]] || false
 }
 
-# Removes all access to a directory. chmod has no effect on Windows, so deny access with an ACL there.
-deny_all_access() {
-    if [ "$IS_WINDOWS" == true ]; then
-        MSYS2_ARG_CONV_EXCL='*' icacls "$(cygpath -w "$1")" /deny "$USERNAME:(OI)(CI)F" >/dev/null
-    else
-        chmod 000 "$1"
-    fi
-}
-
 # Leaves a directory traversable but neither listable nor writable.
 allow_traverse_only() {
     if [ "$IS_WINDOWS" == true ]; then
