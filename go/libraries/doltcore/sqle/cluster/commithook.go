@@ -115,10 +115,11 @@ var errHeartbeatRejected error = errors.New("standby did not accept the heartbea
 
 const defaultHeartbeatTimeout = 5 * time.Second
 
-// Opening the standby can take longer than a heartbeat, for example to
-// connect across regions, but an open that does not finish in this time is
-// treated as failed so that it cannot hang the replicate thread.
-const defaultDestDBOpenTimeout = 1 * time.Minute
+// Opening the standby resolves its name, establishes a connection and
+// authenticates, so it gets longer than a heartbeat RPC over an established
+// connection. The replicate thread waits on the open, and new writes do not
+// cancel it, so keep this short.
+const defaultDestDBOpenTimeout = 15 * time.Second
 
 const heartbeatFailureLogInterval = 1 * time.Minute
 

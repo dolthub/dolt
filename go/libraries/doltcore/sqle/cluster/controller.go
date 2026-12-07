@@ -1416,8 +1416,11 @@ func (c *Controller) replicationServiceDialOptions() []grpc.DialOption {
 
 	ret = append(ret, grpc.WithPerRPCCredentials(c.grpcCreds))
 
-	// Use the failure-driven re-resolving load-balancing policy.
+	// Use the failure-driven re-resolving load-balancing policy. Do not
+	// look up a service config in DNS: one found there would replace this
+	// default, and the lookup slows every name resolution.
 	ret = append(ret, grpc.WithDefaultServiceConfig(grpcreresolve.ServiceConfigJSON))
+	ret = append(ret, grpc.WithDisableServiceConfig())
 
 	return ret
 }
