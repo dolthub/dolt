@@ -1337,3 +1337,32 @@ EOF
   output="$stderr" log_output_has "\[Error\] \[Entrypoint\] Failed to create user 'testuser':"
   log_output_has "Remove this container with 'docker rm -f"
 }
+
+# bats test_tags=no_lambda
+@test "docker-entrypoint: --help and --version exit without starting the server" {
+  run timeout 60 docker run --rm -e DOLT_SERVER_TIMEOUT=10 "$TEST_IMAGE" --help
+  [ $status -eq 0 ]
+  [[ "$output" =~ "dolt sql-server - Start a MySQL-compatible server." ]] || false
+  [[ ! "$output" =~ "Starting Dolt server" ]] || false
+
+  run timeout 60 docker run --rm -e DOLT_SERVER_TIMEOUT=10 "$TEST_IMAGE" -h
+  [ $status -eq 0 ]
+  [[ "$output" =~ "dolt sql-server - Start a MySQL-compatible server." ]] || false
+
+  run timeout 60 docker run --rm -e DOLT_SERVER_TIMEOUT=10 "$TEST_IMAGE" --version
+  [ $status -eq 0 ]
+  [[ "$output" =~ "dolt version" ]] || false
+  [[ ! "$output" =~ "Starting Dolt server" ]] || false
+}
+
+# bats test_tags=no_lambda
+@test "docker-entrypoint: non-flag arguments run as a command instead of the server" {
+  run timeout 60 docker run --rm -e DOLT_SERVER_TIMEOUT=10 "$TEST_IMAGE" dolt version
+  [ $status -eq 0 ]
+  [[ "$output" =~ "dolt version" ]] || false
+  [[ ! "$output" =~ "Starting Dolt server" ]] || false
+
+  run timeout 60 docker run --rm "$TEST_IMAGE" sh -c 'echo entrypoint-passthrough'
+  [ $status -eq 0 ]
+  [[ "$output" =~ "entrypoint-passthrough" ]] || false
+}
