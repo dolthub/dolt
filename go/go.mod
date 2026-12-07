@@ -30,7 +30,7 @@ require (
 	github.com/dolthub/eventsapi_schema v0.0.0-20261119125135-6b30707d614f
 	github.com/dolthub/file-locks v0.1.2
 	github.com/dolthub/flatbuffers/v23 v23.3.3-dh.2
-	github.com/dolthub/go-mysql-server v0.20.1-0.20261204225830-7d4864597635
+	github.com/dolthub/go-mysql-server v0.20.1-0.20261207181440-836140169e17
 	github.com/dolthub/gozstd v0.0.0-20240423170813-23a2903bca63
 	github.com/dolthub/ishell v0.0.0-20261202005506-c5766d7c6533
 	github.com/dolthub/readline v0.0.0-20261202004059-b917598eddea
