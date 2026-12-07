@@ -633,7 +633,9 @@ lines terminated by '\n'
     [ $status -ne 0 ]
     [[ $output =~ "missing.csv" ]] || false
 
-    if [ "$(id -u)" -ne 0 ]; then
+    # Root, and on Windows an administrator, can read files that deny it access. Go opens files for reading with
+    # backup semantics on Windows, so the runner's admin account reads through a deny ACL.
+    if [ "$(id -u)" -ne 0 ] && [ "$IS_WINDOWS" != true ]; then
         printf '0,0,0\n' > unreadable.csv
         deny_all_access unreadable.csv
         run dolt sql --local-infile -q "load data local infile 'unreadable.csv' into table t fields terminated by ','"
