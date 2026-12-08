@@ -10,14 +10,48 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  plan:
+    name: Plan bats shards
+    runs-on: ubuntu-22.04
+    outputs:
+      shard_plan: ${{ steps.shards.outputs.shard_plan }}
+    steps:
+      - uses: actions/checkout@v6
+      # Deals every bats file, largest by test count first, to the shard with the fewest tests so far.
+      - name: Split bats files into shards
+        id: shards
+        working-directory: ./integration-tests/bats
+        env:
+          BATS_SHARDS: 4
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import glob, json, os, re
+
+          shard_count = int(os.environ["BATS_SHARDS"])
+          test_counts = {
+              path: len(re.findall(r"^@test", open(path, encoding="utf-8", errors="replace").read(), re.M))
+              for path in glob.glob("*.bats")
+          }
+          shards = [{"tests": 0, "files": []} for _ in range(shard_count)]
+          for path in sorted(test_counts, key=lambda p: (-test_counts[p], p)):
+              smallest = min(shards, key=lambda s: s["tests"])
+              smallest["tests"] += test_counts[path]
+              smallest["files"].append(path)
+          include = [{"shard": i + 1, "files": " ".join(sorted(s["files"]))} for i, s in enumerate(shards)]
+          print("shard_plan=" + json.dumps({"include": include}))
+          EOF
+
   test:
-    name: Bats tests
+    name: Bats tests (macos, shard ${{ matrix.shard }})
+    needs: plan
     defaults:
       run:
         shell: bash
     runs-on: macos-latest
+    timeout-minutes: 120
     strategy:
-      fail-fast: true
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.shard_plan) }}
     env:
       use_credentials: ${{ secrets.AWS_SECRET_ACCESS_KEY != '' && secrets.AWS_ACCESS_KEY_ID != '' }}
     steps:
@@ -96,13 +130,13 @@ jobs:
           echo "runtime_jar=$runtime_jar" >> $GITHUB_OUTPUT
       - name: Check expect
         run: expect -v
-      - name: Test all Mac
+      - name: Test shard
         env:
           SQL_ENGINE: "local-engine"
           PARQUET_RUNTIME_JAR: ${{ steps.parquet_cli.outputs.runtime_jar }}
           BATS_TEST_RETRIES: "3"
         run: |
-          bats --tap $BATS_FILTER .
+          bats --tap $BATS_FILTER ${{ matrix.files }}
         working-directory: ./integration-tests/bats
 
   report-bats-failure:
