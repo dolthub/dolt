@@ -426,7 +426,8 @@ func (tx *DoltTransaction) commitHeads(
 				}
 			}
 
-			if err := tx.validateWorkingSetForCommit(ctx, ws, ff); err != nil {
+			force := change.commit != nil && change.commit.Force
+			if err := tx.validateWorkingSetForCommit(ctx, ws, ff, force); err != nil {
 				return nil, nil, err
 			}
 
@@ -437,7 +438,7 @@ func (tx *DoltTransaction) commitHeads(
 				if err != nil {
 					return nil, nil, err
 				}
-				if err := tx.validateWorkingSetForCommit(ctx, ws, ff); err != nil {
+				if err := tx.validateWorkingSetForCommit(ctx, ws, ff, pending.Force); err != nil {
 					return nil, nil, err
 				}
 			}
@@ -657,11 +658,13 @@ const (
 // The justification for this behavior is that we want to protect the working
 // set from constraint violations with the above settings.
 // TODO: should this validate staged as well?
-func (tx *DoltTransaction) validateWorkingSetForCommit(ctx *sql.Context, workingSet *doltdb.WorkingSet, isFf ffMerge) error {
+func (tx *DoltTransaction) validateWorkingSetForCommit(ctx *sql.Context, workingSet *doltdb.WorkingSet, isFf ffMerge, force bool) error {
 	forceTransactionCommit, err := ctx.GetSessionVariable(ctx, ForceTransactionCommit)
 	if err != nil {
 		return err
 	}
+
+	forceCommit := force || forceTransactionCommit.(int8) == 1
 
 	allowCommitConflicts, err := ctx.GetSessionVariable(ctx, AllowCommitConflicts)
 	if err != nil {
@@ -699,8 +702,8 @@ func (tx *DoltTransaction) validateWorkingSetForCommit(ctx *sql.Context, working
 		}
 
 		// If there were conflicts before merge with the persisted working set, whether we allow it to be committed is a
-		// session setting
-		if !(allowCommitConflicts.(int8) == 1 || forceTransactionCommit.(int8) == 1) {
+		// session setting or per-commit --force flag.
+		if !(allowCommitConflicts.(int8) == 1 || forceCommit) {
 			rollbackErr := tx.rollback(ctx)
 			if rollbackErr != nil {
 				return rollbackErr
@@ -728,7 +731,7 @@ func (tx *DoltTransaction) validateWorkingSetForCommit(ctx *sql.Context, working
 
 		// TODO: We need to add more granularity in terms of what types of constraint violations can be committed. For example,
 		// in the case of foreign_key_checks=0 you should be able to commit foreign key violations.
-		if forceTransactionCommit.(int8) != 1 {
+		if !forceCommit {
 			tablesWithViolations, err := doltdb.TablesWithConstraintViolations(ctx, workingRoot)
 			if err != nil {
 				return err
