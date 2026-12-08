@@ -271,19 +271,6 @@ func TablesWithIntroducedConflictsAndViolations(ctx context.Context, from, to do
 			return nil, nil, err
 		}
 
-		fromArtHash, err := fromArt.HashOf()
-		if err != nil {
-			return nil, nil, err
-		}
-
-		toArtHash, err := toArt.HashOf()
-		if err != nil {
-			return nil, nil, err
-		}
-
-		if fromArtHash == toArtHash {
-			continue
-		}
 
 		fromMap := durable.ProllyMapFromArtifactIndex(fromArt)
 		toMap := durable.ProllyMapFromArtifactIndex(toArt)
