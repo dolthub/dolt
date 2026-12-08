@@ -17,6 +17,7 @@ package dtablefunctions
 import (
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
@@ -43,11 +44,13 @@ type QueryDiffTableFunction struct {
 	query1   sql.Expression
 	query2   sql.Expression
 
-	engine  *gms.Engine
-	plan1   sql.Node
-	plan2   sql.Node
-	schema1 sql.Schema
-	schema2 sql.Schema
+	engine            *gms.Engine
+	plan1             sql.Node
+	plan2             sql.Node
+	schema1           sql.Schema
+	schema2           sql.Schema
+	primaryKeyIndexes []int
+	isKeyed           bool
 }
 
 // NewInstance creates a new instance of the TableFunction.
@@ -115,6 +118,8 @@ func (tf *QueryDiffTableFunction) analyzeQuery(query sql.Expression) (sql.Schema
 	return plan.Schema(tf.ctx), plan, nil
 }
 
+// analyzeQueries analyzes both input queries, builds the output schema, and
+// determines the primary key column indexes used for diffing.
 func (tf *QueryDiffTableFunction) analyzeQueries() error {
 	var err error
 	if tf.schema1, tf.plan1, err = tf.analyzeQuery(tf.query1); err != nil {
@@ -136,6 +141,30 @@ func (tf *QueryDiffTableFunction) analyzeQueries() error {
 		tf.sqlSch[idx].Source = "query_diff"
 		tf.sqlSch[idx].Name = "to_" + tf.sqlSch[idx].Name
 	}
+	if slices.EqualFunc(tf.schema1, tf.schema2, func(a, b *sql.Column) bool {
+		return strings.EqualFold(a.Name, b.Name) && a.Type.Equals(b.Type)
+	}) {
+		leftOrderer, leftOK := tf.plan1.(sql.PrimaryKeyOrderer)
+		rightOrderer, rightOK := tf.plan2.(sql.PrimaryKeyOrderer)
+		if leftOK && rightOK {
+			leftKeys, ok, err := leftOrderer.PrimaryKeyOrder(tf.ctx)
+			if err != nil {
+				return err
+			}
+			if ok {
+				rightKeys, ok, err := rightOrderer.PrimaryKeyOrder(tf.ctx)
+				if err != nil {
+					return err
+				}
+				if ok && slices.Equal(leftKeys, rightKeys) {
+					tf.primaryKeyIndexes = leftKeys
+					tf.isKeyed = true
+					return nil
+				}
+			}
+		}
+	}
+	tf.isKeyed = tf.schema1.Equals(tf.schema2) && len(sql.NewPrimaryKeySchema(tf.schema1).PkOrdinals) == 0
 	return nil
 }
 
@@ -193,8 +222,8 @@ func (tf *QueryDiffTableFunction) Children() []sql.Node {
 func (tf *QueryDiffTableFunction) compareRows(ctx *sql.Context, pkOrds []int, row1, row2 sql.Row) (int, bool, error) {
 	var cmp int
 	var err error
-	for i, pkOrd := range pkOrds {
-		cmp, err = tf.schema1[i].Type.Compare(ctx, row1[pkOrd], row2[pkOrd])
+	for _, pkOrd := range pkOrds {
+		cmp, err = tf.schema1[pkOrd].Type.Compare(ctx, row1[pkOrd], row2[pkOrd])
 		if err != nil {
 			return 0, false, err
 		}
@@ -226,29 +255,10 @@ func (tf *QueryDiffTableFunction) RowIter(ctx *sql.Context, _ sql.Row) (sql.RowI
 	if err != nil {
 		return nil, err
 	}
-	if !tf.schema1.Equals(tf.schema2) && !keyedSchemasMatch(tf.schema1, tf.schema2) {
+	if !tf.isKeyed {
 		return tf.keylessRowIter(ctx, iter1, iter2)
 	}
 	return tf.pkRowIter(ctx, iter1, iter2)
-}
-
-// keyedSchemasMatch reports whether |sch1| and |sch2| project the same
-// columns with the same types and primary key, ignoring which table or
-// database each column comes from. This lets queries over different tables or
-// databases be diffed by primary key.
-func keyedSchemasMatch(sch1, sch2 sql.Schema) bool {
-	if len(sch1) != len(sch2) {
-		return false
-	}
-	hasPk := false
-	for i := range sch1 {
-		c1, c2 := sch1[i], sch2[i]
-		if !strings.EqualFold(c1.Name, c2.Name) || c1.PrimaryKey != c2.PrimaryKey || !c1.Type.Equals(c2.Type) {
-			return false
-		}
-		hasPk = hasPk || c1.PrimaryKey
-	}
-	return hasPk
 }
 
 // keylessRowIter uses the entire row for difference comparison
@@ -281,21 +291,16 @@ func (tf *QueryDiffTableFunction) keylessRowIter(ctx *sql.Context, iter1, iter2 
 	return sql.RowsToRowIter(results...), nil
 }
 
-// pkRowIter uses primary keys to do an efficient row comparison
+// pkRowIter merges |iter1| and |iter2|, ordered by |tf.primaryKeyIndexes|,
+// into added, deleted, and modified rows.
 func (tf *QueryDiffTableFunction) pkRowIter(ctx *sql.Context, iter1, iter2 sql.RowIter) (sql.RowIter, error) {
 	var results []sql.Row
 	var newRow sql.Row
 	row1, err1 := iter1.Next(ctx)
 	row2, err2 := iter2.Next(ctx)
-	var pkOrds []int
-	for i, col := range tf.schema1 {
-		if col.PrimaryKey {
-			pkOrds = append(pkOrds, i)
-		}
-	}
 	nilRow := make(sql.Row, len(tf.schema1))
 	for err1 == nil && err2 == nil {
-		cmp, d, err := tf.compareRows(ctx, pkOrds, row1, row2)
+		cmp, d, err := tf.compareRows(ctx, tf.primaryKeyIndexes, row1, row2)
 		if err != nil {
 			return nil, err
 		}

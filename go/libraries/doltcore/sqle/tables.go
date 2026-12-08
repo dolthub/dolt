@@ -85,6 +85,7 @@ func init() {
 }
 
 var _ dtables.VersionableTable = (*DoltTable)(nil)
+var _ sql.PrimaryKeyOrderedTable = (*DoltTable)(nil)
 
 // DoltTable implements the sql.Table interface and gives access to dolt table rows and schema.
 type DoltTable struct {
@@ -774,6 +775,11 @@ func (t *DoltTable) DataLength(ctx *sql.Context) (uint64, error) {
 // RowCount implements the sql.StatisticsTable interface.
 func (t *DoltTable) RowCount(ctx *sql.Context) (uint64, bool, error) {
 	return t.numRows(ctx)
+}
+
+// IsPrimaryKeyOrdered implements [sql.PrimaryKeyOrderedTable].
+func (t *DoltTable) IsPrimaryKeyOrdered() bool {
+	return true
 }
 
 func (t *DoltTable) PrimaryKeySchema(ctx *sql.Context) sql.PrimaryKeySchema {
