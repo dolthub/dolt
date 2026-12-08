@@ -12,7 +12,7 @@ on:
     - cron: '0 1 * * *'
 
 concurrency:
-  group: ci-bats-mac-nightly
+  group: ci-bats-mac-${{ inputs.ref || 'nightly' }}
   cancel-in-progress: true
 
 jobs:
@@ -153,7 +153,8 @@ jobs:
     name: Report Bats MacOS Failure via Email
     needs: test
     runs-on: ubuntu-22.04
-    if: always() && (needs.test.result == 'failure')
+    # Release validation reports through the release run instead.
+    if: always() && (needs.test.result == 'failure') && inputs.ref == ''
     steps:
       - uses: actions/checkout@v6
       - name: Configure AWS Credentials
