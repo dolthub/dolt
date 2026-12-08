@@ -132,6 +132,8 @@ type RootValue interface {
 	SetFeatureVersion(v FeatureVersion) (RootValue, error)
 	// SetTableHash sets the table with the given case-sensitive name to the new hash, and returns a new root.
 	SetTableHash(ctx context.Context, tName TableName, h hash.Hash) (RootValue, error)
+	// TableAddressMap returns the prolly.AddressMap storing all tables in this root across all schemas.
+	TableAddressMap(ctx context.Context) (prolly.AddressMap, error)
 	// TableListHash returns a unique digest of the list of table names
 	TableListHash() uint64
 	// VRW returns this root's ValueReadWriter.
@@ -470,6 +472,10 @@ func GetAllSchemas(ctx context.Context, root RootValue) (map[TableName]schema.Sc
 	}
 
 	return m, nil
+}
+
+func (root *rootValue) TableAddressMap(ctx context.Context) (prolly.AddressMap, error) {
+	return root.st.GetAddressMap(root.vrw, root.ns)
 }
 
 func (root *rootValue) TableListHash() uint64 {
