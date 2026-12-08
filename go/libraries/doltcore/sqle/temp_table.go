@@ -299,7 +299,7 @@ func (t *TempTable) PartitionRows(ctx *sql.Context, partition sql.Partition) (sq
 }
 
 func (t *TempTable) PartitionValueRowWriter(ctx *sql.Context, partition sql.Partition, columnIds sql.ColSet) (sql.ValueRowWriter, error) {
-	return partitionRows(ctx, t.table, nil, partition, columnIds)
+	return partitionRows(ctx, t.table, nil, partition, columnIds, nil)
 }
 
 func (t *TempTable) IndexedAccess(ctx *sql.Context, lookup sql.IndexLookup) sql.IndexedTable {

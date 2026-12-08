@@ -27,12 +27,14 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env/actions"
 	"github.com/dolthub/dolt/go/libraries/doltcore/ref"
+	"github.com/dolthub/dolt/go/libraries/doltcore/rowjournal"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqlserver"
 	"github.com/dolthub/dolt/go/libraries/utils/argparser"
 	"github.com/dolthub/dolt/go/libraries/utils/config"
 	"github.com/dolthub/dolt/go/libraries/utils/filesys"
 	"github.com/dolthub/dolt/go/store/datas"
+	"github.com/dolthub/dolt/go/store/hash"
 )
 
 var (
@@ -176,6 +178,7 @@ func renameBranch(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *argpar
 		}
 		return err
 	}
+	dsess.RecordRefUpdate(ctx, dbName, rowjournal.RefRename, ref.NewBranchRef(oldBranchName), ref.NewBranchRef(newBranchName), hash.Hash{}, hash.Hash{})
 
 	// The current branch on CLI can be deleted as user can be on different branch on SQL and delete it from SQL session.
 	// To update current head info on RepoState, we need DoltEnv to load CLI environment.
@@ -281,6 +284,10 @@ func deleteBranches(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *argp
 		}, rsc)
 		if err != nil {
 			return err
+		}
+
+		if !apr.Contains(cli.RemoteParam) {
+			dsess.RecordRefUpdate(ctx, dbName, rowjournal.RefDelete, ref.NewBranchRef(branchName), nil, hash.Hash{}, hash.Hash{})
 		}
 
 		// Drop this session's state for the branch, so that it doesn't try to commit changes to it. If the session has
@@ -463,6 +470,8 @@ func createNewBranch(ctx *sql.Context, dbName string, dbData env.DbData[*sql.Con
 	if err != nil {
 		return err
 	}
+	baseDbName, _ := doltdb.SplitRevisionDbName(ctx.GetCurrentDatabase())
+	dsess.RecordRefUpdate(ctx, baseDbName, rowjournal.RefCreate, ref.NewBranchRef(branchName), nil, hash.Hash{}, hash.Hash{})
 
 	if setTrackUpstream {
 		// at this point new branch is created

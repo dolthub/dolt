@@ -21,6 +21,7 @@ import (
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
+	"github.com/dolthub/dolt/go/libraries/doltcore/rowjournal"
 	"github.com/dolthub/dolt/go/libraries/utils/filesys"
 	"github.com/dolthub/dolt/go/libraries/utils/keymutex"
 	"github.com/dolthub/dolt/go/store/types"
@@ -124,6 +125,9 @@ type DoltDatabaseProvider interface {
 	TxLocks() keymutex.Keymutex
 	// BranchOps returns the per-engine BranchOps, through which branches are created and deleted.
 	BranchOps() *BranchOps
+	// RowJournal returns the per-engine journal of transactions, row locks and row writes, or nil if this provider
+	// doesn't keep one.
+	RowJournal() *rowjournal.Journal
 }
 
 type SessionDatabaseBranchSpec struct {
