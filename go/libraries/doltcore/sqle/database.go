@@ -2538,9 +2538,20 @@ func (db Database) RenameTable(ctx *sql.Context, oldName, newName string) error 
 		return ErrInvalidTableName.New(newName)
 	}
 
-	oldNameWithSchema, _, exists, err := resolve.Table(ctx, root, oldName)
-	if err != nil {
-		return err
+	var oldNameWithSchema doltdb.TableName
+	var exists bool
+	if db.schemaName != "" {
+		var resolvedName string
+		_, resolvedName, exists, err = doltdb.GetTableInsensitive(ctx, root, doltdb.TableName{Schema: db.schemaName, Name: oldName})
+		if err != nil {
+			return err
+		}
+		oldNameWithSchema = doltdb.TableName{Schema: db.schemaName, Name: resolvedName}
+	} else {
+		oldNameWithSchema, _, exists, err = resolve.Table(ctx, root, oldName)
+		if err != nil {
+			return err
+		}
 	}
 
 	if !exists {
