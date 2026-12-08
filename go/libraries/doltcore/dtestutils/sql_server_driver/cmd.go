@@ -39,7 +39,9 @@ var DelvePath string
 const TestUserName = "Bats Tests"
 const TestEmailAddress = "bats@email.fake"
 
-const ConnectAttempts = 50
+// ConnectTimeout is how long OpenDB and ConnectDB wait for a server to accept connections. Slow CI machines can take
+// several seconds to start one.
+const ConnectTimeout = 30 * time.Second
 const RetrySleepDuration = 50 * time.Millisecond
 
 const EnvDoltBinPath = "DOLT_BIN_PATH"
@@ -508,15 +510,7 @@ func GetDSN(user, password, name, host string, port int, driverParams map[string
 
 func OpenDB(connector driver.Connector) (*sql.DB, error) {
 	db := sql.OpenDB(connector)
-	var err error
-	for i := 0; i < ConnectAttempts; i++ {
-		err = db.Ping()
-		if err == nil {
-			return db, nil
-		}
-		time.Sleep(RetrySleepDuration)
-	}
-	if err != nil {
+	if err := pingUntilReady(db); err != nil {
 		return nil, err
 	}
 	return db, nil
@@ -528,17 +522,21 @@ func ConnectDB(user, password, name, host string, port int, params map[string]st
 	if err != nil {
 		return nil, err
 	}
-	for i := 0; i < ConnectAttempts; i++ {
-		err = db.Ping()
-		if err == nil {
-			return db, nil
-		}
-		time.Sleep(RetrySleepDuration)
-	}
-	if err != nil {
+	if err := pingUntilReady(db); err != nil {
 		return nil, err
 	}
 	return db, nil
+}
+
+func pingUntilReady(db *sql.DB) error {
+	deadline := time.Now().Add(ConnectTimeout)
+	for {
+		err := db.Ping()
+		if err == nil || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(RetrySleepDuration)
+	}
 }
 
 type connectRetryAttemptKeyType int
