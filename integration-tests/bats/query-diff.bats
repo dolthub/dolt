@@ -59,15 +59,12 @@ teardown() {
 @test "query-diff: other table" {
     run dolt query-diff "select * from t;" "select * from tt;"
     [ "$status" -eq 0 ]
-    [ "${#lines[@]}" -eq 10 ]
+    [ "${#lines[@]}" -eq 7 ]
     [[ "${lines[0]}" =~ "+--------+--------+------+------+-----------+" ]] || false
     [[ "${lines[1]}" =~ "| from_i | from_j | to_i | to_j | diff_type |" ]] || false
     [[ "${lines[2]}" =~ "+--------+--------+------+------+-----------+" ]] || false
-    [[ "${lines[3]}" =~ "| 1      | 1      | NULL | NULL | deleted   |" ]] || false
-    [[ "${lines[4]}" =~ "| 2      | 10     | NULL | NULL | deleted   |" ]] || false
+    [[ "${lines[3]}" =~ "| 2      | 10     | 2    | 2    | modified  |" ]] || false
+    [[ "${lines[4]}" =~ "| NULL   | NULL   | 3    | 3    | added     |" ]] || false
     [[ "${lines[5]}" =~ "| 4      | 4      | NULL | NULL | deleted   |" ]] || false
-    [[ "${lines[6]}" =~ "| NULL   | NULL   | 1    | 1    | added     |" ]] || false
-    [[ "${lines[7]}" =~ "| NULL   | NULL   | 2    | 2    | added     |" ]] || false
-    [[ "${lines[8]}" =~ "| NULL   | NULL   | 3    | 3    | added     |" ]] || false
-    [[ "${lines[9]}" =~ "+--------+--------+------+------+-----------+" ]] || false
+    [[ "${lines[6]}" =~ "+--------+--------+------+------+-----------+" ]] || false
 }

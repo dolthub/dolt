@@ -1477,7 +1477,7 @@ var DoltOnlyRevisionTableFunctionPrivilegeTests = []queries.UserPrivilegeTest{
 				User:     "tester",
 				Host:     "localhost",
 				Query:    "SELECT * FROM dolt_query_diff('SELECT pk FROM test limit 1', 'SELECT pk FROM test2 limit 1');",
-				Expected: []sql.Row{{1, nil, "deleted"}, {nil, 1, "added"}},
+				Expected: []sql.Row{},
 			},
 			{
 				User:     "tester",
@@ -1527,13 +1527,10 @@ var DoltOnlyRevisionTableFunctionPrivilegeTests = []queries.UserPrivilegeTest{
 				ExpectedErr: sql.ErrDatabaseAccessDeniedForUser,
 			},
 			{
-				User:  "tester",
-				Host:  "localhost",
-				Query: "SELECT * FROM dolt_query_diff('SELECT pk FROM mydb.test', 'SELECT pk FROM test');",
-				Expected: []sql.Row{
-					{1, nil, "deleted"}, {2, nil, "deleted"},
-					{nil, 1, "added"}, {nil, 2, "added"},
-				},
+				User:     "tester",
+				Host:     "localhost",
+				Query:    "SELECT * FROM dolt_query_diff('SELECT pk FROM mydb.test', 'SELECT pk FROM test');",
+				Expected: []sql.Row{},
 			},
 			{
 				User:        "tester",
@@ -1566,15 +1563,10 @@ var DoltOnlyRevisionTableFunctionPrivilegeTests = []queries.UserPrivilegeTest{
 				Expected: []sql.Row{{types.NewOkResult(0)}},
 			},
 			{
-				User:  "tester",
-				Host:  "localhost",
-				Query: "SELECT * FROM dolt_query_diff('SELECT pk, col1 FROM otherdb.other_table', 'SELECT pk, col1 FROM mydb.test');",
-				Expected: []sql.Row{
-					{1, "other1", nil, nil, "deleted"},
-					{2, "other2", nil, nil, "deleted"},
-					{nil, nil, 1, "first row", "added"},
-					{nil, nil, 2, "second row", "added"},
-				},
+				User:     "tester",
+				Host:     "localhost",
+				Query:    "SELECT * FROM dolt_query_diff('SELECT pk, col1 FROM otherdb.other_table', 'SELECT pk, col1 FROM mydb.test');",
+				Expected: []sql.Row{{1, "other1", 1, "first row", "modified"}, {2, "other2", 2, "second row", "modified"}},
 			},
 			{
 				User:  "tester",

@@ -7784,13 +7784,8 @@ var QueryDiffTableScriptTests = []queries.ScriptTest{
 				Expected: []sql.Row{},
 			},
 			{
-				Query: "SELECT * FROM dolt_query_diff('SELECT * FROM t', 'SELECT * FROM tt');",
-				Expected: []sql.Row{
-					{1, 1, nil, nil, "deleted"},
-					{2, 2, nil, nil, "deleted"},
-					{nil, nil, 1, 1, "added"},
-					{nil, nil, 2, 3, "added"},
-				},
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM t', 'SELECT * FROM tt');",
+				Expected: []sql.Row{{2, 2, 2, 3, "modified"}},
 			},
 			{
 				Query:    "COMMIT;",
@@ -7891,6 +7886,143 @@ var QueryDiffTableScriptTests = []queries.ScriptTest{
 					'SELECT SUM(d) AS total FROM t AS OF HEAD',
 					'SELECT SUM(d) AS total FROM t');`,
 				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/11621
+		Name: "dolt_query_diff across tables and databases with matching keyed schemas",
+		SetUpScript: []string{
+			"CREATE TABLE t (i INT PRIMARY KEY, j INT NOT NULL DEFAULT 0);",
+			"INSERT INTO t VALUES (1, 1), (2, 2), (3, 3);",
+			"CREATE TABLE tt (i INT PRIMARY KEY, j INT NULL);",
+			"INSERT INTO tt VALUES (1, 1), (2, NULL), (4, 4);",
+			"CREATE TABLE t_bigint (i BIGINT PRIMARY KEY, j INT);",
+			"INSERT INTO t_bigint VALUES (1, 1);",
+			"CREATE TABLE t_strpk (n INT, id VARCHAR(20) PRIMARY KEY);",
+			"INSERT INTO t_strpk VALUES (1, 'a'), (2, 'b');",
+			"CREATE TABLE tt_strpk (n INT, id VARCHAR(20) PRIMARY KEY);",
+			"INSERT INTO tt_strpk VALUES (1, 'a'), (3, 'c');",
+			"CREATE TABLE t_keyless (i INT, j INT);",
+			"INSERT INTO t_keyless VALUES (1, 1), (2, 2);",
+			"CREATE TABLE tt_keyless (i INT, j INT);",
+			"INSERT INTO tt_keyless VALUES (1, 1), (2, 3);",
+			"CREATE TABLE t_idx (i INT PRIMARY KEY, x INT, KEY idx_x (x));",
+			"INSERT INTO t_idx VALUES (1, 30), (2, 10);",
+			"CREATE TABLE tt_idx (i INT PRIMARY KEY, x INT);",
+			"INSERT INTO tt_idx VALUES (1, 30), (2, 10);",
+			"CREATE DATABASE otherdb;",
+			"CREATE TABLE otherdb.t (i INT PRIMARY KEY, j INT);",
+			"INSERT INTO otherdb.t VALUES (1, 1), (2, 5), (3, 3);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM t', 'SELECT * FROM tt');",
+				Expected: []sql.Row{{2, 2, 2, nil, "modified"}, {3, 3, nil, nil, "deleted"}, {nil, nil, 4, 4, "added"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM t', 'SELECT * FROM otherdb.t');",
+				Expected: []sql.Row{{2, 2, 2, 5, "modified"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM t a', 'SELECT * FROM t b WHERE i < 3');",
+				Expected: []sql.Row{{3, 3, nil, nil, "deleted"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT i AS id, j FROM t WHERE i < 3', 'SELECT I AS ID, j FROM tt WHERE i < 3');",
+				Expected: []sql.Row{{2, 2, 2, nil, "modified"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM (SELECT * FROM t) s1', 'SELECT * FROM (SELECT * FROM otherdb.t) s2');",
+				Expected: []sql.Row{{2, 2, 2, 5, "modified"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM t_strpk', 'SELECT * FROM tt_strpk');",
+				Expected: []sql.Row{{2, "b", nil, nil, "deleted"}, {nil, nil, 3, "c", "added"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT i, j FROM t WHERE i = 1', 'SELECT i, j AS k FROM tt WHERE i = 1');",
+				Expected: []sql.Row{{1, 1, nil, nil, "deleted"}, {nil, nil, 1, 1, "added"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT i FROM t WHERE i = 1', 'SELECT i, j FROM tt WHERE i = 1');",
+				Expected: []sql.Row{{1, nil, nil, "deleted"}, {nil, 1, 1, "added"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM t WHERE i = 1', 'SELECT * FROM t_bigint WHERE i = 1');",
+				Expected: []sql.Row{{1, 1, nil, nil, "deleted"}, {nil, nil, int64(1), 1, "added"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT j FROM t WHERE i < 3', 'SELECT j FROM tt WHERE i < 3');",
+				Expected: []sql.Row{{1, nil, "deleted"}, {2, nil, "deleted"}, {nil, 1, "added"}, {nil, nil, "added"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM t_keyless', 'SELECT * FROM tt_keyless');",
+				Expected: []sql.Row{{1, 1, nil, nil, "deleted"}, {2, 2, nil, nil, "deleted"}, {nil, nil, 1, 1, "added"}, {nil, nil, 2, 3, "added"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM t WHERE i = 1', 'SELECT * FROM tt_keyless WHERE i = 1');",
+				Expected: []sql.Row{{1, 1, nil, nil, "deleted"}, {nil, nil, 1, 1, "added"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM t WHERE i < 3 ORDER BY i DESC', 'SELECT * FROM tt WHERE i < 3 ORDER BY i ASC');",
+				Expected: []sql.Row{{2, 2, nil, nil, "deleted"}, {1, 1, nil, nil, "deleted"}, {nil, nil, 1, 1, "added"}, {nil, nil, 2, nil, "added"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM t LIMIT 2 OFFSET 1', 'SELECT * FROM tt LIMIT 2 OFFSET 1');",
+				Expected: []sql.Row{{2, 2, 2, nil, "modified"}, {3, 3, nil, nil, "deleted"}, {nil, nil, 4, 4, "added"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM t WHERE i IN (3, 1)', 'SELECT * FROM tt WHERE i IN (4, 1)');",
+				Expected: []sql.Row{{3, 3, nil, nil, "deleted"}, {nil, nil, 4, 4, "added"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM t_idx WHERE x > 0', 'SELECT * FROM tt_idx WHERE x > 0');",
+				Expected: []sql.Row{{2, 10, nil, nil, "deleted"}, {1, 30, nil, nil, "deleted"}, {nil, nil, 1, 30, "added"}, {nil, nil, 2, 10, "added"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM t_idx WHERE x > 0', 'SELECT * FROM t_idx WHERE x > 10');",
+				Expected: []sql.Row{{2, 10, nil, nil, "deleted"}, {1, 30, nil, nil, "deleted"}, {nil, nil, 1, 30, "added"}},
+			},
+			{
+				Query:    "SELECT diff_type, COUNT(*) FROM dolt_query_diff('SELECT commit_hash FROM dolt_log', 'SELECT commit_hash FROM otherdb.dolt_log') GROUP BY diff_type ORDER BY diff_type;",
+				Expected: []sql.Row{{"added", 1}, {"deleted", 2}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/11621
+		Name: "dolt_query_diff across tables with composite primary keys",
+		SetUpScript: []string{
+			"CREATE TABLE comp1 (a INT, b INT, v INT, PRIMARY KEY (a, b));",
+			"INSERT INTO comp1 VALUES (1, 2, 10), (2, 1, 20), (3, 1, 30);",
+			"CREATE TABLE comp2 (a INT, b INT, v INT, PRIMARY KEY (a, b));",
+			"INSERT INTO comp2 VALUES (1, 2, 10), (1, 3, 15), (2, 1, 25);",
+			"CREATE TABLE comp_rev (a INT, b INT, v INT, PRIMARY KEY (b, a));",
+			"INSERT INTO comp_rev VALUES (1, 2, 10), (2, 1, 20);",
+			"CALL dolt_commit('-Am', 'base');",
+			"UPDATE comp_rev SET v = 25 WHERE a = 2 AND b = 1;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM comp1', 'SELECT * FROM comp2');",
+				Expected: []sql.Row{{nil, nil, nil, 1, 3, 15, "added"}, {2, 1, 20, 2, 1, 25, "modified"}, {3, 1, 30, nil, nil, nil, "deleted"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT b, a, v FROM comp1', 'SELECT b, a, v FROM comp2');",
+				Expected: []sql.Row{{nil, nil, nil, 3, 1, 15, "added"}, {1, 2, 20, 1, 2, 25, "modified"}, {1, 3, 30, nil, nil, nil, "deleted"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM comp_rev AS OF HEAD', 'SELECT * FROM comp_rev');",
+				Expected: []sql.Row{{2, 1, 20, 2, 1, 25, "modified"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT * FROM comp1 WHERE a < 3', 'SELECT * FROM comp_rev');",
+				Expected: []sql.Row{{1, 2, 10, nil, nil, nil, "deleted"}, {2, 1, 20, nil, nil, nil, "deleted"}, {nil, nil, nil, 2, 1, 25, "added"}, {nil, nil, nil, 1, 2, 10, "added"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_query_diff('SELECT b, v FROM comp1 WHERE b = 1', 'SELECT b, v FROM comp2 WHERE b = 1');",
+				Expected: []sql.Row{{1, 20, nil, nil, "deleted"}, {1, 30, nil, nil, "deleted"}, {nil, nil, 1, 25, "added"}},
 			},
 		},
 	},
