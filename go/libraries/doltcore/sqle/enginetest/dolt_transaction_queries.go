@@ -5009,6 +5009,120 @@ var MultiDbTransactionTests = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		// https://github.com/dolthub/dolt/issues/12533
+		Name: "dolt_commit refuses when another branch holds transaction writes",
+		SetUpScript: []string{
+			"create table t (id int primary key, v varchar(20));",
+			"insert into t values (1, 'a');",
+			"call dolt_commit('-Am', 'c1');",
+			"call dolt_branch('b2');",
+			"call dolt_checkout('b2');",
+			"insert into t values (9, 'pre');",
+			"call dolt_add('.');",
+			"insert into t values (10, 'unstaged');",
+			"call dolt_checkout('main');",
+			"start transaction;",
+			"insert into t values (3, 'main-txn');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "call dolt_commit('--branch', 'b2', '-m', 'commit b2');",
+				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+			},
+			{
+				Query:    "call dolt_checkout('b2');",
+				Expected: []sql.Row{{0, "Switched to branch 'b2'"}},
+			},
+			{
+				Query:          "call dolt_commit('-m', 'commit b2');",
+				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+			},
+			{
+				Query:          "call dolt_commit('-am', 'commit b2');",
+				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+			},
+			{
+				Query:          "call dolt_commit('--allow-empty', '-m', 'empty b2');",
+				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+			},
+			{
+				Query:          "call dolt_commit('--amend', '-m', 'amended b2');",
+				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+			},
+			{
+				Query:    "commit;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "call dolt_checkout('main');",
+				Expected: []sql.Row{{0, "Switched to branch 'main'"}},
+			},
+			{
+				Query:    "select id from t order by id;",
+				Expected: []sql.Row{{1}, {3}},
+			},
+			{
+				Query:    "select count(*) from dolt_status;",
+				Expected: []sql.Row{{1}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/12533
+		Name: "dolt_commit refuses when another database holds transaction writes",
+		SetUpScript: []string{
+			"create table t (id int primary key, v varchar(20));",
+			"insert into t values (1, 'a');",
+			"call dolt_commit('-Am', 'c1');",
+			"insert into t values (9, 'pre');",
+			"call dolt_add('.');",
+			"create database db2;",
+			"create table db2.t (id int primary key, v varchar(20));",
+			"use db2;",
+			"call dolt_commit('-Am', 'c1');",
+			"use mydb;",
+			"start transaction;",
+			"insert into db2.t values (3, 'other-txn');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "call dolt_commit('-m', 'commit mydb');",
+				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+			},
+			{
+				Query:    "commit;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "select id from db2.t order by id;",
+				Expected: []sql.Row{{3}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/12533
+		Name: "dolt_commit --branch succeeds when only target branch holds transaction writes",
+		SetUpScript: []string{
+			"create table t (id int primary key, v varchar(20));",
+			"insert into t values (1, 'a');",
+			"call dolt_commit('-Am', 'c1');",
+			"call dolt_branch('b2');",
+			"start transaction;",
+			"insert into `mydb/b2`.t values (3, 'target-txn');",
+			"call dolt_commit('--branch', 'b2', '-am', 'commit b2');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select id from `mydb/b2`.t as of 'HEAD' order by id;",
+				Expected: []sql.Row{{1}, {3}},
+			},
+			{
+				Query:    "select message from `mydb/b2`.dolt_log limit 1;",
+				Expected: []sql.Row{{"commit b2"}},
+			},
+		},
+	},
 }
 
 var MultiDbSavepointTests = []queries.TransactionTest{

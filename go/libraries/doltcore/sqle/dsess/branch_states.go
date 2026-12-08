@@ -116,3 +116,16 @@ func (s *branchStates) checkNoOpenWriters() error {
 	}
 	return nil
 }
+
+// hasOtherDirty reports whether any loaded branchState other than |target| has
+// uncommitted SQL transaction changes according to branchState.isDirty.
+func (s *branchStates) hasOtherDirty(target *branchState) bool {
+	for _, heads := range s.byDb {
+		for _, bs := range heads {
+			if bs != target && bs.isDirty() {
+				return true
+			}
+		}
+	}
+	return false
+}

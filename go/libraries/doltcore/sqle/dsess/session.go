@@ -974,21 +974,12 @@ func (d *DoltSession) IsWritingDatabase(dbName string) bool {
 // typically use CommitTransaction, which performs additional checks, instead of this method. CommitTransaction also
 // automatically handles pending changes on multiple heads correctly.
 func (d *DoltSession) CommitWorkingSet(ctx *sql.Context, dbName string, tx sql.Transaction) error {
-	state, ok, err := d.lookupDbState(ctx, dbName)
+	state, err := d.flushBranchState(ctx, dbName)
 	if err != nil {
 		return err
 	}
-	if !ok {
-		return sql.ErrDatabaseNotFound.New(dbName)
-	}
-	if err = state.materializePending(ctx); err != nil {
+	if err := d.checkDirtyBranches(state); err != nil {
 		return err
-	}
-
-	for _, dirty := range d.dirtyWorkingSets() {
-		if dirty != state {
-			return ErrDirtyWorkingSets
-		}
 	}
 
 	_, err = d.commitBranchStates(ctx, []*branchState{state}, tx, nil)
@@ -997,7 +988,7 @@ func (d *DoltSession) CommitWorkingSet(ctx *sql.Context, dbName string, tx sql.T
 
 // DoltCommit commits the currently checked out working set, creating a new dolt commit with the properties given.
 // Clients should typically use CommitTransaction, which performs additional checks, instead of this method.
-// If there are multiple dirty working sets, this method returns ErrDirtyWorkingSets.
+// Only |dbName| may have pending changes, or ErrDirtyWorkingSets is returned.
 // Use DoltCommitMulti to commit multiple across multiple branches in one transaction.
 func (d *DoltSession) DoltCommit(
 	ctx *sql.Context,
@@ -1005,16 +996,37 @@ func (d *DoltSession) DoltCommit(
 	tx sql.Transaction,
 	commit *doltdb.PendingCommit,
 ) (*doltdb.Commit, error) {
-	if len(d.dirtyWorkingSets()) > 1 {
-		return nil, ErrDirtyWorkingSets
+	state, err := d.flushBranchState(ctx, dbName)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.checkDirtyBranches(state); err != nil {
+		return nil, err
 	}
 
-	commits, err := d.DoltCommitMulti(ctx, tx, []string{dbName}, []*doltdb.PendingCommit{commit})
+	commits, err := d.commitBranchStates(ctx, []*branchState{state}, tx, []*doltdb.PendingCommit{commit})
 	if err != nil {
 		return nil, err
 	}
 
 	return commits[0], nil
+}
+
+// checkDirtyBranches checks branchStates.hasOtherDirty and returns
+// ErrDirtyWorkingSets if any branch other than |target| has uncommitted SQL
+// transaction changes.
+//
+// Unlike multi-branch commits that persist every dirty working set together, a
+// single-branch commit ends the active SQL transaction and discards all other
+// in-memory branchState entries. Refusing the commit prevents those
+// transaction writes from being silently lost.
+func (d *DoltSession) checkDirtyBranches(target *branchState) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.currentBranches().hasOtherDirty(target) {
+		return ErrDirtyWorkingSets
+	}
+	return nil
 }
 
 // DoltCommitMulti commits a new commit for the databases named, using the pending commits provided.
@@ -1036,20 +1048,34 @@ func (d *DoltSession) DoltCommitMulti(
 
 	states := make([]*branchState, len(dbNames))
 	for i, dbName := range dbNames {
-		state, ok, err := d.lookupDbState(ctx, dbName)
+		state, err := d.flushBranchState(ctx, dbName)
 		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return nil, sql.ErrDatabaseNotFound.New(dbName)
-		}
-		if err = state.materializePending(ctx); err != nil {
 			return nil, err
 		}
 		states[i] = state
 	}
 
 	return d.commitBranchStates(ctx, states, tx, pending)
+}
+
+// flushBranchState looks up the branchState for |dbName| via lookupDbState and
+// applies its buffered edits with branchState.materializePending. It returns
+// [sql.ErrDatabaseNotFound] if |dbName| does not exist.
+//
+// Committing persists a branch's working set directly, so pending write-session
+// edits must be materialized before inspecting or committing the branchState.
+func (d *DoltSession) flushBranchState(ctx *sql.Context, dbName string) (*branchState, error) {
+	state, ok, err := d.lookupDbState(ctx, dbName)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, sql.ErrDatabaseNotFound.New(dbName)
+	}
+	if err = state.materializePending(ctx); err != nil {
+		return nil, err
+	}
+	return state, nil
 }
 
 // PendingCommitAllStaged returns a pending commit with all tables staged. Returns nil if there are no changes to stage.
