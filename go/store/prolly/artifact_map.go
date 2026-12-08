@@ -256,33 +256,28 @@ func (m ArtifactMap) HasArtifactOfType(ctx context.Context, artType ArtifactType
 	return hasType, nil
 }
 
-// HasIntroducedArtifacts reports whether |m| introduces any new or modified conflict
+// DiffIntroducesArtifacts reports whether |to| introduces any new or modified conflict
 // or constraint violation artifacts relative to |from|. Removed artifacts are ignored.
-func (m ArtifactMap) HasIntroducedArtifacts(ctx context.Context, from ArtifactMap) (hasNewConflicts, hasNewCVs bool, err error) {
-	if from.HashOf() == m.HashOf() {
+// A zero-value |from| is treated as an empty map.
+func DiffIntroducesArtifacts(ctx context.Context, from, to ArtifactMap) (hasNewConflicts, hasNewCVs bool, err error) {
+	if to.Node().Count() == 0 {
 		return false, false, nil
 	}
 
-	if !from.keyDesc.Equals(m.keyDesc) {
-		hasNewConflicts, err = m.HasArtifactOfType(ctx, ArtifactTypeConflict)
-		if err != nil {
-			return false, false, err
-		}
-
-		cvCount, err := m.CountOfTypes(ctx, ArtifactTypeForeignKeyViol, ArtifactTypeUniqueKeyViol, ArtifactTypeChkConsViol, ArtifactTypeNullViol)
-		if err != nil {
-			return false, false, err
-		}
-
-		return hasNewConflicts, cvCount > 0, nil
+	if from.Node().Count() > 0 && from.HashOf() == to.HashOf() && from.keyDesc.Equals(to.keyDesc) {
+		return false, false, nil
 	}
 
-	differ, err := tree.DifferFromRoots[val.Tuple](ctx, from.NodeStore(), m.NodeStore(), from.tuples.Root, m.tuples.Root, m.keyDesc, false)
+	if from.Node().Count() == 0 || !from.keyDesc.Equals(to.keyDesc) {
+		return scanArtifactTypes(ctx, to)
+	}
+
+	differ, err := tree.DifferFromRoots[val.Tuple](ctx, from.NodeStore(), to.NodeStore(), from.tuples.Root, to.tuples.Root, to.keyDesc, false)
 	if err != nil {
 		return false, false, err
 	}
 
-	artTypeIdx := m.srcKeyDesc.Count() + 1
+	artTypeIdx := to.srcKeyDesc.Count() + 1
 	for {
 		d, err := differ.Next(ctx)
 		if err == io.EOF {
@@ -297,7 +292,7 @@ func (m ArtifactMap) HasIntroducedArtifacts(ctx context.Context, from ArtifactMa
 			continue
 		}
 
-		artType, _ := m.keyDesc.GetUint8(artTypeIdx, val.Tuple(d.Key))
+		artType, _ := to.keyDesc.GetUint8(artTypeIdx, val.Tuple(d.Key))
 		if ArtifactType(artType) == ArtifactTypeConflict {
 			hasNewConflicts = true
 		} else {
@@ -305,6 +300,36 @@ func (m ArtifactMap) HasIntroducedArtifacts(ctx context.Context, from ArtifactMa
 		}
 
 		if hasNewConflicts && hasNewCVs {
+			return true, true, nil
+		}
+	}
+}
+
+func scanArtifactTypes(ctx context.Context, m ArtifactMap) (hasConflicts, hasCVs bool, err error) {
+	iter, err := m.tuples.IterAll(ctx)
+	if err != nil {
+		return false, false, err
+	}
+
+	artTypeIdx := m.srcKeyDesc.Count() + 1
+	for {
+		k, _, err := iter.Next(ctx)
+		if err == io.EOF {
+			return hasConflicts, hasCVs, nil
+		}
+
+		if err != nil {
+			return false, false, err
+		}
+
+		artType, _ := m.keyDesc.GetUint8(artTypeIdx, k)
+		if ArtifactType(artType) == ArtifactTypeConflict {
+			hasConflicts = true
+		} else {
+			hasCVs = true
+		}
+
+		if hasConflicts && hasCVs {
 			return true, true, nil
 		}
 	}

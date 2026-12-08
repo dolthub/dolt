@@ -16,6 +16,7 @@ package diff
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"iter"
 
@@ -96,76 +97,39 @@ func DiffTableAddresses(ctx context.Context, from, to doltdb.RootValue) iter.Seq
 			return
 		}
 
-		if from == nil {
-			toAM, err := to.TableAddressMap(ctx)
+		var fromAM, toAM prolly.AddressMap
+		var err error
+
+		if from != nil {
+			fromAM, err = from.TableAddressMap(ctx)
 			if err != nil {
 				yield(TableAddrDiff{}, err)
 				return
 			}
+		}
 
-			err = toAM.IterKeyRange(ctx, "", "", func(key string, addr hash.Hash) (bool, error) {
-				name, ok := doltdb.DecodeTableNameFromSerialization(key)
-				if !ok {
-					return false, nil
-				}
-
-				if !yield(TableAddrDiff{
-					Name: name,
-					To:   addr,
-					Type: tree.AddedDiff,
-				}, nil) {
-					return true, nil
-				}
-
-				return false, nil
-			})
+		if to != nil {
+			toAM, err = to.TableAddressMap(ctx)
 			if err != nil {
 				yield(TableAddrDiff{}, err)
+				return
 			}
+		}
 
-			return
+		if from == nil {
+			fromAM, err = prolly.NewEmptyAddressMap(toAM.NodeStore())
+			if err != nil {
+				yield(TableAddrDiff{}, err)
+				return
+			}
 		}
 
 		if to == nil {
-			fromAM, err := from.TableAddressMap(ctx)
+			toAM, err = prolly.NewEmptyAddressMap(fromAM.NodeStore())
 			if err != nil {
 				yield(TableAddrDiff{}, err)
 				return
 			}
-
-			err = fromAM.IterKeyRange(ctx, "", "", func(key string, addr hash.Hash) (bool, error) {
-				name, ok := doltdb.DecodeTableNameFromSerialization(key)
-				if !ok {
-					return false, nil
-				}
-
-				if !yield(TableAddrDiff{
-					Name: name,
-					From: addr,
-					Type: tree.RemovedDiff,
-				}, nil) {
-					return true, nil
-				}
-
-				return false, nil
-			})
-			if err != nil {
-				yield(TableAddrDiff{}, err)
-			}
-
-			return
-		}
-
-		fromAM, err := from.TableAddressMap(ctx)
-		if err != nil {
-			yield(TableAddrDiff{}, err)
-			return
-		}
-
-		toAM, err := to.TableAddressMap(ctx)
-		if err != nil {
-			yield(TableAddrDiff{}, err)
-			return
 		}
 
 		for d, err := range DiffAddressMaps(ctx, fromAM, toAM) {
@@ -215,7 +179,7 @@ func TablesWithIntroducedConflictsAndViolations(ctx context.Context, from, to do
 		}
 
 		if !ok {
-			continue
+			return nil, nil, fmt.Errorf("table %s at address %s not found in target root", d.Name, d.To)
 		}
 
 		toArt, err := toTbl.GetArtifacts(ctx)
@@ -223,57 +187,31 @@ func TablesWithIntroducedConflictsAndViolations(ctx context.Context, from, to do
 			return nil, nil, err
 		}
 
-		hasConflicts, err := toArt.HasConflicts(ctx)
-		if err != nil {
-			return nil, nil, err
-		}
-
-		cvCount, err := toArt.ConstraintViolationCount(ctx)
-		if err != nil {
-			return nil, nil, err
-		}
-
-		if !hasConflicts && cvCount == 0 {
-			continue
-		}
-
-		if d.Type == tree.AddedDiff || from == nil || d.From.IsEmpty() {
-			if hasConflicts {
-				conflictTables = append(conflictTables, d.Name)
-			}
-
-			if cvCount > 0 {
-				cvTables = append(cvTables, d.Name)
-			}
-
-			continue
-		}
-
-		fromTbl, ok, err := doltdb.GetTable(ctx, from, d.From)
-		if err != nil {
-			return nil, nil, err
-		}
-
-		if !ok {
-			if hasConflicts {
-				conflictTables = append(conflictTables, d.Name)
-			}
-
-			if cvCount > 0 {
-				cvTables = append(cvTables, d.Name)
-			}
-
-			continue
-		}
-
-		fromArt, err := fromTbl.GetArtifacts(ctx)
-		if err != nil {
-			return nil, nil, err
-		}
-
-		fromMap := durable.ProllyMapFromArtifactIndex(fromArt)
 		toMap := durable.ProllyMapFromArtifactIndex(toArt)
-		newConflicts, newCVs, err := toMap.HasIntroducedArtifacts(ctx, fromMap)
+		if toMap.Node().Count() == 0 {
+			continue
+		}
+
+		var fromMap prolly.ArtifactMap
+		if d.Type == tree.ModifiedDiff {
+			fromTbl, ok, err := doltdb.GetTable(ctx, from, d.From)
+			if err != nil {
+				return nil, nil, err
+			}
+
+			if !ok {
+				return nil, nil, fmt.Errorf("table %s at address %s not found in source root", d.Name, d.From)
+			}
+
+			fromArt, err := fromTbl.GetArtifacts(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+
+			fromMap = durable.ProllyMapFromArtifactIndex(fromArt)
+		}
+
+		newConflicts, newCVs, err := prolly.DiffIntroducesArtifacts(ctx, fromMap, toMap)
 		if err != nil {
 			return nil, nil, err
 		}

@@ -155,6 +155,8 @@ func TestDiffTableAddresses(t *testing.T) {
 	}
 
 	assert.Empty(t, collect(nil, nil))
+	assert.Empty(t, collect(nil, root0))
+	assert.Empty(t, collect(root0, nil))
 	assert.Empty(t, collect(root1, root1))
 	assert.Len(t, collect(nil, root1), 3)
 	assert.Len(t, collect(root1, nil), 3)
@@ -287,4 +289,41 @@ func TestTablesWithIntroducedConflictsAndViolations(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []doltdb.TableName{{Name: "t_new"}}, confs)
 	assert.Empty(t, cvs)
+
+	// Nil |from| root reports all conflicts and CVs in |to|.
+	confs, cvs, err = TablesWithIntroducedConflictsAndViolations(ctx, nil, root3)
+	require.NoError(t, err)
+	assert.Equal(t, []doltdb.TableName{{Name: "t_existing"}}, confs)
+	assert.Equal(t, []doltdb.TableName{{Name: "t_existing"}}, cvs)
+
+	// Empty table address in target or source address map returns an error rather than silently continuing.
+	emptyAddrAM, err := prolly.NewEmptyAddressMap(ns)
+	require.NoError(t, err)
+
+	ed := emptyAddrAM.Editor()
+	require.NoError(t, ed.Add(ctx, "t_existing", hash.Hash{}))
+	corruptAM, err := ed.Flush(ctx)
+	require.NoError(t, err)
+
+	corruptRoot := addressMapOverrideRoot{
+		RootValue: root1,
+		am:        corruptAM,
+	}
+
+	_, _, err = TablesWithIntroducedConflictsAndViolations(ctx, root1, corruptRoot)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not found in target root")
+
+	_, _, err = TablesWithIntroducedConflictsAndViolations(ctx, corruptRoot, root3)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not found in source root")
+}
+
+type addressMapOverrideRoot struct {
+	doltdb.RootValue
+	am prolly.AddressMap
+}
+
+func (r addressMapOverrideRoot) TableAddressMap(ctx context.Context) (prolly.AddressMap, error) {
+	return r.am, nil
 }

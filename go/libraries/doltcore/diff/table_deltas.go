@@ -259,10 +259,12 @@ func GetTableDeltas(ctx context.Context, fromRoot, toRoot doltdb.RootValue) (del
 				return nil, err
 			}
 
-			if ok {
-				if err := appendFromTable(d.Name, tbl); err != nil {
-					return nil, err
-				}
+			if !ok {
+				return nil, fmt.Errorf("table %s at address %s not found in source root", d.Name, d.From)
+			}
+
+			if err := appendFromTable(d.Name, tbl); err != nil {
+				return nil, err
 			}
 		}
 
@@ -272,10 +274,12 @@ func GetTableDeltas(ctx context.Context, fromRoot, toRoot doltdb.RootValue) (del
 				return nil, err
 			}
 
-			if ok {
-				if err := appendToTable(d.Name, tbl); err != nil {
-					return nil, err
-				}
+			if !ok {
+				return nil, fmt.Errorf("table %s at address %s not found in target root", d.Name, d.To)
+			}
+
+			if err := appendToTable(d.Name, tbl); err != nil {
+				return nil, err
 			}
 		}
 	}
