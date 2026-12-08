@@ -112,7 +112,7 @@ type entry struct {
 // locker is a lock held on an entry.
 type locker struct {
 	txn   *Txn
-	level uint32
+	level uint32 // TODO: this can probably be a uint16, we don't need to support more than 65k savepoints
 	mode  LockMode
 }
 

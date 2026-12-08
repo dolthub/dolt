@@ -249,6 +249,7 @@ func (j *Journal) RecordSchemaChange(txn *Txn, rec SchemaChangeRecord) {
 
 // hint carries what the caller of append has already looked up, to save apply from looking it up again by
 // identifier. A zero hint is always valid.
+// TODO: call this a memo instead
 type hint struct {
 	txn   *Txn
 	entry *entry
