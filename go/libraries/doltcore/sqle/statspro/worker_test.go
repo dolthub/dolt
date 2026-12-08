@@ -154,6 +154,43 @@ func TestAnalyzeRevisionQualifiedTable(t *testing.T) {
 	}
 }
 
+// TestCommitHashRevisionUsesDefaultBranchStats verifies that a commit hash revision database, which has no statistics
+// of its own, uses those of the default branch.
+func TestCommitHashRevisionUsesDefaultBranchStats(t *testing.T) {
+	threads := sql.NewBackgroundThreads()
+	defer threads.Shutdown()
+	ctx, sqlEng, sc := defaultSetup(t, threads, true, false)
+
+	require.NoError(t, executeQuery(ctx, sqlEng, "call dolt_commit('-Am', 'setup')"))
+	rows, err := executeQueryResults(ctx, sqlEng, "select dolt_hashof('main')")
+	require.NoError(t, err)
+	revDbName := "mydb/" + rows[0][0].(string)
+
+	require.NoError(t, runQueries(ctx, sqlEng,
+		"insert into xy values (1000, 1000)",
+		"call dolt_commit('-Am', 'diverge')",
+		"call dolt_stats_restart()",
+		"call dolt_stats_wait()",
+		"call dolt_stats_stop()",
+	))
+
+	revDb, err := dsess.DSessFromSess(ctx.Session).Provider().Database(ctx, revDbName)
+	require.NoError(t, err)
+	revTable, ok, err := revDb.GetTableInsensitive(ctx, "xy")
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	rowCnt, err := sc.RowCount(ctx, "", revDbName, revTable)
+	require.NoError(t, err)
+	require.Equal(t, uint64(501), rowCnt)
+	tableStats, err := sc.GetTableStats(ctx, "", revDbName, revTable)
+	require.NoError(t, err)
+	require.Len(t, tableStats, 3)
+	primary, ok := sc.GetStats(ctx, sql.NewStatQualifier(revDbName, "", "xy", "primary"), nil)
+	require.True(t, ok)
+	require.Equal(t, uint64(501), primary.RowCount())
+}
+
 // TestAnalyzeTableResultsNotOverwrittenByWorker verifies that ANALYZE TABLE
 // results are not overwritten by a background statistics worker that began
 // computing on an earlier table state.
