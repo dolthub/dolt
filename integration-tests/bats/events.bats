@@ -37,9 +37,12 @@ teardown() {
 
 @test "events: disabling current_timestamp one time event after execution" {
     dolt sql -q "CREATE EVENT insert9 ON SCHEDULE AT CURRENT_TIMESTAMP DO INSERT INTO totals (int_col) VALUES (9);"
-    # used for debugging
-    dolt sql -q "SELECT COUNT(*) FROM totals;"
-    run dolt sql -q "SELECT COUNT(*) FROM totals;"
+    # Event body execution runs asynchronously in a background goroutine, so poll for the inserted row.
+    for i in {1..20}; do
+        run dolt sql -q "SELECT COUNT(*) FROM totals;"
+        [[ $output =~ "| 1        |" ]] && break
+        sleep 0.2
+    done
     [ $status -eq 0 ]
     [[ $output =~ "| 1        |" ]] || false
 
@@ -48,9 +51,11 @@ teardown() {
     [[ $output =~ "| 0        |" ]] || false
 
     dolt sql -q "CREATE EVENT insert8 ON SCHEDULE AT CURRENT_TIMESTAMP ON COMPLETION PRESERVE DO INSERT INTO totals (int_col) VALUES (8);"
-    # used for debugging
-    dolt sql -q "SELECT COUNT(*) FROM totals;"
-    run dolt sql -q "SELECT COUNT(*) FROM totals;"
+    for i in {1..20}; do
+        run dolt sql -q "SELECT COUNT(*) FROM totals;"
+        [[ $output =~ "| 2        |" ]] && break
+        sleep 0.2
+    done
     [ $status -eq 0 ]
     [[ $output =~ "| 2        |" ]] || false
 
@@ -61,6 +66,10 @@ teardown() {
     run dolt sql -q "ALTER EVENT insert8 ON COMPLETION NOT PRESERVE; SELECT COUNT(*) FROM information_schema.events;"
     [ $status -eq 0 ]
     [[ $output =~ "| 1        |" ]] || false
+
+    # Ensure the wall clock advances past insert8's 1-second-granularity EXECUTE_AT timestamp so
+    # ALTER EVENT ... ENABLE sees it as expired and drops it synchronously.
+    sleep 2
 
     run dolt sql -q "ALTER EVENT insert8 ENABLE; SELECT COUNT(*) FROM information_schema.events;"
     [ $status -eq 0 ]
