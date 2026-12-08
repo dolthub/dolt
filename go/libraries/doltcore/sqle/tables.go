@@ -1835,6 +1835,12 @@ func (t *AlterableDoltTable) columnChangeRequiresRewrite(oldColumn *sql.Column, 
 		panic(err) // should be impossible, we check compatibility before this point
 	}
 
+	if extendedTypeChanged(existingCol.TypeInfo, newCol.TypeInfo) {
+		// Values of an extended type are encoded according to their type, so every value must be rewritten when the
+		// type changes.
+		return true
+	}
+
 	if !existingCol.TypeInfo.Equals(newCol.TypeInfo) {
 		if schema.IsColSpatialType(newCol) {
 			// TODO: we need to do this because some spatial type changes require a full table check, but not all.
@@ -1849,6 +1855,15 @@ func (t *AlterableDoltTable) columnChangeRequiresRewrite(oldColumn *sql.Column, 
 	}
 
 	return false
+}
+
+// extendedTypeChanged returns whether either of the given types is an extended type, and the types differ.
+func extendedTypeChanged(oldTI, newTI typeinfo.TypeInfo) bool {
+	if oldTI.NomsKind() != types.ExtendedKind && newTI.NomsKind() != types.ExtendedKind {
+		return false
+	}
+
+	return !oldTI.ToSqlType().Equals(newTI.ToSqlType())
 }
 
 func isColumnDrop(oldSchema sql.PrimaryKeySchema, newSchema sql.PrimaryKeySchema) bool {
@@ -2358,7 +2373,14 @@ func preserveSurvivingColumnEncodings(oldSch, newSch schema.Schema) schema.Schem
 		if oldCol.Kind != cols[i].Kind {
 			continue
 		}
-		preserved := typeinfo.PreserveAdaptiveEncoding(oldCol.TypeInfo, cols[i].TypeInfo)
+
+		// Every value is rewritten, so extended types use the default encoding of their type. Older encodings of
+		// extended types may not be able to represent every value of the type.
+		if cols[i].Kind == types.ExtendedKind {
+			continue
+		}
+
+		preserved := typeinfo.PreserveOldEncoding(oldCol.TypeInfo, cols[i].TypeInfo)
 		if preserved == cols[i].TypeInfo {
 			continue
 		}
@@ -2500,7 +2522,12 @@ func (t *AlterableDoltTable) ModifyColumn(ctx *sql.Context, columnName string, c
 	}
 
 	if existingCol.Kind == col.Kind {
-		col.TypeInfo = typeinfo.PreserveAdaptiveEncoding(existingCol.TypeInfo, col.TypeInfo)
+		col.TypeInfo = typeinfo.PreserveOldEncoding(existingCol.TypeInfo, col.TypeInfo)
+	}
+
+	if extendedTypeChanged(existingCol.TypeInfo, col.TypeInfo) {
+		return fmt.Errorf("cannot change the type of column %s from %s to %s without rewriting the table",
+			columnName, existingCol.TypeInfo.ToSqlType().String(), col.TypeInfo.ToSqlType().String())
 	}
 
 	// TODO: move this logic into ShouldRewrite
@@ -2991,12 +3018,17 @@ func (t *WritableDoltTable) createForeignKey(
 		refTableIndexName = refTableIndex.Name()
 	}
 
+	parentSchema := sqlFk.ParentSchema
+	if sqlFk.IsSelfReferential() && parentSchema == "" {
+		parentSchema = t.db.SchemaName()
+	}
+
 	return doltdb.ForeignKey{
 		Name:                   sqlFk.Name,
 		TableName:              doltdb.TableName{Name: sqlFk.Table, Schema: t.db.SchemaName()},
 		TableIndex:             tableIndexName,
 		TableColumns:           colTags,
-		ReferencedTableName:    doltdb.TableName{Name: sqlFk.ParentTable, Schema: sqlFk.ParentSchema},
+		ReferencedTableName:    doltdb.TableName{Name: sqlFk.ParentTable, Schema: parentSchema},
 		ReferencedTableIndex:   refTableIndexName,
 		ReferencedTableColumns: refColTags,
 		OnUpdate:               onUpdateRefAction,
@@ -3175,9 +3207,17 @@ func (t *WritableDoltTable) UpdateForeignKey(ctx *sql.Context, fkName string, sq
 		return sql.ErrForeignKeyNotFound.New(fkName, t.tableName)
 	}
 	fkc, _ = fkc.RemoveKeyByName(doltFk.Name, currentTblName)
+	parentSchema := sqlFk.ParentSchema
+	if parentSchema == "" {
+		parentSchema = doltFk.ReferencedTableName.Schema
+	}
+	if parentSchema == "" {
+		parentSchema = schemaName
+	}
+
 	doltFk.Name = sqlFk.Name
 	doltFk.TableName = tblName
-	doltFk.ReferencedTableName = doltdb.TableName{Name: sqlFk.ParentTable, Schema: schemaName}
+	doltFk.ReferencedTableName = doltdb.TableName{Name: sqlFk.ParentTable, Schema: parentSchema}
 	doltFk.UnresolvedFKDetails.TableColumns = sqlFk.Columns
 	doltFk.UnresolvedFKDetails.ReferencedTableColumns = sqlFk.ParentColumns
 

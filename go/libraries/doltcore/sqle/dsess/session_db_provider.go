@@ -123,6 +123,8 @@ type DoltDatabaseProvider interface {
 	// TxLocks returns the per-engine keymutex used to serialize
 	// transaction commits by working-set reference.
 	TxLocks() keymutex.Keymutex
+	// BranchOps returns the per-engine BranchOps, through which branches are created and deleted.
+	BranchOps() *BranchOps
 	// RowJournal returns the per-engine journal of transactions, row locks and row writes, or nil if this provider
 	// doesn't keep one.
 	RowJournal() *rowjournal.Journal

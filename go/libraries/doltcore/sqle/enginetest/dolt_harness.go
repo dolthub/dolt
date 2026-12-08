@@ -597,6 +597,7 @@ func (d *DoltHarness) closeProvider() {
 	}
 }
 
+// newProvider creates a [sqle.DoltDatabaseProvider] for the harness environment.
 func (d *DoltHarness) newProvider(ctx context.Context) sql.MutableDatabaseProvider {
 	d.closeProvider()
 
@@ -618,6 +619,7 @@ func (d *DoltHarness) newProvider(ctx context.Context) sql.MutableDatabaseProvid
 	b := env.GetDefaultInitBranch(d.multiRepoEnv.Config())
 	pro, err := sqle.NewDoltDatabaseProvider(b, d.multiRepoEnv.FileSystem(), sql.EngineOverrides{})
 	require.NoError(d.t, err)
+	pro.SetRemoteDialer(d.multiRepoEnv.RemoteDialProvider())
 
 	return pro
 }

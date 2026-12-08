@@ -1,0 +1,30 @@
+#!/usr/bin/expect
+
+# Usage: sql-load-data-local-shell.expect <expected output regex> [dolt sql args...]
+# Runs LOAD DATA LOCAL INFILE 'a.csv' into table t in the interactive shell,
+# expects the given output, then expects the row count of t to be printed.
+
+set timeout 10
+set env(NO_COLOR) 1
+set expected [lindex $argv 0]
+spawn dolt sql {*}[lrange $argv 1 end]
+
+expect {
+    -re "dolt-repo-.*> " { send "load data local infile 'a.csv' into table t fields terminated by ',';\r"; }
+    timeout { exit 1; }
+    failed { exit 1; }
+}
+
+expect {
+    -re $expected { send "select concat('rows=', count(*)) from t;\r"; }
+    timeout { exit 1; }
+    failed { exit 1; }
+}
+
+expect {
+    -re {rows=[0-9]+} { send "quit\r"; }
+    timeout { exit 1; }
+    failed { exit 1; }
+}
+
+expect eof

@@ -374,9 +374,42 @@ dolt_server_initializer() {
   done
 }
 
+# wants_help returns 0 if the arguments ask for `dolt sql-server` help text.
+wants_help() {
+  local arg
+  for arg; do
+    case "$arg" in
+    -h|-help|--help) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+# wants_version returns 0 if the arguments ask for the dolt version.
+wants_version() {
+  local arg
+  for arg; do
+    [ "$arg" = "--version" ] && return 0
+  done
+  return 1
+}
+
 # _main is the main entrypoint for the Dolt Docker container initialization.
 _main() {
+  # Like the official mysql and postgres images, a first argument that is not a flag is a command to run in place of
+  # the server, e.g. `docker run <image> bash`.
+  if [ "$#" -gt 0 ] && [ "${1:0:1}" != "-" ]; then
+    exec "$@"
+  fi
+
   check_for_dolt_binary
+
+  if wants_help "$@"; then
+    exec dolt sql-server "$@"
+  fi
+  if wants_version "$@"; then
+    exec dolt version
+  fi
 
   local dolt_version
   dolt_version=$(dolt version | grep 'dolt version' | cut -f3 -d " ")

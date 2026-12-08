@@ -121,8 +121,9 @@ setup_test_user() {
     dolt sql -q "create user test2 identified by ''"
     dolt sql -q "grant all on *.* to test2"
 
-    dolt sql -q "insert into dolt_branch_control values ('dolt-repo-$$', 'test-branch', 'test', '%', 'admin')"
+    # Creating a branch clears admin entries left for its name, so grant after creating it
     dolt branch test-branch
+    dolt sql -q "insert into dolt_branch_control values ('dolt-repo-$$', 'test-branch', 'test', '%', 'admin')"
 
     start_sql_server
     
@@ -139,16 +140,16 @@ setup_test_user() {
     run dolt -u test -p '' sql --result-format csv -q "select * from dolt_branch_control"
     [ $status -eq 0 ]
     [ ${lines[0]} = "database,branch,user,host,permissions" ]
-    [ ${lines[1]} = "dolt-repo-$$,test-branch,test,%,admin" ]
-    [ ${lines[2]} = "dolt-repo-$$,test-branch,root,localhost,admin" ]
+    [ ${lines[1]} = "dolt-repo-$$,test-branch,root,localhost,admin" ]
+    [ ${lines[2]} = "dolt-repo-$$,test-branch,test,%,admin" ]
     [ ${lines[3]} = "dolt-repo-$$,test-branch,test2,%,write" ]
 
     # test2 can see all branch permissions
     run dolt -u test2 -p '' sql --result-format csv -q "select * from dolt_branch_control"
     [ $status -eq 0 ]
     [ ${lines[0]} = "database,branch,user,host,permissions" ]
-    [ ${lines[1]} = "dolt-repo-$$,test-branch,test,%,admin" ]
-    [ ${lines[2]} = "dolt-repo-$$,test-branch,root,localhost,admin" ]
+    [ ${lines[1]} = "dolt-repo-$$,test-branch,root,localhost,admin" ]
+    [ ${lines[2]} = "dolt-repo-$$,test-branch,test,%,admin" ]
     [ ${lines[3]} = "dolt-repo-$$,test-branch,test2,%,write" ]
 
     # test2 now has write permissions on test-branch
@@ -160,7 +161,8 @@ setup_test_user() {
     run dolt -u test -p '' sql --result-format csv -q "select * from dolt_branch_control"
     [ $status -eq 0 ]
     [ ${lines[0]} = "database,branch,user,host,permissions" ]
-    [ ${lines[1]} = "dolt-repo-$$,test-branch,test,%,admin" ]
+    [ ${lines[1]} = "dolt-repo-$$,test-branch,root,localhost,admin" ]
+    [ ${lines[2]} = "dolt-repo-$$,test-branch,test,%,admin" ]
 
     # test2 cannot write to branch
     run dolt -u test2 -p '' sql -q "call dolt_checkout('test-branch'); insert into t values(1)"

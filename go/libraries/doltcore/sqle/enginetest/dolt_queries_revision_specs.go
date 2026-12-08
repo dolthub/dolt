@@ -416,7 +416,7 @@ var DoltRevisionDbScripts = []queries.ScriptTest{
 			{
 				Query:          "create database `mydb@branch1`;",
 				ExpectedErr:    sql.ErrWrongDBName,
-				ExpectedErrStr: "mydb@branch1",
+				ExpectedErrStr: "Incorrect database name 'mydb@branch1'",
 			},
 			{
 				Query:    "use `mydb@main`;",

@@ -21,7 +21,6 @@ import (
 
 	errorKinds "gopkg.in/src-d/go-errors.v1"
 
-	"github.com/dolthub/dolt/go/libraries/doltcore/branch_control"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
 	"github.com/dolthub/dolt/go/libraries/doltcore/ref"
@@ -273,27 +272,28 @@ func CreateBranchWithStartPt[C doltdb.Context](ctx C, dbData env.DbData[C], newB
 func ResolveNewBranchStartPt[C doltdb.Context](ctx C, dbData env.DbData[C], newBranch, startPt string, force bool) (*doltdb.Commit, error) {
 	headRef, err := dbData.Rsr.CWBHeadRef(ctx)
 	if err != nil {
-		return nil, newBranchError(err, newBranch)
+		return nil, NewBranchError(err, newBranch)
 	}
 	startCommit, err := resolveNewBranchStartPt(ctx, dbData.Ddb, newBranch, startPt, force, headRef)
 	if err == doltdb.ErrInvHash || doltdb.IsNotACommit(err) {
 		return nil, fmt.Errorf("fatal: '%s' is not a commit and a branch '%s' cannot be created from it", startPt, newBranch)
 	} else if err != nil {
-		return nil, newBranchError(err, newBranch)
+		return nil, NewBranchError(err, newBranch)
 	}
 	return startCommit, nil
 }
 
-// CreateBranchAtCommit points |newBranch| at |commit| and makes the current user an admin of the branch.
+// CreateBranchAtCommit points |newBranch| at |commit|.
 func CreateBranchAtCommit[C doltdb.Context](ctx C, ddb *doltdb.DoltDB, newBranch string, commit *doltdb.Commit, rsc *doltdb.ReplicationStatusController) error {
 	err := ddb.NewBranchAtCommit(ctx, ref.NewBranchRef(newBranch), commit, rsc)
 	if err != nil {
-		return newBranchError(err, newBranch)
+		return NewBranchError(err, newBranch)
 	}
-	return branch_control.AddAdminForContext(ctx, newBranch)
+	return nil
 }
 
-func newBranchError(err error, newBranch string) error {
+// NewBranchError returns the error to report when creating |newBranch| failed with |err|.
+func NewBranchError(err error, newBranch string) error {
 	if existsErr := BranchExistsError(err); existsErr != nil {
 		return existsErr
 	} else if err == doltdb.ErrInvBranchName {

@@ -32,7 +32,6 @@ import (
 	"github.com/dolthub/dolt/go/store/datas"
 	"github.com/dolthub/dolt/go/store/datas/pull"
 	"github.com/dolthub/dolt/go/store/hash"
-	"github.com/dolthub/dolt/go/store/types"
 )
 
 type ReadReplicaDatabase struct {
@@ -68,14 +67,14 @@ func NewReadReplicaDatabase(ctx context.Context, db Database, remoteName string,
 		return EmptyReadReplica, fmt.Errorf("%w: '%s'", env.ErrRemoteNotFound, remoteName)
 	}
 
-	srcDB, err := remote.GetRemoteDB(ctx, types.Format_DOLT, dEnv)
+	srcDB, err := openRemoteDB(ctx, remote, dEnv)
 	if err != nil {
 		return EmptyReadReplica, err
 	}
 
 	tmpDir, err := dEnv.TempTableFilesDir()
 	if err != nil {
-		return EmptyReadReplica, err
+		return EmptyReadReplica, errors.Join(err, srcDB.Close())
 	}
 
 	return ReadReplicaDatabase{
@@ -106,6 +105,14 @@ func (rrd ReadReplicaDatabase) ValidReplicaState(ctx *sql.Context) bool {
 // correct pointer type to the session initializer.
 func (rrd ReadReplicaDatabase) InitialDBState(ctx *sql.Context) (dsess.InitialDbState, error) {
 	return initialDBState(ctx, rrd, rrd.name.Revision)
+}
+
+// Close closes the remote this replica pulls from, which it owns.
+func (rrd ReadReplicaDatabase) Close() {
+	rrd.Database.Close()
+	if rrd.srcDB != nil {
+		_ = rrd.srcDB.Close()
+	}
 }
 
 func (rrd ReadReplicaDatabase) DoltDatabases() []*doltdb.DoltDB {
@@ -251,7 +258,7 @@ func (rrd ReadReplicaDatabase) CreateLocalBranchFromRemote(ctx *sql.Context, bra
 		}
 
 		// create refs/heads/branch dataset
-		err = rrd.ddb.NewBranchAtCommitAllowCaseConflict(ctx, branchRef, cm, nil)
+		err = rrd.createReplicatedBranch(ctx, branchRef.GetPath(), cm)
 		if err != nil {
 			return nil, err
 		}
@@ -422,8 +429,17 @@ func (rrd ReadReplicaDatabase) createNewBranchFromRemote(ctx *sql.Context, remot
 		return doltdb.ErrGhostCommitEncountered // NM4 - TEST.
 	}
 
-	err = rrd.ddb.NewBranchAtCommitAllowCaseConflict(ctx, remoteRef.Ref, cm, nil)
+	err = rrd.createReplicatedBranch(ctx, remoteRef.Ref.GetPath(), cm)
+	if err != nil {
+		return err
+	}
 	return rrd.ddb.SetHead(ctx, trackingRef, remoteRef.Hash)
+}
+
+// createReplicatedBranch creates the local branch |branch| at |cm|, as its remote has it.
+func (rrd ReadReplicaDatabase) createReplicatedBranch(ctx *sql.Context, branch string, cm *doltdb.Commit) error {
+	opts := dsess.CreateBranchOptions{Force: true, AllowCaseConflict: true}
+	return dsess.DSessFromSess(ctx.Session).BranchOps().CreateBranch(ctx, rrd.Name(), rrd.ddb, branch, cm, opts, nil)
 }
 
 // pullLocalBranch pulls the remote branch into the local branch if they differ and returns if any work was done.
@@ -551,7 +567,12 @@ func refsToDelete(remRefs, localRefs []doltdb.RefWithHash) []doltdb.RefWithHash 
 
 func deleteBranches(ctx *sql.Context, rrd ReadReplicaDatabase, branches []doltdb.RefWithHash) error {
 	for _, b := range branches {
-		err := rrd.ddb.DeleteBranch(ctx, b.Ref, nil)
+		var err error
+		if b.Ref.GetType() == ref.BranchRefType {
+			err = dsess.DSessFromSess(ctx.Session).BranchOps().DeleteReplicatedBranch(ctx, rrd.Name(), rrd.ddb, b.Ref.GetPath())
+		} else {
+			err = rrd.ddb.DeleteBranch(ctx, b.Ref, nil)
+		}
 		if errors.Is(err, doltdb.ErrBranchNotFound) {
 			continue
 		} else if err != nil {

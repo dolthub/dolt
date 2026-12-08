@@ -96,7 +96,8 @@ type DoltDatabaseProvider struct {
 	// the constructor so that copies of the provider share it.
 	createdDBs map[*doltdb.DoltDB]struct{}
 
-	txLocks keymutex.Keymutex
+	txLocks   keymutex.Keymutex
+	branchOps *dsess.BranchOps
 	// rowJournal records the transactions of every session of this engine, and the rows they lock and write.
 	rowJournal *rowjournal.Journal
 
@@ -242,6 +243,7 @@ func NewDoltDatabaseProviderWithDatabases(defaultBranch string, fs filesys.Files
 		droppedDatabaseManager: newDroppedDatabaseManager(fs),
 		overrides:              overrides,
 		txLocks:                keymutex.NewMapped(),
+		branchOps:              dsess.NewBranchOps(),
 		rowJournal:             rowjournal.NewJournal(),
 		gitRemotes:             map[string]*doltdb.DoltDB{},
 		gitRemotesMu:           &sync.Mutex{},
@@ -1847,7 +1849,9 @@ func (p *DoltDatabaseProvider) SessionDatabase(ctx *sql.Context, name string) (d
 			// We can return a better error message here in some cases
 			// TODO: this better error message doesn't always get returned to clients because the code path is doesn't
 			//  return an error, only a boolean result (HasDB)
-			return nil, false, fmt.Errorf("cannot resolve default branch head for database '%s': '%s'", baseName, head)
+			return nil, false, dsess.HeadBranchNotFoundError{DbName: baseName, Branch: head, DefaultBranch: true}
+		} else if sql.ErrDatabaseNotFound.Is(err) && head != "" {
+			return nil, false, dsess.HeadBranchNotFoundError{DbName: baseName, Branch: head}
 		} else {
 			return nil, false, err
 		}
@@ -1904,6 +1908,10 @@ func (p *DoltDatabaseProvider) EngineOverrides() sql.EngineOverrides {
 
 func (p *DoltDatabaseProvider) TxLocks() keymutex.Keymutex {
 	return p.txLocks
+}
+
+func (p *DoltDatabaseProvider) BranchOps() *dsess.BranchOps {
+	return p.branchOps
 }
 
 // RowJournal implements dsess.DoltDatabaseProvider.

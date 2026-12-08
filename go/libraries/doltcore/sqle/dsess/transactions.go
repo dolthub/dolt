@@ -60,34 +60,6 @@ var ErrUnresolvedConstraintViolationsCommit = errors.New("Committing this transa
 // ConstraintViolationsListPrefix is the label appended before the violation list in commit errors.
 const ConstraintViolationsListPrefix = "\nConstraint violations: "
 
-// TODO: remove this
-func TransactionsDisabled(ctx *sql.Context) bool {
-	enabled, err := ctx.GetSessionVariable(ctx, TransactionsDisabledSysVar)
-	if err != nil {
-		panic(err)
-	}
-
-	switch enabled.(int8) {
-	case 0:
-		return false
-	case 1:
-		return true
-	default:
-		panic(fmt.Sprintf("Unexpected value %v", enabled))
-	}
-}
-
-// DisabledTransaction is a no-op transaction type that lets us feature-gate transaction logic changes
-type DisabledTransaction struct{}
-
-func (d DisabledTransaction) String() string {
-	return "Disabled transaction"
-}
-
-func (d DisabledTransaction) IsReadOnly() bool {
-	return false
-}
-
 type DoltTransaction struct {
 	// branches holds the branch states loaded in this transaction. They're dropped when it stops being its session's
 	// transaction (see DoltSession.SetTransaction). Guarded by the session's mutex.
@@ -546,6 +518,10 @@ func (tx *DoltTransaction) commitHeads(
 			}
 		}
 
+		if errors.Is(err, datas.ErrHeadNotFound) {
+			return nil, nil, tx.rollbackAndErr(ctx, deletedBranchError(ctx, startPoint.db, changes))
+		}
+
 		// An optimistic lock failure will be retried with the new current value of the working set.
 		if errors.Is(err, datas.ErrOptimisticLockFailed) || errors.Is(err, datas.ErrMergeNeeded) {
 			continue
@@ -616,6 +592,20 @@ func (tx *DoltTransaction) mergeRoots(
 	}
 
 	return workingSet, nil
+}
+
+// deletedBranchError returns the error for a commit that failed because a branch it changes no longer exists.
+func deletedBranchError(ctx *sql.Context, db *doltdb.DoltDB, changes []workingSetAndHead) error {
+	for _, change := range changes {
+		headRef, err := change.workingSet.Ref().ToHeadRef()
+		if err != nil {
+			continue
+		}
+		if ok, err := db.HasRef(ctx, headRef); err == nil && !ok {
+			return fmt.Errorf("%w: cannot commit changes to deleted branch '%s'", doltdb.ErrBranchNotFound, headRef.GetPath())
+		}
+	}
+	return fmt.Errorf("%w: cannot commit changes to a deleted branch", doltdb.ErrBranchNotFound)
 }
 
 // rollback attempts a transaction rollback

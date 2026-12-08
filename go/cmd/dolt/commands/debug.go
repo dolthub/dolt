@@ -421,6 +421,6 @@ func execDebugMode(ctx *sql.Context, qryist cli.Queryist, queryFile *os.File, co
 	}()
 	input := bufio.NewReader(transform.NewReader(queryFile, textunicode.BOMOverride(transform.Nop)))
 
-	_, err = execBatchMode(ctx, qryist, input, continueOnErr, format, false)
+	_, err = execBatchMode(ctx, qryist, input, continueOnErr, format, false, false)
 	return err
 }

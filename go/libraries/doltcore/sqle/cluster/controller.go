@@ -133,6 +133,9 @@ type Controller struct {
 	replicationClients []*replicationServiceClient
 	authDbReplicas     []*authDbReplica
 	commithooks        []*commithook
+	// commitHooksStarted is set by RunCommitHooks. Until then, newly
+	// registered hooks are left for RunCommitHooks to start.
+	commitHooksStarted bool
 
 	priv ed25519.PrivateKey
 	pub  ed25519.PublicKey
@@ -341,13 +344,29 @@ func (c *Controller) applyCommitHooks(ctx context.Context, name string, denv *en
 	return hooks, nil
 }
 
-func (c *Controller) RunCommitHooks(bt *sql.BackgroundThreads, ctxF SqlContextFactory) error {
+func (c *Controller) SetSqlContextFactory(ctxF SqlContextFactory) {
+	if c == nil {
+		return
+	}
+	c.sqlCtxFactory = ctxF
+}
+
+// RunCommitHooks starts replicating the databases registered so far, and
+// any database created later starts replicating when it is registered.
+// Call it only once the cluster remotesapi server is listening: a standby
+// authenticates our replication requests by fetching our JWKS from it.
+func (c *Controller) RunCommitHooks(bt *sql.BackgroundThreads) error {
 	if c == nil {
 		return nil
 	}
-	c.sqlCtxFactory = ctxF
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.commitHooksStarted {
+		return nil
+	}
+	c.commitHooksStarted = true
 	for _, hook := range c.commithooks {
-		err := hook.Run(bt, ctxF)
+		err := hook.Run(bt, c.sqlCtxFactory)
 		if err != nil {
 			return err
 		}
@@ -723,10 +742,17 @@ func (c *Controller) roleAndEpoch() (Role, int) {
 	return c.role, c.epoch
 }
 
-func (c *Controller) registerCommitHook(hook *commithook) {
+// registerCommitHook adds a hook for a newly created database. If
+// replication has already started, it starts the hook; otherwise
+// RunCommitHooks will.
+func (c *Controller) registerCommitHook(hook *commithook, bt *sql.BackgroundThreads) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.commithooks = append(c.commithooks, hook)
+	if !c.commitHooksStarted {
+		return nil
+	}
+	return hook.Run(bt, c.sqlCtxFactory)
 }
 
 func (c *Controller) GetClusterStatus() []clusterdb.ReplicaStatus {
@@ -740,7 +766,7 @@ func (c *Controller) GetClusterStatus() []clusterdb.ReplicaStatus {
 	c.mu.Unlock()
 	ret := make([]clusterdb.ReplicaStatus, len(commithooks))
 	for i, c := range commithooks {
-		lag, lastUpdate, currentErrorStr := c.status()
+		lag, lastUpdate, lastContact, currentErrorStr := c.status()
 		ret[i] = clusterdb.ReplicaStatus{
 			Database:       c.dbname,
 			Remote:         c.remotename,
@@ -748,6 +774,7 @@ func (c *Controller) GetClusterStatus() []clusterdb.ReplicaStatus {
 			Epoch:          epoch,
 			ReplicationLag: lag,
 			LastUpdate:     lastUpdate,
+			LastContact:    lastContact,
 			CurrentError:   currentErrorStr,
 		}
 	}
@@ -1352,6 +1379,11 @@ func (c *Controller) standbyRemotesJWKS() *jwtauth.MultiJWKS {
 		Transport: &http.Transport{
 			TLSClientConfig:   c.tlsCfg,
 			ForceAttemptHTTP2: true,
+			// Drop pooled connections to peers which have gone silent.
+			HTTP2: &http.HTTP2Config{
+				SendPingTimeout: 15 * time.Second,
+				PingTimeout:     5 * time.Second,
+			},
 		},
 	}
 	urls := make([]string, len(c.cfg.StandbyRemotes()))

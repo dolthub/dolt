@@ -186,6 +186,15 @@ func TestServerBadArgs(t *testing.T) {
 	}
 }
 
+func TestInvalidMaxConnectionsTimeout(t *testing.T) {
+	apr, err := SqlServerCmd{}.ArgParser().Parse([]string{"--max-connections-timeout", "soon"})
+	require.NoError(t, err)
+
+	_, err = NewCommandLineConfig(nil, apr, "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--max-connections-timeout 'soon'")
+}
+
 func TestServerGoodParams(t *testing.T) {
 	tests := []servercfg.ServerConfig{
 		DefaultCommandLineServerConfig(),
@@ -702,6 +711,7 @@ listener:
 
 # mcp_server:
   # port: 7007
+  # host: localhost
   # user: root
   # password: ""
   # database: ""

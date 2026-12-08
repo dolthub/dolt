@@ -195,6 +195,9 @@ func (pm *PreviewMergeConflictsTableFunction) WithExpressions(ctx *sql.Context, 
 		if _, ok := expr.(sql.FunctionExpression); ok {
 			return nil, ErrInvalidNonLiteralArgument.New(pm.Name(), expr.String())
 		}
+		if containsUnsupportedExpression(ctx, expr) {
+			return nil, ErrInvalidNonLiteralArgument.New(pm.Name(), expr.String())
+		}
 	}
 
 	newPmcs := *pm
@@ -377,7 +380,7 @@ func getConflictSchemasFromRoots(ctx *sql.Context, tblName doltdb.TableName, lef
 		return nil, nil, nil, err
 	}
 	if baseOk && theirOk {
-		if baseSch, err = doltdb.ConflictBaseSchema(baseSch, theirSch); err != nil {
+		if baseSch, err = merge.ConflictBaseSchema(baseSch, theirSch); err != nil {
 			return nil, nil, nil, err
 		}
 	}

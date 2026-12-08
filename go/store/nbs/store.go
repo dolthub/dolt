@@ -1004,6 +1004,9 @@ func (nbs *NomsBlockStore) SetFatalBehavior(behavior dherrors.FatalBehavior) {
 // immediately, allowing the caller to re-evaluate the new cycle's
 // keeper.
 func (nbs *NomsBlockStore) waitForGC(ctx context.Context, cycle uint64) error {
+	if !nbs.gcInProgress || nbs.gcCycleCounter != cycle {
+		return ctx.Err()
+	}
 	defer nbs.broadcastOnCancel(ctx)()
 	for nbs.gcInProgress && nbs.gcCycleCounter == cycle && ctx.Err() == nil {
 		nbs.gcCond.Wait()
@@ -2708,7 +2711,10 @@ func (i *markAndSweeper) SaveHashes(ctx context.Context, toVisit hash.HashSet) e
 
 		found := 0
 		var addErr error
-		err = i.src.getManyCompressed(ctx, toVisit, func(ctx context.Context, tc ToChunker) {
+		// The callback ignores its per-read context, which is canceled when
+		// this read returns. incrementalGcc.addChunk can start a table file
+		// write that outlives the read, so it gets SaveHashes's |ctx|.
+		err = i.src.getManyCompressed(ctx, toVisit, func(_ context.Context, tc ToChunker) {
 			mu.Lock()
 			defer mu.Unlock()
 			if addErr != nil {
