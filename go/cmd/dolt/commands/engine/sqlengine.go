@@ -676,11 +676,10 @@ func doltSessionFactory(
 	tracker *doltdb.BranchActivityTracker,
 	writePrivChecker dsess.WritePrivilegeChecker) sessionFactory {
 	return func(mysqlSess *sql.BaseSession, provider sql.DatabaseProvider) (*dsess.DoltSession, error) {
-		doltSession, err := dsess.NewDoltSession(mysqlSess, pro, config, bc, statsPro, writer.NewWriteSession, gcSafepointController, tracker)
+		doltSession, err := dsess.NewDoltSession(mysqlSess, pro, config, bc, statsPro, writer.NewWriteSession, gcSafepointController, tracker, writePrivChecker)
 		if err != nil {
 			return nil, err
 		}
-		doltSession.SetWritePrivilegeChecker(writePrivChecker)
 
 		// nil ctx is actually fine in this context, not used in setting a session variable. Creating a new context isn't
 		// free, and would be throwaway work, since we need to create a session before creating a sql.Context for user work.

@@ -124,10 +124,8 @@ func CheckMergeAccess(ctx *sql.Context) error {
 	return CheckWritePrivilege(ctx)
 }
 
-// CheckMergeAccessForBranch returns nil when the caller may merge into or commit on |branch| of |database|. It needs
-// Permissions_Merge on the branch. A caller whose permissions include Permissions_Write also needs a SQL write
-// privilege, as for CheckWriteAccess; only a caller limited to Permissions_Merge is exempt, which is what lets
-// merge-only accounts land changes without DML grants.
+// CheckMergeAccessForBranch returns nil when the caller may merge into or commit on |branch| of |database|: it needs
+// Permissions_Merge on the branch and, unless branch_control grants it only merge there, a SQL write privilege.
 func CheckMergeAccessForBranch(ctx *sql.Context, database, branch string) error {
 	if err := branch_control.CheckAccessForBranch(ctx, database, branch, branch_control.Permissions_Merge); err != nil {
 		return err
@@ -137,36 +135,4 @@ func CheckMergeAccessForBranch(ctx *sql.Context, database, branch string) error 
 	}
 	dbName, _ := doltdb.SplitRevisionDbName(database)
 	return checkWritePrivilegeForDb(ctx, dbName)
-}
-
-// CheckAccessOrMergeActive returns nil when the caller has Permissions_Write on the current branch and passes
-// CheckWritePrivilege, or when the caller is limited to Permissions_Merge (see CheckMergeAccessForBranch) AND the
-// working set has an active merge AND the working root contains data conflicts.
-//
-// Used by procedures (e.g., DOLT_CONFLICTS_RESOLVE) that should be reachable by merge-only callers only when there is
-// actually a merge with data conflicts to resolve.
-func CheckAccessOrMergeActive(ctx *sql.Context) error {
-	writeErr := branch_control.CheckAccess(ctx, branch_control.Permissions_Write)
-	if writeErr == nil {
-		return CheckWritePrivilege(ctx)
-	}
-	if err := branch_control.CheckAccess(ctx, branch_control.Permissions_Merge); err != nil {
-		return writeErr
-	}
-	dbName := ctx.GetCurrentDatabase()
-	ws, err := DSessFromSess(ctx.Session).WorkingSet(ctx, dbName)
-	if err != nil {
-		return err
-	}
-	if !ws.MergeActive() {
-		return writeErr
-	}
-	hasConflicts, err := doltdb.HasConflicts(ctx, ws.WorkingRoot())
-	if err != nil {
-		return err
-	}
-	if !hasConflicts {
-		return writeErr
-	}
-	return nil
 }

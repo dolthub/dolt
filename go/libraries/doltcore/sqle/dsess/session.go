@@ -227,7 +227,8 @@ func NewDetachedSession(
 }
 
 // NewDetachedSessionWithVariables constructs a detached session against the
-// supplied engine bundle before Dolt session initialization runs.
+// supplied engine bundle before Dolt session initialization runs. It has no
+// WritePrivilegeChecker.
 func NewDetachedSessionWithVariables(
 	pro DoltDatabaseProvider,
 	conf config.ReadWriteConfig,
@@ -247,11 +248,13 @@ func NewDetachedSessionWithVariables(
 		writeSessProv,
 		gcSafepointController,
 		branchActivityTracker,
+		nil,
 	)
 }
 
 // NewDoltSession creates a DoltSession object from a standard sql.Session and 0 or more Database objects.
 // sqlSess may be any *sql.BaseSession; callers with no per-connection session should use NewDetachedSessionWithVariables.
+// writePrivilegeChecker is consulted by CheckWritePrivilege; nil allows every caller.
 func NewDoltSession(
 	sqlSess *sql.BaseSession,
 	pro DoltDatabaseProvider,
@@ -261,6 +264,7 @@ func NewDoltSession(
 	writeSessProv WriteSessFunc,
 	gcSafepointController *gcctx.GCSafepointController,
 	branchActivityTracker *doltdb.BranchActivityTracker,
+	writePrivilegeChecker WritePrivilegeChecker,
 ) (*DoltSession, error) {
 	if sqlSess == nil || sqlSess.EngineVariables() == nil {
 		return nil, errors.New("Dolt session requires an engine variable bundle")
@@ -286,6 +290,7 @@ func NewDoltSession(
 		writeSessProv:         writeSessProv,
 		gcSafepointController: gcSafepointController,
 		branchActivityTracker: branchActivityTracker,
+		writePrivilegeChecker: writePrivilegeChecker,
 	}
 
 	return sess, nil
@@ -2354,11 +2359,6 @@ func (d *DoltSession) GetHost() string {
 // GetController implements the interface branch_control.Context.
 func (d *DoltSession) GetController() *branch_control.Controller {
 	return d.branchController
-}
-
-// SetWritePrivilegeChecker sets the checker that CheckWritePrivilege consults for this session. Nil allows every caller.
-func (d *DoltSession) SetWritePrivilegeChecker(checker WritePrivilegeChecker) {
-	d.writePrivilegeChecker = checker
 }
 
 // Implement sql.LifecycleAwareSession, allowing for GC safepoints to be aware of
