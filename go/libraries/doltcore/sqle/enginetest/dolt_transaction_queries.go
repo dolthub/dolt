@@ -2214,7 +2214,7 @@ var DoltConflictHandlingTests = []queries.TransactionTest{
 		},
 	},
 	{
-		Name: "conflicts from a DOLT_MERGE return an initially unhelpful error in a concurrent write scenario",
+		Name: "pre-existing conflicts from a DOLT_MERGE allow non-conflicting concurrent writes",
 		SetUpScript: []string{
 			"CREATE TABLE t (pk int PRIMARY KEY, col1 int);",
 			"CALL DOLT_ADD('.')",
@@ -2249,8 +2249,7 @@ var DoltConflictHandlingTests = []queries.TransactionTest{
 				Query:    "/* client b */ SELECT base_pk, base_col1, our_pk, our_col1, their_pk, their_col1 from dolt_conflicts_t;",
 				Expected: []sql.Row{{nil, nil, 1, 200, 1, 100}},
 			},
-			// nominal inserts that will not result in a conflict or constraint violation
-			// They are needed to trigger a three-way transaction merge
+			// Non-conflicting concurrent inserts succeed without introducing new conflicts.
 			{
 				Query:    "/* client a */ INSERT into t VALUES (2, 2);",
 				Expected: []sql.Row{{types.NewOkResult(1)}},
@@ -2260,26 +2259,174 @@ var DoltConflictHandlingTests = []queries.TransactionTest{
 				Expected: []sql.Row{{types.NewOkResult(1)}},
 			},
 			{
-				Query:    "/* client a */ SET dolt_allow_commit_conflicts = on;",
-				Expected: []sql.Row{{types.NewOkResult(0)}},
+				Query:    "/* client a */ COMMIT;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client b */ COMMIT;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client b */ SELECT * FROM t ORDER BY pk;",
+				Expected: []sql.Row{{1, 200}, {2, 2}, {3, 3}},
+			},
+			{
+				Query:    "/* client b */ SELECT base_pk, base_col1, our_pk, our_col1, their_pk, their_col1 from dolt_conflicts_t;",
+				Expected: []sql.Row{{nil, nil, 1, 200, 1, 100}},
+			},
+			// A concurrent write that introduces a NEW conflict must still be rejected.
+			{
+				Query:    "/* client a */ INSERT into t VALUES (4, 40);",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "/* client b */ INSERT into t VALUES (4, 41);",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
 			},
 			{
 				Query:    "/* client a */ COMMIT;",
 				Expected: []sql.Row{},
 			},
 			{
-				Query: "/* client b */ COMMIT;",
-				// TODO: No it didn't! Client b contains conflicts from an internal merge! Retrying will not help.
+				Query:          "/* client b */ COMMIT;",
 				ExpectedErrStr: sql.ErrLockDeadlock.New(dsess.ErrRetryTransaction.Error()).Error(),
 			},
+		},
+	},
+	{
+		Name: "pre-existing data conflicts allow subsequent non-conflicting transactions but reject new conflicts",
+		SetUpScript: []string{
+			"CREATE TABLE t1 (pk int PRIMARY KEY, v int);",
+			"CREATE TABLE t2 (pk int PRIMARY KEY, v int);",
+			"CREATE TABLE t3 (pk int PRIMARY KEY, v int);",
+			"CALL DOLT_ADD('.');",
+			"CALL DOLT_COMMIT('-am', 'init');",
+
+			"CALL DOLT_CHECKOUT('-b', 'b1');",
+			"INSERT INTO t1 VALUES (1, 10);",
+			"CALL DOLT_COMMIT('-am', 'b1 edit');",
+
+			"CALL DOLT_CHECKOUT('main');",
+			"CALL DOLT_CHECKOUT('-b', 'b2');",
+			"INSERT INTO t3 VALUES (1, 30);",
+			"CALL DOLT_COMMIT('-am', 'b2 edit');",
+
+			"CALL DOLT_CHECKOUT('main');",
+			"INSERT INTO t1 VALUES (1, 20);",
+			"INSERT INTO t3 VALUES (1, 40);",
+			"CALL DOLT_COMMIT('-am', 'main edits');",
+
+			"SET dolt_allow_commit_conflicts = on;",
+			"CALL DOLT_MERGE('b1');",
+			"SET dolt_allow_commit_conflicts = off;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			// Writing to an unrelated table succeeds with dolt_allow_commit_conflicts = off.
 			{
-				Query:    "/* client b */ INSERT into t VALUES (3, 3);",
+				Query:    "/* client a */ INSERT INTO t2 VALUES (1, 100);",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			// Writing a non-conflicting row to the conflicted table succeeds and keeps the conflict.
+			{
+				Query:    "/* client a */ INSERT INTO t1 VALUES (2, 200);",
 				Expected: []sql.Row{{types.NewOkResult(1)}},
 			},
 			{
-				Query: "/* client b */ COMMIT;",
-				// Retrying did not help. But at-least the error makes sense.
-				ExpectedErrStr: dsess.ErrUnresolvedConflictsCommit.Error(),
+				Query:    "/* client a */ SELECT count(*) FROM dolt_conflicts_t1;",
+				Expected: []sql.Row{{1}},
+			},
+			// Force-committing persists the pre-existing conflict in HEAD (and sets dolt_force_transaction_commit = 1).
+			{
+				Query:            "/* client a */ CALL DOLT_COMMIT('-Am', 'force commit with conflict', '--force');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "/* client a */ SET dolt_force_transaction_commit = off;",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			// Subsequent dolt_commit without --force succeeds for an unrelated table change.
+			{
+				Query:    "/* client a */ INSERT INTO t2 VALUES (2, 200);",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:            "/* client a */ CALL DOLT_COMMIT('-Am', 'unrelated commit');",
+				SkipResultsCheck: true,
+			},
+			// Introducing a NEW conflict in t3 is still rejected when dolt_allow_commit_conflicts = off.
+			{
+				Query:          "/* client a */ CALL DOLT_MERGE('b2');",
+				ExpectedErrStr: dsess.ErrUnresolvedConflictsAutoCommit.Error(),
+			},
+			{
+				Query:    "/* client a */ SELECT count(*) FROM dolt_conflicts_t3;",
+				Expected: []sql.Row{{0}},
+			},
+			// Pre-existing conflict in t1 is still intact.
+			{
+				Query:    "/* client a */ SELECT count(*) FROM dolt_conflicts_t1;",
+				Expected: []sql.Row{{1}},
+			},
+		},
+	},
+	{
+		Name: "pre-existing constraint violations allow subsequent commits but reject newly introduced violations",
+		SetUpScript: []string{
+			"CREATE TABLE parent (pk int PRIMARY KEY);",
+			"CREATE TABLE child (pk int PRIMARY KEY, parent_pk int, FOREIGN KEY (parent_pk) REFERENCES parent(pk));",
+			"CREATE TABLE other (pk int PRIMARY KEY, v int);",
+			"INSERT INTO parent VALUES (1), (2);",
+			"CALL DOLT_ADD('.');",
+			"CALL DOLT_COMMIT('-am', 'init');",
+
+			"CALL DOLT_CHECKOUT('-b', 'b1');",
+			"INSERT INTO child VALUES (1, 1);",
+			"CALL DOLT_COMMIT('-am', 'add child 1');",
+
+			"CALL DOLT_CHECKOUT('main');",
+			"CALL DOLT_CHECKOUT('-b', 'b2');",
+			"INSERT INTO child VALUES (2, 2);",
+			"CALL DOLT_COMMIT('-am', 'add child 2');",
+
+			"CALL DOLT_CHECKOUT('main');",
+			"DELETE FROM parent WHERE pk IN (1, 2);",
+			"CALL DOLT_COMMIT('-am', 'delete parents');",
+
+			"SET dolt_force_transaction_commit = on;",
+			"CALL DOLT_MERGE('b1');",
+			"CALL DOLT_COMMIT('-Am', 'commit initial cv', '--force');",
+			"SET dolt_force_transaction_commit = off;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			// Unrelated table write and dolt_commit succeed with dolt_force_transaction_commit = off.
+			{
+				Query:    "/* client a */ INSERT INTO other VALUES (1, 10);",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:            "/* client a */ CALL DOLT_COMMIT('-Am', 'unrelated change');",
+				SkipResultsCheck: true,
+			},
+			// Pre-existing CV is preserved.
+			{
+				Query:    "/* client a */ SELECT count(*) FROM dolt_constraint_violations_child;",
+				Expected: []sql.Row{{1}},
+			},
+			// Introducing a NEW constraint violation via merge is rejected.
+			{
+				Query: "/* client a */ CALL DOLT_MERGE('b2');",
+				ExpectedErrStr: dsess.ErrUnresolvedConstraintViolationsCommit.Error() + dsess.ConstraintViolationsListPrefix +
+					"\nType: Foreign Key Constraint Violation\n" +
+					"\tForeignKey: child_ibfk_1,\n" +
+					"\tTable: child,\n" +
+					"\tReferencedTable: parent,\n" +
+					"\tIndex: parent_pk,\n" +
+					"\tReferencedIndex:  (2 row(s))",
+			},
+			// Transaction was rolled back, so only the pre-existing CV remains.
+			{
+				Query:    "/* client a */ SELECT count(*) FROM dolt_constraint_violations_child;",
+				Expected: []sql.Row{{1}},
 			},
 		},
 	},
@@ -5200,8 +5347,12 @@ var MultiDbTransactionTests = []queries.ScriptTest{
 			"insert into t values (1, 'a');",
 			"call dolt_commit('-Am', 'c1');",
 			"call dolt_branch('b2');",
+			"call dolt_branch('b3');",
 			"update t set v = 'main' where id = 1;",
 			"call dolt_commit('-am', 'main update');",
+			"call dolt_checkout('b3');",
+			"update t set v = 'b3' where id = 1;",
+			"call dolt_commit('-am', 'b3 update');",
 			"call dolt_checkout('b2');",
 			"update t set v = 'b2' where id = 1;",
 			"call dolt_commit('-am', 'b2 update');",
@@ -5225,10 +5376,14 @@ var MultiDbTransactionTests = []queries.ScriptTest{
 				Expected: []sql.Row{{0}},
 			},
 			{
-				// Subsequent normal transaction commit with conflicts must still fail because
-				// dolt_force_transaction_commit was not left enabled on the session.
-				Query:    "insert into t values (2, 'b');",
-				Expected: []sql.Row{{types.NewOkResult(1)}},
+				// Introducing a new conflict in a subsequent transaction must still fail on commit
+				// because dolt_force_transaction_commit was not left enabled on the session.
+				Query:    "call dolt_checkout('b3');",
+				Expected: []sql.Row{{0, "Switched to branch 'b3'"}},
+			},
+			{
+				Query:    "call dolt_merge('main');",
+				Expected: []sql.Row{{"", 0, 1, "conflicts found"}},
 			},
 			{
 				Query:          "commit;",

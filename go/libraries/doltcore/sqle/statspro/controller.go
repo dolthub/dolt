@@ -294,16 +294,10 @@ func (sc *StatsController) descError(d string, err error) {
 }
 
 func (sc *StatsController) GetTableStats(ctx *sql.Context, sch, db string, table sql.Table) ([]sql.Statistic, error) {
-	key, err := sc.statsKey(ctx, sch, db, table.Name())
+	st, err := sc.tableStats(ctx, sch, db, table.Name())
 	if err != nil {
 		return nil, err
 	}
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
-	if sc.Stats == nil {
-		return nil, nil
-	}
-	st := sc.Stats.stats[key]
 	var ret []sql.Statistic
 	for _, s := range st {
 		ret = append(ret, s)
@@ -369,13 +363,11 @@ func (sc *StatsController) SetStats(ctx *sql.Context, s sql.Statistic) error {
 }
 
 func (sc *StatsController) GetStats(ctx *sql.Context, qual sql.StatQualifier, cols []string) (sql.Statistic, bool) {
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
-	key, err := sc.statsKey(ctx, qual.Schema(), qual.Db(), qual.Table())
+	st, err := sc.tableStats(ctx, qual.Schema(), qual.Db(), qual.Table())
 	if err != nil {
 		return nil, false
 	}
-	for _, s := range sc.Stats.stats[key] {
+	for _, s := range st {
 		if strings.EqualFold(s.Qualifier().Index(), qual.Index()) {
 			return s, true
 		}
@@ -461,14 +453,56 @@ func (sc *StatsController) statsKey(ctx *sql.Context, schema, dbName, table stri
 	return key, nil
 }
 
+// tableStats returns the statistics of |tableName| in |dbName|. Statistics are only collected for branches, so a
+// revision without its own, such as a commit hash, uses those of the default branch.
+func (sc *StatsController) tableStats(ctx *sql.Context, schema, dbName, tableName string) ([]*stats.Statistic, error) {
+	key, err := sc.statsKey(ctx, schema, dbName, tableName)
+	if err != nil {
+		return nil, err
+	}
+	sc.mu.Lock()
+	if sc.Stats == nil {
+		sc.mu.Unlock()
+		return nil, nil
+	}
+	st, ok := sc.Stats.stats[key]
+	sc.mu.Unlock()
+	if ok {
+		return st, nil
+	}
+
+	baseName, _ := doltdb.SplitRevisionDbName(dbName)
+	defaultBranch, err := defaultBranchOf(ctx, baseName)
+	if err != nil {
+		sc.descError("resolving default branch of "+baseName, err)
+		return nil, nil
+	}
+	key.branch = strings.ToLower(defaultBranch)
+
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	return sc.Stats.stats[key], nil
+}
+
+// defaultBranchOf returns the branch a new connection to |baseName| starts on.
+func defaultBranchOf(ctx *sql.Context, baseName string) (string, error) {
+	db, err := dsess.DSessFromSess(ctx.Session).Provider().Database(ctx, baseName)
+	if err != nil {
+		return "", err
+	}
+	sqlDb, ok := db.(dsess.SqlDatabase)
+	if !ok {
+		return "", nil
+	}
+	return dsess.DefaultHead(ctx, baseName, sqlDb)
+}
+
 func (sc *StatsController) RowCount(ctx *sql.Context, schema, dbName string, table sql.Table) (uint64, error) {
-	key, err := sc.statsKey(ctx, schema, dbName, table.Name())
+	st, err := sc.tableStats(ctx, schema, dbName, table.Name())
 	if err != nil {
 		return 0, err
 	}
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
-	for _, s := range sc.Stats.stats[key] {
+	for _, s := range st {
 		if strings.EqualFold(s.Qualifier().Index(), "PRIMARY") {
 			return s.RowCnt, nil
 		}
@@ -477,13 +511,11 @@ func (sc *StatsController) RowCount(ctx *sql.Context, schema, dbName string, tab
 }
 
 func (sc *StatsController) DataLength(ctx *sql.Context, schema, dbName string, table sql.Table) (uint64, error) {
-	key, err := sc.statsKey(ctx, schema, dbName, table.Name())
+	st, err := sc.tableStats(ctx, schema, dbName, table.Name())
 	if err != nil {
 		return 0, err
 	}
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
-	for _, s := range sc.Stats.stats[key] {
+	for _, s := range st {
 		if strings.EqualFold(s.Qualifier().Index(), "PRIMARY") {
 			return s.RowCnt, nil
 		}

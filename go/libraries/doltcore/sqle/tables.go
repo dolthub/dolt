@@ -2023,7 +2023,7 @@ func (t *AlterableDoltTable) RewriteInserter(
 
 	isPrimaryKeyDrop := len(oldSchema.PkOrdinals) > 0 && len(newSchema.PkOrdinals) == 0
 	if isPrimaryKeyDrop {
-		newRoot, err = t.adjustForeignKeysForDroppedPk(ctx, t.Name(), newRoot)
+		newRoot, err = t.adjustForeignKeysForDroppedPk(ctx, t.TableName(), newRoot)
 		if err != nil {
 			return nil, err
 		}
@@ -2445,7 +2445,7 @@ func validateSchemaChange(
 	return nil
 }
 
-func (t *AlterableDoltTable) adjustForeignKeysForDroppedPk(ctx *sql.Context, tbl string, root doltdb.RootValue) (doltdb.RootValue, error) {
+func (t *AlterableDoltTable) adjustForeignKeysForDroppedPk(ctx *sql.Context, tbl doltdb.TableName, root doltdb.RootValue) (doltdb.RootValue, error) {
 	err := sql.ValidatePrimaryKeyDrop(ctx, t, t.PrimaryKeySchema(ctx))
 	if err != nil {
 		return nil, err
@@ -3324,7 +3324,7 @@ func (t *AlterableDoltTable) dropIndex(ctx *sql.Context, indexName string) (*dol
 	}
 	rebound := fkc.Builder()
 	for _, fk := range fkc.AllKeys() {
-		if fk.ReferencedTableIndex != oldIdx.Name() {
+		if !fk.ReferencedTableName.EqualFold(t.TableName()) || fk.ReferencedTableIndex != oldIdx.Name() {
 			continue
 		}
 		// get column names from tags in foreign key
