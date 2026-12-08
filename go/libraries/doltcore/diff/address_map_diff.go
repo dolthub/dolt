@@ -271,7 +271,6 @@ func TablesWithIntroducedConflictsAndViolations(ctx context.Context, from, to do
 			return nil, nil, err
 		}
 
-
 		fromMap := durable.ProllyMapFromArtifactIndex(fromArt)
 		toMap := durable.ProllyMapFromArtifactIndex(toArt)
 		newConflicts, newCVs, err := toMap.HasIntroducedArtifacts(ctx, fromMap)
