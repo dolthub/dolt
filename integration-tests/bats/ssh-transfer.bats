@@ -722,3 +722,23 @@ MOCK
     [ "$status" -eq 0 ]
     [[ "$output" =~ "hello" ]] || false
 }
+
+@test "ssh-transfer: clone rejects dash-prefixed ssh user" {
+    # Slashes in the userinfo must be percent-encoded or they would end the authority.
+    pwned="$BATS_TEST_TMPDIR/pwned"
+    run dolt clone "ssh://-oProxyCommand=touch%20${pwned//\//%2F}@localhost$BATS_TEST_TMPDIR/repo" should_fail
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "user must not start with '-'" ]] || false
+    [ ! -e "$pwned" ]
+    # Rejected before ssh is invoked.
+    [ ! -e "$BATS_TEST_TMPDIR/mock_ssh.log" ]
+}
+
+@test "ssh-transfer: clone rejects shell metacharacters in repository path" {
+    pwned="$BATS_TEST_TMPDIR/pwned"
+    run dolt clone "ssh://localhost$BATS_TEST_TMPDIR/repo;touch%20$pwned" should_fail
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "repository path contains unsupported character ';'" ]] || false
+    [ ! -e "$pwned" ]
+    [ ! -e "$BATS_TEST_TMPDIR/mock_ssh.log" ]
+}

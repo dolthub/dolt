@@ -3008,12 +3008,17 @@ func (t *WritableDoltTable) createForeignKey(
 		refTableIndexName = refTableIndex.Name()
 	}
 
+	parentSchema := sqlFk.ParentSchema
+	if sqlFk.IsSelfReferential() && parentSchema == "" {
+		parentSchema = t.db.SchemaName()
+	}
+
 	return doltdb.ForeignKey{
 		Name:                   sqlFk.Name,
 		TableName:              doltdb.TableName{Name: sqlFk.Table, Schema: t.db.SchemaName()},
 		TableIndex:             tableIndexName,
 		TableColumns:           colTags,
-		ReferencedTableName:    doltdb.TableName{Name: sqlFk.ParentTable, Schema: sqlFk.ParentSchema},
+		ReferencedTableName:    doltdb.TableName{Name: sqlFk.ParentTable, Schema: parentSchema},
 		ReferencedTableIndex:   refTableIndexName,
 		ReferencedTableColumns: refColTags,
 		OnUpdate:               onUpdateRefAction,

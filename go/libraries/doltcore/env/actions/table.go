@@ -26,14 +26,18 @@ import (
 // MoveTablesBetweenRoots copies tables with names in tbls from the src RootValue to the dest RootValue.
 // It matches tables between roots by column tags.
 func MoveTablesBetweenRoots(ctx context.Context, tbls []doltdb.TableName, src, dest doltdb.RootValue) (doltdb.RootValue, error) {
-	tablesToMove := doltdb.NewTableNameSet(tbls)
-
-	stagedFKs, err := dest.GetForeignKeyCollection(ctx)
+	tblDeltas, err := diff.GetTableDeltas(ctx, dest, src)
 	if err != nil {
 		return nil, err
 	}
 
-	tblDeltas, err := diff.GetTableDeltas(ctx, dest, src)
+	return moveTablesBetweenRootsWithDeltas(ctx, tbls, dest, tblDeltas)
+}
+
+func moveTablesBetweenRootsWithDeltas(ctx context.Context, tbls []doltdb.TableName, dest doltdb.RootValue, tblDeltas []diff.TableDelta) (doltdb.RootValue, error) {
+	tablesToMove := doltdb.NewTableNameSet(tbls)
+
+	stagedFKs, err := dest.GetForeignKeyCollection(ctx)
 	if err != nil {
 		return nil, err
 	}

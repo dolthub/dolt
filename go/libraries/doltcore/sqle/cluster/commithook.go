@@ -39,6 +39,17 @@ type commithook struct {
 	nextHeadIncomingTime time.Time
 	lgr                  atomic.Value
 
+	// As a primary, the last time the standby answered a push or a
+	// heartbeat. As a standby, the last time the primary committed to us.
+	lastContact time.Time
+	// Heartbeat failure logging is debounced. heartbeatFailingSince is
+	// zero while heartbeats are succeeding. The first failure is logged
+	// immediately and later ones at most every
+	// heartbeatFailureLogInterval, with a count of the failures in between.
+	heartbeatFailingSince     time.Time
+	nextHeartbeatFailureLog   time.Time
+	unloggedHeartbeatFailures int
+
 	currentError *string
 	cond         *sync.Cond
 	rootLgr      *logrus.Entry
@@ -88,12 +99,29 @@ type commithook struct {
 	// dolt_cluster_ack_writes_timeout_secs sysvar into the hook.
 	nextProbeAt time.Time
 	probeBudget time.Duration
+	// heartbeatTimeout bounds each heartbeat RPC. It is overridable in tests.
+	heartbeatTimeout time.Duration
+	// destDBOpenTimeout bounds opening the standby's database. It is
+	// overridable in tests.
+	destDBOpenTimeout time.Duration
 	// nowFunc returns the current time. It is time.Now in production and is
 	// overridable in tests to make probe scheduling deterministic.
 	nowFunc func() time.Time
 }
 
 var errDestDBRootHashMoved error = errors.New("cluster/commithook: standby replication: destination database root hash moved during our write, while it is assumed we are the only writer.")
+
+var errHeartbeatRejected error = errors.New("standby did not accept the heartbeat commit")
+
+const defaultHeartbeatTimeout = 5 * time.Second
+
+// Opening the standby resolves its name, establishes a connection and
+// authenticates, so it gets longer than a heartbeat RPC over an established
+// connection. The replicate thread waits on the open, and new writes do not
+// cancel it, so keep this short.
+const defaultDestDBOpenTimeout = 15 * time.Second
+
+const heartbeatFailureLogInterval = 1 * time.Minute
 
 const logFieldThread = "thread"
 const logFieldRole = "role"
@@ -110,6 +138,8 @@ func newCommitHook(lgr *logrus.Logger, remotename, remoteurl, dbname string, rol
 	ret.srcDB = srcDB
 	ret.tempDir = tempDir
 	ret.nowFunc = time.Now
+	ret.heartbeatTimeout = defaultHeartbeatTimeout
+	ret.destDBOpenTimeout = defaultDestDBOpenTimeout
 	ret.cond = sync.NewCond(&ret.mu)
 	return &ret
 }
@@ -271,8 +301,10 @@ func (h *commithook) primaryNeedsInit() bool {
 }
 
 // Called by the replicate thread to periodically heartbeat liveness to a
-// standby if we are a primary. These heartbeats are best effort and currently
-// do not affect the data plane much.
+// standby if we are a primary. The heartbeat commits the standby's current
+// root over itself, so it does not change either database. Its result is
+// reported through status(): a failure sets currentError and a success clears
+// it and updates lastContact.
 //
 // preconditions: h.mu is locked and shouldReplicate() returned false.
 func (h *commithook) attemptHeartbeat(ctx context.Context) {
@@ -284,24 +316,99 @@ func (h *commithook) attemptHeartbeat(ctx context.Context) {
 		return
 	}
 	destDB := h.destDB
-	if destDB == nil {
-		return
-	}
-	ctx, h.cancelReplicate = context.WithTimeout(ctx, 5*time.Second)
+	parentCtx := ctx
+	ctx, h.cancelReplicate = context.WithCancel(ctx)
 	defer func() {
 		if h.cancelReplicate != nil {
 			h.cancelReplicate()
 		}
 		h.cancelReplicate = nil
 	}()
+	timeout := h.heartbeatTimeout
 	// We do not take a sql.Context here. Our
 	// sql Session lifecycle events are for
 	// accessing srcDB, not destDB.
 	h.mu.Unlock()
-	datasDB := doltdb.ExposeDatabaseFromDoltDB(destDB)
-	cs := datas.ChunkStoreFromDatabase(datasDB)
-	cs.Commit(ctx, head, head)
+	var err error
+	if destDB == nil {
+		destDB, err = h.openDestDB(ctx)
+		if err != nil {
+			destDB = nil
+			err = fmt.Errorf("error fetching destDB: %w", err)
+		}
+	}
+	if err == nil {
+		datasDB := doltdb.ExposeDatabaseFromDoltDB(destDB)
+		cs := datas.ChunkStoreFromDatabase(datasDB)
+		hbCtx, cancel := context.WithTimeout(ctx, timeout)
+		var ok bool
+		// This is the round trip heartbeat. Setting head to itself is always a no-op.
+		ok, err = cs.Commit(hbCtx, head, head)
+		cancel()
+		if err == nil && !ok {
+			err = errHeartbeatRejected
+		}
+	}
 	h.mu.Lock()
+	// Keep a destDB we opened. As after a failed push, close it after a
+	// failed heartbeat so that the next attempt opens the standby again.
+	if destDB != nil {
+		h.destDB = destDB
+		if err != nil {
+			h.closeDestDBWithLock(destDB)
+		}
+	}
+	// Do not report a heartbeat that was canceled by shutdown, or one for a
+	// head we are no longer responsible for because our role changed.
+	if h.shutdown.Load() || parentCtx.Err() != nil || h.role != RolePrimary || h.lastPushedHead != head {
+		return
+	}
+	if err == nil {
+		h.currentError = nil
+		h.recordContactWithLock()
+	} else {
+		h.currentError = new(string)
+		*h.currentError = fmt.Sprintf("heartbeat to standby failed: %v", err)
+		h.recordHeartbeatFailureWithLock(err)
+	}
+}
+
+// recordContactWithLock records that the standby answered us just now. The
+// caller must hold h.mu.
+func (h *commithook) recordContactWithLock() {
+	now := h.nowFunc()
+	h.lastContact = now
+	if !h.heartbeatFailingSince.IsZero() {
+		h.logger().Infof("cluster/commithook: standby is reachable again after heartbeats failed for %v", now.Sub(h.heartbeatFailingSince).Round(time.Second))
+	}
+	h.resetHeartbeatFailuresWithLock()
+}
+
+// recordHeartbeatFailureWithLock logs a failed heartbeat, debounced. The
+// caller must hold h.mu.
+func (h *commithook) recordHeartbeatFailureWithLock(err error) {
+	now := h.nowFunc()
+	lgr := h.logger()
+	if h.heartbeatFailingSince.IsZero() {
+		h.heartbeatFailingSince = now
+		h.nextHeartbeatFailureLog = now.Add(heartbeatFailureLogInterval)
+		lgr.Warnf("cluster/commithook: heartbeat to standby failed: %v", err)
+		return
+	}
+	h.unloggedHeartbeatFailures++
+	if now.Before(h.nextHeartbeatFailureLog) {
+		return
+	}
+	lgr.Warnf("cluster/commithook: heartbeat to standby has been failing for %v; %d failures since the last report: %v", now.Sub(h.heartbeatFailingSince).Round(time.Second), h.unloggedHeartbeatFailures, err)
+	h.nextHeartbeatFailureLog = now.Add(heartbeatFailureLogInterval)
+	h.unloggedHeartbeatFailures = 0
+}
+
+// The caller must hold h.mu.
+func (h *commithook) resetHeartbeatFailuresWithLock() {
+	h.heartbeatFailingSince = time.Time{}
+	h.nextHeartbeatFailureLog = time.Time{}
+	h.unloggedHeartbeatFailures = 0
 }
 
 // Called by the replicate thread to push the nextHead to the destDB and set
@@ -343,7 +450,7 @@ func (h *commithook) attemptReplicate(ctx context.Context) {
 	if destDB == nil {
 		lgr.Tracef("cluster/commithook: attempting to fetch destDB.")
 		var err error
-		destDB, err = h.destDBF(sqlCtx)
+		destDB, err = h.openDestDB(sqlCtx)
 		if err != nil {
 			h.mu.Lock()
 			h.currentError = new(string)
@@ -386,6 +493,7 @@ func (h *commithook) attemptReplicate(ctx context.Context) {
 			lgr.Tracef("cluster/commithook: successfully Committed chunks on destDB")
 			h.lastPushedHead = toPush
 			h.lastSuccess = incomingTime
+			h.recordContactWithLock()
 			h.nextPushAttempt = time.Time{}
 			h.progressNotifier.RecordSuccess(attempt)
 		} else {
@@ -402,8 +510,16 @@ func (h *commithook) attemptReplicate(ctx context.Context) {
 	}
 }
 
-// closeDestDBWithLock closes |destDB| after a failed push so the next attempt reopens the standby's database.
-// The caller must hold h.mu.
+// openDestDB opens the standby's database, bounded by h.destDBOpenTimeout
+// rather than the heartbeat timeout. Call it without holding h.mu.
+func (h *commithook) openDestDB(ctx context.Context) (*doltdb.DoltDB, error) {
+	openCtx, cancel := context.WithTimeout(ctx, h.destDBOpenTimeout)
+	defer cancel()
+	return h.destDBF(openCtx)
+}
+
+// closeDestDBWithLock closes |destDB| if it is still h.destDB, so the next push
+// or heartbeat reopens the standby's database. The caller must hold h.mu.
 func (h *commithook) closeDestDBWithLock(destDB *doltdb.DoltDB) {
 	if h.destDB == destDB {
 		h.destDB = nil
@@ -411,7 +527,7 @@ func (h *commithook) closeDestDBWithLock(destDB *doltdb.DoltDB) {
 	}
 }
 
-func (h *commithook) status() (replicationLag *time.Duration, lastUpdate *time.Time, currentErr *string) {
+func (h *commithook) status() (replicationLag *time.Duration, lastUpdate *time.Time, lastContact *time.Time, currentErr *string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.role == RolePrimary {
@@ -435,6 +551,11 @@ func (h *commithook) status() (replicationLag *time.Duration, lastUpdate *time.T
 	if h.lastSuccess != (time.Time{}) {
 		lastUpdate = new(time.Time)
 		*lastUpdate = h.lastSuccess
+	}
+
+	if h.lastContact != (time.Time{}) {
+		lastContact = new(time.Time)
+		*lastContact = h.lastContact
 	}
 
 	currentErr = h.currentError
@@ -479,6 +600,7 @@ func (h *commithook) recordSuccessfulRemoteSrvCommit() {
 		return
 	}
 	h.lastSuccess = time.Now()
+	h.lastContact = h.lastSuccess
 	h.currentError = nil
 }
 
@@ -491,6 +613,8 @@ func (h *commithook) setRole(role Role) {
 	h.nextHead = hash.Hash{}
 	h.lastPushedHead = hash.Hash{}
 	h.lastSuccess = time.Time{}
+	h.lastContact = time.Time{}
+	h.resetHeartbeatFailuresWithLock()
 	h.nextPushAttempt = time.Time{}
 	h.nextProbeAt = time.Time{}
 	h.probeBudget = 0
