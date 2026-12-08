@@ -171,6 +171,48 @@ func TestArgParser(t *testing.T) {
 	}
 }
 
+func TestOptionalValueBeforeOtherOptions(t *testing.T) {
+	for _, args := range [][]string{
+		{"-o", "-fpvalue"},
+		{"--optional", "-fp", "value"},
+		{"-o", "--param=value", "-f"},
+	} {
+		t.Run(fmt.Sprint(args), func(t *testing.T) {
+			apr, err := createParserWithOptionalArgs().Parse(args)
+			require.NoError(t, err)
+			assert.Equal(t, map[string]string{"optional": "", "flag": "", "param": "value"}, apr.options)
+			assert.Empty(t, apr.Args)
+		})
+	}
+	t.Run("help", func(t *testing.T) {
+		_, err := createParserWithOptionalArgs().Parse([]string{"-o", "--help"})
+		assert.Equal(t, ErrHelp, err)
+	})
+	t.Run("unknown option", func(t *testing.T) {
+		_, err := createParserWithOptionalArgs().Parse([]string{"-o", "--unknown"})
+		assert.Equal(t, UnknownArgumentParam{"unknown"}, err)
+	})
+	for _, args := range [][]string{
+		{"-o", "key"}, {"-okey"}, {"--optional=key"},
+		{"-o=-key"}, {"--optional=-key"}, {"-o", "-"},
+	} {
+		t.Run(fmt.Sprint(args), func(t *testing.T) {
+			apr, err := createParserWithOptionalArgs().Parse(args)
+			require.NoError(t, err)
+			value, ok := apr.GetValue("optional")
+			require.True(t, ok)
+			expected := "key"
+			if args[0] == "-o=-key" || args[0] == "--optional=-key" {
+				expected = "-key"
+			}
+			if len(args) == 2 && args[1] == "-" {
+				expected = "-"
+			}
+			assert.Equal(t, expected, value)
+		})
+	}
+}
+
 func TestArgParserListEmptyValue(t *testing.T) {
 	ap := NewArgParserWithVariableArgs("test").SupportsStringList("list", "l", "vals", "")
 

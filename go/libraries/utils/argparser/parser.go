@@ -382,22 +382,6 @@ func (ap *ArgParser) Parse(args []string) (*ArgParseResults, error) {
 	return &ArgParseResults{namedArgs, repeatedArgs, positionalArgs, ap, positionalArgsSeparatorIndex}, nil
 }
 
-func (ap *ArgParser) isOptionOrFlag(s string) bool {
-	if len(s) == 0 {
-		return false
-	} else if s[0] != '-' {
-		return false
-	}
-	s = s[1:]
-
-	if len(s) >= 1 && s[0] == '-' {
-		s = s[1:]
-	}
-
-	_, ok := ap.nameOrAbbrevToOpt[s]
-	return ok
-}
-
 func (ap *ArgParser) parseToken(args []string, index int, positionalArgs []string, namedArgs map[string]string, repeatedArgs map[string][]string) (newIndex int, newPositionalArgs []string, newNamedArgs map[string]string, newRepeatedArgs map[string][]string, err error) {
 	arg := args[index]
 
@@ -472,7 +456,7 @@ func (ap *ArgParser) parseToken(args []string, index int, positionalArgs []strin
 			} else {
 				nextArg := args[next]
 				if opt.OptType == OptionalEmptyValue {
-					if !(nextArg == "--" || ap.isOptionOrFlag(nextArg)) {
+					if !strings.HasPrefix(nextArg, "-") || nextArg == "-" {
 						valueStr = args[next]
 						index = next
 					}

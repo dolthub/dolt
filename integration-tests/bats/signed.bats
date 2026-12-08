@@ -164,3 +164,21 @@ teardown_signed_gpg() {
     [ "$status" -eq 0 ]
     [[ "$output" =~ 'gpg: Good signature from "Test User <test@dolthub.com>"' ]] || false
 }
+
+# bats test_tags=no_lambda
+@test "signed: grouped options after an optional signing key" {
+    skip_if_remote
+
+    dolt config --global --add sqlserver.global.signingkey "573DA8C6366D04E35CDB1A44E09A0B208F666373"
+    dolt sql -q "CREATE TABLE t (pk INT PRIMARY KEY); CALL dolt_commit('-Am', 'initial'); INSERT INTO t VALUES (1);"
+
+    run dolt commit -S -am "signed CLI commit"
+    [ "$status" -eq 0 ]
+
+    run dolt sql -q "INSERT INTO t VALUES (2); CALL dolt_commit('-S', '-am', 'signed SQL commit');"
+    [ "$status" -eq 0 ]
+
+    run dolt log --show-signature -n 2
+    [ "$status" -eq 0 ]
+    [ "$(echo "$output" | grep -c 'gpg: Good signature')" -eq 2 ]
+}
