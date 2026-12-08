@@ -167,7 +167,8 @@ func (sc *StatsController) Init(ctx context.Context, pro dsess.DoltDatabaseProvi
 	sql.SessionCommandBegin(sqlCtx.Session)
 	defer sql.SessionCommandEnd(sqlCtx.Session)
 
-	for i, db := range dbs {
+	backingDbChosen := false
+	for _, db := range dbs {
 		if db, ok := db.(sqle.Database); ok { // exclude read replica dbs
 			fs, err := sc.pro.FileSystemForDatabase(db.AliasedName())
 			if err != nil {
@@ -176,10 +177,11 @@ func (sc *StatsController) Init(ctx context.Context, pro dsess.DoltDatabaseProvi
 			if err := sc.AddFs(sqlCtx, db, fs, false); err != nil {
 				return err
 			}
-			if i > 0 || sc.memOnly {
+			db.DbData().Ddb.PrependCommitHooks(ctx, sc.commithook())
+			if backingDbChosen || sc.memOnly {
 				continue
 			}
-			db.DbData().Ddb.PrependCommitHooks(ctx, sc.commithook())
+			backingDbChosen = true
 			// attempt to access previously written stats
 			statsFs, err := fs.WithWorkingDir(dbfactory.DoltStatsDir)
 			if err != nil {
