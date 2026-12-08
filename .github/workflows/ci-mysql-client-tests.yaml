@@ -1,6 +1,12 @@
 name: Test MySQL Client integrations
 
 on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Commit to test, for release validation.'
+        required: true
+        type: string
   pull_request:
     paths:
       - 'go/**'
@@ -22,6 +28,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
         with:
+          ref: ${{ inputs.ref }}
           path: dolt
 
       - name: Free disk space
