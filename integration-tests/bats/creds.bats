@@ -127,3 +127,27 @@ teardown() {
     dolt creds import `batshelper known-good.jwk`
     dolt creds ls -v | grep '*' | grep "$pubkey"
 }
+
+@test "creds: login with an auth endpoint without a port fails without creating creds" {
+    run dolt login --auth-endpoint localhost
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ "unable to parse auth-endpoint: 'localhost'" ]] || false
+    [[ ! "$output" =~ "Credentials created successfully" ]] || false
+
+    run dolt creds ls
+    [ "$status" -eq 0 ]
+    [ "${#lines[@]}" -eq 0 ]
+}
+
+@test "creds: login with an invalid doltlab.insecure value fails without creating creds" {
+    dolt config --local --add doltlab.insecure maybe
+
+    run dolt login
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ "The config value of 'doltlab.insecure' is 'maybe' which is not a valid true/false value" ]] || false
+    [[ ! "$output" =~ "Credentials created successfully" ]] || false
+
+    run dolt creds ls
+    [ "$status" -eq 0 ]
+    [ "${#lines[@]}" -eq 0 ]
+}
