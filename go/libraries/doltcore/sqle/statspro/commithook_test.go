@@ -104,7 +104,7 @@ func multiDbSetup(t *testing.T, memOnly bool, dbNames []string) (*sql.Context, *
 	vars := sqle.NewEngineVariables()
 	gcSafepointController := gcctx.NewGCSafepointController()
 	ctxGen := func(ctx context.Context) (*sql.Context, error) {
-		doltSession, err := dsess.NewDoltSession(sql.NewBaseSessionWithVariables(vars), pro, rootEnv.Config.WriteableConfig(), branch_control.CreateDefaultController(ctx), sc, writer.NewWriteSession, gcSafepointController, nil)
+		doltSession, err := dsess.NewDoltSession(sql.NewBaseSessionWithVariables(vars), pro, rootEnv.Config.WriteableConfig(), branch_control.CreateDefaultController(ctx), sc, writer.NewWriteSession, gcSafepointController, nil, nil)
 		if err != nil {
 			return nil, err
 		}
