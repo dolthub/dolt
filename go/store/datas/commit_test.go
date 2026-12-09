@@ -35,8 +35,10 @@ import (
 
 	"github.com/dolthub/dolt/go/gen/fb/serial"
 	"github.com/dolthub/dolt/go/store/chunks"
+	"github.com/dolthub/dolt/go/store/constants"
 	"github.com/dolthub/dolt/go/store/d"
 	"github.com/dolthub/dolt/go/store/hash"
+	"github.com/dolthub/dolt/go/store/nbs"
 	"github.com/dolthub/dolt/go/store/prolly/tree"
 	"github.com/dolthub/dolt/go/store/types"
 )
@@ -298,6 +300,101 @@ func TestCommitParentsClosure(t *testing.T) {
 		{2, a2a},
 		{1, a1a},
 	})
+}
+
+// TestMergeCommitParentsClosureSurvivesGetManyKeeperBlock writes a merge
+// commit while a GC keeper blocks one of the two parent closure reads. The
+// merge commit's closure must still contain every ancestor of both parents;
+// FindCommonAncestor relies on the closure being complete.
+func TestMergeCommitParentsClosureSurvivesGetManyKeeperBlock(t *testing.T) {
+	ctx := context.Background()
+	st, err := nbs.NewLocalJournalingStore(ctx, constants.FormatDoltString, t.TempDir(), nbs.NewUnlimitedMemQuotaProvider(), false, nil)
+	require.NoError(t, err)
+	defer st.Close()
+
+	// base <- l1 <- l2 (left)
+	// base <- r1 <- r2 (right)
+	db := NewDatabase(st).(*database)
+	base, baseAddr := addCommit(t, db, "left", "base")
+	l1, l1Addr := addCommit(t, db, "left", "l1", base)
+	l2, l2Addr := addCommit(t, db, "left", "l2", l1)
+	r1, r1Addr := addCommit(t, db, "right", "r1", base)
+	r2, r2Addr := addCommit(t, db, "right", "r2", r1)
+
+	closureAddr := func(v types.Value) hash.Hash {
+		msg, err := serial.TryGetRootAsCommit([]byte(v.(types.SerialMessage)), serial.MessagePrefixSz)
+		require.NoError(t, err)
+		return hash.New(msg.ParentClosureBytes())
+	}
+	// Both closures are requested in one GetMany. The keeper passes the first
+	// in hash order and blocks on the second, so the first is the one at risk.
+	leftClosure, rightClosure := closureAddr(l2), closureAddr(r2)
+	blockedClosure, atRiskAncestor := rightClosure, l1Addr
+	if bytes.Compare(leftClosure[:], rightClosure[:]) > 0 {
+		blockedClosure, atRiskAncestor = leftClosure, r1Addr
+	}
+
+	// A fresh database has no cached closures, so the merge reads them from the store.
+	mergeDB := NewDatabase(st).(*database)
+	blocked := make(chan struct{}, 1)
+	keeper := func(h hash.Hash) bool {
+		if h != blockedClosure {
+			return false
+		}
+		select {
+		case blocked <- struct{}{}:
+		default:
+		}
+		return true
+	}
+	require.NoError(t, st.BeginGC(ctx, keeper, chunks.GCMode_Full))
+
+	mergeDone := make(chan error, 1)
+	var merged types.Value
+	go func() {
+		ds, err := mergeDB.GetDataset(ctx, "left")
+		if err != nil {
+			mergeDone <- err
+			return
+		}
+		epoch := CommitDateAt(time.UnixMilli(0))
+		meta := &CommitMeta{Author: CommitIdent{Date: epoch}, Committer: CommitIdent{Date: epoch}}
+		ds, err = mergeDB.Commit(ctx, ds, types.String("merge"), CommitOptions{Parents: []hash.Hash{l2Addr, r2Addr}, Meta: meta})
+		if err == nil {
+			merged = mustHead(ds)
+		}
+		mergeDone <- err
+	}()
+
+	<-blocked
+	st.EndGC(chunks.GCMode_Full)
+	require.NoError(t, <-mergeDone)
+
+	mergedCommit, err := commitPtr(mergeDB.Format(), merged, nil)
+	require.NoError(t, err)
+	iter, err := newParentsClosureIterator(ctx, mergedCommit, mergeDB, mergeDB.ns)
+	require.NoError(t, err)
+	require.NotNil(t, iter)
+	inClosure := hash.NewHashSet()
+	for iter.Next(ctx) {
+		inClosure.Insert(iter.Hash())
+	}
+	require.NoError(t, iter.Err())
+	for _, h := range []hash.Hash{baseAddr, l1Addr, l2Addr, r1Addr, r2Addr} {
+		assert.True(t, inClosure.Has(h), "merge commit parents closure is missing ancestor %s", h.String())
+	}
+
+	// The merge base of the merge commit and a commit built on the at-risk
+	// ancestor is that ancestor.
+	atRisk, err := mergeDB.ReadValue(ctx, atRiskAncestor)
+	require.NoError(t, err)
+	_, sideAddr := addCommit(t, mergeDB, "side", "side", atRisk)
+	side, err := LoadCommitAddr(ctx, mergeDB, sideAddr)
+	require.NoError(t, err)
+	mergeBase, ok, err := FindCommonAncestor(ctx, mergedCommit, side, mergeDB, mergeDB, mergeDB.ns, mergeDB.ns)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, atRiskAncestor, mergeBase, "FindCommonAncestor returned %s instead of %s", mergeBase.String(), atRiskAncestor.String())
 }
 
 func TestFindCommonAncestor(t *testing.T) {
