@@ -1223,8 +1223,7 @@ func (t *WritableDoltTable) Truncate(ctx *sql.Context) (int, error) {
 	}
 	numOfRows := int(c)
 
-	sess := dsess.DSessFromSess(ctx.Session)
-	newTable, err := t.truncate(ctx, table, sch, sess)
+	newTable, err := emptyTableWithSchema(ctx, table, sch)
 	if err != nil {
 		return 0, err
 	}
@@ -1238,6 +1237,17 @@ func (t *WritableDoltTable) Truncate(ctx *sql.Context) (int, error) {
 		return 0, err
 	}
 
+	if schema.HasAutoIncrement(sch) {
+		ws, err := t.db.GetWorkingSet(ctx)
+		if err != nil {
+			return 0, err
+		}
+		err = t.db.removeTableFromAutoIncrementTracker(ctx, t.TableName(), t.db.GetDoltDB(), ws.Ref())
+		if err != nil {
+			return 0, err
+		}
+	}
+
 	err = t.setRoot(ctx, newRoot)
 	if err != nil {
 		return 0, err
@@ -1246,13 +1256,11 @@ func (t *WritableDoltTable) Truncate(ctx *sql.Context) (int, error) {
 	return numOfRows, nil
 }
 
-// truncate returns an empty copy of the table given by setting the rows and indexes to empty. The schema can be
-// updated at the same time.
-func (t *WritableDoltTable) truncate(
+// emptyTableWithSchema creates an empty table with the given schema and preserves the source table's artifacts.
+func emptyTableWithSchema(
 	ctx *sql.Context,
 	table *doltdb.Table,
 	sch schema.Schema,
-	sess *dsess.DoltSession,
 ) (*doltdb.Table, error) {
 	idxSet, err := table.GetIndexSet(ctx)
 	if err != nil {
@@ -1271,25 +1279,11 @@ func (t *WritableDoltTable) truncate(
 		}
 	}
 
-	ws, err := sess.WorkingSet(ctx, t.db.RevisionQualifiedName())
-	if err != nil {
-		return nil, err
-	}
-
-	if schema.HasAutoIncrement(sch) {
-		ddb, _ := sess.GetDoltDB(ctx, t.db.RevisionQualifiedName())
-		err = t.db.removeTableFromAutoIncrementTracker(ctx, t.TableName(), ddb, ws.Ref())
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	empty, err := durable.NewEmptyPrimaryIndex(ctx, table.ValueReadWriter(), table.NodeStore(), sch)
 	if err != nil {
 		return nil, err
 	}
 
-	// truncate table resets auto-increment value
 	newEmptyTable, err := doltdb.NewTable(ctx, table.ValueReadWriter(), table.NodeStore(), sch, empty, idxSet, nil)
 	if err != nil {
 		return nil, err
@@ -1982,7 +1976,7 @@ func (t *AlterableDoltTable) RewriteInserter(
 		}
 	}
 
-	rewrittenTable, err := t.truncate(ctx, dt, newSch, sess)
+	rewrittenTable, err := emptyTableWithSchema(ctx, dt, newSch)
 	if err != nil {
 		return nil, err
 	}
@@ -1992,18 +1986,27 @@ func (t *AlterableDoltTable) RewriteInserter(
 		return nil, err
 	}
 
-	// TODO: serialize rewrites with concurrent inserts while changing the global sequence.
-	// Truncate clears the tracker. Restore the sequence on the rewritten table, whose
-	// schema already includes any AUTO_INCREMENT column the rewrite is adding.
 	t.autoIncCol, _ = schema.GetAutoIncrementColumn(newSch)
 	if t.autoIncCol.AutoIncrement {
-		next, err := dt.GetAutoIncrementValue(ctx)
-		if err != nil {
-			return nil, err
-		}
-		rewrittenTable, err = ait.Set(ctx, t.TableName(), rewrittenTable, ws.Ref(), next)
-		if err != nil {
-			return nil, err
+		if schema.HasAutoIncrement(oldSch) {
+			next, err := dt.GetAutoIncrementValue(ctx)
+			if err != nil {
+				return nil, err
+			}
+			rewrittenTable, err = rewrittenTable.SetAutoIncrementValue(ctx, next)
+			if err != nil {
+				return nil, err
+			}
+			// Keep any higher value already allocated on another branch.
+			err = ait.AddNewRelation(ctx, t.TableName(), next)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			err = ait.InitSequenceForRewrite(ctx, t.TableName(), t.db.GetDoltDB(), ws.Ref(), 1)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -2029,7 +2032,7 @@ func (t *AlterableDoltTable) RewriteInserter(
 	// We can't just call getTableEditor for this operation because it uses the session state, which we can't update
 	// until after the rewrite operation
 	if newSch.Indexes().ContainsFullTextIndex() {
-		return fullTextRewriteEditor(ctx, t, newSch, rewrittenTable, ws, sess, dbState, newRoot)
+		return fullTextRewriteEditor(ctx, t, newSch, rewrittenTable, ws, sess, dbState, newRoot, ait)
 	}
 
 	newWs := ws.WithWorkingRoot(newRoot)
@@ -2061,6 +2064,7 @@ func fullTextRewriteEditor(
 	sess *dsess.DoltSession,
 	dbState dsess.SessionState,
 	workingRoot doltdb.RootValue,
+	ait *dsess.AutoIncrementTracker,
 ) (sql.RowInserter, error) {
 	// We need our own write session for the rewrite operation. The connection's session must continue to return rows of
 	// the table as it existed before the rewrite operation began until it completes, at which point we update the
@@ -2079,16 +2083,6 @@ func fullTextRewriteEditor(
 	}
 	newWs := ws.WithWorkingRoot(updatedRoot)
 
-	// TODO: figure out locking. Other DBs automatically lock a table during this kind of operation, we should probably
-	//  do the same. We're messing with global auto-increment values here and it's not safe.
-	ait, err := dsess.GetAutoIncrementTracker(ctx, t.db.gs)
-	if err != nil {
-		return nil, err
-	}
-
-	// We need our own write session for the rewrite operation. The connection's session must continue to return rows of
-	// the table as it existed before the rewrite operation began until it completes, at which point we update the
-	// session with the rewritten table.
 	opts := dbState.WriteSession().GetOptions()
 	owner, err := sess.ForkWorkingSet(ctx, t.db.RevisionQualifiedName(), newWs, opts.TargetStaging)
 	if err != nil {

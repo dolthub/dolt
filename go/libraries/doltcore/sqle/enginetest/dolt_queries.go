@@ -7460,6 +7460,26 @@ var DoltAutoIncrementTests = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "a new auto-increment column starts fresh after removing auto-increment from another column",
+		SetUpScript: []string{
+			"create table t (id int primary key auto_increment)",
+			"insert into t values (10)",
+			"alter table t auto_increment = 500",
+			"alter table t modify id int not null",
+			"alter table t add column seq tinyint unsigned not null auto_increment unique",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "insert into t (id) values (20)",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, InsertID: 2}}},
+			},
+			{
+				Query:    "select id, seq from t order by id",
+				Expected: []sql.Row{{10, uint64(1)}, {20, uint64(2)}},
+			},
+		},
+	},
+	{
 		Name: "add an auto-increment column on a branch-qualified table",
 		SetUpScript: []string{
 			"call dolt_branch('side')",
