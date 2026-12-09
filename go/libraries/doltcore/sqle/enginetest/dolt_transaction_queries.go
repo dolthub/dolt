@@ -20,6 +20,7 @@ import (
 	"github.com/dolthub/go-mysql-server/sql/plan"
 	"github.com/dolthub/go-mysql-server/sql/types"
 
+	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dprocedures"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
 )
 
@@ -5182,36 +5183,36 @@ var MultiDbTransactionTests = []queries.ScriptTest{
 		},
 		Assertions: []queries.ScriptTestAssertion{
 			{
-				Query:          "call dolt_commit('--branch', 'b2', '-m', 'commit b2');",
-				ExpectedErrStr: "dolt_commit() would commit a different branch than b2. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.",
+				Query:       "call dolt_commit('--branch', 'b2', '-m', 'commit b2');",
+				ExpectedErr: dprocedures.ErrCommitDifferentBranch,
 			},
 			{
 				Query:    "call dolt_checkout('b2');",
 				Expected: []sql.Row{{0, "Switched to branch 'b2'"}},
 			},
 			{
-				Query:          "call dolt_commit('-m', 'commit b2');",
-				ExpectedErrStr: "dolt_commit() would commit a different branch than b2. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.",
+				Query:       "call dolt_commit('-m', 'commit b2');",
+				ExpectedErr: dprocedures.ErrCommitDifferentBranch,
 			},
 			{
-				Query:          "call dolt_commit('-am', 'commit b2');",
-				ExpectedErrStr: "dolt_commit() would commit a different branch than b2. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.",
+				Query:       "call dolt_commit('-am', 'commit b2');",
+				ExpectedErr: dprocedures.ErrCommitDifferentBranch,
 			},
 			{
-				Query:          "call dolt_commit('--allow-empty', '-m', 'empty b2');",
-				ExpectedErrStr: "dolt_commit() would commit a different branch than b2. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.",
+				Query:       "call dolt_commit('--allow-empty', '-m', 'empty b2');",
+				ExpectedErr: dprocedures.ErrCommitDifferentBranch,
 			},
 			{
-				Query:          "call dolt_commit('--amend', '-m', 'amended b2');",
-				ExpectedErrStr: "dolt_commit() would commit a different branch than b2. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.",
+				Query:       "call dolt_commit('--amend', '-m', 'amended b2');",
+				ExpectedErr: dprocedures.ErrCommitDifferentBranch,
 			},
 			{
-				Query:          "call dolt_commit('--skip-empty', '-m', 'skip b2');",
-				ExpectedErrStr: "dolt_commit() would commit a different branch than b2. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.",
+				Query:       "call dolt_commit('--skip-empty', '-m', 'skip b2');",
+				ExpectedErr: dprocedures.ErrCommitDifferentBranch,
 			},
 			{
-				Query:          "call dolt_commit('-f', '-m', 'force b2');",
-				ExpectedErrStr: "dolt_commit() would commit a different branch than b2. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.",
+				Query:       "call dolt_commit('-f', '-m', 'force b2');",
+				ExpectedErr: dprocedures.ErrCommitDifferentBranch,
 			},
 			{
 				Query:    "select @@dolt_force_transaction_commit;",
@@ -5263,8 +5264,8 @@ var MultiDbTransactionTests = []queries.ScriptTest{
 		},
 		Assertions: []queries.ScriptTestAssertion{
 			{
-				Query:          "call dolt_commit('-m', 'commit mydb');",
-				ExpectedErrStr: "dolt_commit() would commit a different branch than main. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.",
+				Query:       "call dolt_commit('-m', 'commit mydb');",
+				ExpectedErr: dprocedures.ErrCommitDifferentBranch,
 			},
 			{
 				Query:    "commit;",
@@ -5316,8 +5317,8 @@ var MultiDbTransactionTests = []queries.ScriptTest{
 				ExpectedErrStr: "nothing to commit",
 			},
 			{
-				Query:          "call dolt_commit('--branch', 'b2', '--skip-empty', '-m', 'skip b2');",
-				ExpectedErrStr: "dolt_commit() would commit a different branch than b2. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.",
+				Query:       "call dolt_commit('--branch', 'b2', '--skip-empty', '-m', 'skip b2');",
+				ExpectedErr: dprocedures.ErrCommitDifferentBranch,
 			},
 			{
 				Query:    "call dolt_checkout('b2');",
@@ -5332,12 +5333,12 @@ var MultiDbTransactionTests = []queries.ScriptTest{
 				ExpectedErrStr: "nothing to commit",
 			},
 			{
-				Query:          "call dolt_commit('--skip-empty', '-m', 'skip b2');",
-				ExpectedErrStr: "dolt_commit() would commit a different branch than b2. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.",
+				Query:       "call dolt_commit('--skip-empty', '-m', 'skip b2');",
+				ExpectedErr: dprocedures.ErrCommitDifferentBranch,
 			},
 			{
-				Query:          "call dolt_commit('--allow-empty', '-m', 'empty b2');",
-				ExpectedErrStr: "dolt_commit() would commit a different branch than b2. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.",
+				Query:       "call dolt_commit('--allow-empty', '-m', 'empty b2');",
+				ExpectedErr: dprocedures.ErrCommitDifferentBranch,
 			},
 			{
 				Query:    "rollback;",

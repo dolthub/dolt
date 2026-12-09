@@ -22,6 +22,7 @@ import (
 
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/types"
+	goerrors "gopkg.in/src-d/go-errors.v1"
 
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
 	"github.com/dolthub/dolt/go/libraries/doltcore/branch_control"
@@ -33,6 +34,10 @@ import (
 	"github.com/dolthub/dolt/go/libraries/utils/gpg"
 	"github.com/dolthub/dolt/go/store/datas"
 )
+
+// ErrCommitDifferentBranch is returned when a single-branch dolt_commit() on a clean target branch would commit
+// uncommitted changes on a different branch or database.
+var ErrCommitDifferentBranch = goerrors.NewKind("dolt_commit() would commit a different branch than %s. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.")
 
 // doltCommit is the stored procedure version for the CLI command `dolt commit`.
 func doltCommit(ctx *sql.Context, args ...string) (sql.RowIter, error) {
@@ -398,7 +403,7 @@ func doDoltCommit(ctx *sql.Context, args []string) (string, bool, error) {
 	if pendingCommit == nil && !apr.Contains(cli.AllowEmptyFlag) {
 		if len(otherDirty) > 0 {
 			if apr.Contains(cli.SkipEmptyFlag) {
-				return "", false, errWouldCommitDifferentBranch(resolvedBranch)
+				return "", false, ErrCommitDifferentBranch.New(resolvedBranch)
 			}
 
 			return "", false, errors.New("nothing to commit")
@@ -419,7 +424,7 @@ func doDoltCommit(ctx *sql.Context, args []string) (string, bool, error) {
 	}
 
 	if len(otherDirty) > 0 {
-		return "", false, errWouldCommitDifferentBranch(resolvedBranch)
+		return "", false, ErrCommitDifferentBranch.New(resolvedBranch)
 	}
 
 	newCommit, err := dSess.DoltCommit(ctx, dbName, dSess.GetTransaction(), pendingCommit)
@@ -433,10 +438,6 @@ func doDoltCommit(ctx *sql.Context, args []string) (string, bool, error) {
 	}
 
 	return h.String(), false, nil
-}
-
-func errWouldCommitDifferentBranch(branchName string) error {
-	return fmt.Errorf("dolt_commit() would commit a different branch than %s. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.", branchName)
 }
 
 // inspectDirtyBranchesForTarget resolves |dbName|'s target branch name and partitions the session's dirty branches
