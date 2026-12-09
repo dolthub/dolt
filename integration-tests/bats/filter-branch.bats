@@ -278,6 +278,26 @@ function setup_write_test {
     done
 }
 
+@test "filter-branch: add an AUTO_INCREMENT column to empty and populated tables" {
+    dolt checkout -b populated
+    dolt sql -q "CREATE TABLE t (id VARCHAR(8) PRIMARY KEY); INSERT INTO t VALUES ('a'), ('b');"
+    dolt commit -Am "add populated table"
+    dolt checkout main
+
+    dolt filter-branch --all -q "CREATE TABLE IF NOT EXISTS t (id VARCHAR(8) PRIMARY KEY);
+        ALTER TABLE t ADD COLUMN row_index INT NOT NULL AUTO_INCREMENT UNIQUE;"
+
+    run dolt sql -r csv -q "SELECT id, row_index FROM t"
+    [ "$status" -eq 0 ]
+    [ "$output" = "id,row_index" ]
+
+    dolt checkout populated
+    dolt sql -q "INSERT INTO t (id) VALUES ('c')"
+    run dolt sql -r csv -q "SELECT id, row_index FROM t ORDER BY id"
+    [ "$status" -eq 0 ]
+    [ "$output" = $'id,row_index\na,1\nb,2\nc,3' ]
+}
+
 @test "filter-branch: ADD/DROP table" {
     setup_write_test
 
