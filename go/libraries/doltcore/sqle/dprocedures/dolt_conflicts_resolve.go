@@ -22,6 +22,7 @@ import (
 	"github.com/dolthub/go-mysql-server/sql"
 
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
+	"github.com/dolthub/dolt/go/libraries/doltcore/branch_control"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/durable"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env/actions"
@@ -387,7 +388,7 @@ func ResolveDataConflicts(ctx *sql.Context, dSess *dsess.DoltSession, root doltd
 }
 
 func DoDoltConflictsResolve(ctx *sql.Context, args []string) (int, error) {
-	if err := dsess.CheckAccessOrMergeActive(ctx); err != nil {
+	if err := checkConflictsResolveAccess(ctx); err != nil {
 		return 1, err
 	}
 	dbName := ctx.GetCurrentDatabase()
@@ -451,4 +452,31 @@ func DoDoltConflictsResolve(ctx *sql.Context, args []string) (int, error) {
 	}
 
 	return 0, nil
+}
+
+// checkConflictsResolveAccess allows callers that pass dsess.CheckWriteAccess, and merge-only callers when the working
+// set has an active merge with data conflicts, mirroring writes to the dolt_conflicts tables.
+func checkConflictsResolveAccess(ctx *sql.Context) error {
+	writeErr := branch_control.CheckAccess(ctx, branch_control.Permissions_Write)
+	if writeErr == nil {
+		return dsess.CheckWritePrivilege(ctx)
+	}
+	if err := branch_control.CheckAccess(ctx, branch_control.Permissions_Merge); err != nil {
+		return writeErr
+	}
+	ws, err := dsess.DSessFromSess(ctx.Session).WorkingSet(ctx, ctx.GetCurrentDatabase())
+	if err != nil {
+		return err
+	}
+	if !ws.MergeActive() {
+		return writeErr
+	}
+	hasConflicts, err := doltdb.HasConflicts(ctx, ws.WorkingRoot())
+	if err != nil {
+		return err
+	}
+	if !hasConflicts {
+		return writeErr
+	}
+	return nil
 }

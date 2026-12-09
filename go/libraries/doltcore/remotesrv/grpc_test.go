@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -60,6 +61,27 @@ func TestRelativeStorePathUsesForwardSlashes(t *testing.T) {
 	prefix, err := rs.getRelativeStorePath(context.Background(), pathOnlyStore{path: filepath.Join(root, "db", ".dolt", "noms")})
 	require.NoError(t, err)
 	require.Equal(t, "db/.dolt/noms", prefix)
+}
+
+func TestRelativeStorePathWithSymlinkedRoot(t *testing.T) {
+	realRoot := t.TempDir()
+	storePath := filepath.Join(realRoot, "test-org", "test-repo")
+	require.NoError(t, os.MkdirAll(storePath, os.ModePerm))
+	linkedRoot := filepath.Join(t.TempDir(), "linked-root")
+	if err := os.Symlink(realRoot, linkedRoot); err != nil {
+		t.Skipf("cannot create a symlink here: %v", err)
+	}
+
+	fs, err := filesys.LocalFilesysWithWorkingDir(linkedRoot)
+	require.NoError(t, err)
+	rs := &RemoteChunkStore{fs: fs}
+
+	for _, reported := range []string{storePath, filepath.Join(linkedRoot, "test-org", "test-repo")} {
+		prefix, err := rs.getRelativeStorePath(context.Background(), pathOnlyStore{path: reported})
+		require.NoError(t, err)
+		require.Equal(t, "test-org/test-repo", prefix)
+		require.NoError(t, ValidateRepoPath(prefix))
+	}
 }
 
 func TestGetUploadDownloadUrl(t *testing.T) {

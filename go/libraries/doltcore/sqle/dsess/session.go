@@ -101,6 +101,9 @@ type DoltSession struct {
 	username              string
 	notices               []any // This is used by Doltgres to store notices. This is not used by Dolt.
 	branchActivityTracker *doltdb.BranchActivityTracker
+
+	// writePrivilegeChecker is consulted by CheckWritePrivilege. Nil allows every caller.
+	writePrivilegeChecker WritePrivilegeChecker
 }
 
 // GetSessionVariable consults DoltgreSQL's scoped PostgreSQL settings when
@@ -224,7 +227,8 @@ func NewDetachedSession(
 }
 
 // NewDetachedSessionWithVariables constructs a detached session against the
-// supplied engine bundle before Dolt session initialization runs.
+// supplied engine bundle before Dolt session initialization runs. It has no
+// WritePrivilegeChecker.
 func NewDetachedSessionWithVariables(
 	pro DoltDatabaseProvider,
 	conf config.ReadWriteConfig,
@@ -244,11 +248,13 @@ func NewDetachedSessionWithVariables(
 		writeSessProv,
 		gcSafepointController,
 		branchActivityTracker,
+		nil,
 	)
 }
 
 // NewDoltSession creates a DoltSession object from a standard sql.Session and 0 or more Database objects.
 // sqlSess may be any *sql.BaseSession; callers with no per-connection session should use NewDetachedSessionWithVariables.
+// writePrivilegeChecker is consulted by CheckWritePrivilege; nil allows every caller.
 func NewDoltSession(
 	sqlSess *sql.BaseSession,
 	pro DoltDatabaseProvider,
@@ -258,6 +264,7 @@ func NewDoltSession(
 	writeSessProv WriteSessFunc,
 	gcSafepointController *gcctx.GCSafepointController,
 	branchActivityTracker *doltdb.BranchActivityTracker,
+	writePrivilegeChecker WritePrivilegeChecker,
 ) (*DoltSession, error) {
 	if sqlSess == nil || sqlSess.EngineVariables() == nil {
 		return nil, errors.New("Dolt session requires an engine variable bundle")
@@ -283,6 +290,7 @@ func NewDoltSession(
 		writeSessProv:         writeSessProv,
 		gcSafepointController: gcSafepointController,
 		branchActivityTracker: branchActivityTracker,
+		writePrivilegeChecker: writePrivilegeChecker,
 	}
 
 	return sess, nil
@@ -787,7 +795,7 @@ func (d *DoltSession) doltCommitBranchStates(
 			return err
 		}
 
-		if err := branch_control.CheckAccessForBranch(ctx, branch.dbState.dbName, branch.head, branch_control.Permissions_Merge); err != nil {
+		if err := CheckMergeAccessForBranch(ctx, branch.dbState.dbName, branch.head); err != nil {
 			return err
 		}
 		var err error

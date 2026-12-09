@@ -25,7 +25,6 @@ import (
 	goerrors "gopkg.in/src-d/go-errors.v1"
 
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
-	"github.com/dolthub/dolt/go/libraries/doltcore/branch_control"
 	"github.com/dolthub/dolt/go/libraries/doltcore/dconfig"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env/actions"
@@ -170,7 +169,7 @@ func doDoltMultiBranchCommit(ctx *sql.Context, args ...string) ([]sql.Row, error
 			}
 
 			if currentPending != nil {
-				if err := branch_control.CheckAccessForBranch(ctx, baseDB, resolvedBranch, branch_control.Permissions_Merge); err != nil {
+				if err := dsess.CheckMergeAccessForBranch(ctx, baseDB, resolvedBranch); err != nil {
 					return nil, err
 				}
 
@@ -207,7 +206,7 @@ func doDoltMultiBranchCommit(ctx *sql.Context, args ...string) ([]sql.Row, error
 }
 
 func doDoltCommitBranchTarget(ctx *sql.Context, baseDB string, apr *argparser.ArgParseResults) ([]sql.Row, error) {
-	if err := branch_control.CheckAccess(ctx, branch_control.Permissions_Merge); err != nil {
+	if err := dsess.CheckMergeAccess(ctx); err != nil {
 		return nil, err
 	}
 
@@ -308,7 +307,7 @@ func containsDbName(dbNames []string, target string) bool {
 
 func prepareBranchCommit(ctx *sql.Context, dbName string, apr *argparser.ArgParseResults) (*doltdb.PendingCommit, error) {
 	baseName, branch := doltdb.SplitRevisionDbName(dbName)
-	if err := branch_control.CheckAccessForBranch(ctx, baseName, branch, branch_control.Permissions_Merge); err != nil {
+	if err := dsess.CheckMergeAccessForBranch(ctx, baseName, branch); err != nil {
 		return nil, err
 	}
 
@@ -358,7 +357,7 @@ func doltCommitHashOut(ctx *sql.Context, outHash *string, args ...string) (sql.R
 // of the new commit (or the empty string if the commit was skipped), a boolean that indicates if creating the commit
 // was skipped (e.g. due to --skip-empty), and an error describing any error encountered.
 func doDoltCommit(ctx *sql.Context, args []string) (string, bool, error) {
-	if err := branch_control.CheckAccess(ctx, branch_control.Permissions_Merge); err != nil {
+	if err := dsess.CheckMergeAccess(ctx); err != nil {
 		return "", false, err
 	}
 

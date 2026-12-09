@@ -353,7 +353,10 @@ func NewSqlEngine(
 
 	engine.Analyzer.ExecBuilder = kvexec.NewExecBuilder(engine.Analyzer.Overrides)
 	engine.Analyzer.ExecBuilder.Runner = engine.Analyzer.Runner
-	sessFactory := doltSessionFactory(pro, statsPro, mrEnv.Config(), bcController, gcSafepointController, config.Autocommit, branchActivityTracker)
+	writePrivChecker := sqle.NewWritePrivilegeChecker(func() *mysql_db.MySQLDb {
+		return engine.Analyzer.Catalog.MySQLDb
+	})
+	sessFactory := doltSessionFactory(pro, statsPro, mrEnv.Config(), bcController, gcSafepointController, config.Autocommit, branchActivityTracker, writePrivChecker)
 	sqlEngine.dsessFactory = sessFactory
 	sqlEngine.ContextFactory = func(ctx context.Context, opts ...sql.ContextOption) *sql.Context {
 		opts = append([]sql.ContextOption{sql.WithEngineVariables(engineVars)}, opts...)
@@ -670,9 +673,10 @@ func doltSessionFactory(
 	bc *branch_control.Controller,
 	gcSafepointController *gcctx.GCSafepointController,
 	autocommit bool,
-	tracker *doltdb.BranchActivityTracker) sessionFactory {
+	tracker *doltdb.BranchActivityTracker,
+	writePrivChecker dsess.WritePrivilegeChecker) sessionFactory {
 	return func(mysqlSess *sql.BaseSession, provider sql.DatabaseProvider) (*dsess.DoltSession, error) {
-		doltSession, err := dsess.NewDoltSession(mysqlSess, pro, config, bc, statsPro, writer.NewWriteSession, gcSafepointController, tracker)
+		doltSession, err := dsess.NewDoltSession(mysqlSess, pro, config, bc, statsPro, writer.NewWriteSession, gcSafepointController, tracker, writePrivChecker)
 		if err != nil {
 			return nil, err
 		}

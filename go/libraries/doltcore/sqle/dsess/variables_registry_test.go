@@ -78,7 +78,7 @@ func TestPersistedDefinitionsSkipUnknownKeys(t *testing.T) {
 func TestDoltSessionRetainsBaseSessionVariables(t *testing.T) {
 	vars := variables.NewEngineVariables()
 	base := sql.NewBaseSessionWithVariables(vars)
-	session, err := NewDoltSession(base, emptyDatabaseProvider(), config.NewMapConfig(nil), nil, nil, nil, nil, nil)
+	session, err := NewDoltSession(base, emptyDatabaseProvider(), config.NewMapConfig(nil), nil, nil, nil, nil, nil, nil)
 	require.NoError(t, err)
 	require.Same(t, vars, session.EngineVariables())
 
