@@ -456,19 +456,23 @@ func (lm *logManager) RotateLogFile(ctx *sql.Context) error {
 	}
 	logrus.Tracef("Rotating bin log file to: %s", nextLogFile)
 
-	binlogEvent := mysql.NewRotateEvent(lm.binlogFormat, lm.binlogEventMeta, 0, nextLogFile)
-	if err = lm.writeEventsHelper(ctx, binlogEvent); err != nil {
+	// Streamers tailing the previous file open the next file as soon as they read the Rotate event,
+	// so the next file must be fully initialized before the Rotate event is written.
+	previousLogFile, previousPosition := lm.currentBinlogFile, lm.currentPosition
+	lm.currentBinlogFileName = nextLogFile
+	if err = lm.initializeCurrentLogFile(ctx, lm.binlogFormat, lm.binlogEventMeta); err != nil {
 		return err
 	}
 
-	// Close the current binlog file
-	if err = lm.currentBinlogFile.Close(); err != nil {
-		logrus.Errorf("error closing current binlog file before rotating to new file: %s", err.Error())
+	rotateEvent := mysql.NewRotateEvent(lm.binlogFormat, lm.binlogEventMeta, 0, nextLogFile)
+	if _, err = lm.appendEventToFile(previousLogFile, previousPosition, rotateEvent); err != nil {
+		return err
 	}
 
-	// Open and initialize a new binlog file
-	lm.currentBinlogFileName = nextLogFile
-	return lm.initializeCurrentLogFile(ctx, lm.binlogFormat, lm.binlogEventMeta)
+	if err = previousLogFile.Close(); err != nil {
+		logrus.Errorf("error closing previous binlog file after rotating to new file: %s", err.Error())
+	}
+	return nil
 }
 
 // initializeCurrentLogFile creates and opens the current binlog file for append only writing, writes the first four
@@ -538,22 +542,14 @@ func (lm *logManager) writeEventsHelper(ctx *sql.Context, binlogEvents ...mysql.
 	// Write to the file
 	rotateLogFile := false
 	for _, event := range binlogEvents {
-		// NOTE: When we write the event to file, we need to ensure the next log position field
-		// is correct. That means we have to serialize the events going into the log file and
-		// we update their NextLogPosition field in the header to ensure it's correct. Because
-		// we change the packet, we must recompute the checksum.
-		nextPosition := lm.currentPosition + len(event.Bytes())
-		binary.LittleEndian.PutUint32(event.Bytes()[13:13+4], uint32(nextPosition))
-		mysql.UpdateChecksum(lm.binlogFormat, event)
+		nextPosition, err := lm.appendEventToFile(lm.currentBinlogFile, lm.currentPosition, event)
+		if err != nil {
+			return err
+		}
 
 		lm.currentPosition = nextPosition
 		if nextPosition > maxBinlogSize && !event.IsRotate() {
 			rotateLogFile = true
-		}
-
-		// Write the event to file
-		if _, err := lm.currentBinlogFile.Write(event.Bytes()); err != nil {
-			return err
 		}
 
 		if event.IsGTID() {
@@ -573,6 +569,18 @@ func (lm *logManager) writeEventsHelper(ctx *sql.Context, binlogEvents ...mysql.
 	}
 
 	return nil
+}
+
+// appendEventToFile writes |event| to |file|, which must end at |position|, and returns the position after it.
+// The event's next log position header field is set, and its checksum recomputed, before it is written.
+func (lm *logManager) appendEventToFile(file *os.File, position int, event mysql.BinlogEvent) (int, error) {
+	nextPosition := position + len(event.Bytes())
+	binary.LittleEndian.PutUint32(event.Bytes()[13:13+4], uint32(nextPosition))
+	mysql.UpdateChecksum(lm.binlogFormat, event)
+	if _, err := file.Write(event.Bytes()); err != nil {
+		return 0, err
+	}
+	return nextPosition, nil
 }
 
 // calculateMissingGtids takes the set of GTIDs that a replica reports it has executed, |replicaExecutedGtids|,
