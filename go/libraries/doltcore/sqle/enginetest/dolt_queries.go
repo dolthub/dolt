@@ -7460,6 +7460,28 @@ var DoltAutoIncrementTests = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "add an auto-increment column on a branch-qualified table",
+		SetUpScript: []string{
+			"call dolt_branch('side')",
+			"create table `mydb/side`.t (id varchar(8) primary key)",
+			"insert into `mydb/side`.t values ('a'), ('b')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:            "alter table `mydb/side`.t add column row_index int not null auto_increment unique",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "insert into `mydb/side`.t (id) values ('c')",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, InsertID: 3}}},
+			},
+			{
+				Query:    "select id, row_index from `mydb/side`.t order by id",
+				Expected: []sql.Row{{"a", 1}, {"b", 2}, {"c", 3}},
+			},
+		},
+	},
+	{
 		Name: "drop table",
 		SetUpScript: []string{
 			"create table t (a int primary key auto_increment, b int)",
@@ -7657,6 +7679,25 @@ var DoltAutoIncrementTests = []queries.ScriptTest{
 					{22, 5},
 					{23, 6},
 				},
+			},
+		},
+	},
+	{
+		Name: "preserve auto-increment when rewriting a table with a full-text index",
+		SetUpScript: []string{
+			"create table t (id int auto_increment primary key, txt text, n int, fulltext index (txt))",
+			"insert into t (txt) values ('before')",
+			"alter table t auto_increment = 500",
+			"alter table t drop column n",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "insert into t (txt) values ('after')",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, InsertID: 500}}},
+			},
+			{
+				Query:    "select id, txt from t order by id",
+				Expected: []sql.Row{{1, "before"}, {500, "after"}},
 			},
 		},
 	},

@@ -1982,35 +1982,32 @@ func (t *AlterableDoltTable) RewriteInserter(
 		}
 	}
 
-	// If we have an auto increment column, we need to set it here before we begin the rewrite process (it may have changed)
-	err = newSch.GetAllCols().Iter(func(tag uint64, col schema.Column) (stop bool, err error) {
-		if col.AutoIncrement {
-			t.autoIncCol = col
-			return true, nil
-		}
-		return false, nil
-	})
+	rewrittenTable, err := t.truncate(ctx, dt, newSch, sess)
 	if err != nil {
 		return nil, err
 	}
 
-	// Grab the next auto_increment value before we call truncate, since truncate will delete the table
-	// and clear out the auto_increment tracking for this table.
-	var nextAutoIncValue uint64
+	ait, err := dsess.GetAutoIncrementTracker(ctx, t.db.gs)
+	if err != nil {
+		return nil, err
+	}
+
+	// TODO: serialize rewrites with concurrent inserts while changing the global sequence.
+	// Truncate clears the tracker. Restore the sequence on the rewritten table, whose
+	// schema already includes any AUTO_INCREMENT column the rewrite is adding.
+	t.autoIncCol, _ = schema.GetAutoIncrementColumn(newSch)
 	if t.autoIncCol.AutoIncrement {
-		nextAutoIncValue, err = t.PeekNextAutoIncrementValue(ctx)
+		next, err := dt.GetAutoIncrementValue(ctx)
+		if err != nil {
+			return nil, err
+		}
+		rewrittenTable, err = ait.Set(ctx, t.TableName(), rewrittenTable, ws.Ref(), next)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	// TODO: test for this when the table is auto increment and exists on another branch
-	dt, err = t.truncate(ctx, dt, newSch, sess)
-	if err != nil {
-		return nil, err
-	}
-
-	newRoot, err := ws.WorkingRoot().PutTable(ctx, t.TableName(), dt)
+	newRoot, err := ws.WorkingRoot().PutTable(ctx, t.TableName(), rewrittenTable)
 	if err != nil {
 		return nil, err
 	}
@@ -2032,29 +2029,10 @@ func (t *AlterableDoltTable) RewriteInserter(
 	// We can't just call getTableEditor for this operation because it uses the session state, which we can't update
 	// until after the rewrite operation
 	if newSch.Indexes().ContainsFullTextIndex() {
-		return fullTextRewriteEditor(ctx, t, newSch, dt, ws, sess, dbState, newRoot)
-	}
-
-	// TODO: figure out locking. Other DBs automatically lock a table during this kind of operation, we should probably
-	//  do the same. We're messing with global auto-increment values here and it's not safe.
-	ait, err := dsess.GetAutoIncrementTracker(ctx, t.db.gs)
-	if err != nil {
-		return nil, err
+		return fullTextRewriteEditor(ctx, t, newSch, rewrittenTable, ws, sess, dbState, newRoot)
 	}
 
 	newWs := ws.WithWorkingRoot(newRoot)
-
-	// Restore the next auto increment value, since it was cleared when we truncated the table
-	if t.autoIncCol.AutoIncrement {
-		setter := t.AutoIncrementSetter(ctx)
-		err = setter.SetAutoIncrementValue(ctx, nextAutoIncValue)
-		if closeErr := setter.Close(ctx); err == nil {
-			err = closeErr
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
 
 	if ws := dbState.WriteSession(); ws == nil {
 		return nil, fmt.Errorf("cannot rebuild index on a headless branch")
