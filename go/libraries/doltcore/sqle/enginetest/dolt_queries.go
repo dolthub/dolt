@@ -7703,6 +7703,20 @@ var DoltAutoIncrementTests = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "preserve auto-increment when rewriting an empty table",
+		SetUpScript: []string{
+			"create table t (id int primary key auto_increment, n int)",
+			"alter table t auto_increment = 500",
+			"alter table t drop column n",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select auto_increment from information_schema.tables where table_schema = database() and table_name = 't'",
+				Expected: []sql.Row{{uint64(500)}},
+			},
+		},
+	},
+	{
 		Name: "preserve auto-increment when rewriting a table with a full-text index",
 		SetUpScript: []string{
 			"create table t (id int auto_increment primary key, txt text, n int, fulltext index (txt))",
