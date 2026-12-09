@@ -67,7 +67,6 @@ type SqlEngine struct {
 	branchActivityTracker *doltdb.BranchActivityTracker
 	ownedMrEnv            *env.MultiRepoEnv // built by NewSqlEngineForEnv; closed after the provider
 	closeOnce             sync.Once
-	closeErr              error
 }
 
 type sessionFactory func(mysqlSess *sql.BaseSession, pro sql.DatabaseProvider) (*dsess.DoltSession, error)
@@ -552,10 +551,11 @@ func (se *SqlEngine) ClusterController() *cluster.Controller {
 }
 
 // Close releases the engine's resources and waits for its background goroutines.
-// It is safe to call more than once or concurrently.
+// It is safe to call more than once or concurrently. Only the call that performs
+// the teardown returns its error; other calls return nil.
 func (se *SqlEngine) Close() error {
+	var err error
 	se.closeOnce.Do(func() {
-		var err error
 		if se.engine != nil {
 			if se.engine.Analyzer.Catalog.BinlogReplicaController != nil {
 				dblr.DoltBinlogReplicaController.Close()
@@ -578,9 +578,8 @@ func (se *SqlEngine) Close() error {
 		if se.ownedMrEnv != nil {
 			err = errors.Join(err, se.ownedMrEnv.Close(context.Background()))
 		}
-		se.closeErr = err
 	})
-	return se.closeErr
+	return err
 }
 
 // configureBinlogReplicaController configures the binlog replication controller with the |engine|.
