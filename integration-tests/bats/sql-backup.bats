@@ -312,6 +312,33 @@ EOF
     [ "$(lsof -n | grep "$backup_dir" | grep '(deleted)' | wc -l)" -eq 0 ]
 }
 
+# https://github.com/dolthub/dolt/issues/12521
+@test "sql-backup: dolt_backup restore --force keeps the existing database when the backup is corrupt" {
+    backup_dir="$BATS_TEST_TMPDIR/backup"
+    backupFileUrl="$(fileurl "$backup_dir")"
+
+    dolt sql -q "create database db1;"
+    dolt sql -q "use db1; create table t1 (pk int primary key); insert into t1 values (42); call dolt_commit('-Am', 'creating table t1');"
+    dolt sql -q "use db1; call dolt_backup('sync-url', '$backupFileUrl');"
+
+    # Corrupt the start of a table file in the backup so that restoring it fails a checksum.
+    table_file=$(find "$backup_dir" -maxdepth 1 -type f ! -name manifest ! -name LOCK | head -n1)
+    [ -n "$table_file" ]
+    dd if=/dev/zero of="$table_file" bs=64 count=1 conv=notrunc 2>/dev/null
+
+    run dolt sql -q "call dolt_backup('restore', '--force', '$backupFileUrl', 'db1');"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "checksum" ]] || false
+
+    run dolt sql -r csv -q "use db1; select * from t1;"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "42" ]] || false
+
+    run dolt sql -r csv -q "use db1; select message from dolt_log limit 1;"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "creating table t1" ]] || false
+}
+
 @test "sql-backup: dolt_backup restore releases file descriptors after restore" {
     backup_dir="$BATS_TEST_TMPDIR/the_backup"
     backup_url="$(fileurl "$backup_dir")"

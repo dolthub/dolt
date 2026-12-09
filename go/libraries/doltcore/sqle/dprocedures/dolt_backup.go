@@ -17,6 +17,7 @@ package dprocedures
 import (
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -31,6 +32,8 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqlserver"
 	"github.com/dolthub/dolt/go/libraries/utils/argparser"
+	"github.com/dolthub/dolt/go/libraries/utils/earl"
+	"github.com/dolthub/dolt/go/libraries/utils/filesys"
 	"github.com/dolthub/dolt/go/store/datas/pull"
 	"github.com/dolthub/dolt/go/store/nbs"
 	"github.com/dolthub/dolt/go/store/types"
@@ -285,6 +288,18 @@ func doltBackupRestore(ctx *sql.Context, dbData env.DbData[*sql.Context], dsess 
 		return fmt.Errorf("no backup found at '%s'", remoteUrl)
 	}
 
+	// With --force the existing database is replaced. Download and verify the backup into a staging database first, so
+	// that a failed or corrupt download leaves the existing database intact.
+	srcDb := remoteDb
+	if hasLookupDb || lookupDbInFileSys {
+		stagingDb, cleanup, err := stageBackup(ctx, remoteDb, fileSys.TempDir(), dsess.Username(), dsess.Email())
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		srcDb = stagingDb
+	}
+
 	if hasLookupDb {
 		err = dsess.Provider().DropDatabase(ctx, lookupDbName)
 		if err != nil {
@@ -311,13 +326,52 @@ func doltBackupRestore(ctx *sql.Context, dbData env.DbData[*sql.Context], dsess 
 
 	// Unlike CloneDatabaseFromRemote which clones tracking branches (remote refs), we need all local changes.
 	pull.WithDiscardingStatsCh(func(statsCh chan pull.Stats) {
-		err = actions.SyncRoots(ctx, remoteDb, newDb.DbData().Ddb, fileSys.TempDir(), actions.SyncRootsDBRelationshipUnrelated, statsCh)
+		err = actions.SyncRoots(ctx, srcDb, newDb.DbData().Ddb, fileSys.TempDir(), actions.SyncRootsDBRelationshipUnrelated, statsCh)
 	})
 	if err == nil {
 		// XXX: Old SyncRoots ProgStarter behavior.
 		cli.Println()
 	}
 	return err
+}
+
+// stageBackup copies |remoteDb| into a new database in a temporary directory under |tempDir|, which verifies every
+// table file of the backup without touching any existing database. The caller must call the returned cleanup function
+// once it is done with the staging database, which closes it and deletes its directory.
+func stageBackup(ctx *sql.Context, remoteDb *doltdb.DoltDB, tempDir, name, email string) (*doltdb.DoltDB, func(), error) {
+	dir, err := os.MkdirTemp(tempDir, "dolt-restore-")
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Keep the staging database out of the singleton cache so that closing it releases its files.
+	params := map[string]any{dbfactory.DisableSingletonCacheParam: struct{}{}}
+	stagingDb, err := doltdb.LoadDoltDBWithParams(ctx, remoteDb.Format(), earl.FileUrlFromPath(dir, os.PathSeparator), filesys.LocalFS, params)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, nil, err
+	}
+	cleanup := func() {
+		_ = stagingDb.Close()
+		_ = os.RemoveAll(dir)
+	}
+
+	// A store with an empty root skips checking the table files added to it, so a corrupt backup would copy cleanly.
+	// Write an initial commit first, as for a newly created database, so that the copy verifies every chunk.
+	err = stagingDb.WriteEmptyRepo(ctx, env.DefaultInitBranch, name, email)
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+
+	pull.WithDiscardingStatsCh(func(statsCh chan pull.Stats) {
+		err = actions.SyncRoots(ctx, remoteDb, stagingDb, tempDir, actions.SyncRootsDBRelationshipUnrelated, statsCh)
+	})
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	return stagingDb, cleanup, nil
 }
 
 // syncRemote syncs the roots from |dbData| to the remote specified by |remote|. It prepares the remote database
