@@ -228,6 +228,53 @@ var DoltTempTableScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		// https://github.com/dolthub/dolt/issues/12294
+		Name: "temporary table secondary indexes survive the first write",
+		// PostgreSQL does not support inline KEY declarations or SHOW INDEX.
+		Dialect: "mysql",
+		SetUpScript: []string{
+			"CREATE TEMPORARY TABLE inline_key (id INT PRIMARY KEY, v INT, KEY iv (v))",
+			"CREATE TEMPORARY TABLE altered_key (id INT PRIMARY KEY, v INT)",
+			"ALTER TABLE altered_key ADD INDEX iv (v)",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "INSERT INTO inline_key VALUES (1, 1)",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query: "SHOW CREATE TABLE inline_key",
+				Expected: []sql.Row{{"inline_key", "CREATE TEMPORARY TABLE `inline_key` (\n" +
+					"  `id` int NOT NULL,\n" +
+					"  `v` int,\n" +
+					"  PRIMARY KEY (`id`),\n" +
+					"  KEY `iv` (`v`)\n" +
+					") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"}},
+			},
+			{
+				Query:    "INSERT INTO altered_key VALUES (1, 1)",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "INSERT INTO altered_key VALUES (2, 2)",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query: "SHOW CREATE TABLE altered_key",
+				Expected: []sql.Row{{"altered_key", "CREATE TEMPORARY TABLE `altered_key` (\n" +
+					"  `id` int NOT NULL,\n" +
+					"  `v` int,\n" +
+					"  PRIMARY KEY (`id`),\n" +
+					"  KEY `iv` (`v`)\n" +
+					") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"}},
+			},
+			{
+				Query:    "SELECT id FROM altered_key FORCE INDEX (iv) WHERE v = 2",
+				Expected: []sql.Row{{2}},
+			},
+		},
+	},
+	{
 		Name: "temporary table inline index with AS SELECT",
 		// PostgreSQL does not support inline INDEX declarations in CTAS, SHOW CREATE TABLE, or FORCE INDEX.
 		Dialect: "mysql",
