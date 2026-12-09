@@ -22,6 +22,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	gms "github.com/dolthub/go-mysql-server"
 	"github.com/dolthub/go-mysql-server/eventscheduler"
@@ -65,6 +66,7 @@ type SqlEngine struct {
 	clusterController     *cluster.Controller
 	branchActivityTracker *doltdb.BranchActivityTracker
 	ownedMrEnv            *env.MultiRepoEnv // built by NewSqlEngineForEnv; closed after the provider
+	closeOnce             sync.Once
 }
 
 type sessionFactory func(mysqlSess *sql.BaseSession, pro sql.DatabaseProvider) (*dsess.DoltSession, error)
@@ -552,31 +554,34 @@ func (se *SqlEngine) ClusterController() *cluster.Controller {
 }
 
 // Close releases the engine's resources and waits for its background goroutines.
-// It is safe to call more than once.
+// It is safe to call more than once or concurrently. Only the call that performs
+// the teardown returns its error; other calls return nil.
 func (se *SqlEngine) Close() error {
 	var err error
-	if se.engine != nil {
-		if se.engine.Analyzer.Catalog.BinlogReplicaController != nil {
-			dblr.DoltBinlogReplicaController.Close()
+	se.closeOnce.Do(func() {
+		if se.engine != nil {
+			if se.engine.Analyzer.Catalog.BinlogReplicaController != nil {
+				dblr.DoltBinlogReplicaController.Close()
+			}
+			if primary, ok := se.engine.Analyzer.Catalog.BinlogPrimaryController.(*dblr.DoltBinlogPrimaryController); ok {
+				primary.Close()
+			}
+			err = se.engine.Close()
+			if stats, ok := se.engine.Analyzer.Catalog.StatsProvider.(*statspro.StatsController); ok {
+				stats.Close()
+			}
 		}
-		if primary, ok := se.engine.Analyzer.Catalog.BinlogPrimaryController.(*dblr.DoltBinlogPrimaryController); ok {
-			primary.Close()
+		if se.branchActivityTracker != nil {
+			se.branchActivityTracker.Close()
 		}
-		err = se.engine.Close()
-		if stats, ok := se.engine.Analyzer.Catalog.StatsProvider.(*statspro.StatsController); ok {
-			stats.Close()
+		if se.provider != nil {
+			se.provider.Teardown(context.Background())
+			se.provider.Close()
 		}
-	}
-	if se.branchActivityTracker != nil {
-		se.branchActivityTracker.Close()
-	}
-	if se.provider != nil {
-		se.provider.Teardown(context.Background())
-		se.provider.Close()
-	}
-	if se.ownedMrEnv != nil {
-		err = errors.Join(err, se.ownedMrEnv.Close(context.Background()))
-	}
+		if se.ownedMrEnv != nil {
+			err = errors.Join(err, se.ownedMrEnv.Close(context.Background()))
+		}
+	})
 	return err
 }
 
