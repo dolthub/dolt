@@ -1166,6 +1166,7 @@ func RunDoltAutoIncrementTests(t *testing.T, h DoltEnginetestHarness) {
 		// doing commits on different branches is antagonistic to engine reuse, use a new engine on each script
 		func() {
 			h := h.NewHarness(t)
+			h.UseLocalFileSystem()
 			defer h.Close()
 			enginetest.TestScript(t, h, script)
 		}()
@@ -1177,6 +1178,7 @@ func RunDoltAutoIncrementPreparedTests(t *testing.T, h DoltEnginetestHarness) {
 		// doing commits on different branches is antagonistic to engine reuse, use a new engine on each script
 		func() {
 			h := h.NewHarness(t)
+			h.UseLocalFileSystem()
 			defer h.Close()
 			enginetest.TestScript(t, h, script)
 		}()
