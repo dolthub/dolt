@@ -4605,7 +4605,7 @@ var MultiDbTransactionTests = []queries.ScriptTest{
 			},
 			{
 				Query:          "call dolt_commit('-am', 'changes on b1')",
-				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+				ExpectedErrStr: "nothing to commit",
 			},
 			{
 				Query:    "use mydb/b1",
@@ -4840,7 +4840,7 @@ var MultiDbTransactionTests = []queries.ScriptTest{
 			},
 			{
 				Query:          "call dolt_commit('-am', 'changes on b1')",
-				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+				ExpectedErrStr: "nothing to commit",
 			},
 			{
 				Query:    "use db1/b1",
@@ -4876,7 +4876,7 @@ var MultiDbTransactionTests = []queries.ScriptTest{
 		Assertions: []queries.ScriptTestAssertion{
 			{
 				Query:          "call dolt_commit('-am', 'no changes here')",
-				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+				ExpectedErrStr: "nothing to commit",
 			},
 			{
 				Query:    "select * from `db1/b1`.t1 as of 'HEAD'",
@@ -5183,7 +5183,7 @@ var MultiDbTransactionTests = []queries.ScriptTest{
 		Assertions: []queries.ScriptTestAssertion{
 			{
 				Query:          "call dolt_commit('--branch', 'b2', '-m', 'commit b2');",
-				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+				ExpectedErrStr: "dolt_commit() would commit a different branch than b2. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.",
 			},
 			{
 				Query:    "call dolt_checkout('b2');",
@@ -5191,31 +5191,40 @@ var MultiDbTransactionTests = []queries.ScriptTest{
 			},
 			{
 				Query:          "call dolt_commit('-m', 'commit b2');",
-				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+				ExpectedErrStr: "dolt_commit() would commit a different branch than b2. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.",
 			},
 			{
 				Query:          "call dolt_commit('-am', 'commit b2');",
-				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+				ExpectedErrStr: "dolt_commit() would commit a different branch than b2. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.",
 			},
 			{
 				Query:          "call dolt_commit('--allow-empty', '-m', 'empty b2');",
-				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+				ExpectedErrStr: "dolt_commit() would commit a different branch than b2. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.",
 			},
 			{
 				Query:          "call dolt_commit('--amend', '-m', 'amended b2');",
-				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+				ExpectedErrStr: "dolt_commit() would commit a different branch than b2. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.",
 			},
 			{
 				Query:          "call dolt_commit('--skip-empty', '-m', 'skip b2');",
-				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+				ExpectedErrStr: "dolt_commit() would commit a different branch than b2. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.",
 			},
 			{
 				Query:          "call dolt_commit('-f', '-m', 'force b2');",
-				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+				ExpectedErrStr: "dolt_commit() would commit a different branch than b2. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.",
 			},
 			{
 				Query:    "select @@dolt_force_transaction_commit;",
 				Expected: []sql.Row{{0}},
+			},
+			{
+				// Once b2 is also dirty in the same transaction, the error changes to ErrDirtyWorkingSets.
+				Query:    "insert into t values (11, 'b2-txn');",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:          "call dolt_commit('-am', 'commit b2');",
+				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
 			},
 			{
 				Query:    "commit;",
@@ -5255,7 +5264,7 @@ var MultiDbTransactionTests = []queries.ScriptTest{
 		Assertions: []queries.ScriptTestAssertion{
 			{
 				Query:          "call dolt_commit('-m', 'commit mydb');",
-				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+				ExpectedErrStr: "dolt_commit() would commit a different branch than main. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.",
 			},
 			{
 				Query:    "commit;",
@@ -5304,11 +5313,11 @@ var MultiDbTransactionTests = []queries.ScriptTest{
 		Assertions: []queries.ScriptTestAssertion{
 			{
 				Query:          "call dolt_commit('--branch', 'b2', '-m', 'commit b2');",
-				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+				ExpectedErrStr: "nothing to commit",
 			},
 			{
 				Query:          "call dolt_commit('--branch', 'b2', '--skip-empty', '-m', 'skip b2');",
-				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+				ExpectedErrStr: "dolt_commit() would commit a different branch than b2. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.",
 			},
 			{
 				Query:    "call dolt_checkout('b2');",
@@ -5316,15 +5325,19 @@ var MultiDbTransactionTests = []queries.ScriptTest{
 			},
 			{
 				Query:          "call dolt_commit('-m', 'commit b2');",
-				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+				ExpectedErrStr: "nothing to commit",
 			},
 			{
 				Query:          "call dolt_commit('-am', 'commit b2');",
-				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+				ExpectedErrStr: "nothing to commit",
 			},
 			{
 				Query:          "call dolt_commit('--skip-empty', '-m', 'skip b2');",
-				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+				ExpectedErrStr: "dolt_commit() would commit a different branch than b2. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.",
+			},
+			{
+				Query:          "call dolt_commit('--allow-empty', '-m', 'empty b2');",
+				ExpectedErrStr: "dolt_commit() would commit a different branch than b2. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.",
 			},
 			{
 				Query:    "rollback;",

@@ -825,7 +825,7 @@ func (d *DoltSession) commitBranchStates(
 		return nil, fmt.Errorf("pending commits must be the same length as states")
 	}
 
-	if err := d.checkDirtyBranches(states); err != nil {
+	if err := checkNoOtherDirtyBranches(d.DirtyBranches(), states); err != nil {
 		return nil, err
 	}
 
@@ -860,6 +860,25 @@ func (d *DoltSession) commitBranchStates(
 	ctx.SetTransaction(nil)
 	d.notifyDoltgresTransactionCommitted()
 	return commits, nil
+}
+
+// checkNoOtherDirtyBranches returns ErrDirtyWorkingSets if |dirty| contains any branch not represented in |states|.
+func checkNoOtherDirtyBranches(dirty []DirtyBranch, states []*branchState) error {
+	for _, d := range dirty {
+		found := false
+		for _, bs := range states {
+			if strings.EqualFold(bs.dbState.dbName, d.DbName) && strings.EqualFold(bs.head, d.Branch) {
+				found = true
+				break
+			}
+		}
+
+		if !found {
+			return ErrDirtyWorkingSets
+		}
+	}
+
+	return nil
 }
 
 func (d *DoltSession) validateDoltCommit(currDb string, dirtyBranchState *branchState) error {
@@ -980,8 +999,14 @@ func (d *DoltSession) IsWritingDatabase(dbName string) bool {
 // typically use CommitTransaction, which performs additional checks, instead of this method. CommitTransaction also
 // automatically handles pending changes on multiple heads correctly.
 func (d *DoltSession) CommitWorkingSet(ctx *sql.Context, dbName string, tx sql.Transaction) error {
-	state, err := d.flushBranchState(ctx, dbName)
+	state, ok, err := d.lookupDbState(ctx, dbName)
 	if err != nil {
+		return err
+	}
+	if !ok {
+		return sql.ErrDatabaseNotFound.New(dbName)
+	}
+	if err = state.materializePending(ctx); err != nil {
 		return err
 	}
 
@@ -1007,23 +1032,6 @@ func (d *DoltSession) DoltCommit(
 	return commits[0], nil
 }
 
-// checkDirtyBranches checks branchStates.hasOtherDirty and returns
-// ErrDirtyWorkingSets if any branch not in |targets| has uncommitted SQL
-// transaction changes.
-//
-// Committing ends the active SQL transaction and discards all other in-memory
-// branchState entries. Refusing the commit prevents those transaction writes
-// from being silently lost.
-func (d *DoltSession) checkDirtyBranches(targets []*branchState) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.currentBranches().hasOtherDirty(targets) {
-		return ErrDirtyWorkingSets
-	}
-
-	return nil
-}
-
 // DoltCommitMulti commits a new commit for the databases named, using the pending commits provided.
 // |dbNames| name the revision database names to commit (e.g. `mydb@branch1`)
 // |pending| contains the pending commit for each branch named, in the same order. A nil entry commits no dolt commit
@@ -1041,34 +1049,20 @@ func (d *DoltSession) DoltCommitMulti(
 
 	states := make([]*branchState, len(dbNames))
 	for i, dbName := range dbNames {
-		state, err := d.flushBranchState(ctx, dbName)
+		state, ok, err := d.lookupDbState(ctx, dbName)
 		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, sql.ErrDatabaseNotFound.New(dbName)
+		}
+		if err = state.materializePending(ctx); err != nil {
 			return nil, err
 		}
 		states[i] = state
 	}
 
 	return d.commitBranchStates(ctx, states, tx, pending)
-}
-
-// flushBranchState looks up the branchState for |dbName| via lookupDbState and
-// applies its buffered edits with branchState.materializePending. It returns
-// [sql.ErrDatabaseNotFound] if |dbName| does not exist.
-//
-// Committing persists a branch's working set directly, so pending write-session
-// edits must be materialized before inspecting or committing the branchState.
-func (d *DoltSession) flushBranchState(ctx *sql.Context, dbName string) (*branchState, error) {
-	state, ok, err := d.lookupDbState(ctx, dbName)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, sql.ErrDatabaseNotFound.New(dbName)
-	}
-	if err = state.materializePending(ctx); err != nil {
-		return nil, err
-	}
-	return state, nil
 }
 
 // PendingCommitAllStaged returns a pending commit with all tables staged. Returns nil if there are no changes to stage.

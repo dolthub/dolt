@@ -14,11 +14,7 @@
 
 package dsess
 
-import (
-	"slices"
-
-	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
-)
+import "github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 
 // branchStates holds the branch states a session has loaded in its current transaction. A branch state's working
 // set, head and write session belong to that transaction, so the session replaces its branchStates when a transaction
@@ -119,17 +115,4 @@ func (s *branchStates) checkNoOpenWriters() error {
 		}
 	}
 	return nil
-}
-
-// hasOtherDirty reports whether any loaded branchState not in |targets| has
-// uncommitted SQL transaction changes according to branchState.isDirty.
-func (s *branchStates) hasOtherDirty(targets []*branchState) bool {
-	for _, heads := range s.byDb {
-		for _, bs := range heads {
-			if bs.isDirty() && !slices.Contains(targets, bs) {
-				return true
-			}
-		}
-	}
-	return false
 }
