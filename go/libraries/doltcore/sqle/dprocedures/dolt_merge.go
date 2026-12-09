@@ -24,7 +24,6 @@ import (
 	goerrors "gopkg.in/src-d/go-errors.v1"
 
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
-	"github.com/dolthub/dolt/go/libraries/doltcore/branch_control"
 	"github.com/dolthub/dolt/go/libraries/doltcore/dconfig"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
@@ -103,7 +102,7 @@ func doDoltMerge(ctx *sql.Context, args []string) (string, int, int, string, err
 	if len(dbName) == 0 {
 		return "", noConflictsOrViolations, threeWayMerge, "", fmt.Errorf("Empty database name.")
 	}
-	if err := branch_control.CheckAccess(ctx, branch_control.Permissions_Merge); err != nil {
+	if err := dsess.CheckMergeAccess(ctx); err != nil {
 		return "", noConflictsOrViolations, threeWayMerge, "", err
 	}
 
