@@ -322,6 +322,37 @@ func TestCompareJsonDiffKeys(t *testing.T) {
 	}
 }
 
+func TestCompareJsonDiffKeysRejectsOtherKeys(t *testing.T) {
+	valid := jsonDiffKey("a")
+	atState := func(state jsonPathType, elements ...interface{}) []byte {
+		key := jsonDiffKey(elements...)
+		key[0] = byte(state)
+		return key
+	}
+	tests := []struct {
+		name    string
+		key     []byte
+		message string
+	}{
+		{"empty key", []byte{}, "invalid JSON diff key: the key is empty"},
+		{"initial element of an object", atState(objectInitialElement, "a"), "invalid JSON diff key: $.a does not point to the start of a value"},
+		{"initial element of an array", atState(arrayInitialElement, "a"), "invalid JSON diff key: $.a does not point to the start of a value"},
+		{"end of a value", atState(endOfValue, "a", 1), "invalid JSON diff key: $.a[1] does not point to the start of a value"},
+		{"unknown position", atState(jsonPathTypeNumElements, "a"), "invalid JSON diff key: $.a does not point to the start of a value"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := CompareJsonDiffKeys(test.key, valid)
+			require.ErrorIs(t, err, invalidJsonDiffKeyError)
+			require.EqualError(t, err, test.message)
+
+			_, err = CompareJsonDiffKeys(valid, test.key)
+			require.ErrorIs(t, err, invalidJsonDiffKeyError)
+			require.EqualError(t, err, test.message)
+		})
+	}
+}
+
 func TestJsonDiffEmitsKeysInComparatorOrder(t *testing.T) {
 	ctx := context.Background()
 	ns := NewTestNodeStore()
