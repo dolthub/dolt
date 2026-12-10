@@ -24,6 +24,7 @@ import (
 	ast "github.com/dolthub/vitess/go/vt/sqlparser"
 	errorkinds "gopkg.in/src-d/go-errors.v1"
 
+	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema/typecompatibility"
@@ -269,23 +270,57 @@ func SchemaMerge(
 
 // ForeignKeysMerge performs a three-way merge of (ourRoot, theirRoot, ancRoot) and using mergeRoot to validate FKs.
 func ForeignKeysMerge(ctx *sql.Context, tableResolver doltdb.TableResolver, mergedRoot, ourRoot, theirRoot, ancRoot doltdb.RootValue) (*doltdb.ForeignKeyCollection, []FKConflict, error) {
-	ourHash, err := ourRoot.GetForeignKeyCollectionHash(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	theirHash, err := theirRoot.GetForeignKeyCollectionHash(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	ancHash, err := ancRoot.GetForeignKeyCollectionHash(ctx)
+	fkColl, _, conflicts, err := foreignKeysMerge(ctx, tableResolver, mergedRoot, ourRoot, theirRoot, ancRoot)
 	if err != nil {
 		return nil, nil, err
 	}
 
+	if fkColl == nil {
+		fkColl, err = ourRoot.GetForeignKeyCollection(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	return fkColl, conflicts, nil
+}
+
+// foreignKeysMerge performs a three-way merge of foreign keys and reports whether |mergedRoot|'s
+// stored ForeignKeyCollection needs to be updated. When |changed| is false, |fkColl| may be nil
+// because |mergedRoot| already contains the final foreign key collection.
+func foreignKeysMerge(ctx *sql.Context, tableResolver doltdb.TableResolver, mergedRoot, ourRoot, theirRoot, ancRoot doltdb.RootValue) (*doltdb.ForeignKeyCollection, bool, []FKConflict, error) {
+	ourHash, err := ourRoot.GetForeignKeyCollectionHash(ctx)
+	if err != nil {
+		return nil, false, nil, err
+	}
+
+	theirHash, err := theirRoot.GetForeignKeyCollectionHash(ctx)
+	if err != nil {
+		return nil, false, nil, err
+	}
+
+	ancHash, err := ancRoot.GetForeignKeyCollectionHash(ctx)
+	if err != nil {
+		return nil, false, nil, err
+	}
+
+	mergedHash, err := mergedRoot.GetForeignKeyCollectionHash(ctx)
+	if err != nil {
+		return nil, false, nil, err
+	}
+
 	// When both sides have the same foreign keys, those are the merged foreign keys, unchanged.
 	if ourHash == theirHash {
+		if mergedHash == ourHash {
+			return nil, false, nil, nil
+		}
+
 		ours, err := ourRoot.GetForeignKeyCollection(ctx)
-		return ours, nil, err
+		if err != nil {
+			return nil, false, nil, err
+		}
+
+		return ours, true, nil, nil
 	}
 
 	// When only one side changed its foreign keys since the ancestor, the merged foreign keys are that side's, and no
@@ -297,48 +332,55 @@ func ForeignKeysMerge(ctx *sql.Context, tableResolver doltdb.TableResolver, merg
 	case ourHash == ancHash:
 		changedSide = theirRoot
 	}
+
 	if changedSide != nil {
 		changed, err := changedSide.GetForeignKeyCollection(ctx)
 		if err != nil {
-			return nil, nil, err
+			return nil, false, nil, err
 		}
-		pruned, err := pruneInvalidForeignKeys(ctx, tableResolver, changed, mergedRoot)
-		return pruned, nil, err
+
+		pruned, removedAny, err := pruneInvalidForeignKeys(ctx, tableResolver, changed, mergedRoot, changedSide)
+		if err != nil {
+			return nil, false, nil, err
+		}
+
+		needsWrite := removedAny || changedSide != ourRoot || mergedHash != ourHash
+		return pruned, needsWrite, nil, nil
 	}
 
 	ours, err := ourRoot.GetForeignKeyCollection(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, false, nil, err
 	}
 
 	theirs, err := theirRoot.GetForeignKeyCollection(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, false, nil, err
 	}
 
 	anc, err := ancRoot.GetForeignKeyCollection(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, false, nil, err
 	}
 
-	ancSchs, err := doltdb.GetAllSchemas(ctx, ancRoot)
+	ancSchs, err := loadAncestorSchemasForUnresolvedFKs(ctx, ancRoot, theirs, anc)
 	if err != nil {
-		return nil, nil, err
+		return nil, false, nil, err
 	}
 
 	common, conflicts, err := foreignKeysInCommon(ours, theirs, anc, ancSchs)
 	if err != nil {
-		return nil, nil, err
+		return nil, false, nil, err
 	}
 
 	ourNewFKs, err := fkCollSetDifference(ours, anc, ancSchs)
 	if err != nil {
-		return nil, nil, err
+		return nil, false, nil, err
 	}
 
 	theirNewFKs, err := fkCollSetDifference(theirs, anc, ancSchs)
 	if err != nil {
-		return nil, nil, err
+		return nil, false, nil, err
 	}
 
 	// check for conflicts between foreign keys added on each branch since the ancestor
@@ -379,7 +421,7 @@ func ForeignKeysMerge(ctx *sql.Context, tableResolver doltdb.TableResolver, merg
 		return false, merged.AddKeys(ourFK)
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, false, nil, err
 	}
 
 	err = theirNewFKs.Iter(func(theirFK doltdb.ForeignKey) (stop bool, err error) {
@@ -392,16 +434,80 @@ func ForeignKeysMerge(ctx *sql.Context, tableResolver doltdb.TableResolver, merg
 		return false, merged.AddKeys(theirFK)
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, false, nil, err
 	}
+
 	common = merged.Build()
 
-	common, err = pruneInvalidForeignKeys(ctx, tableResolver, common, mergedRoot)
+	common, _, err = pruneInvalidForeignKeys(ctx, tableResolver, common, mergedRoot, nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, false, nil, err
 	}
 
-	return common, conflicts, err
+	return common, true, conflicts, nil
+}
+
+// loadAncestorSchemasForUnresolvedFKs loads schemas from |ancRoot| only for tables referenced by
+// unresolved foreign keys in |colls|. ForeignKeyCollection.GetMatchingKey only consults |allSchemas|
+// when matching against an unresolved foreign key, so resolved foreign keys require no ancestor
+// table reads at all.
+func loadAncestorSchemasForUnresolvedFKs(ctx context.Context, ancRoot doltdb.RootValue, colls ...*doltdb.ForeignKeyCollection) (map[doltdb.TableName]schema.Schema, error) {
+	var ancSchs map[doltdb.TableName]schema.Schema
+	loadTable := func(name doltdb.TableName) error {
+		if ancSchs != nil {
+			if _, ok := ancSchs[name]; ok {
+				return nil
+			}
+		}
+
+		tbl, ok, err := ancRoot.GetTable(ctx, name)
+		if err != nil {
+			return err
+		}
+
+		if !ok {
+			return nil
+		}
+
+		sch, err := tbl.GetSchema(ctx)
+		if err != nil {
+			return err
+		}
+
+		if ancSchs == nil {
+			ancSchs = make(map[doltdb.TableName]schema.Schema)
+		}
+
+		ancSchs[name] = sch
+		return nil
+	}
+
+	for _, coll := range colls {
+		if coll == nil {
+			continue
+		}
+
+		err := coll.Iter(func(fk doltdb.ForeignKey) (stop bool, err error) {
+			if fk.IsResolved() {
+				return false, nil
+			}
+
+			if err := loadTable(fk.TableName); err != nil {
+				return true, err
+			}
+
+			if err := loadTable(fk.ReferencedTableName); err != nil {
+				return true, err
+			}
+
+			return false, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return ancSchs, nil
 }
 
 // checkUnmergeableNewColumns checks the |columnMappings| to see if a new column has been added that does not allow
@@ -1064,8 +1170,33 @@ func fkCollSetDifference(
 }
 
 // pruneInvalidForeignKeys returns a copy of a ForeignKeyCollection without any ForeignKey whose parent/child
-// table/columns have been removed.
-func pruneInvalidForeignKeys(ctx *sql.Context, tableResolver doltdb.TableResolver, fkColl *doltdb.ForeignKeyCollection, mergedRoot doltdb.RootValue) (*doltdb.ForeignKeyCollection, error) {
+// table/columns have been removed, and reports whether any key was removed. When |unchangedFromRoot| is non-nil
+// and no nonlocal table redirects are present, only foreign keys touching tables that changed between
+// |unchangedFromRoot| and |mergedRoot| are re-validated.
+func pruneInvalidForeignKeys(ctx *sql.Context, tableResolver doltdb.TableResolver, fkColl *doltdb.ForeignKeyCollection, mergedRoot, unchangedFromRoot doltdb.RootValue) (*doltdb.ForeignKeyCollection, bool, error) {
+	var changedFolded map[doltdb.TableName]struct{}
+	if unchangedFromRoot != nil {
+		hasRedirects, err := rootsHaveNonlocalTables(ctx, unchangedFromRoot, mergedRoot)
+		if err != nil {
+			return nil, false, err
+		}
+
+		if !hasRedirects {
+			changedFolded = make(map[doltdb.TableName]struct{})
+			for d, err := range diff.DiffTableAddresses(ctx, unchangedFromRoot, mergedRoot) {
+				if err != nil {
+					return nil, false, err
+				}
+
+				changedFolded[d.Name.FoldCase()] = struct{}{}
+			}
+
+			if len(changedFolded) == 0 {
+				return fkColl, false, nil
+			}
+		}
+	}
+
 	// Every foreign key needs the schemas of its parent and its child, and many foreign keys share a table. Each table
 	// of |mergedRoot| is resolved once, as in doltdb.ValidateForeignKeysOnSchemas. A table that does not exist is
 	// remembered with a nil schema.
@@ -1074,18 +1205,22 @@ func pruneInvalidForeignKeys(ctx *sql.Context, tableResolver doltdb.TableResolve
 		if sch, ok := schemas[tableName]; ok {
 			return sch, sch != nil, nil
 		}
+
 		tbl, ok, err := tableResolver.ResolveTable(ctx, mergedRoot, tableName)
 		if err != nil {
 			return nil, false, err
 		}
+
 		if !ok {
 			schemas[tableName] = nil
 			return nil, false, nil
 		}
+
 		sch, err := tbl.GetSchema(ctx)
 		if err != nil {
 			return nil, false, err
 		}
+
 		schemas[tableName] = sch
 		return sch, true, nil
 	}
@@ -1095,11 +1230,13 @@ func pruneInvalidForeignKeys(ctx *sql.Context, tableResolver doltdb.TableResolve
 		if err != nil {
 			return false, err
 		}
+
 		// An unresolved foreign key may reference a table that doesn't exist yet, so only a resolved one is invalid
 		// without its parent.
 		if !ok && fk.IsResolved() {
 			return false, nil
 		}
+
 		for _, tag := range fk.ReferencedTableColumns {
 			if _, ok := parentSch.GetAllCols().GetByTag(tag); !ok {
 				return false, nil
@@ -1110,27 +1247,48 @@ func pruneInvalidForeignKeys(ctx *sql.Context, tableResolver doltdb.TableResolve
 		if err != nil || !ok {
 			return false, err
 		}
+
 		for _, tag := range fk.TableColumns {
 			if _, ok := childSch.GetAllCols().GetByTag(tag); !ok {
 				return false, nil
 			}
 		}
+
 		return true, nil
 	}
 
-	pruned := fkColl.Builder()
+	var pruned *doltdb.ForeignKeyCollectionBuilder
+	removedAny := false
 	err := fkColl.Iter(func(fk doltdb.ForeignKey) (stop bool, err error) {
+		if changedFolded != nil {
+			_, childChanged := changedFolded[fk.TableName.FoldCase()]
+			_, parentChanged := changedFolded[fk.ReferencedTableName.FoldCase()]
+			if !childChanged && !parentChanged {
+				return false, nil
+			}
+		}
+
 		valid, err := isValid(fk)
 		if err == nil && !valid {
+			if pruned == nil {
+				pruned = fkColl.Builder()
+			}
+
 			pruned.RemoveKeyByName(fk.Name, fk.TableName)
+			removedAny = true
 		}
+
 		return false, err
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	return pruned.Build(), nil
+	if !removedAny {
+		return fkColl, false, nil
+	}
+
+	return pruned.Build(), true, nil
 }
 
 // checksInCommon finds all the common checks between ourChks, theirChks, and ancChks, and detects varying conflicts
