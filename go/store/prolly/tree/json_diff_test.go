@@ -370,25 +370,25 @@ func TestJsonDiffEmitsKeysInComparatorOrder(t *testing.T) {
 	}
 }
 
-func TestJsonKeyArrayParent(t *testing.T) {
+func TestJsonKeyParent(t *testing.T) {
 	tests := []struct {
-		key            []byte
-		parent         []byte
-		isArrayElement bool
+		key           []byte
+		parent        []byte
+		parentIsArray bool
 	}{
 		{key: jsonDiffKey()},
-		{key: jsonDiffKey("a")},
-		{key: jsonDiffKey("a", "b")},
-		{key: jsonDiffKey(0), parent: jsonDiffKey(), isArrayElement: true},
-		{key: jsonDiffKey("a", 1), parent: jsonDiffKey("a"), isArrayElement: true},
-		{key: jsonDiffKey("a", 300), parent: jsonDiffKey("a"), isArrayElement: true},
-		{key: jsonDiffKey("a", 1, "b")},
-		{key: jsonDiffKey("a", 1, 2), parent: jsonDiffKey("a", 1), isArrayElement: true},
-		{key: jsonDiffKey("", 0), parent: jsonDiffKey(""), isArrayElement: true},
+		{key: jsonDiffKey("a"), parent: jsonDiffKey()},
+		{key: jsonDiffKey("a", "b"), parent: jsonDiffKey("a")},
+		{key: jsonDiffKey(0), parent: jsonDiffKey(), parentIsArray: true},
+		{key: jsonDiffKey("a", 1), parent: jsonDiffKey("a"), parentIsArray: true},
+		{key: jsonDiffKey("a", 300), parent: jsonDiffKey("a"), parentIsArray: true},
+		{key: jsonDiffKey("a", 1, "b"), parent: jsonDiffKey("a", 1)},
+		{key: jsonDiffKey("a", 1, 2), parent: jsonDiffKey("a", 1), parentIsArray: true},
+		{key: jsonDiffKey("", 0), parent: jsonDiffKey(""), parentIsArray: true},
 	}
 	for _, test := range tests {
-		parent, isArrayElement := JsonKeyArrayParent(test.key)
-		assert.Equal(t, test.isArrayElement, isArrayElement, "key %v", test.key)
+		parent, parentIsArray := JsonKeyParent(test.key)
+		assert.Equal(t, test.parentIsArray, parentIsArray, "key %v", test.key)
 		assert.Equal(t, test.parent, parent, "key %v", test.key)
 	}
 }

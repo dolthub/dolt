@@ -319,16 +319,17 @@ func CompareJsonDiffKeys(left, right []byte) int {
 	return cmp.Compare(len(left)-l, len(right)-r)
 }
 
-// JsonKeyArrayParent returns the key of the array holding the value at |key|, if that value is an array element.
-func JsonKeyArrayParent(key []byte) (parent []byte, isArrayElement bool) {
+// JsonKeyParent returns a key describing the object or array that contains the value at |key|, and whether it is an
+// array. The document root has no parent, so for it the result is nil.
+func JsonKeyParent(key []byte) (parent []byte, parentIsArray bool) {
 	lastElementStart := 0
 	for i := 0; i < len(key); i = jsonPathElementEnd(key, i) {
 		lastElementStart = i
 	}
-	if lastElementStart == 0 || key[lastElementStart] != beginArrayKey {
+	if lastElementStart == 0 {
 		return nil, false
 	}
-	return key[:lastElementStart], true
+	return key[:lastElementStart], key[lastElementStart] == beginArrayKey
 }
 
 func JsonKeysModifySameArray(leftKey, rightKey []byte) bool {

@@ -2990,9 +2990,9 @@ func MergeJSON(ctx context.Context, ns tree.NodeStore, baseJson, leftJson, right
 		}
 
 		isRemoval := threeWayDiff.Op == tree.DiffOpRightDelete || threeWayDiff.Op == tree.DiffOpConvergentDelete
-		array, isArrayElement := tree.JsonKeyArrayParent(threeWayDiff.Key)
+		parent, parentIsArray := tree.JsonKeyParent(threeWayDiff.Key)
 		// Any diff other than another removal from the same array ends the run.
-		if len(pendingArrayRemovals) > 0 && !(isRemoval && isArrayElement && bytes.Equal(array, pendingArray)) {
+		if len(pendingArrayRemovals) > 0 && !(isRemoval && parentIsArray && bytes.Equal(parent, pendingArray)) {
 			if err = applyPendingArrayRemovals(); err != nil {
 				return types.JSONDocument{}, true, err
 			}
@@ -3005,10 +3005,10 @@ func MergeJSON(ctx context.Context, ns tree.NodeStore, baseJson, leftJson, right
 				return types.JSONDocument{}, true, err
 			}
 		case tree.DiffOpRightDelete, tree.DiffOpConvergentDelete:
-			if isArrayElement {
+			if parentIsArray {
 				key := bytes.Clone(threeWayDiff.Key)
 				pendingArrayRemovals = append(pendingArrayRemovals, key)
-				pendingArray = key[:len(array)]
+				pendingArray = key[:len(parent)]
 				continue
 			}
 			merged, _, err = merged.RemoveWithKey(ctx, threeWayDiff.Key)
