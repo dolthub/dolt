@@ -31,7 +31,6 @@ import (
 	"time"
 
 	"github.com/fatih/color"
-	"github.com/go-sql-driver/mysql"
 	"github.com/pkg/profile"
 	"github.com/tidwall/gjson"
 	"go.opentelemetry.io/otel"
@@ -664,7 +663,7 @@ If you're interested in running this command against a remote host, hit us up on
 		}
 		doltConfigName := rootEnv.Config.GetStringOrDefault(config.UserNameKey, env.DefaultName)
 		doltConfigEmail := rootEnv.Config.GetStringOrDefault(config.UserEmailKey, env.DefaultEmail)
-		return sqlserver.BuildConnectionStringQueryist(ctx, cwdFS, creds, apr, host, port, tlsMode, useDb, doltConfigName, doltConfigEmail)
+		return sqlserver.BuildConnectionStringQueryist(ctx, cwdFS, creds, apr, host, port, tlsMode, useDb, doltConfigName, doltConfigEmail, nil)
 	} else {
 		_, hasPort := apr.GetInt(cli.PortFlag)
 		if hasPort {
@@ -789,7 +788,7 @@ If you're interested in running this command against a remote host, hit us up on
 				cli.Println("verbose: starting remote mode")
 			}
 
-			lateBind, err := localServerQueryist(ctx, cwdFS, targetEnv, apr, useDb, localCreds, creds)
+			lateBind, err := localServerQueryist(ctx, cwdFS, targetEnv, apr, useDb, localCreds, creds, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -812,13 +811,13 @@ If you're interested in running this command against a remote host, hit us up on
 }
 
 // localServerQueryist connects to the discovered server using its local credentials unless the caller supplies a user.
-func localServerQueryist(ctx context.Context, cwdFS filesys.Filesys, targetEnv *env.DoltEnv, apr *argparser.ArgParseResults, db string, local *sqlserver.LocalCreds, creds *cli.UserPassword, options ...mysql.Option) (cli.LateBindQueryist, error) {
+func localServerQueryist(ctx context.Context, cwdFS filesys.Filesys, targetEnv *env.DoltEnv, apr *argparser.ArgParseResults, db string, local *sqlserver.LocalCreds, creds *cli.UserPassword, sessionParams map[string]string) (cli.LateBindQueryist, error) {
 	if creds == nil || !creds.Specified {
 		creds = &cli.UserPassword{Username: sqlserver.LocalConnectionUser, Password: local.Secret}
 	}
 	name := targetEnv.Config.GetStringOrDefault(config.UserNameKey, env.DefaultName)
 	email := targetEnv.Config.GetStringOrDefault(config.UserEmailKey, env.DefaultEmail)
-	return sqlserver.BuildConnectionStringQueryist(ctx, cwdFS, creds, apr, "localhost", local.Port, sqlserver.QueryistTLSMode_NoVerify_FallbackToPlaintext, db, name, email, options...)
+	return sqlserver.BuildConnectionStringQueryist(ctx, cwdFS, creds, apr, "localhost", local.Port, sqlserver.QueryistTLSMode_NoVerify_FallbackToPlaintext, db, name, email, sessionParams)
 }
 
 // doc is currently used only when a `initCliContext` command is specified. This will include all commands in time,
