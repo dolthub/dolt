@@ -287,7 +287,7 @@ func TestConcurrentBranchCreationAndCaseConflicts(t *testing.T) {
 
 type noopGCSafepointController struct{}
 
-func (noopGCSafepointController) BeginGC(context.Context, func(hash.Hash) bool) error { return nil }
+func (noopGCSafepointController) BeginGC(context.Context, func(hash.Hash) bool) error  { return nil }
 func (noopGCSafepointController) EstablishPreFinalizeSafepoint(context.Context) error  { return nil }
 func (noopGCSafepointController) EstablishPostFinalizeSafepoint(context.Context) error { return nil }
 func (noopGCSafepointController) CancelSafepoint()                                     {}
