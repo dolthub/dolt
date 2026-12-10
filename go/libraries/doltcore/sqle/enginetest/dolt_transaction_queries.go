@@ -4880,6 +4880,18 @@ var MultiDbTransactionTests = []queries.ScriptTest{
 			},
 			{
 				Query:    "select * from `db1/b1`.t1 as of 'HEAD'",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "select count(*) from `db1/b1`.dolt_log where message = 'Transaction commit'",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "commit",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "select * from `db1/b1`.t1 as of 'HEAD'",
 				Expected: []sql.Row{{1}},
 			},
 			{
@@ -4889,10 +4901,6 @@ var MultiDbTransactionTests = []queries.ScriptTest{
 			{
 				Query:          "call dolt_commit('-am', 'still no changes')",
 				ExpectedErrStr: "nothing to commit",
-			},
-			{
-				Query:    "commit",
-				Expected: []sql.Row{},
 			},
 			{
 				Query:    "select count(*) from `db1/b1`.dolt_log where message = 'Transaction commit'",
@@ -5420,7 +5428,7 @@ var MultiDbTransactionTests = []queries.ScriptTest{
 	},
 	{
 		// https://github.com/dolthub/dolt/issues/12533
-		Name: "dolt_commit on clean target branch with another dirty branch commits working set",
+		Name: "dolt_commit on clean target branch leaves transaction open on error and commits working set with --skip-empty",
 		SetUpScript: []string{
 			"create table t (id int primary key, v varchar(20));",
 			"insert into t values (1, 'a');",
@@ -5435,17 +5443,29 @@ var MultiDbTransactionTests = []queries.ScriptTest{
 				ExpectedErrStr: "nothing to commit",
 			},
 			{
-				// The transaction was committed even though b2 had nothing to commit.
+				Query:    "call dolt_checkout('b2');",
+				Expected: []sql.Row{{0, "Switched to branch 'b2'"}},
+			},
+			{
+				Query:          "call dolt_commit('-m', 'commit b2');",
+				ExpectedErrStr: "nothing to commit",
+			},
+			{
+				Query:          "call dolt_commit('-am', 'commit b2');",
+				ExpectedErrStr: "nothing to commit",
+			},
+			{
+				// Rejected dolt_commit calls must leave the transaction open and uncommitted.
 				Query:    "rollback;",
 				Expected: []sql.Row{},
 			},
 			{
-				Query:    "select id from t as of 'HEAD' order by id;",
-				Expected: []sql.Row{{1}},
+				Query:    "call dolt_checkout('main');",
+				Expected: []sql.Row{{0, "Switched to branch 'main'"}},
 			},
 			{
 				Query:    "select id from t order by id;",
-				Expected: []sql.Row{{1}, {3}},
+				Expected: []sql.Row{{1}},
 			},
 			{
 				Query:    "start transaction;",
@@ -5465,7 +5485,7 @@ var MultiDbTransactionTests = []queries.ScriptTest{
 			},
 			{
 				Query:    "select id from t order by id;",
-				Expected: []sql.Row{{1}, {3}, {4}},
+				Expected: []sql.Row{{1}, {4}},
 			},
 			{
 				Query:    "select count(*) from `mydb/b2`.dolt_log where message = 'skip b2';",

@@ -351,18 +351,18 @@ func doDoltCommit(ctx *sql.Context, args []string) (string, bool, error) {
 
 	// we've checked for the presence of --allow-empty and --skip-empty previously, and verified they don't coexist.
 	if pendingCommit == nil && !apr.Contains(cli.AllowEmptyFlag) {
-		// Nothing to commit. Finalize the transaction if there is one. There could be ignored tables or dirty working
-		// sets on other branches, and we want to avoid leaving transactions open since dolt_commit is expected to COMMIT.
+		if !apr.Contains(cli.SkipEmptyFlag) {
+			return "", false, errors.New("nothing to commit")
+		}
+
+		// Nothing to commit, and --skip-empty was specified. Finalize the transaction if there is one so ignored
+		// tables or dirty working sets on other branches are committed, since dolt_commit is expected to COMMIT.
 		err = dSess.CommitTransaction(ctx, dSess.GetTransaction())
 		if err != nil {
 			return "", false, err
 		}
 
-		if apr.Contains(cli.SkipEmptyFlag) {
-			return "", true, nil
-		}
-
-		return "", false, errors.New("nothing to commit")
+		return "", true, nil
 	}
 
 	otherDirty, err := otherDirtyBranchesForTarget(ctx, dSess, dbName)
