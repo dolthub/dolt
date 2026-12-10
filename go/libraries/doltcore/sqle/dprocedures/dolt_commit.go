@@ -22,7 +22,6 @@ import (
 
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/types"
-	goerrors "gopkg.in/src-d/go-errors.v1"
 
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
 	"github.com/dolthub/dolt/go/libraries/doltcore/dconfig"
@@ -33,10 +32,6 @@ import (
 	"github.com/dolthub/dolt/go/libraries/utils/gpg"
 	"github.com/dolthub/dolt/go/store/datas"
 )
-
-// ErrCommitDifferentBranch is returned when a single-branch dolt_commit() on a clean target branch would commit
-// uncommitted changes on a different branch or database.
-var ErrCommitDifferentBranch = goerrors.NewKind("dolt_commit() would commit a different branch than %s. If this is what you intended, set dolt_multi_branch_commit to true, or use dolt_commit_all() instead.")
 
 // doltCommit is the stored procedure version for the CLI command `dolt commit`.
 func doltCommit(ctx *sql.Context, args ...string) (sql.RowIter, error) {
@@ -133,7 +128,17 @@ func doDoltMultiBranchCommit(ctx *sql.Context, args ...string) ([]sql.Row, error
 	}
 
 	if apr.Contains(cli.BranchParam) {
-		return doDoltCommitBranchTarget(ctx, baseDB, apr)
+		commitHash, skipped, err := doDoltCommit(ctx, args)
+		if err != nil {
+			return nil, err
+		}
+
+		if skipped {
+			return nil, nil
+		}
+
+		targetBranch, _ := apr.GetValue(cli.BranchParam)
+		return []sql.Row{{targetBranch, commitHash}}, nil
 	}
 
 	dSess := dsess.DSessFromSess(ctx.Session)
@@ -200,56 +205,6 @@ func doDoltMultiBranchCommit(ctx *sql.Context, args ...string) ([]sql.Row, error
 
 	if !hasCommit && !apr.Contains(cli.SkipEmptyFlag) {
 		return nil, fmt.Errorf("nothing to commit on %s", dbNames[0])
-	}
-
-	return commitAndFormatRows(ctx, dSess, dbNames, pending)
-}
-
-func doDoltCommitBranchTarget(ctx *sql.Context, baseDB string, apr *argparser.ArgParseResults) ([]sql.Row, error) {
-	if err := dsess.CheckMergeAccess(ctx); err != nil {
-		return nil, err
-	}
-
-	targetBranch, _ := apr.GetValue(cli.BranchParam)
-	dbName := doltdb.RevisionDbName(baseDB, targetBranch)
-
-	dSess := dsess.DSessFromSess(ctx.Session)
-	_, _, otherDirty, err := inspectDirtyBranchesForTarget(ctx, dSess, dbName)
-	if err != nil {
-		return nil, err
-	}
-
-	for _, d := range otherDirty {
-		if !strings.EqualFold(d.DbName, baseDB) {
-			return nil, dsess.ErrMultipleDatabases
-		}
-	}
-
-	pendingCommit, err := prepareCommit(ctx, dbName, apr)
-	if err != nil {
-		return nil, err
-	}
-
-	if pendingCommit == nil && !apr.Contains(cli.AllowEmptyFlag) {
-		err = dSess.CommitTransaction(ctx, dSess.GetTransaction())
-		if err != nil {
-			return nil, err
-		}
-
-		if apr.Contains(cli.SkipEmptyFlag) {
-			return nil, nil
-		}
-
-		return nil, errors.New("nothing to commit")
-	}
-
-	dbNames := make([]string, 0, 1+len(otherDirty))
-	pending := make([]*doltdb.PendingCommit, 0, 1+len(otherDirty))
-	dbNames = append(dbNames, dbName)
-	pending = append(pending, pendingCommit)
-	for _, dirty := range otherDirty {
-		dbNames = append(dbNames, doltdb.RevisionDbName(dirty.DbName, dirty.Branch))
-		pending = append(pending, nil)
 	}
 
 	return commitAndFormatRows(ctx, dSess, dbNames, pending)
@@ -353,14 +308,11 @@ func doltCommitHashOut(ctx *sql.Context, outHash *string, args ...string) (sql.R
 	return rowToIter(commitHash), nil
 }
 
-// doDoltCommit creates a dolt commit using the specified command line |args| provided. The response is the commit hash
-// of the new commit (or the empty string if the commit was skipped), a boolean that indicates if creating the commit
-// was skipped (e.g. due to --skip-empty), and an error describing any error encountered.
+// doDoltCommit creates a dolt commit using the specified command line |args| provided. Any other dirty working sets
+// in the same database are committed alongside the target branch in a single atomic transaction. The response is the
+// commit hash of the new commit (or the empty string if the commit was skipped), a boolean that indicates if creating
+// the commit was skipped (e.g. due to --skip-empty), and an error describing any error encountered.
 func doDoltCommit(ctx *sql.Context, args []string) (string, bool, error) {
-	if err := dsess.CheckMergeAccess(ctx); err != nil {
-		return "", false, err
-	}
-
 	// Get the information for the sql context.
 	dbName := ctx.GetCurrentDatabase()
 
@@ -376,21 +328,18 @@ func doDoltCommit(ctx *sql.Context, args []string) (string, bool, error) {
 		baseDB, _ := doltdb.SplitRevisionDbName(dbName)
 		if baseDB != "" {
 			dbName = doltdb.RevisionDbName(baseDB, targetBranch)
+			if err := dsess.CheckMergeAccessForBranch(ctx, baseDB, targetBranch); err != nil {
+				return "", false, err
+			}
+		} else if err := dsess.CheckMergeAccess(ctx); err != nil {
+			return "", false, err
 		}
+	} else if err := dsess.CheckMergeAccess(ctx); err != nil {
+		return "", false, err
 	}
 
 	if err := cli.VerifyCommitArgs(apr); err != nil {
 		return "", false, err
-	}
-
-	dSess := dsess.DSessFromSess(ctx.Session)
-	resolvedBranch, targetIsDirty, otherDirty, err := inspectDirtyBranchesForTarget(ctx, dSess, dbName)
-	if err != nil {
-		return "", false, err
-	}
-
-	if targetIsDirty && len(otherDirty) > 0 {
-		return "", false, dsess.ErrDirtyWorkingSets
 	}
 
 	pendingCommit, err := prepareCommit(ctx, dbName, apr)
@@ -398,18 +347,12 @@ func doDoltCommit(ctx *sql.Context, args []string) (string, bool, error) {
 		return "", false, err
 	}
 
+	dSess := dsess.DSessFromSess(ctx.Session)
+
 	// we've checked for the presence of --allow-empty and --skip-empty previously, and verified they don't coexist.
 	if pendingCommit == nil && !apr.Contains(cli.AllowEmptyFlag) {
-		if len(otherDirty) > 0 {
-			if apr.Contains(cli.SkipEmptyFlag) {
-				return "", false, ErrCommitDifferentBranch.New(resolvedBranch)
-			}
-
-			return "", false, errors.New("nothing to commit")
-		}
-
-		// Nothing to commit. Finalize the transaction if there is one. There could be ignored tables, and we want
-		// to avoid leaving transactions open since dolt_commit is expected to COMMIT.
+		// Nothing to commit. Finalize the transaction if there is one. There could be ignored tables or dirty working
+		// sets on other branches, and we want to avoid leaving transactions open since dolt_commit is expected to COMMIT.
 		err = dSess.CommitTransaction(ctx, dSess.GetTransaction())
 		if err != nil {
 			return "", false, err
@@ -422,16 +365,26 @@ func doDoltCommit(ctx *sql.Context, args []string) (string, bool, error) {
 		return "", false, errors.New("nothing to commit")
 	}
 
-	if len(otherDirty) > 0 {
-		return "", false, ErrCommitDifferentBranch.New(resolvedBranch)
-	}
-
-	newCommit, err := dSess.DoltCommit(ctx, dbName, dSess.GetTransaction(), pendingCommit)
+	otherDirty, err := otherDirtyBranchesForTarget(ctx, dSess, dbName)
 	if err != nil {
 		return "", false, err
 	}
 
-	h, err := newCommit.HashOf()
+	dbNames := make([]string, 0, 1+len(otherDirty))
+	pending := make([]*doltdb.PendingCommit, 0, 1+len(otherDirty))
+	dbNames = append(dbNames, dbName)
+	pending = append(pending, pendingCommit)
+	for _, dirty := range otherDirty {
+		dbNames = append(dbNames, doltdb.RevisionDbName(dirty.DbName, dirty.Branch))
+		pending = append(pending, nil)
+	}
+
+	commits, err := dSess.DoltCommitMulti(ctx, dSess.GetTransaction(), dbNames, pending)
+	if err != nil {
+		return "", false, err
+	}
+
+	h, err := commits[0].HashOf()
 	if err != nil {
 		return "", false, err
 	}
@@ -439,34 +392,41 @@ func doDoltCommit(ctx *sql.Context, args []string) (string, bool, error) {
 	return h.String(), false, nil
 }
 
-// inspectDirtyBranchesForTarget resolves |dbName|'s target branch name and partitions the session's dirty branches
-// into whether the target branch itself is dirty and any dirty branches other than the target.
-func inspectDirtyBranchesForTarget(ctx *sql.Context, dSess *dsess.DoltSession, dbName string) (string, bool, []dsess.DirtyBranch, error) {
+// otherDirtyBranchesForTarget returns all dirty branches in the session other than the target resolved from |dbName|,
+// sorted by database and branch name.
+func otherDirtyBranchesForTarget(ctx *sql.Context, dSess *dsess.DoltSession, dbName string) ([]dsess.DirtyBranch, error) {
 	targetBase, targetBranch := doltdb.SplitRevisionDbName(dbName)
 	if targetBranch == "" {
 		var ok bool
 		var err error
 		targetBranch, ok, err = dSess.CurrentHead(ctx, targetBase)
 		if err != nil {
-			return "", false, nil, err
+			return nil, err
 		}
 
 		if !ok {
-			return "", false, nil, nil
+			return nil, nil
 		}
 	}
 
-	var targetIsDirty bool
 	var otherDirty []dsess.DirtyBranch
 	for _, d := range dSess.DirtyBranches() {
 		if strings.EqualFold(d.DbName, targetBase) && strings.EqualFold(d.Branch, targetBranch) {
-			targetIsDirty = true
-		} else {
-			otherDirty = append(otherDirty, d)
+			continue
 		}
+
+		otherDirty = append(otherDirty, d)
 	}
 
-	return targetBranch, targetIsDirty, otherDirty, nil
+	sort.Slice(otherDirty, func(i, j int) bool {
+		if otherDirty[i].DbName != otherDirty[j].DbName {
+			return otherDirty[i].DbName < otherDirty[j].DbName
+		}
+
+		return otherDirty[i].Branch < otherDirty[j].Branch
+	})
+
+	return otherDirty, nil
 }
 
 // prepareCommit constructs and validates a commit without publishing any branch updates.

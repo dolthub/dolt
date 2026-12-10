@@ -21,7 +21,7 @@ import (
 
 var DoltMultiBranchCommitTests = []queries.ScriptTest{
 	{
-		Name: "multi branch commit defaults off but SQL working set commits still work",
+		Name: "multi branch commit defaults off and dolt_commit only creates a dolt commit on the target branch",
 		SetUpScript: []string{
 			"create table t (pk int primary key)",
 			"call dolt_commit('-Am', 'setup')",
@@ -38,12 +38,10 @@ var DoltMultiBranchCommitTests = []queries.ScriptTest{
 				},
 			},
 			{
-				Query:          "call dolt_commit('-am', 'rejected')",
-				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
-			},
-			{
-				Query:    "commit",
-				Expected: []sql.Row{},
+				Query: "call dolt_commit('-am', 'main only')",
+				Expected: []sql.Row{
+					{doltCommit},
+				},
 			},
 			{
 				Query: "select * from t",
@@ -58,8 +56,46 @@ var DoltMultiBranchCommitTests = []queries.ScriptTest{
 				},
 			},
 			{
-				Query:    "select * from t as of 'HEAD'",
+				Query: "select * from t as of 'HEAD'",
+				Expected: []sql.Row{
+					{1},
+				},
+			},
+			{
+				Query:    "select * from `mydb/b1`.t as of 'HEAD'",
 				Expected: []sql.Row{},
+			},
+			{
+				Query:            "insert into t values (3)",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "insert into `mydb/b1`.t values (4)",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "commit",
+				Expected: []sql.Row{},
+			},
+			{
+				Query: "select * from t order by pk",
+				Expected: []sql.Row{
+					{1},
+					{3},
+				},
+			},
+			{
+				Query: "select * from `mydb/b1`.t order by pk",
+				Expected: []sql.Row{
+					{2},
+					{4},
+				},
+			},
+			{
+				Query: "select * from t as of 'HEAD' order by pk",
+				Expected: []sql.Row{
+					{1},
+				},
 			},
 			{
 				Query:    "select * from `mydb/b1`.t as of 'HEAD'",
@@ -170,8 +206,38 @@ var DoltMultiBranchCommitTests = []queries.ScriptTest{
 				SkipResultsCheck: true,
 			},
 			{
-				Query:          "call dolt_commit('-am', 'rejected')",
-				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+				Query: "call dolt_commit('-am', 'single')",
+				Expected: []sql.Row{
+					{doltCommit},
+				},
+			},
+			{
+				Query: "select * from t as of 'HEAD' order by pk",
+				Expected: []sql.Row{
+					{1},
+					{3},
+				},
+			},
+			{
+				Query: "select * from `mydb/b1`.t as of 'HEAD' order by pk",
+				Expected: []sql.Row{
+					{2},
+				},
+			},
+			{
+				Query: "select * from `mydb/b1`.t order by pk",
+				Expected: []sql.Row{
+					{2},
+					{4},
+				},
+			},
+			{
+				Query:            "insert into t values (5)",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "insert into `mydb/b1`.t values (6)",
+				SkipResultsCheck: true,
 			},
 			{
 				Query: "call dolt_commit_all('-am', 'explicit')",
@@ -1334,20 +1400,26 @@ var MultiBranchExplicitCommitTransactions = []queries.TransactionTest{
 				SkipResultsCheck: true,
 			},
 			{
-				Query:          "/* client b */ call dolt_commit('-am', 'session setting')",
-				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+				Query: "/* client b */ call dolt_commit('-am', 'session setting')",
+				Expected: []sql.Row{
+					{doltCommit},
+				},
 			},
 			{
-				Query:    "/* client b */ rollback",
+				Query: "/* client a */ select * from t as of 'HEAD'",
+				Expected: []sql.Row{
+					{1},
+				},
+			},
+			{
+				Query:    "/* client a */ select * from `mydb/b1`.t as of 'HEAD'",
 				Expected: []sql.Row{},
 			},
 			{
-				Query:    "/* client a */ select * from t",
-				Expected: []sql.Row{},
-			},
-			{
-				Query:    "/* client a */ select * from `mydb/b1`.t",
-				Expected: []sql.Row{},
+				Query: "/* client a */ select * from `mydb/b1`.t",
+				Expected: []sql.Row{
+					{2},
+				},
 			},
 		},
 	},
