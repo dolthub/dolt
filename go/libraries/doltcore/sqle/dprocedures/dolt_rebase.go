@@ -827,7 +827,7 @@ func continueRebase(ctx *sql.Context) rebaseResult {
 	if err != nil {
 		return newRebaseError(err)
 	}
-	restoredWorking, err := actions.MoveUntrackedTables(ctx, preRebaseWorkingRoot, preRebaseStagedRoot, postCopyWS.WorkingRoot())
+	restoredWorking, _, err := actions.MoveUntrackedTables(ctx, preRebaseWorkingRoot, preRebaseStagedRoot, postCopyWS.WorkingRoot())
 	if err != nil {
 		return newRebaseError(err)
 	}
