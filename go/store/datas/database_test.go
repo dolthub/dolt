@@ -1061,7 +1061,7 @@ func (suite *DatabaseSuite) TestFastForward() {
 	cCommitAddr := mustHeadAddr(ds) // To use in FastForward() below.
 
 	// FastForward should disallow this, as |a| is not a descendant of |c|
-	_, err = suite.db.FastForward(context.Background(), ds, aCommitAddr, "", false)
+	_, err = suite.db.FastForward(context.Background(), ds, aCommitAddr, "", nil)
 	suite.Error(err)
 
 	// Move Head back to something earlier in the lineage, so we can test FastForward
@@ -1070,13 +1070,13 @@ func (suite *DatabaseSuite) TestFastForward() {
 	suite.True(mustHeadValue(ds).Equals(a))
 
 	// This should succeed, because while |a| is not a direct parent of |c|, it is an ancestor.
-	ds, err = suite.db.FastForward(context.Background(), ds, cCommitAddr, "", false)
+	ds, err = suite.db.FastForward(context.Background(), ds, cCommitAddr, "", nil)
 	suite.Require().NoError(err)
 	suite.True(mustHeadValue(ds).Equals(c))
 }
 
 // A push to a remote whose working set has unstaged changes, such as ignored tables, must replace the working
-// root with the one the pusher built.
+// root with the one the pusher built, and only if the working root is still the one the pusher built it from.
 func (suite *DatabaseSuite) TestFastForwardWithDirtyWorkingSet() {
 	ctx := context.Background()
 	writeRoot := func(s string) types.Ref {
@@ -1111,10 +1111,15 @@ func (suite *DatabaseSuite) TestFastForwardWithDirtyWorkingSet() {
 	}, hash.Hash{})
 	suite.Require().NoError(err)
 
-	_, err = suite.db.FastForward(ctx, head, pushedCommitAddr, wsID, false)
+	_, err = suite.db.FastForward(ctx, head, pushedCommitAddr, wsID, nil)
 	suite.ErrorIs(err, ErrDirtyWorkspace, "a dirty working set requires a working root update")
 
-	_, err = suite.db.FastForward(ctx, head, pushedCommitAddr, wsID, true)
+	staleUpdate := &DirtyWorkingRootUpdate{ExpectedWorkingRoot: writeRoot("concurrently changed").TargetHash(), NewWorkingRoot: newWorkingRoot.TargetHash()}
+	_, err = suite.db.FastForward(ctx, head, pushedCommitAddr, wsID, staleUpdate)
+	suite.ErrorIs(err, ErrDirtyWorkspace, "the working root changed since the update was built")
+
+	update := &DirtyWorkingRootUpdate{ExpectedWorkingRoot: dirtyWorkingRoot.TargetHash(), NewWorkingRoot: newWorkingRoot.TargetHash()}
+	_, err = suite.db.FastForward(ctx, head, pushedCommitAddr, wsID, update)
 	suite.Require().NoError(err)
 
 	ws, err = suite.db.GetDataset(ctx, wsID)
