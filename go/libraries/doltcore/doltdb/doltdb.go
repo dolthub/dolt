@@ -15,7 +15,6 @@
 package doltdb
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -139,6 +138,9 @@ type DoltDB struct {
 
 	// Keep a LRU Cache of materialized commits to speed up future commit resolutions
 	commitCache *lru.Cache[hash.Hash, *OptionalCommit]
+
+	// refCaseIdx caches case-folded ref keys under "refs/" for O(Δ log R) case-conflict checks.
+	refCaseIdx refCaseIndex
 }
 
 // IsWorkingSetRef reports whether |ref| identifies the working set or staging area rather than a commit.
@@ -759,12 +761,13 @@ func (ddb *DoltDB) GetTagResolvers(ctx context.Context, tagRefs []ref.DoltRef) (
 
 	results := make([]TagResolver, 0, len(tagRefs))
 
-	err = datasets.IterAll(ctx, func(id string, addr hash.Hash) error {
+	err = datasets.IterPrefix(ctx, ref.PrefixForType(ref.TagRefType), func(id string, addr hash.Hash) (bool, error) {
 		if val, ok := tagMap[id]; ok {
 			tr := TagResolver{ddb: ddb, ref: val, h: addr}
 			results = append(results, tr)
 		}
-		return nil
+
+		return false, nil
 	})
 	if err != nil {
 		return nil, err
@@ -1546,25 +1549,47 @@ func (ddb *DoltDB) VisitRefsOfTypeByNomsRoot(ctx context.Context, refTypeFilter 
 }
 
 func visitDatasets(ctx context.Context, refTypeFilter map[ref.RefType]struct{}, visit func(r ref.DoltRef, addr hash.Hash) error, dss datas.DatasetsMap) error {
-	return dss.IterAll(ctx, func(key string, addr hash.Hash) error {
-		keyStr := key
+	if len(refTypeFilter) == 0 {
+		return nil
+	}
 
-		if ref.IsRef(keyStr) {
-			dref, err := ref.Parse(keyStr)
+	visitPrefix := func(prefix string) error {
+		return dss.IterPrefix(ctx, prefix, func(key string, addr hash.Hash) (bool, error) {
+			dref, err := ref.Parse(key)
 			if err != nil {
-				return err
+				return false, err
 			}
 
 			if _, ok := refTypeFilter[dref.GetType()]; ok {
-				err = visit(dref, addr)
-				if err != nil {
-					return err
+				if err = visit(dref, addr); err != nil {
+					return false, err
 				}
 			}
-		}
 
-		return nil
-	})
+			return false, nil
+		})
+	}
+
+	if len(refTypeFilter) == 1 {
+		for refType := range refTypeFilter {
+			return visitPrefix(ref.PrefixForType(refType))
+		}
+	}
+
+	prefixes := make([]string, 0, len(refTypeFilter))
+	for refType := range refTypeFilter {
+		prefixes = append(prefixes, ref.PrefixForType(refType))
+	}
+
+	slices.Sort(prefixes)
+
+	for _, prefix := range prefixes {
+		if err := visitPrefix(prefix); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // GetRefByNameInsensitive searches this Dolt database's branch, tag, and head refs
@@ -1635,31 +1660,11 @@ func (ddb *DoltDB) GetRefsOfTypeByNomsRoot(ctx context.Context, refTypeFilter ma
 // a ref when an existing ref of the same type differs from it only by case,
 // with an ExistingRefError.
 //
-// Consequently, tags and branches can share names. Explictily |except| refs
+// Consequently, tags and branches can share names. Explicitly |except| refs
 // from collisions when, for example, a branch is renamed to a different casing.
-func failOnCaseConflict(except ...ref.DoltRef) datas.Precondition {
+func (ddb *DoltDB) failOnCaseConflict(except ...ref.DoltRef) datas.Precondition {
 	return func(ctx context.Context, datasets prolly.AddressMap, targetID string) error {
-		targetRef, err := ref.Parse(targetID) // defaults to ref.BranchRefType prefix
-		if err != nil {
-			return nil
-		}
-		sameType := []byte(ref.PrefixForType(targetRef.GetType()))
-		target := []byte(targetID)
-		return datasets.IterAllBytes(ctx, func(name []byte, _ hash.Hash) error {
-			if !bytes.HasPrefix(name, sameType) || bytes.Equal(name, target) || !bytes.EqualFold(name, target) {
-				return nil
-			}
-			existing, err := ref.Parse(string(name))
-			if err != nil {
-				return err
-			}
-			for _, e := range except {
-				if ref.Equals(e, existing) {
-					return nil
-				}
-			}
-			return &ExistingRefError{Ref: existing}
-		})
+		return ddb.refCaseIdx.check(ctx, datasets, targetID, except...)
 	}
 }
 
@@ -1677,7 +1682,7 @@ const maxNewBranchWorkingSetRetries = 5
 // that exactly matches an existing name overwrites its branch, repointing
 // it at the given commit.
 func (ddb *DoltDB) NewBranchAtCommit(ctx context.Context, branchRef ref.DoltRef, commit *Commit, replicationStatus *ReplicationStatusController, except ...ref.DoltRef) error {
-	return ddb.newBranchAtCommit(ctx, branchRef, commit, replicationStatus, failOnCaseConflict(except...))
+	return ddb.newBranchAtCommit(ctx, branchRef, commit, replicationStatus, ddb.failOnCaseConflict(except...))
 }
 
 // NewBranchAtCommitAllowCaseConflict is NewBranchAtCommit without the
@@ -1795,11 +1800,21 @@ func (ddb *DoltDB) deleteRef(ctx context.Context, dref ref.DoltRef, replicationS
 	}
 
 	if dref.GetType() == ref.BranchRefType {
-		branches, err := ddb.GetBranches(ctx)
+		dss, err := ddb.db.Datasets(ctx)
 		if err != nil {
 			return err
 		}
-		if len(branches) == 1 {
+
+		branchCount := 0
+		err = dss.IterPrefix(ctx, ref.PrefixForType(ref.BranchRefType), func(_ string, _ hash.Hash) (bool, error) {
+			branchCount++
+			return branchCount >= 2, nil
+		})
+		if err != nil {
+			return err
+		}
+
+		if branchCount == 1 {
 			return ErrCannotDeleteLastBranch
 		}
 	}
@@ -2437,28 +2452,9 @@ func (ddb *DoltDB) ExecuteReplicaCommitHooks(ctx context.Context, datasetId stri
 }
 
 func (ddb *DoltDB) GetBranchesByRootHash(ctx context.Context, rootHash hash.Hash) ([]RefWithHash, error) {
-	dss, err := ddb.db.DatasetsByRootHash(ctx, rootHash)
-	if err != nil {
-		return nil, err
-	}
-
 	var refs []RefWithHash
-
-	err = dss.IterAll(ctx, func(key string, addr hash.Hash) error {
-		keyStr := key
-
-		var dref ref.DoltRef
-		if ref.IsRef(keyStr) {
-			dref, err = ref.Parse(keyStr)
-			if err != nil {
-				return err
-			}
-
-			if _, ok := branchRefFilter[dref.GetType()]; ok {
-				refs = append(refs, RefWithHash{dref, addr})
-			}
-		}
-
+	err := ddb.VisitRefsOfTypeByNomsRoot(ctx, branchRefFilter, rootHash, func(r ref.DoltRef, addr hash.Hash) error {
+		refs = append(refs, RefWithHash{Ref: r, Hash: addr})
 		return nil
 	})
 	if err != nil {
@@ -2699,6 +2695,7 @@ func (ddb *DoltDB) IsShallow() bool {
 func (ddb *DoltDB) PurgeCaches() {
 	ddb.vrw.PurgeCaches()
 	ddb.ns.PurgeCaches()
+	ddb.refCaseIdx.reset()
 }
 
 const (
