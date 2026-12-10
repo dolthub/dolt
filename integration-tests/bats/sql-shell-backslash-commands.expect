@@ -1,0 +1,54 @@
+#!/usr/bin/expect
+
+set timeout 5
+set env(NO_COLOR) 1
+
+source "$env(BATS_CWD)/helper/common_expect_functions.tcl"
+
+spawn dolt sql
+
+set prompt {dolt-repo-[0-9]+/main\*?> }
+
+# Unknown command reported immediately without waiting for ';'.
+expect_with_defaults $prompt { send "\\notacommand\r" }
+expect_with_defaults_2 {Unknown command: \\notacommand\. Use} $prompt { }
+# Leading whitespace and blank lines before a command still report on entry.
+expect_with_defaults $prompt { send "  \\notacommand\r" }
+expect_with_defaults_2 {Unknown command: \\notacommand\. Use} $prompt { }
+expect_with_defaults $prompt { send "\r" }
+expect_with_defaults {-> } { send "\\ls\r" }
+expect_with_defaults_2 {ables in working set} $prompt { send "select 3 as three;\r" }
+expect_with_defaults {1 row in set} { }
+# Backslash-led line inside a quoted string stays literal.
+expect_with_defaults $prompt { send "select 'first\r" }
+expect_with_defaults {-> } { send "\\second\r" }
+expect_with_defaults {-> } { send "third' as v;\r" }
+expect_with_defaults_2 {second} {1 row in set} { }
+# \c and Ctrl-C discard buffered multiline input.
+expect_with_defaults $prompt { send "select 'abc\r" }
+expect_with_defaults {-> } { send "\\second\r" }
+expect_with_defaults {-> } { send "\\c\r" }
+expect_with_defaults $prompt { send "select 1 as one;\r" }
+expect_with_defaults {1 row in set} { }
+expect_with_defaults $prompt { send "select 'xyz\r" }
+expect_with_defaults {-> } { send "\\second\r" }
+expect_with_defaults {-> } { send "\003" }
+expect_with_defaults $prompt { send "select 2 as two;\r" }
+expect_with_defaults {1 row in set} { }
+# Invalid arguments to \ls report an error without exiting the shell.
+expect_with_defaults $prompt { send "\\ls x y\r" }
+expect_with_defaults_2 {too many positional arguments} $prompt { }
+# Mid-line and mid-statement backslashes are never dispatched as commands.
+expect_with_defaults $prompt { send "select 1 \\ls;\r" }
+expect_with_defaults_2 {syntax error} $prompt { }
+expect_with_defaults $prompt { send "select '\\ls' as lit;\r" }
+expect_with_defaults_2 {\| ls +\|} {1 row in set} { }
+
+expect_with_defaults $prompt { send "quit\r" }
+
+expect {
+    eof {}
+    timeout { exit 1 }
+}
+set waitval [wait -i $spawn_id]
+exit [lindex $waitval 3]

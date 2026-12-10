@@ -32,7 +32,7 @@ require (
 	github.com/dolthub/flatbuffers/v23 v23.3.3-dh.2
 	github.com/dolthub/go-mysql-server v0.20.1-0.20261210070347-84ca5c3e0886
 	github.com/dolthub/gozstd v0.0.0-20240423170813-23a2903bca63
-	github.com/dolthub/ishell v0.0.0-20261202005506-c5766d7c6533
+	github.com/dolthub/ishell v0.0.0-20261208214942-d94729eb6af0
 	github.com/dolthub/readline v0.0.0-20261202004059-b917598eddea
 	github.com/dolthub/sqllogictest/go v0.0.0-20240618184124-ca47f9354216
 	github.com/dolthub/vitess v0.0.0-20261207194814-ec377b0d9c30
