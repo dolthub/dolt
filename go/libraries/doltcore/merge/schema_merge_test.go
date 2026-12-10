@@ -1668,6 +1668,20 @@ var jsonMergeTests = []schemaMergeTest{
 				right:        singleRow(1, 1, 2, `{"a": [9, 2], "b": 1}`),
 				dataConflict: true,
 			},
+			{
+				name:     "keys with quotes, dots, backslashes and control characters",
+				ancestor: singleRow(1, 1, 1, `{"a\"b": 0, "a.b": 0, "a\\b": 0, "a\nb": 0, "x": 0}`),
+				left:     singleRow(1, 2, 1, `{"a\"b": 1, "a.b": 0, "a\\b": 0, "a\nb": 0, "x": 1}`),
+				right:    singleRow(1, 1, 2, `{"a\"b": 0, "a.b": 2, "a\\b": 2, "a\nb": 2, "x": 0}`),
+				merged:   singleRow(1, 2, 2, `{"a\"b": 1, "a.b": 2, "a\\b": 2, "a\nb": 2, "x": 1}`),
+			},
+			{
+				name:         "conflict on a key with a quote next to a key with a control character",
+				ancestor:     singleRow(1, 1, 1, `{"a\nb": 0, "a\"b": 0}`),
+				left:         singleRow(1, 2, 1, `{"a\nb": 0, "a\"b": 1}`),
+				right:        singleRow(1, 1, 2, `{"a\nb": 2, "a\"b": 2}`),
+				dataConflict: true,
+			},
 		},
 	},
 }

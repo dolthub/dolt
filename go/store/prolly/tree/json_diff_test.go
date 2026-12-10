@@ -307,7 +307,12 @@ func TestCompareJsonDiffKeys(t *testing.T) {
 		jsonDiffKey("a", 70000),
 		jsonDiffKey("a", "q"),
 		jsonDiffKey("a", "q", 0),
+		jsonDiffKey("a\n"),
+		jsonDiffKey("a\""),
+		jsonDiffKey("a."),
+		jsonDiffKey("a.q"),
 		jsonDiffKey("a1"),
+		jsonDiffKey("a\\"),
 		jsonDiffKey("ab"),
 		jsonDiffKey("ab", "a"),
 		jsonDiffKey("a\u00e9"),
@@ -367,7 +372,12 @@ func TestJsonDiffEmitsKeysInComparatorOrder(t *testing.T) {
 	document := func(value int) types.JsonObject {
 		return types.JsonObject{
 			"a":   types.JsonObject{"b": float64(value), "q": array(value)},
+			"a\n": float64(value),
+			"a\"": float64(value),
+			"a.":  float64(value),
+			"a.q": float64(value),
 			"a1":  float64(value),
+			"a\\": float64(value),
 			"ab":  float64(value),
 			"abc": types.JsonObject{"a": float64(value)},
 			"b":   float64(value),
@@ -400,7 +410,7 @@ func TestJsonDiffEmitsKeysInComparatorOrder(t *testing.T) {
 				previous = bytes.Clone(diff.Key)
 				count++
 			}
-			require.Equal(t, 305, count)
+			require.Equal(t, 310, count)
 		})
 	}
 }
