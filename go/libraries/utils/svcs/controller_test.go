@@ -19,6 +19,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/require"
 )
@@ -35,6 +36,34 @@ func TestController(t *testing.T) {
 			require.Error(t, c.Start(context.Background()))
 			require.NoError(t, c.WaitForStart())
 			require.NoError(t, c.WaitForStop())
+		})
+		t.Run("ConcurrentCallsWaitForServices", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := NewController()
+				stopping, finish := make(chan struct{}), make(chan struct{})
+				require.NoError(t, c.Register(&AnonService{StopF: func(RunState) error {
+					close(stopping)
+					<-finish
+					return nil
+				}}))
+				stopped := make(chan error, 1)
+				go func() { stopped <- c.Start(t.Context()) }()
+				require.NoError(t, c.WaitForStart())
+				stop := func() {
+					c.Stop()
+					select {
+					case <-finish:
+					default:
+						t.Error("Stop returned before service teardown finished")
+					}
+				}
+				go stop()
+				<-stopping
+				go stop()
+				synctest.Wait() // Both callers are waiting for service teardown.
+				close(finish)
+				require.NoError(t, <-stopped)
+			})
 		})
 		t.Run("ReturnsFirstError", func(t *testing.T) {
 			c := NewController()
