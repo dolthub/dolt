@@ -1215,3 +1215,11 @@ expect eof
     run expect "$BATS_TEST_DIRNAME"/sql-shell-revision-db.expect
     [ "$status" -eq 0 ]
 }
+
+# bats test_tags=no_lambda
+@test "sql-shell: backslash commands are handled in the shell" {
+    skiponwindows "Need to install expect and make this script work on windows."
+    # https://github.com/dolthub/dolt/issues/12065
+    run $BATS_TEST_DIRNAME/sql-shell-backslash-commands.expect
+    [ "$status" -eq 0 ]
+}
