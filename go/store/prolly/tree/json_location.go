@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -307,16 +308,35 @@ func IsJsonKeyPrefix(path, prefix []byte) bool {
 // disagrees with the emission order when one object key is a prefix of another, because the 0xFF separator that follows
 // the shorter key sorts after any UTF-8 byte: "$.a.q" is emitted before "$.ab", but bytes.Compare orders it after.
 // IndexedJsonDiffer walks documents in the order given by compareJsonLocations, so the two orders must agree.
-func CompareJsonDiffKeys(left, right []byte) int {
+func CompareJsonDiffKeys(left, right []byte) (int, error) {
+	if err := checkJsonDiffKey(left); err != nil {
+		return 0, err
+	}
+	if err := checkJsonDiffKey(right); err != nil {
+		return 0, err
+	}
 	l, r := 0, 0
 	for l < len(left) && r < len(right) {
 		lEnd, rEnd := jsonPathElementEnd(left, l), jsonPathElementEnd(right, r)
 		if c := bytes.Compare(left[l:lEnd], right[r:rEnd]); c != 0 {
-			return c
+			return c, nil
 		}
 		l, r = lEnd, rEnd
 	}
-	return cmp.Compare(len(left)-l, len(right)-r)
+	return cmp.Compare(len(left)-l, len(right)-r), nil
+}
+
+var invalidJsonDiffKeyError = errors.New("invalid JSON diff key")
+
+// checkJsonDiffKey returns an error unless |key| points to the start of a value, as every JsonDiffer key does.
+func checkJsonDiffKey(key []byte) error {
+	if len(key) == 0 {
+		return fmt.Errorf("%w: the key is empty", invalidJsonDiffKeyError)
+	}
+	if jsonPathType(key[0]) != startOfValue {
+		return fmt.Errorf("%w: %s does not point to the start of a value", invalidJsonDiffKeyError, MySqlJsonPathFromKey(key))
+	}
+	return nil
 }
 
 // JsonKeyParent returns a key describing the object or array that contains the value at |key|, and whether it is an

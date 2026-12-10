@@ -69,7 +69,10 @@ func (differ *ThreeWayJsonDiffer) Next(ctx context.Context) (ThreeWayJsonDiff, e
 		leftKey := leftDiff.Key
 		rightKey := rightDiff.Key
 
-		cmp := tree.CompareJsonDiffKeys(leftKey, rightKey)
+		cmp, err := tree.CompareJsonDiffKeys(leftKey, rightKey)
+		if err != nil {
+			return ThreeWayJsonDiff{}, err
+		}
 		// If both sides modify the same array to different values, we currently consider that to be a conflict.
 		// This may be relaxed in the future.
 		if cmp != 0 && tree.JsonKeysModifySameArray(leftKey, rightKey) {

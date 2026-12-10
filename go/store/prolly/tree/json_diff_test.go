@@ -315,7 +315,9 @@ func TestCompareJsonDiffKeys(t *testing.T) {
 	}
 	for i, left := range ordered {
 		for j, right := range ordered {
-			assert.Equal(t, cmp.Compare(i, j), CompareJsonDiffKeys(left, right), "comparing %v and %v", left, right)
+			c, err := CompareJsonDiffKeys(left, right)
+			require.NoError(t, err)
+			assert.Equal(t, cmp.Compare(i, j), c, "comparing %v and %v", left, right)
 		}
 	}
 }
@@ -360,7 +362,9 @@ func TestJsonDiffEmitsKeysInComparatorOrder(t *testing.T) {
 				}
 				require.NoError(t, err)
 				if previous != nil {
-					require.Negative(t, CompareJsonDiffKeys(previous, diff.Key), "%v was emitted before %v", previous, diff.Key)
+					c, err := CompareJsonDiffKeys(previous, diff.Key)
+					require.NoError(t, err)
+					require.Negative(t, c, "%v was emitted before %v", previous, diff.Key)
 				}
 				previous = bytes.Clone(diff.Key)
 				count++
