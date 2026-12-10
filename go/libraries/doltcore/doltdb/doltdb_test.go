@@ -16,6 +16,7 @@ package doltdb
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -512,4 +513,128 @@ func TestLDNoms(t *testing.T) {
 			t.Error("Unexpected schema")
 		}
 	}
+}
+
+func TestResolveUniqueBranchRootValues(t *testing.T) {
+	ctx := context.Background()
+	const committerName = "test"
+	const committerEmail = "test@dolthub.com"
+
+	ddb, err := LoadDoltDB(ctx, types.Format_DOLT, InMemDoltDB, filesys.LocalFS)
+	require.NoError(t, err)
+	defer ddb.Close()
+
+	require.NoError(t, ddb.WriteEmptyRepo(ctx, "main", committerName, committerEmail))
+
+	mainRef := ref.NewBranchRef("main")
+	mainCommit, err := ddb.ResolveCommitRef(ctx, mainRef)
+	require.NoError(t, err)
+
+	mainRoot, err := mainCommit.GetRootValue(ctx)
+	require.NoError(t, err)
+	mainRootHash, err := mainRoot.HashOf()
+	require.NoError(t, err)
+
+	mainWSRef, err := ref.WorkingSetRefForHead(mainRef)
+	require.NoError(t, err)
+
+	updateBranchWS := func(bRef ref.BranchRef, root RootValue, meta *datas.WorkingSetMeta) ref.WorkingSetRef {
+		wsRef, err := ref.WorkingSetRefForHead(bRef)
+		require.NoError(t, err)
+
+		var prevHash hash.Hash
+		ws, err := ddb.ResolveWorkingSet(ctx, wsRef)
+		if err == ErrWorkingSetNotFound {
+			ws = EmptyWorkingSet(wsRef)
+		} else {
+			require.NoError(t, err)
+			prevHash, err = ws.HashOf()
+			require.NoError(t, err)
+		}
+
+		ws = ws.WithWorkingRoot(root).WithStagedRoot(root)
+		require.NoError(t, ddb.UpdateWorkingSet(ctx, wsRef, ws, prevHash, meta, nil))
+		return wsRef
+	}
+
+	// Create 5 branches sharing the exact same root via working sets with distinct timestamps.
+	for i := 0; i < 5; i++ {
+		bRef := ref.NewBranchRef(fmt.Sprintf("shared-%d", i))
+		require.NoError(t, ddb.NewBranchAtCommit(ctx, bRef, mainCommit, nil))
+
+		meta := &datas.WorkingSetMeta{
+			Name:      committerName,
+			Email:     committerEmail,
+			Timestamp: uint64(100 + i),
+		}
+		updateBranchWS(bRef, mainRoot, meta)
+	}
+
+	// Create a branch with a modified working root (new table).
+	tSchema := createTestSchema(t)
+	rowData, err := durable.NewEmptyPrimaryIndex(ctx, ddb.vrw, ddb.ns, tSchema)
+	require.NoError(t, err)
+	tbl, err := CreateTestTable(ddb.vrw, ddb.ns, tSchema, rowData)
+	require.NoError(t, err)
+
+	modifiedRoot, err := mainRoot.PutTable(ctx, TableName{Name: "t1"}, tbl)
+	require.NoError(t, err)
+	modifiedRoot, modifiedRootHash, err := ddb.WriteRootValue(ctx, modifiedRoot)
+	require.NoError(t, err)
+
+	modBranch := ref.NewBranchRef("modified")
+	require.NoError(t, ddb.NewBranchAtCommit(ctx, modBranch, mainCommit, nil))
+	modWSRef := updateBranchWS(modBranch, modifiedRoot, TodoWorkingSetMeta())
+
+	// Create a remote ref pointing to a third distinct root.
+	remoteRoot, err := mainRoot.PutTable(ctx, TableName{Name: "t_remote"}, tbl)
+	require.NoError(t, err)
+	remoteRoot, remoteRootHash, err := ddb.WriteRootValue(ctx, remoteRoot)
+	require.NoError(t, err)
+
+	meta, err := datas.NewCommitMeta(committerName, committerEmail, "remote commit")
+	require.NoError(t, err)
+	remoteCommit, err := ddb.Commit(ctx, remoteRootHash, ref.NewRemoteRef("origin", "feat"), meta)
+	require.NoError(t, err)
+	require.NotNil(t, remoteCommit)
+
+	collectHashes := func(roots []RootValue) map[hash.Hash]struct{} {
+		res := make(map[hash.Hash]struct{}, len(roots))
+		for _, r := range roots {
+			h, err := r.HashOf()
+			require.NoError(t, err)
+			res[h] = struct{}{}
+		}
+
+		return res
+	}
+
+	// Including remotes: 8 refs total, only 3 unique roots.
+	roots, err := ddb.ResolveUniqueBranchRootValues(ctx, nil, true)
+	require.NoError(t, err)
+	require.Len(t, roots, 3)
+	hashes := collectHashes(roots)
+	assert.Contains(t, hashes, mainRootHash)
+	assert.Contains(t, hashes, modifiedRootHash)
+	assert.Contains(t, hashes, remoteRootHash)
+
+	// Excluding remotes: only 2 unique roots.
+	roots, err = ddb.ResolveUniqueBranchRootValues(ctx, nil, false)
+	require.NoError(t, err)
+	require.Len(t, roots, 2)
+	hashes = collectHashes(roots)
+	assert.Contains(t, hashes, mainRootHash)
+	assert.Contains(t, hashes, modifiedRootHash)
+
+	// Excluding the modified working set and remotes: only mainRootHash remains.
+	roots, err = ddb.ResolveUniqueBranchRootValues(ctx, &modWSRef, false)
+	require.NoError(t, err)
+	require.Len(t, roots, 1)
+	hashes = collectHashes(roots)
+	assert.Contains(t, hashes, mainRootHash)
+
+	// Excluding mainWSRef still sees mainRootHash via the shared branches.
+	roots, err = ddb.ResolveUniqueBranchRootValues(ctx, &mainWSRef, false)
+	require.NoError(t, err)
+	require.Len(t, roots, 2)
 }

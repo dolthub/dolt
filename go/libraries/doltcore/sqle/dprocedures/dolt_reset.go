@@ -250,6 +250,8 @@ func resetHard(
 		arg = apr.Arg(0)
 	}
 
+	oldWorking := roots.Working
+
 	var newHead *doltdb.Commit
 	newHead, roots, err := actions.ResetHardTables(ctx, dbData, arg, roots)
 
@@ -261,7 +263,7 @@ func resetHard(
 	// Doing this before landing the update ensures the tracker is not
 	// behind immediately after the update lands and it prevents us from
 	// landing the update at all if the tracker update fails.
-	err = dSess.MergeGlobals(ctx, dbName, roots.Working)
+	err = dSess.MergeGlobalsDiff(ctx, dbName, oldWorking, roots.Working)
 	if err != nil {
 		return err
 	}
