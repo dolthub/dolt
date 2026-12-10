@@ -2452,7 +2452,7 @@ var DoltConflictHandlingTests = []queries.TransactionTest{
 		},
 	},
 	{
-		Name: "concurrent JSON edits keep two array elements removed by the later commit",
+		Name: "concurrent JSON edits merge when the transaction removing two array elements commits second",
 		SetUpScript: []string{
 			"CREATE TABLE t (pk int primary key, j json)",
 			`INSERT INTO t VALUES (1, '{"a": [1, 2, 3, 4], "x": 0}')`,
@@ -2510,7 +2510,7 @@ var DoltConflictHandlingTests = []queries.TransactionTest{
 		},
 	},
 	{
-		Name: "concurrent JSON edits keep two array elements removed by the earlier commit",
+		Name: "concurrent JSON edits merge when the transaction removing two array elements commits first",
 		SetUpScript: []string{
 			"CREATE TABLE t (pk int primary key, j json)",
 			`INSERT INTO t VALUES (1, '{"a": [1, 2, 3, 4], "x": 0}')`,

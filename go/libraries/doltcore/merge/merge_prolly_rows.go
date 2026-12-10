@@ -2958,7 +2958,10 @@ func MergeJSON(ctx context.Context, ns tree.NodeStore, baseJson, leftJson, right
 		merged = tree.NewIndexedJsonDocument(root, ns)
 	}
 
-	// Removals from one array arrive in ascending index order; applying them highest first keeps the indexes valid.
+	// Diffs name array elements by their index in the ancestor and arrive in ascending order, but removing an element
+	// shifts the ones after it. So consecutive right-side or convergent removals from the same array |pendingArray| are
+	// held in |pendingArrayRemovals| and applied from the highest index down, before the next diff of any other kind
+	// and at the end of the merge. Left-side removals are already in |merged|, which starts as the left document.
 	var pendingArrayRemovals [][]byte
 	var pendingArray []byte
 	applyPendingArrayRemovals := func() error {
@@ -2988,6 +2991,7 @@ func MergeJSON(ctx context.Context, ns tree.NodeStore, baseJson, leftJson, right
 
 		isRemoval := threeWayDiff.Op == tree.DiffOpRightDelete || threeWayDiff.Op == tree.DiffOpConvergentDelete
 		array, isArrayElement := tree.JsonKeyArrayParent(threeWayDiff.Key)
+		// Any diff other than another removal from the same array ends the run.
 		if len(pendingArrayRemovals) > 0 && !(isRemoval && isArrayElement && bytes.Equal(array, pendingArray)) {
 			if err = applyPendingArrayRemovals(); err != nil {
 				return types.JSONDocument{}, true, err

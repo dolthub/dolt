@@ -26,15 +26,20 @@ import (
 	"github.com/dolthub/dolt/go/store/prolly/tree"
 )
 
-// TestJsonMergeMatrix runs a three-way merge of one JSON cell for every combination of:
-//   - what each side did to a "subject" key (every reachable base/left/right presence and value combination),
+// TestJsonMergeMatrix merges a JSON cell three ways and checks what happens to a "subject" key against the usual
+// three-way rules: a change made by one side is kept, the same change made by both sides is kept once, and different
+// changes, or a change on one side and a removal on the other, conflict (see jsonMergeCells). It covers every
+// combination of:
+//   - what each side did to the subject,
 //   - the kind of value the subject holds,
-//   - how the subject's name sorts against a "companion" key that both sides edit without conflict,
+//   - how the subject's name sorts against a "companion" key,
 //   - how deeply the two keys are nested,
 //   - whether the document is small or spans many chunks.
 //
-// Both sides always edit the companion, so the cell is changed on both sides and the merge has to look
-// inside the document.
+// Both sides always edit the companion without conflict, so the cell changed on both sides and the merge has to diff
+// inside the document instead of taking one side's value, and the merged document must hold both companion edits. Key
+// order, nesting and chunking change the order in which the two sides' diffs reach the merge, which is where the bugs
+// this guards against were. Each case is merged in both directions.
 func TestJsonMergeMatrix(t *testing.T) {
 	t.Run("small documents", func(t *testing.T) {
 		testSchemaMerge(t, jsonMergeMatrixTests(t, false))
@@ -110,8 +115,12 @@ const (
 	companionMerged = `{"l": "v1", "r": "v1"}`
 )
 
-// matrixDocument returns the top-level fields of a document holding the companion and, unless |subject| is
-// absent, the subject, both nested under |path|.
+// matrixDocument returns the top-level fields of one commit's version of a matrix document.
+//   - |path| is the chain of object keys the subject and companion are nested under; empty means the top level.
+//   - |rel| names the subject and companion keys.
+//   - |companion| is the companion's value in this commit.
+//   - |kind| is the kind of value the subject holds, and |subject| indexes its values for this commit, or is absent to
+//     leave the subject out.
 func matrixDocument(t *testing.T, path []string, rel jsonKeyRelationship, companion string, kind jsonValueKind, subject int) map[string]interface{} {
 	fields := map[string]interface{}{rel.companion: parseMatrixJson(t, companion)}
 	if subject != absent {
