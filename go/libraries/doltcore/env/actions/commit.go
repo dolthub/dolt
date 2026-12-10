@@ -112,11 +112,16 @@ func GetCommitStaged(
 		}
 	}
 
+	var stagedTables []diff.TableDelta
+	var haveStagedTables bool
 	if !allowEmpty || props.SkipEmpty {
-		stagedTables, err := diff.GetTableDeltas(ctx, roots.Head, roots.Staged)
+		var err error
+		stagedTables, err = diff.GetTableDeltas(ctx, roots.Head, roots.Staged)
 		if err != nil {
 			return nil, err
 		}
+
+		haveStagedTables = true
 
 		isEmpty := len(stagedTables) == 0
 		if isEmpty {
@@ -169,7 +174,16 @@ func GetCommitStaged(
 		}
 
 		if intValue, ok := fkChecks.(int8); ok && intValue == 1 {
-			roots.Staged, err = doltdb.ValidateForeignKeysOnSchemas(ctx, tableResolver, roots.Staged)
+			roots.Staged, err = validateStagedForeignKeys(
+				ctx,
+				tableResolver,
+				roots.Head,
+				roots.Staged,
+				ws,
+				props,
+				stagedTables,
+				haveStagedTables,
+			)
 			if err != nil {
 				return nil, err
 			}
@@ -192,6 +206,113 @@ func GetCommitStaged(
 	}
 
 	return db.NewPendingCommit(ctx, roots, mergeParents, amendedCommit, commitMeta)
+}
+
+func validateStagedForeignKeys(
+	ctx *sql.Context,
+	tableResolver doltdb.TableResolver,
+	head, staged doltdb.RootValue,
+	ws *doltdb.WorkingSet,
+	props CommitStagedProps,
+	stagedTables []diff.TableDelta,
+	haveStagedTables bool,
+) (doltdb.RootValue, error) {
+	stagedFkcHash, err := staged.GetForeignKeyCollectionHash(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	if stagedFkcHash.IsEmpty() {
+		return staged, nil
+	}
+
+	if ws.MergeActive() || props.Amend {
+		return doltdb.ValidateForeignKeysOnSchemas(ctx, tableResolver, staged)
+	}
+
+	hasNonlocal, err := staged.HasTable(ctx, doltdb.TableName{Name: doltdb.GetNonlocalTablesTableName()})
+	if err != nil {
+		return nil, err
+	}
+
+	if !hasNonlocal {
+		hasNonlocal, err = staged.HasTable(ctx, doltdb.TableName{
+			Schema: doltdb.DoltNamespace,
+			Name:   doltdb.GetNonlocalTablesTableName(),
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if hasNonlocal {
+		return doltdb.ValidateForeignKeysOnSchemas(ctx, tableResolver, staged)
+	}
+
+	headFkcHash, err := head.GetForeignKeyCollectionHash(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	if headFkcHash != stagedFkcHash {
+		return doltdb.ValidateForeignKeysOnSchemas(ctx, tableResolver, staged)
+	}
+
+	if !haveStagedTables {
+		stagedHash, err := staged.HashOf()
+		if err != nil {
+			return nil, err
+		}
+
+		headHash, err := head.HashOf()
+		if err != nil {
+			return nil, err
+		}
+
+		if stagedHash != headHash {
+			stagedTables, err = diff.GetTableDeltas(ctx, head, staged)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	var changedTables []doltdb.TableName
+	for _, td := range stagedTables {
+		if td.FromRootObject != nil || td.ToRootObject != nil {
+			continue
+		}
+
+		if td.FromTable == nil && td.ToTable == nil {
+			return doltdb.ValidateForeignKeysOnSchemas(ctx, tableResolver, staged)
+		}
+
+		if td.IsDrop() {
+			changedTables = append(changedTables, td.FromName)
+			continue
+		}
+
+		if td.IsAdd() {
+			changedTables = append(changedTables, td.ToName)
+			continue
+		}
+
+		if td.IsRename() {
+			changedTables = append(changedTables, td.FromName, td.ToName)
+			continue
+		}
+
+		sameSchema, err := doltdb.SchemaHashesEqual(ctx, td.FromTable, td.ToTable)
+		if err != nil {
+			return nil, err
+		}
+
+		if !sameSchema {
+			changedTables = append(changedTables, td.ToName)
+		}
+	}
+
+	return doltdb.ValidateForeignKeysOnSchemasForTables(ctx, tableResolver, staged, changedTables)
 }
 
 // runCommitVerification runs the commit verification tests for the given test groups.

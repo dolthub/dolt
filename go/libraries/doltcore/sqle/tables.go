@@ -2433,6 +2433,10 @@ func (t *AlterableDoltTable) adjustForeignKeysForDroppedPk(ctx *sql.Context, tbl
 		return nil, err
 	}
 
+	if len(fkcUpdates) == 0 {
+		return root, nil
+	}
+
 	fkc, err = fkc.UpdateIndexes(ctx, t.sch, fkcUpdates)
 	if err != nil {
 		return nil, err
@@ -2833,26 +2837,54 @@ func (t *AlterableDoltTable) updateForeignKeyIndexNames(ctx *sql.Context, root d
 	if err != nil {
 		return nil, err
 	}
-	renamed := fkc.Builder()
-	for _, fk := range fkc.AllKeys() {
-		usesTableIndex := t.TableName() == fk.TableName && strings.EqualFold(fk.TableIndex, oldIndexName)
-		usesReferencedTableIndex := t.TableName() == fk.ReferencedTableName && strings.EqualFold(fk.ReferencedTableIndex, oldIndexName)
+
+	tblName := t.TableName()
+	declared, referenced := fkc.KeysForTable(tblName)
+	var renamed *doltdb.ForeignKeyCollectionBuilder
+	updateKey := func(fk doltdb.ForeignKey) error {
+		usesTableIndex := tblName == fk.TableName && strings.EqualFold(fk.TableIndex, oldIndexName)
+		usesReferencedTableIndex := tblName == fk.ReferencedTableName && strings.EqualFold(fk.ReferencedTableIndex, oldIndexName)
 		if !usesTableIndex && !usesReferencedTableIndex {
-			continue
+			return nil
 		}
+
 		newFk := fk
 		if usesTableIndex {
 			newFk.TableIndex = newIndexName
 		}
+
 		if usesReferencedTableIndex {
 			newFk.ReferencedTableIndex = newIndexName
 		}
+
+		if renamed == nil {
+			renamed = fkc.Builder()
+		}
+
 		renamed.RemoveKeys(fk)
-		err = renamed.AddKeys(newFk)
-		if err != nil {
+		return renamed.AddKeys(newFk)
+	}
+
+	for _, fk := range declared {
+		if err = updateKey(fk); err != nil {
 			return nil, err
 		}
 	}
+
+	for _, fk := range referenced {
+		if fk.TableName.EqualFold(tblName) {
+			continue
+		}
+
+		if err = updateKey(fk); err != nil {
+			return nil, err
+		}
+	}
+
+	if renamed == nil {
+		return root, nil
+	}
+
 	return root.PutForeignKeyCollection(ctx, renamed.Build())
 }
 
@@ -3290,25 +3322,31 @@ func (t *AlterableDoltTable) dropIndex(ctx *sql.Context, indexName string) (*dol
 	if err != nil {
 		return nil, nil, err
 	}
+
 	fkc, err := root.GetForeignKeyCollection(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	rebound := fkc.Builder()
-	for _, fk := range fkc.AllKeys() {
-		if !fk.ReferencedTableName.EqualFold(t.TableName()) || fk.ReferencedTableIndex != oldIdx.Name() {
+
+	_, referenced := fkc.KeysForTable(t.TableName())
+	var rebound *doltdb.ForeignKeyCollectionBuilder
+	for _, fk := range referenced {
+		if fk.ReferencedTableIndex != oldIdx.Name() {
 			continue
 		}
+
 		// get column names from tags in foreign key
 		fkParentCols := make([]string, len(fk.ReferencedTableColumns))
 		for i, colTag := range fk.ReferencedTableColumns {
 			col, _ := oldIdx.GetColumn(colTag)
 			fkParentCols[i] = col.Name
 		}
+
 		newIdx, ok, err := FindIndexWithPrefix(t.sch, fkParentCols)
 		if err != nil {
 			return nil, nil, err
 		}
+
 		newFk := fk
 		if ok {
 			newFk.ReferencedTableIndex = newIdx.Name()
@@ -3316,19 +3354,28 @@ func (t *AlterableDoltTable) dropIndex(ctx *sql.Context, indexName string) (*dol
 			// if a replacement index wasn't found; it matched on primary key, so use empty string
 			newFk.ReferencedTableIndex = ""
 		}
+
+		if rebound == nil {
+			rebound = fkc.Builder()
+		}
+
 		rebound.RemoveKeys(fk)
 		err = rebound.AddKeys(newFk)
 		if err != nil {
 			return nil, nil, err
 		}
 	}
-	root, err = root.PutForeignKeyCollection(ctx, rebound.Build())
-	if err != nil {
-		return nil, nil, err
-	}
-	err = t.setRoot(ctx, root)
-	if err != nil {
-		return nil, nil, err
+
+	if rebound != nil {
+		root, err = root.PutForeignKeyCollection(ctx, rebound.Build())
+		if err != nil {
+			return nil, nil, err
+		}
+
+		err = t.setRoot(ctx, root)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
 	table, err := t.DoltTable.DoltTable(ctx)
