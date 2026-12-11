@@ -29,7 +29,9 @@ import (
 	"github.com/dolthub/go-mysql-server/sql"
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sync/errgroup"
 
+	"github.com/dolthub/dolt/go/gen/fb/serial"
 	"github.com/dolthub/dolt/go/libraries/doltcore/dbfactory"
 	"github.com/dolthub/dolt/go/libraries/doltcore/ref"
 	"github.com/dolthub/dolt/go/libraries/utils/earl"
@@ -793,6 +795,235 @@ func (ddb *DoltDB) ResolveWorkingSetAtRoot(ctx context.Context, workingSetRef re
 	}
 
 	return ddb.workingSetFromDataset(ctx, workingSetRef, ds)
+}
+
+// ResolveUniqueBranchRootValues resolves the distinct RootValues across all local branches (and remote tracking
+// branches when |includeRemotes| is true), excluding |excludeWS| if non-nil. Working-set, commit, and root-value
+// addresses are deduplicated before reading chunks so branches that share roots are only loaded once.
+func (ddb *DoltDB) ResolveUniqueBranchRootValues(
+	ctx context.Context,
+	excludeWS *ref.WorkingSetRef,
+	includeRemotes bool,
+) ([]RootValue, error) {
+	dss, err := ddb.db.Datasets(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	wsAddrs := make(map[string]hash.Hash)
+	var branches []RefWithHash
+	var remotes []RefWithHash
+	err = dss.IterAll(ctx, func(key string, addr hash.Hash) error {
+		if addr.IsEmpty() {
+			return nil
+		}
+
+		if ref.IsWorkingSet(key) {
+			wsAddrs[key] = addr
+			return nil
+		}
+
+		if !ref.IsRef(key) {
+			return nil
+		}
+
+		dref, err := ref.Parse(key)
+		if err != nil {
+			return err
+		}
+
+		switch dref.GetType() {
+		case ref.BranchRefType:
+			branches = append(branches, RefWithHash{Ref: dref, Hash: addr})
+		case ref.RemoteRefType:
+			if includeRemotes {
+				remotes = append(remotes, RefWithHash{Ref: dref, Hash: addr})
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	type rootObj struct {
+		addr hash.Hash
+		isWS bool
+	}
+
+	seenObjAddrs := make(map[hash.Hash]struct{}, len(branches)+len(remotes))
+	objs := make([]rootObj, 0, len(branches)+len(remotes))
+	for _, b := range branches {
+		wsRef, err := ref.WorkingSetRefForHead(b.Ref)
+		if err != nil {
+			return nil, err
+		}
+
+		if excludeWS != nil && wsRef == *excludeWS {
+			continue
+		}
+
+		if wsAddr, ok := wsAddrs[wsRef.String()]; ok {
+			if _, seen := seenObjAddrs[wsAddr]; !seen {
+				seenObjAddrs[wsAddr] = struct{}{}
+				objs = append(objs, rootObj{addr: wsAddr, isWS: true})
+			}
+		} else {
+			if _, seen := seenObjAddrs[b.Hash]; !seen {
+				seenObjAddrs[b.Hash] = struct{}{}
+				objs = append(objs, rootObj{addr: b.Hash})
+			}
+		}
+	}
+
+	for _, r := range remotes {
+		if _, seen := seenObjAddrs[r.Hash]; !seen {
+			seenObjAddrs[r.Hash] = struct{}{}
+			objs = append(objs, rootObj{addr: r.Hash})
+		}
+	}
+
+	if len(objs) == 0 {
+		return nil, nil
+	}
+
+	resolveRootAddr := func(ctx context.Context, obj rootObj) (hash.Hash, error) {
+		v, err := ddb.vrw.ReadValue(ctx, obj.addr)
+		if err != nil {
+			return hash.Hash{}, err
+		}
+
+		if v == nil {
+			if obj.isWS {
+				return hash.Hash{}, ErrWorkingSetNotFound
+			}
+
+			return hash.Hash{}, datas.ErrCommitNotFound
+		}
+
+		if obj.isWS {
+			sm, ok := v.(types.SerialMessage)
+			if !ok {
+				return hash.Hash{}, fmt.Errorf("expected SerialMessage type for working set, found %T", v)
+			}
+
+			data := []byte(sm)
+			if serial.GetFileID(data) != serial.WorkingSetFileID {
+				return hash.Hash{}, fmt.Errorf("workingSetRef head is not a workingSetRef")
+			}
+
+			wsMsg, err := serial.TryGetRootAsWorkingSet(data, serial.MessagePrefixSz)
+			if err != nil {
+				return hash.Hash{}, err
+			}
+
+			return hash.New(wsMsg.WorkingRootAddrBytes()), nil
+		}
+
+		cm, err := datas.CommitFromValue(ddb.vrw.Format(), v)
+		if err != nil {
+			return hash.Hash{}, err
+		}
+
+		if cm.IsGhost() {
+			return hash.Hash{}, ErrGhostCommitEncountered
+		}
+
+		return datas.GetCommitRootHash(cm.NomsValue())
+	}
+
+	rootAddrs := make([]hash.Hash, len(objs))
+	if len(objs) == 1 {
+		rootAddrs[0], err = resolveRootAddr(ctx, objs[0])
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		eg, egCtx := errgroup.WithContext(ctx)
+		eg.SetLimit(128)
+		for i, obj := range objs {
+			i, obj := i, obj
+			eg.Go(func() error {
+				if egCtx.Err() != nil {
+					return context.Cause(egCtx)
+				}
+
+				addr, err := resolveRootAddr(egCtx, obj)
+				if err != nil {
+					return err
+				}
+
+				rootAddrs[i] = addr
+				return nil
+			})
+		}
+
+		if err = eg.Wait(); err != nil {
+			return nil, err
+		}
+	}
+
+	seenRootAddrs := make(map[hash.Hash]struct{}, len(rootAddrs))
+	uniqueRootAddrs := make([]hash.Hash, 0, len(rootAddrs))
+	for _, addr := range rootAddrs {
+		if addr.IsEmpty() {
+			continue
+		}
+
+		if _, seen := seenRootAddrs[addr]; !seen {
+			seenRootAddrs[addr] = struct{}{}
+			uniqueRootAddrs = append(uniqueRootAddrs, addr)
+		}
+	}
+
+	if len(uniqueRootAddrs) == 0 {
+		return nil, nil
+	}
+
+	loadRoot := func(ctx context.Context, addr hash.Hash) (RootValue, error) {
+		val, err := ddb.vrw.MustReadValue(ctx, addr)
+		if err != nil {
+			return nil, err
+		}
+
+		return NewRootValue(ctx, ddb.vrw, ddb.ns, val)
+	}
+
+	roots := make([]RootValue, len(uniqueRootAddrs))
+	if len(uniqueRootAddrs) == 1 {
+		roots[0], err = loadRoot(ctx, uniqueRootAddrs[0])
+		if err != nil {
+			return nil, err
+		}
+
+		return roots, nil
+	}
+
+	eg, egCtx := errgroup.WithContext(ctx)
+	eg.SetLimit(128)
+	for i, addr := range uniqueRootAddrs {
+		i, addr := i, addr
+		eg.Go(func() error {
+			if egCtx.Err() != nil {
+				return context.Cause(egCtx)
+			}
+
+			rv, err := loadRoot(egCtx, addr)
+			if err != nil {
+				return err
+			}
+
+			roots[i] = rv
+			return nil
+		})
+	}
+
+	if err = eg.Wait(); err != nil {
+		return nil, err
+	}
+
+	return roots, nil
 }
 
 func (ddb *DoltDB) workingSetFromDataset(ctx context.Context, workingSetRef ref.WorkingSetRef, ds datas.Dataset) (*WorkingSet, error) {

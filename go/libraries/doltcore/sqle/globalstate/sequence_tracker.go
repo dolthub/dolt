@@ -37,6 +37,9 @@ type SequenceTrackerBase interface {
 	// root records. It is not initialization: it runs synchronously and reports failure
 	// only to its caller.
 	MergeRoots(ctx context.Context, roots ...doltdb.Rootish) error
+	// MergeRootDiff raises the tracked state of every relation added or modified between
+	// |from| and |to| to the value that |to| records.
+	MergeRootDiff(ctx context.Context, from, to doltdb.RootValue) error
 	// Close releases any resources that might be held by the tracker.
 	Close()
 }

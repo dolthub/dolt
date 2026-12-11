@@ -405,7 +405,7 @@ func executeFFMerge(ctx *sql.Context, dbName string, squash bool, ws *doltdb.Wor
 	}
 
 	sess := dsess.DSessFromSess(ctx.Session)
-	if err := sess.MergeGlobals(ctx, dbName, workingRoot); err != nil {
+	if err := sess.MergeGlobalsDiff(ctx, dbName, ws.WorkingRoot(), workingRoot); err != nil {
 		return ws, err
 	}
 
@@ -620,12 +620,13 @@ func mergeRootToWorking(
 		ws = ws.WithUnmergableTables(tt)
 	}
 
+	oldWorking := ws.WorkingRoot()
 	ws = ws.WithWorkingRoot(working)
 	if !merged.HasMergeArtifacts() && !force {
 		ws = ws.WithStagedRoot(staged)
 	}
 
-	if err := dSess.MergeGlobals(ctx, dbName, working); err != nil {
+	if err := dSess.MergeGlobalsDiff(ctx, dbName, oldWorking, working); err != nil {
 		return ws, err
 	}
 

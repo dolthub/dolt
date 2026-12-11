@@ -1642,6 +1642,17 @@ func (d *DoltSession) MergeGlobals(ctx *sql.Context, dbName string, root doltdb.
 	return nil
 }
 
+// MergeGlobalsDiff merges the sequence state of relations added or modified between |from| and |to|
+// into the database's global state, skipping unchanged relations when supported.
+func (d *DoltSession) MergeGlobalsDiff(ctx *sql.Context, dbName string, from, to doltdb.RootValue) error {
+	sessionState, _, err := d.lookupDbState(ctx, dbName)
+	if err != nil {
+		return err
+	}
+
+	return sessionState.dbState.globalState.MergeRootDiff(ctx, from, to)
+}
+
 func (d *DoltSession) SetFileSystem(fs filesys.Filesys) {
 	d.fs = fs
 }
