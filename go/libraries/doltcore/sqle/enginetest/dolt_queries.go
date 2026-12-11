@@ -2094,6 +2094,117 @@ var DoltScripts = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		// https://github.com/dolthub/dolt/issues/11900
+		Name: "primary key table uses random sample plan",
+		SetUpScript: []string{
+			"CREATE TABLE t (id INT PRIMARY KEY, val VARCHAR(32))",
+			`INSERT INTO t
+WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 100)
+SELECT n, CONCAT('val-', n) FROM seq`,
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT COUNT(DISTINCT id), COUNT(*) FROM (SELECT id, val FROM t ORDER BY RAND() LIMIT 5) s",
+				Expected: []sql.Row{{int64(5), int64(5)}},
+				ExpectedPlan: "Project\n" +
+					" ├─ columns: [count(distinct s.id):1!null->COUNT(DISTINCT id):0, count(1):0!null->COUNT(*):0]\n" +
+					" └─ GroupBy\n" +
+					"     ├─ select: COUNT(1 (bigint)), COUNT(DISTINCT s.id)\n" +
+					"     ├─ group: \n" +
+					"     └─ SubqueryAlias\n" +
+					"         ├─ name: s\n" +
+					"         ├─ outerVisibility: false\n" +
+					"         ├─ isLateral: false\n" +
+					"         ├─ cacheable: false\n" +
+					"         ├─ colSet: (4,5)\n" +
+					"         ├─ tableId: 2\n" +
+					"         └─ RandomSample(t, PRIMARY, 5)\n" +
+					"",
+			},
+			{
+				Query:    "SELECT COUNT(*) FROM (SELECT a.id, a.val FROM t AS a ORDER BY RAND() LIMIT 5) s WHERE val = CONCAT('val-', id)",
+				Expected: []sql.Row{{int64(5)}},
+			},
+			{
+				Query:    "SELECT COUNT(DISTINCT id) FROM (SELECT id, val FROM t ORDER BY RAND() LIMIT 10) s",
+				Expected: []sql.Row{{int64(10)}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/11900
+		Name: "limit exceeding table size returns all rows",
+		SetUpScript: []string{
+			"CREATE TABLE t3 (id INT PRIMARY KEY, val VARCHAR(32))",
+			"INSERT INTO t3 VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT COUNT(DISTINCT id), COUNT(*) FROM (SELECT id FROM t3 ORDER BY RAND() LIMIT 10) s",
+				Expected: []sql.Row{{int64(3), int64(3)}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/11900
+		Name: "keyless table keeps topn plan",
+		SetUpScript: []string{
+			"CREATE TABLE kl (id INT, val VARCHAR(32))",
+			"INSERT INTO kl VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT COUNT(*) FROM (SELECT id FROM kl ORDER BY RAND() LIMIT 1) s",
+				Expected: []sql.Row{{int64(1)}},
+				ExpectedPlan: "Project\n" +
+					" ├─ columns: [count(1):0!null->COUNT(*):0]\n" +
+					" └─ GroupBy\n" +
+					"     ├─ select: COUNT(1 (bigint))\n" +
+					"     ├─ group: \n" +
+					"     └─ SubqueryAlias\n" +
+					"         ├─ name: s\n" +
+					"         ├─ outerVisibility: false\n" +
+					"         ├─ isLateral: false\n" +
+					"         ├─ cacheable: false\n" +
+					"         ├─ colSet: (4)\n" +
+					"         ├─ tableId: 2\n" +
+					"         └─ TopN(Limit: [1 (bigint)]; rand() ASC nullsFirst)\n" +
+					"             └─ Table\n" +
+					"                 ├─ name: kl\n" +
+					"                 ├─ columns: [id]\n" +
+					"                 ├─ colSet: (1)\n" +
+					"                 └─ tableId: 1\n" +
+					"",
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/11900
+		Name: "uncommitted transaction edits fall back to topn",
+		SetUpScript: []string{
+			"CREATE TABLE tx_t (id INT PRIMARY KEY, val VARCHAR(32))",
+			"INSERT INTO tx_t VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "BEGIN",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "INSERT INTO tx_t VALUES (4, 'd'), (5, 'e')",
+				Expected: []sql.Row{{types.NewOkResult(2)}},
+			},
+			{
+				Query:    "SELECT COUNT(DISTINCT id), COUNT(*) FROM (SELECT id FROM tx_t ORDER BY RAND() LIMIT 5) s",
+				Expected: []sql.Row{{int64(5), int64(5)}},
+			},
+			{
+				Query:    "COMMIT",
+				Expected: []sql.Row{},
+			},
+		},
+	},
 }
 
 func makeLargeInsert(sz int) string {

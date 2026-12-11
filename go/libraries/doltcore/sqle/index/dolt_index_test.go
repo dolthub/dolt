@@ -1592,3 +1592,26 @@ INSERT INTO keyless VALUES (1), (1), (1), (1), (1), (1), (1), (1), (1), (1);
 		require.NoError(t, iter.Close(sqlCtx))
 	})
 }
+
+func TestDoltIndexOrdinal(t *testing.T) {
+	// https://github.com/dolthub/dolt/issues/11900
+	_, indexMap := doltIndexSetup(t)
+	ctx := sql.NewEmptyContext()
+
+	pkIdx := indexMap["onepk:primaryKey"].(sql.OrdinalIndex)
+	count, err := pkIdx.Count(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(4), count)
+	assert.Equal(t, int64(1), pkIdx.MaxSampleLimit(ctx, 4))
+	assert.Equal(t, int64(1), pkIdx.MaxSampleLimit(ctx, 20))
+	assert.Equal(t, int64(2), pkIdx.MaxSampleLimit(ctx, 40))
+	assert.Equal(t, int64(50), pkIdx.MaxSampleLimit(ctx, 1000))
+
+	partIter, err := index.NewOrdinalPartitionIter(sql.NewOrdinalIndexLookup(pkIdx, 0, 2))
+	require.NoError(t, err)
+	part, err := partIter.Next(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, part)
+	_, err = partIter.Next(ctx)
+	assert.Equal(t, io.EOF, err)
+}
