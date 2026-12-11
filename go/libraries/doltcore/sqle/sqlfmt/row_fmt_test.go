@@ -147,22 +147,17 @@ func TestSqlRowAsTupleString(t *testing.T) {
 
 func TestSqlRowAsInsertStmtBit(t *testing.T) {
 	// See https://github.com/dolthub/dolt/issues/10132
-	bit3, err := typeinfo.FromSqlType(gmstypes.MustCreateBitType(3))
-	require.NoError(t, err)
-	bit9, err := typeinfo.FromSqlType(gmstypes.MustCreateBitType(9))
-	require.NoError(t, err)
-	bit64, err := typeinfo.FromSqlType(gmstypes.MustCreateBitType(64))
-	require.NoError(t, err)
-	idCol, err := schema.NewColumnWithTypeInfo("id", 0, typeinfo.Int32Type, true, "", false, "")
-	require.NoError(t, err)
-	b3Col, err := schema.NewColumnWithTypeInfo("b3", 1, bit3, false, "", false, "")
-	require.NoError(t, err)
-	b9Col, err := schema.NewColumnWithTypeInfo("b9", 2, bit9, false, "", false, "")
-	require.NoError(t, err)
-	b64Col, err := schema.NewColumnWithTypeInfo("b64", 3, bit64, false, "", false, "")
-	require.NoError(t, err)
-	sch, err := schema.SchemaFromCols(schema.NewColCollection(idCol, b3Col, b9Col, b64Col))
-	require.NoError(t, err)
+	bitCol := func(name string, tag uint64, width uint8) schema.Column {
+		ti, err := typeinfo.FromSqlType(gmstypes.MustCreateBitType(width))
+		require.NoError(t, err)
+		return schema.Column{Name: name, Tag: tag, Kind: types.UintKind, TypeInfo: ti}
+	}
+	sch := dtestutils.CreateSchema(
+		schema.Column{Name: "id", Tag: 0, Kind: types.IntKind, IsPartOfPK: true, TypeInfo: typeinfo.Int32Type},
+		bitCol("b3", 1, 3),
+		bitCol("b9", 2, 9),
+		bitCol("b64", 3, 64),
+	)
 
 	tests := []struct {
 		name     string

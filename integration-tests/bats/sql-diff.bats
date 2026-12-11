@@ -1014,12 +1014,8 @@ SQL
     dolt sql -q "INSERT INTO t VALUES (0, b'000'), (1, b'010')"
     dolt commit -am "insert BIT rows"
 
-    # confirm a difference exists
-    run dolt diff -r sql main newbranch
-    [ "$status" -eq 0 ]
-    [ ! "$output" = "" ]
-
     dolt diff -r sql main newbranch > query
+    [ -s query ]
     dolt checkout main
     dolt sql < query
     dolt commit -am "reconciled with newbranch"
