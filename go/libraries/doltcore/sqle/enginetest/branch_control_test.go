@@ -76,6 +76,31 @@ var TestUserSetUpScripts = []string{
 	"CALL DOLT_BRANCH('other');",
 }
 
+// foreignKeySetUpScript creates tables with foreign keys on main. Writes to any table in a foreign key relationship are
+// routed through GetForeignKeyEditor rather than the table's Inserter/Updater/Deleter, so these tables exercise that path.
+var foreignKeySetUpScript = []string{
+	"CREATE TABLE parent (id BIGINT PRIMARY KEY, v BIGINT);",
+	"CREATE TABLE child (id BIGINT PRIMARY KEY, parent_id BIGINT, FOREIGN KEY (parent_id) REFERENCES parent(id) ON DELETE CASCADE ON UPDATE CASCADE);",
+	"CREATE TABLE rparent (id BIGINT PRIMARY KEY);",
+	"CREATE TABLE rchild (id BIGINT PRIMARY KEY, pid BIGINT, v BIGINT, FOREIGN KEY (pid) REFERENCES rparent(id) ON DELETE RESTRICT);",
+	"CREATE TABLE tree (id BIGINT PRIMARY KEY, parent_id BIGINT, FOREIGN KEY (parent_id) REFERENCES tree(id) ON DELETE CASCADE);",
+	"INSERT INTO parent VALUES (1, 1), (2, 2), (3, 3);",
+	"INSERT INTO child VALUES (10, 1), (30, 3);",
+	"INSERT INTO rparent VALUES (1), (2);",
+	"INSERT INTO rchild VALUES (1, 1, 1);",
+	"INSERT INTO tree VALUES (1, NULL), (2, 1);",
+}
+
+// otherForeignKeySetUpScript creates tables with foreign keys on the "other" branch.
+var otherForeignKeySetUpScript = []string{
+	"CALL DOLT_CHECKOUT('other');",
+	"CREATE TABLE parent (id BIGINT PRIMARY KEY, v BIGINT);",
+	"CREATE TABLE child (id BIGINT PRIMARY KEY, parent_id BIGINT, FOREIGN KEY (parent_id) REFERENCES parent(id) ON DELETE CASCADE ON UPDATE CASCADE);",
+	"INSERT INTO parent VALUES (1, 1), (2, 2), (3, 3);",
+	"INSERT INTO child VALUES (10, 1), (30, 3);",
+	"CALL DOLT_CHECKOUT('main');",
+}
+
 var BranchControlBlockTests = []BranchControlBlockTest{
 	{
 		Name:        "INSERT",
@@ -457,6 +482,102 @@ var BranchControlBlockTests = []BranchControlBlockTest{
 		Query:       "CALL DOLT_VERIFY_CONSTRAINTS('-a');",
 		ExpectedErr: branch_control.ErrIncorrectPermissions,
 	},
+	{
+		Name:        "DELETE on FK parent",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "DELETE FROM parent WHERE id = 2;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "DELETE on FK parent with ON DELETE CASCADE",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "DELETE FROM parent WHERE id = 3;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "DELETE on FK parent without matching rows",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "DELETE FROM parent WHERE id = 999;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "DELETE on FK parent with ON DELETE RESTRICT",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "DELETE FROM rparent WHERE id = 2;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "DELETE JOIN on FK parent and child",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "DELETE parent, child FROM parent JOIN child ON child.parent_id = parent.id WHERE parent.id = 3;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "UPDATE on FK parent with ON UPDATE CASCADE",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "UPDATE parent SET id = 100 WHERE id = 1;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "no-op UPDATE on FK parent",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "UPDATE parent SET v = v WHERE id = 1;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "INSERT on FK child",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "INSERT INTO child VALUES (20, 1);",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "INSERT SELECT on FK child",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "INSERT INTO child SELECT 40, id FROM parent WHERE id = 1;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "UPDATE on FK child",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "UPDATE child SET parent_id = 3 WHERE id = 10;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "UPDATE JOIN on FK child",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "UPDATE child c JOIN parent p ON c.parent_id = p.id SET c.parent_id = 3 WHERE p.id = 1;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "REPLACE on FK child",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "REPLACE INTO child VALUES (10, 3);",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "INSERT ON DUPLICATE KEY UPDATE on FK child",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "INSERT INTO child VALUES (10, 3) ON DUPLICATE KEY UPDATE parent_id = 3;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "INSERT on self-referential FK table",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "INSERT INTO tree VALUES (3, 1);",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "DELETE on self-referential FK table",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "DELETE FROM tree WHERE id = 1;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "ALTER TABLE ADD FOREIGN KEY",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "ALTER TABLE rchild ADD CONSTRAINT fk_new FOREIGN KEY (v) REFERENCES parent(id);",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
 }
 
 var BranchControlOtherDbBlockTests = []BranchControlBlockTest{
@@ -670,6 +791,48 @@ var BranchControlOtherDbBlockTests = []BranchControlBlockTest{
 	{
 		Name:        "DROP TABLE",
 		Query:       "DROP TABLE `mydb/other`.test;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "DELETE on FK parent",
+		SetUpScript: otherForeignKeySetUpScript,
+		Query:       "DELETE FROM `mydb/other`.parent WHERE id = 2;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "DELETE on FK parent with ON DELETE CASCADE",
+		SetUpScript: otherForeignKeySetUpScript,
+		Query:       "DELETE FROM `mydb/other`.parent WHERE id = 3;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "UPDATE on FK parent with ON UPDATE CASCADE",
+		SetUpScript: otherForeignKeySetUpScript,
+		Query:       "UPDATE `mydb/other`.parent SET id = 100 WHERE id = 1;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "INSERT on FK child",
+		SetUpScript: otherForeignKeySetUpScript,
+		Query:       "INSERT INTO `mydb/other`.child VALUES (20, 1);",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "UPDATE on FK child",
+		SetUpScript: otherForeignKeySetUpScript,
+		Query:       "UPDATE `mydb/other`.child SET parent_id = 3 WHERE id = 10;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "REPLACE on FK child",
+		SetUpScript: otherForeignKeySetUpScript,
+		Query:       "REPLACE INTO `mydb/other`.child VALUES (10, 3);",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "INSERT ON DUPLICATE KEY UPDATE on FK child",
+		SetUpScript: otherForeignKeySetUpScript,
+		Query:       "INSERT INTO `mydb/other`.child VALUES (10, 3) ON DUPLICATE KEY UPDATE parent_id = 3;",
 		ExpectedErr: branch_control.ErrIncorrectPermissions,
 	},
 }
@@ -2827,6 +2990,125 @@ var BranchControlTests = []BranchControlTest{
 			},
 		},
 	},
+	{
+		Name: "Read permission does not allow writes through foreign key handling",
+		SetUpScript: []string{
+			"DELETE FROM dolt_branch_control WHERE user = '%';",
+			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
+			"CREATE USER testuser@localhost;",
+			"GRANT ALL ON *.* TO testuser@localhost;",
+			"CREATE USER testuser2@localhost;",
+			"GRANT ALL ON *.* TO testuser2@localhost;",
+			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'testuser', 'localhost', 'read');",
+			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'testuser2', 'localhost', 'write');",
+			"CREATE TABLE parent (id BIGINT PRIMARY KEY, v BIGINT);",
+			"CREATE TABLE child (id BIGINT PRIMARY KEY, parent_id BIGINT, FOREIGN KEY (parent_id) REFERENCES parent(id) ON DELETE CASCADE ON UPDATE CASCADE);",
+			"INSERT INTO parent VALUES (1, 1), (2, 2), (3, 3);",
+			"INSERT INTO child VALUES (10, 1), (30, 3);",
+			"CALL DOLT_ADD('-A');",
+			"CALL DOLT_COMMIT('-m', 'setup commit');",
+		},
+		Assertions: []BranchControlTestAssertion{
+			{
+				User:        "testuser",
+				Host:        "localhost",
+				Query:       "DELETE FROM parent WHERE id = 2;",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "testuser",
+				Host:        "localhost",
+				Query:       "DELETE FROM parent WHERE id = 3;",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "testuser",
+				Host:        "localhost",
+				Query:       "UPDATE parent SET id = 100 WHERE id = 1;",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "testuser",
+				Host:        "localhost",
+				Query:       "INSERT INTO child VALUES (20, 1);",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "testuser",
+				Host:        "localhost",
+				Query:       "UPDATE child SET parent_id = 3 WHERE id = 10;",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "testuser",
+				Host:        "localhost",
+				Query:       "REPLACE INTO child VALUES (10, 3);",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "testuser",
+				Host:        "localhost",
+				Query:       "INSERT INTO child VALUES (10, 3) ON DUPLICATE KEY UPDATE parent_id = 3;",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "testuser",
+				Host:        "localhost",
+				Query:       "DELETE FROM `mydb/main`.parent WHERE id = 2;",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:     "root",
+				Host:     "localhost",
+				Query:    "SELECT * FROM parent ORDER BY id;",
+				Expected: []sql.Row{{1, 1}, {2, 2}, {3, 3}},
+			},
+			{
+				User:     "root",
+				Host:     "localhost",
+				Query:    "SELECT * FROM child ORDER BY id;",
+				Expected: []sql.Row{{10, 1}, {30, 3}},
+			},
+			{
+				User:     "root",
+				Host:     "localhost",
+				Query:    "SELECT * FROM dolt_status;",
+				Expected: []sql.Row{},
+			},
+			{
+				User:     "testuser2",
+				Host:     "localhost",
+				Query:    "DELETE FROM parent WHERE id = 3;",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				User:  "testuser2",
+				Host:  "localhost",
+				Query: "UPDATE parent SET id = 100 WHERE id = 1;",
+				Expected: []sql.Row{
+					{types.OkResult{RowsAffected: 1, Info: plan.UpdateInfo{Matched: 1, Updated: 1}}},
+				},
+			},
+			{
+				User:     "testuser2",
+				Host:     "localhost",
+				Query:    "INSERT INTO child VALUES (20, 2);",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				User:     "root",
+				Host:     "localhost",
+				Query:    "SELECT * FROM parent ORDER BY id;",
+				Expected: []sql.Row{{2, 2}, {100, 1}},
+			},
+			{
+				User:     "root",
+				Host:     "localhost",
+				Query:    "SELECT * FROM child ORDER BY id;",
+				Expected: []sql.Row{{10, 100}, {20, 2}},
+			},
+		},
+	},
 }
 
 // workingSetWriteProcedureCalls are calls of procedures that require branch_control write and a SQL write privilege:
@@ -3488,4 +3770,46 @@ func TestInformationSchemaDoesNotBypassBranchControl(t *testing.T) {
 				"INSERT INTO vals VALUES (2, 2);", nil, branch_control.ErrIncorrectPermissions)
 		})
 	}
+}
+
+// TestBranchControlForeignKeyIndexNotLeaked verifies that a user without write permission cannot leave behind the index
+// that ALTER TABLE ... ADD FOREIGN KEY creates before it adds the foreign key itself. The statement fails either way, but
+// inside an explicit transaction the index used to remain in the working set and was persisted on COMMIT.
+func TestBranchControlForeignKeyIndexNotLeaked(t *testing.T) {
+	harness := newDoltHarness(t)
+	defer harness.Close()
+
+	engine, err := harness.NewEngine(t)
+	require.NoError(t, err)
+	defer engine.Close()
+
+	rootCtx := enginetest.NewContext(harness)
+	rootCtx.WithClient(sql.Client{User: "root", Address: "localhost"})
+	engine.EngineAnalyzer().Catalog.MySQLDb.AddRootAccount()
+	engine.EngineAnalyzer().Catalog.MySQLDb.SetPersister(&mysql_db.NoopPersister{})
+
+	for _, q := range []string{
+		"DELETE FROM dolt_branch_control WHERE user = '%';",
+		"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
+		"INSERT INTO dolt_branch_control VALUES ('%', '%', 'testuser', 'localhost', 'read');",
+		"CREATE USER testuser@localhost;",
+		"GRANT ALL ON *.* TO testuser@localhost;",
+		"CREATE TABLE p (id BIGINT PRIMARY KEY);",
+		"CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT);",
+		"CALL DOLT_ADD('-A');",
+		"CALL DOLT_COMMIT('-m', 'setup commit');",
+	} {
+		enginetest.RunQueryWithContext(t, engine, harness, rootCtx, q)
+	}
+
+	userCtx := enginetest.NewContextWithClient(harness, sql.Client{User: "testuser", Address: "localhost"})
+	enginetest.RunQueryWithContext(t, engine, harness, userCtx, "BEGIN;")
+	enginetest.AssertErrWithCtx(t, engine, harness, userCtx,
+		"ALTER TABLE c ADD CONSTRAINT fkx FOREIGN KEY (pid) REFERENCES p(id);", nil, branch_control.ErrIncorrectPermissions)
+	enginetest.RunQueryWithContext(t, engine, harness, userCtx, "COMMIT;")
+
+	enginetest.TestQueryWithContext(t, rootCtx, engine, harness,
+		"SELECT index_name FROM information_schema.statistics WHERE table_schema = 'mydb' AND table_name = 'c';",
+		[]sql.Row{{"PRIMARY"}}, nil, nil, nil)
+	enginetest.TestQueryWithContext(t, rootCtx, engine, harness, "SELECT * FROM dolt_status;", []sql.Row{}, nil, nil, nil)
 }
