@@ -386,7 +386,7 @@ func debugAnalyze(ctx *sql.Context, tempDir string, sqlEng *engine.SqlEngine, sq
 		cli.CliErr = origCliErr
 	}()
 
-	err = NewStreamScanner(sqlFile).scanStatements(
+	err = scanStatements(sqlFile,
 		func(string) error { return nil },
 		func(query string, _ int) error {
 			cli.Println("analyzing: " + query[:min(len(query), 60)])

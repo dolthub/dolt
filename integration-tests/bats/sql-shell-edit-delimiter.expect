@@ -1,0 +1,49 @@
+#!/usr/bin/expect -f
+# Text written by \edit is split into statements like typed input, so a
+# DELIMITER line in it changes the delimiter for the rest of that text.
+# EDITOR must point at sql-shell-fake-editor.sh, which replaces the buffer
+# with "DELIMITER |\nselect 42|\nselect 43|".
+
+set timeout 10
+spawn dolt sql
+
+expect {
+    "> " {}
+    timeout { send_user "\nFAIL: no initial prompt\n"; exit 1 }
+}
+
+# Seed lastSqlCmd so \edit has a query to transform.
+send "select 1;\r"
+expect {
+    "> " {}
+    timeout { send_user "\nFAIL: no prompt after seed query\n"; exit 1 }
+}
+
+send "\\edit\r"
+expect {
+    -re {\| +42 +\|} {}
+    -re "syntax error" { send_user "\nFAIL: DELIMITER in edited text was not honored\n"; exit 1 }
+    timeout { send_user "\nFAIL: no response to edited query\n"; exit 1 }
+}
+expect {
+    -re {\| +43 +\|} {}
+    timeout { send_user "\nFAIL: second edited statement did not run\n"; exit 1 }
+}
+expect {
+    "> " {}
+    timeout { send_user "\nFAIL: no prompt after edited query\n"; exit 1 }
+}
+
+# The edited DELIMITER does not change the shell's delimiter.
+send "select 44;\r"
+expect {
+    -re {\| +44 +\|} {}
+    timeout { send_user "\nFAIL: shell delimiter changed\n"; exit 1 }
+}
+expect {
+    "> " {}
+    timeout { send_user "\nFAIL: no prompt after last query\n"; exit 1 }
+}
+
+send "exit;\r"
+expect eof

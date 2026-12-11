@@ -226,3 +226,26 @@ SQL
     [[ "$output" =~ "syntax error" ]] || false
     [[ ! "$output" =~ "Tables in working set" ]] || false
 }
+
+@test "sql-batch: statements split like the mysql client" {
+    # A quote in a hash comment does not open a string.
+    run bash -c "printf '%s\n' \"select 42 as answer # don't\" ';' 'select 43 as next;' | dolt sql"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "| 42     |" ]] || false
+    [[ "$output" =~ "| 43   |" ]] || false
+
+    # -- starts a comment only before whitespace.
+    run bash -c "printf '%s\n' 'select 1--1 as d;' 'select 9 as nine;' | dolt sql"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "| 9    |" ]] || false
+
+    # A backslash in backticks is not an escape.
+    cat > backtick.sql <<'SQL'
+select 5 as `a\`;
+select 6 as six;
+SQL
+    run dolt sql < backtick.sql
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "| 5  |" ]] || false
+    [[ "$output" =~ "| 6   |" ]] || false
+}

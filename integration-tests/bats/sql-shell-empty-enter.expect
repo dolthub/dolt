@@ -1,0 +1,42 @@
+#!/usr/bin/expect -f
+# An empty Enter, or a line holding only a comment, stays at the primary prompt
+# instead of entering continuation.
+
+set timeout 10
+set env(NO_COLOR) 1
+spawn dolt sql
+
+set prompt {dolt-repo-[0-9]+/main\*?> }
+
+expect {
+    -re $prompt {}
+    timeout { send_user "\nFAIL: no initial prompt\n"; exit 1 }
+}
+
+send "\r"
+expect {
+    -exact "-> " { send_user "\nFAIL: continuation prompt after empty Enter\n"; exit 1 }
+    -re $prompt {}
+    timeout { send_user "\nFAIL: no prompt after empty Enter\n"; exit 1 }
+}
+
+send -- "-- only a comment\r"
+expect {
+    -exact "-> " { send_user "\nFAIL: continuation prompt after comment line\n"; exit 1 }
+    -re $prompt {}
+    timeout { send_user "\nFAIL: no prompt after comment line\n"; exit 1 }
+}
+
+send "select 10865 as ok;\r"
+expect {
+    -re {\| +10865 +\|} {}
+    -re "syntax" { send_user "\nFAIL: syntax error after empty Enter\n"; exit 1 }
+    timeout { send_user "\nFAIL: no response\n"; exit 1 }
+}
+expect {
+    -re $prompt {}
+    timeout { send_user "\nFAIL: no primary prompt\n"; exit 1 }
+}
+
+send "exit;\r"
+expect eof
