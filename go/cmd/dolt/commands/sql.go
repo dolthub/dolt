@@ -675,7 +675,7 @@ func validateSqlArgs(apr *argparser.ArgParseResults) error {
 func execBatchMode(ctx *sql.Context, qryist cli.Queryist, input io.Reader, continueOnErr bool, format engine.PrintResultFormat, binaryAsHex bool, localInfile bool, cliCtx cli.CliContext) (batchExecInfo, error) {
 	var info batchExecInfo
 	var stmtCount int
-	err := NewStreamScanner(input).scanStatements(func(cmd string) error {
+	err := scanStatements(input, func(cmd string) error {
 		sql.SessionCommandEnd(ctx.Session)
 		sql.SessionCommandBegin(ctx.Session)
 		info.isLoneDoltCheckout = false
@@ -781,15 +781,14 @@ func execShell(sqlCtx *sql.Context, qryist cli.Queryist, format engine.PrintResu
 		DisableAutoSaveHistory: true,
 	}
 
-	specialTerminators := append(slices.Clone(verticalOutputLineTerminators), clearStatementTerminator)
-
 	shellConf := ishell.UninterpretedConfig{
 		ReadlineConfig: &rlConf,
 		QuitKeywords: []string{
 			"quit", "exit", "quit()", "exit()",
 		},
 		LineTerminator:      ";",
-		SpecialTerminators:  specialTerminators,
+		SpecialTerminators:  verticalOutputLineTerminators,
+		CancelTerminator:    clearStatementTerminator,
 		AnyBackslashCommand: true,
 	}
 
@@ -829,133 +828,144 @@ func execShell(sqlCtx *sql.Context, qryist cli.Queryist, format engine.PrintResu
 	// Used for the \edit command.
 	lastSqlCmd := ""
 
-	shell.Uninterpreted(func(c *ishell.Context) {
+	// runSqlQuery parses and runs the single SQL statement |query|, printing its results in |queryFormat|.
+	runSqlQuery := func(query string, queryFormat engine.PrintResultFormat) {
+		lastSqlCmd = query
+		sqlStmt, err := sqlparser.Parse(query)
+		if err == sqlparser.ErrEmpty {
+			// bare empty query (e.g. just ";") is a client error; comment-only is skipped silently
+			if strings.TrimSpace(query) == "" {
+				shell.Println(color.RedString("No query specified"))
+			}
+			return
+		}
+		if err != nil {
+			shell.Println(color.RedString(err.Error()))
+			return
+		}
+		sqlSch, rowIter, _, err := processParsedQuery(sqlCtx, query, qryist, sqlStmt, localInfile)
+		if err != nil {
+			verr := formatQueryError("", err)
+			shell.Println(verr.Verbose())
+		} else if rowIter != nil {
+			switch queryFormat {
+			case engine.FormatTabular, engine.FormatVertical:
+				err = engine.PrettyPrintResultsExtended(sqlCtx, queryFormat, sqlSch, rowIter, pagerEnabled, toggleWarnings, true, binaryAsHex)
+			default:
+				err = engine.PrettyPrintResults(sqlCtx, queryFormat, sqlSch, rowIter, pagerEnabled, toggleWarnings, true, binaryAsHex)
+			}
+			if err != nil {
+				verr := formatQueryError("", err)
+				shell.Println(verr.Verbose())
+			}
+		} else if _, isUseStmt := sqlStmt.(*sqlparser.Use); isUseStmt {
+			cli.Println("Database Changed")
+		}
+	}
+
+	// shellQueryFormat returns the format for results of a statement ended by |terminator|.
+	shellQueryFormat := func(terminator string) engine.PrintResultFormat {
+		// TODO: it would be better to build this into the statement parser rather than special case it here
+		if slices.Contains(verticalOutputLineTerminators, terminator) {
+			return engine.FormatVertical
+		}
+		return format
+	}
+
+	// runEditedQueries runs the statements in |queries|, written in $EDITOR by \edit.
+	runEditedQueries := func(queries string) {
+		trackHistory(shell, queries+";")
+		scanner := ishell.NewReaderScanner(strings.NewReader(queries), ishell.ScannerConfig{
+			Delimiter:          shell.LineTerminator(),
+			SpecialTerminators: verticalOutputLineTerminators,
+		})
+		for scanner.Scan() {
+			runSqlQuery(strings.TrimSpace(scanner.Text()), shellQueryFormat(scanner.Statement().Terminator))
+		}
+		if err := scanner.Err(); err != nil {
+			shell.Println(color.RedString(err.Error()))
+		}
+		lastSqlCmd = queries
+	}
+
+	// runShellStatement runs one statement or backslash command entered in the shell. It reports whether the
+	// statement was interrupted.
+	runShellStatement := func(stmt ishell.Statement) (interrupted bool) {
 		// The session we get is wrapped in a command begin/end block.
 		// By ending the command and starting a new one, Auto GC is able
 		// to form safe points if/when it is enabled.
 		sql.SessionCommandEnd(sqlCtx.Session)
 		sql.SessionCommandBegin(sqlCtx.Session)
 
-		query := c.Args[0]
-		query = strings.TrimSpace(query)
-		if len(query) == 0 {
-			return
-		}
+		query := strings.TrimSpace(stmt.Text)
 
-		// \c cancels the statement currently being entered, matching the MySQL client. The buffered
-		// input is discarded without being executed or recorded in history, and the shell resets to
-		// a fresh prompt.
-		if strings.HasSuffix(query, clearStatementTerminator) {
-			nextPrompt, multiPrompt := postCommandUpdate(sqlCtx, qryist)
-			shell.SetPrompt(nextPrompt)
-			shell.SetMultiPrompt(multiPrompt)
-			return
-		}
+		subCtx, stop := signal.NotifyContext(initialCtx, os.Interrupt, syscall.SIGTERM)
+		defer stop()
 
-		trackHistory(shell, query)
+		var cancel func()
+		sqlCtx, cancel = sqlCtx.NewSubContext()
+		stopAfter := context.AfterFunc(subCtx, cancel)
+		defer stopAfter()
+		sqlCtx.SetQueryTime(time.Now())
 
-		query = strings.TrimSuffix(query, shell.LineTerminator())
-
-		closureFormat := format
-		// TODO: it would be better to build this into the statement parser rather than special case it here
-		for _, terminator := range verticalOutputLineTerminators {
-			if strings.HasSuffix(query, terminator) {
-				closureFormat = engine.FormatVertical
-			}
-			query = strings.TrimSuffix(query, terminator)
-		}
-
-		var nextPrompt string
-		var multiPrompt string
-		func() {
-			subCtx, stop := signal.NotifyContext(initialCtx, os.Interrupt, syscall.SIGTERM)
-			defer stop()
-
-			var cancel func()
-			sqlCtx, cancel = sqlCtx.NewSubContext()
-			stopAfter := context.AfterFunc(subCtx, cancel)
-			defer stopAfter()
-			sqlCtx.SetQueryTime(time.Now())
-
-			cmdType, subCmd, err := preprocessQuery(query)
-			if err == nil && cmdType == TransformCommand {
-				query, err = execEditor(lastSqlCmd, ".sql", cliCtx)
-				// Strip trailing editor whitespace so history appends ';' directly after SQL.
-				query = strings.TrimRight(query, " \t\n\r\v\f")
-			}
+		cmdType, subCmd, err := preprocessQuery(query)
+		switch {
+		case err != nil:
+			shell.Println(color.RedString(err.Error()))
+		case cmdType == TransformCommand:
+			edited, err := execEditor(lastSqlCmd, ".sql", cliCtx)
 			if err != nil {
 				shell.Println(color.RedString(err.Error()))
-			} else if cmdType == DoltCliCommand {
-				_, okOn := subCmd.(WarningOn)
-				_, okOff := subCmd.(WarningOff)
+				break
+			}
+			// Strip trailing editor whitespace so history appends ';' directly after SQL.
+			runEditedQueries(strings.TrimRight(edited, " \t\n\r\v\f"))
+		case cmdType == DoltCliCommand:
+			_, okOn := subCmd.(WarningOn)
+			_, okOff := subCmd.(WarningOff)
 
-				if _, ok := subCmd.(SlashPager); ok {
-					p, err := handlePagerCommand(query)
-					if err != nil {
-						shell.Println(color.RedString(err.Error()))
-					} else {
-						pagerEnabled = p
-					}
-				} else if okOn || okOff {
-					w, err := handleWarningCommand(query)
-					if err != nil {
-						shell.Println(color.RedString(err.Error()))
-					} else {
-						toggleWarnings = w
-						if toggleWarnings {
-							cli.Println("Show warnings enabled")
-						} else {
-							cli.Println("Show warnings disabled")
-						}
-					}
+			if _, ok := subCmd.(SlashPager); ok {
+				p, err := handlePagerCommand(query)
+				if err != nil {
+					shell.Println(color.RedString(err.Error()))
 				} else {
-					err := handleSlashCommand(sqlCtx, subCmd, query, cliCtx)
-					if err != nil {
-						shell.Println(color.RedString(err.Error()))
+					pagerEnabled = p
+				}
+			} else if okOn || okOff {
+				w, err := handleWarningCommand(query)
+				if err != nil {
+					shell.Println(color.RedString(err.Error()))
+				} else {
+					toggleWarnings = w
+					if toggleWarnings {
+						cli.Println("Show warnings enabled")
+					} else {
+						cli.Println("Show warnings disabled")
 					}
 				}
 			} else {
-				if cmdType == TransformCommand {
-					trackHistory(shell, query+";")
-				}
-				lastSqlCmd = query
-				sqlStmt, err := sqlparser.Parse(query)
-				if err == sqlparser.ErrEmpty {
-					// bare empty query (e.g. just ";") is a client error; comment-only is skipped silently
-					if strings.TrimSpace(query) == "" {
-						shell.Println(color.RedString("No query specified"))
-					}
-				} else if err == nil {
-					var sqlSch sql.Schema
-					var rowIter sql.RowIter
-					sqlSch, rowIter, _, err = processParsedQuery(sqlCtx, query, qryist, sqlStmt, localInfile)
-					if err != nil {
-						verr := formatQueryError("", err)
-						shell.Println(verr.Verbose())
-					} else if rowIter != nil {
-						switch closureFormat {
-						case engine.FormatTabular, engine.FormatVertical:
-							err = engine.PrettyPrintResultsExtended(sqlCtx, closureFormat, sqlSch, rowIter, pagerEnabled, toggleWarnings, true, binaryAsHex)
-						default:
-							err = engine.PrettyPrintResults(sqlCtx, closureFormat, sqlSch, rowIter, pagerEnabled, toggleWarnings, true, binaryAsHex)
-						}
-						if err != nil {
-							verr := formatQueryError("", err)
-							shell.Println(verr.Verbose())
-						}
-					} else {
-						if _, isUseStmt := sqlStmt.(*sqlparser.Use); isUseStmt {
-							cli.Println("Database Changed")
-						}
-					}
-				} else {
+				err := handleSlashCommand(sqlCtx, subCmd, query, cliCtx)
+				if err != nil {
 					shell.Println(color.RedString(err.Error()))
 				}
 			}
+		default:
+			runSqlQuery(query, shellQueryFormat(stmt.Terminator))
+		}
+		return subCtx.Err() != nil
+	}
 
-			nextPrompt, multiPrompt = postCommandUpdate(sqlCtx, qryist)
-		}()
-
+	shell.Uninterpreted(func(c *ishell.Context) {
+		// A command that runs nothing, such as a statement cancelled with \c, is left out of the history.
+		if len(c.Statements) > 0 {
+			trackHistory(shell, strings.TrimSpace(c.Args[0]))
+		}
+		for _, stmt := range c.Statements {
+			if runShellStatement(stmt) {
+				break
+			}
+		}
+		nextPrompt, multiPrompt := postCommandUpdate(sqlCtx, qryist)
 		shell.SetPrompt(nextPrompt)
 		shell.SetMultiPrompt(multiPrompt)
 	})

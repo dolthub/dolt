@@ -137,9 +137,10 @@ a from b; select 1`,
 			},
 		},
 		{
-			input: "create table dumb (`hell\\`o;` int primary key);",
+			input: "select `hell\\`; select 1",
 			statements: []string{
-				"create table dumb (`hell\\`o;` int primary key)",
+				"select `hell\\`",
+				"select 1",
 			},
 		},
 		{
@@ -182,10 +183,9 @@ primary key (a))`,
 			input: `DELIMITER |
 insert into foo values (1,2,3)|`,
 			statements: []string{
-				"",
 				"insert into foo values (1,2,3)",
 			},
-			lineNums: []int{1, 2},
+			lineNums: []int{2},
 		},
 		{
 			// https://github.com/dolthub/dolt/issues/10828
@@ -193,11 +193,9 @@ insert into foo values (1,2,3)|`,
 		delimiter //
 		select current_user() //`,
 			statements: []string{
-				"",
-				"",
 				"select current_user()",
 			},
-			lineNums: []int{1, 2, 3},
+			lineNums: []int{3},
 		},
 		{
 			// https://github.com/dolthub/dolt/issues/8495
@@ -205,16 +203,15 @@ insert into foo values (1,2,3)|`,
 			statements: []string{
 				"insert into foo values (1,2,3)",
 			},
-			lineNums: []int{1, 2},
+			lineNums: []int{1},
 		},
 		{
 			input: "DELIMITER" + strings.Repeat(" ", 4096) + `|
 insert into foo values (1,2,3)|`,
 			statements: []string{
-				"",
 				"insert into foo values (1,2,3)",
 			},
-			lineNums: []int{1, 2},
+			lineNums: []int{2},
 		},
 		{
 			// https://github.com/dolthub/dolt/issues/10694
@@ -223,11 +220,10 @@ insert into foo values (1,2,3)|`,
 CALL dolt_commit('-m', 'message', '--allow-empty');
 CALL dolt_checkout('main');`,
 			statements: []string{
-				"", "",
 				"CALL dolt_commit('-m', 'message', '--allow-empty')",
 				"CALL dolt_checkout('main')",
 			},
-			lineNums: []int{1, 2, 3, 4},
+			lineNums: []int{3, 4},
 		},
 		{
 			input: `/* block comment with lone quote '
@@ -236,13 +232,10 @@ CALL dolt_checkout('main');`,
 CALL dolt_commit('-m', 'message', '--allow-empty');
 CALL dolt_checkout('main');`,
 			statements: []string{
-				`/* block comment with lone quote '
-*/
--- can have intermediate comments
-CALL dolt_commit('-m', 'message', '--allow-empty')`,
+				"CALL dolt_commit('-m', 'message', '--allow-empty')",
 				"CALL dolt_checkout('main')",
 			},
-			lineNums: []int{1, 5},
+			lineNums: []int{4, 5},
 		},
 		{
 			input: `select * /* -- ignore line comment inside block comment */ from xy;
@@ -256,7 +249,6 @@ in quote';`,
 			statements: []string{
 				"select * /* -- ignore line comment inside block comment */ from xy",
 				"select x from xy",
-				"",
 				`select * /* ignore multi-line comment with ;
 comment;
 comment;
@@ -264,31 +256,38 @@ comment;
 				`select '-- ignore line comment
 in quote'`,
 			},
-			lineNums: []int{1, 2, 2, 3, 7},
+			lineNums: []int{1, 2, 3, 7},
 		},
 		{input: "\\tables\nselect 1;", statements: []string{`\tables`, `select 1`}, lineNums: []int{1, 2}},
 		{input: `\tables; select 1`, statements: []string{`\tables`, `select 1`}, lineNums: []int{1, 1}},
 		{input: "select 'first\n\\second\nthird' as v;", statements: []string{"select 'first\n\\second\nthird' as v"}, lineNums: []int{1}},
+		{input: "select 1 # don't\n;", statements: []string{"select 1 # don't"}, lineNums: []int{1}},
+		{input: "select 1--1;\nselect 9;", statements: []string{"select 1--1", "select 9"}, lineNums: []int{1, 2}},
+		{input: "select 1 -- x;\n;", statements: []string{"select 1 -- x;"}, lineNums: []int{1}},
 	}
 
 	for _, tt := range testcases {
 		t.Run(tt.input, func(t *testing.T) {
-			reader := strings.NewReader(tt.input)
-			scanner := NewStreamScanner(reader)
-			var i int
+			scanner := newBatchScanner(strings.NewReader(tt.input))
+			var statements []string
+			var lineNums []int
 			for scanner.Scan() {
-				require.True(t, i < len(tt.statements))
-				assert.Equal(t, tt.statements[i], strings.TrimSpace(scanner.Text()))
-				if tt.lineNums != nil {
-					assert.Equal(t, tt.lineNums[i], scanner.state.statementStartLine)
-				} else {
-					assert.Equal(t, 1, scanner.state.statementStartLine)
+				stmt := scanner.Statement()
+				if !stmt.IsCommand && strings.TrimSpace(stmt.Text) == "" {
+					continue
 				}
-				i++
+				statements = append(statements, strings.TrimSpace(stmt.Text))
+				lineNums = append(lineNums, stmt.Line)
 			}
-
-			require.Equal(t, len(tt.statements), i)
 			require.NoError(t, scanner.Err())
+			assert.Equal(t, tt.statements, statements)
+			if tt.lineNums != nil {
+				assert.Equal(t, tt.lineNums, lineNums)
+			} else {
+				for _, line := range lineNums {
+					assert.Equal(t, 1, line)
+				}
+			}
 		})
 	}
 }
