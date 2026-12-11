@@ -660,4 +660,97 @@ var DoltStashTests = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		Name: "stash push inside a transaction updates session working set",
+		SetUpScript: []string{
+			"CREATE TABLE t (k INT PRIMARY KEY, x INT)",
+			"INSERT INTO t VALUES (1, 1), (2, 2)",
+			"CALL dolt_commit('-Am', 'init')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:            "START TRANSACTION",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "UPDATE t SET x = 10 WHERE k = 1",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "CALL dolt_stash('push', 's')",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SELECT x FROM t WHERE k = 1",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:            "UPDATE t SET x = 20 WHERE k = 2",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "CALL dolt_commit('-am', 'only k = 2')",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "COMMIT",
+				SkipResultsCheck: true,
+			},
+			{
+				Query: "SELECT * FROM t AS OF 'HEAD' ORDER BY k",
+				Expected: []sql.Row{
+					{1, 1},
+					{2, 20},
+				},
+			},
+		},
+	},
+	{
+		Name: "stash push inside a transaction followed by plain commit keeps working set clean",
+		SetUpScript: []string{
+			"CREATE TABLE t (k INT PRIMARY KEY, x INT)",
+			"INSERT INTO t VALUES (1, 1), (2, 2)",
+			"CALL dolt_commit('-Am', 'init')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:            "START TRANSACTION",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "UPDATE t SET x = 10 WHERE k = 1",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "CALL dolt_stash('push', 's')",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:            "COMMIT",
+				SkipResultsCheck: true,
+			},
+			{
+				Query: "SELECT * FROM t ORDER BY k",
+				Expected: []sql.Row{
+					{1, 1},
+					{2, 2},
+				},
+			},
+			{
+				Query:    "SELECT * FROM dolt_status",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "CALL dolt_stash('pop', 's')",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query: "SELECT * FROM t ORDER BY k",
+				Expected: []sql.Row{
+					{1, 10},
+					{2, 2},
+				},
+			},
+		},
+	},
 }

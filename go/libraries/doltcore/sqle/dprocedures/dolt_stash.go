@@ -86,7 +86,7 @@ func doDoltStash(ctx *sql.Context, args []string) (int, error) {
 		if apr.NArg() > 2 { // Push does not take extra arguments
 			return cmdFailure, fmt.Errorf("error: invalid arguments. Push takes only subcommand and stash name")
 		}
-		err = doStashPush(ctx, dSess, dbData, roots, apr, stashName)
+		err = doStashPush(ctx, dbName, dSess, dbData, roots, apr, stashName)
 	case "pop":
 		err = doStashPop(ctx, dbName, dbData, stashName, idx)
 	case "drop":
@@ -109,7 +109,7 @@ func doDoltStash(ctx *sql.Context, args []string) (int, error) {
 	return cmdSuccess, nil
 }
 
-func doStashPush(ctx *sql.Context, dSess *dsess.DoltSession, dbData env.DbData[*sql.Context], roots doltdb.Roots, apr *argparser.ArgParseResults, stashName string) error {
+func doStashPush(ctx *sql.Context, dbName string, dSess *dsess.DoltSession, dbData env.DbData[*sql.Context], roots doltdb.Roots, apr *argparser.ArgParseResults, stashName string) error {
 	hasChanges, err := hasLocalChanges(ctx, dSess, roots, apr)
 	if err != nil {
 		return err
@@ -157,7 +157,7 @@ func doStashPush(ctx *sql.Context, dSess *dsess.DoltSession, dbData env.DbData[*
 		return err
 	}
 
-	return updateWorkingSetFromRoots(ctx, dbData, roots)
+	return dSess.SetRoots(ctx, dbName, roots)
 }
 
 func doStashPop(ctx *sql.Context, dbName string, dbData env.DbData[*sql.Context], stashName string, idx int) error {
