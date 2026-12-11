@@ -76,6 +76,36 @@ func twoBranchSetup(seed, onMain, onOther []string) []string {
 
 var MergeScripts = []queries.ScriptTest{
 	{
+		// Column.Equals ignores COMMENT and AUTO_INCREMENT, so a change to either on the merged branch used to be dropped.
+		Name:    "merge keeps column attribute changes made on the other branch",
+		Dialect: "mysql",
+		SetUpScript: twoBranchSetup(
+			[]string{
+				"CREATE TABLE t (pk INT PRIMARY KEY, n INT);",
+			},
+			[]string{
+				"INSERT INTO t VALUES (2, 2);",
+			},
+			[]string{
+				"ALTER TABLE t MODIFY pk INT AUTO_INCREMENT, MODIFY n INT COMMENT 'x';",
+				"INSERT INTO t VALUES (1, 1);",
+			},
+		),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('other');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query: "SELECT column_name, column_type, extra, column_comment FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position;",
+				Expected: []sql.Row{
+					{"pk", "int", "auto_increment", ""},
+					{"n", "int", "", "x"},
+				},
+			},
+		},
+	},
+	{
 		Name: "dolt_merge with flags but no branch name returns an error",
 		Assertions: []queries.ScriptTestAssertion{
 			{
