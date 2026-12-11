@@ -152,33 +152,25 @@ func compare(ctx context.Context, typ Type, left, right []byte, vs ValueStore) (
 	case YearEnc:
 		return compareYear(readYear(left), readYear(right)), nil
 	case DateEnc:
-		return compareDate(readDate(left), readDate(right)), nil
+		return compareDate(left, right), nil
 	case TimeEnc:
 		return compareTime(readTime(left), readTime(right)), nil
 	case DatetimeEnc:
-		return compareDatetime(readDatetime(left), readDatetime(right)), nil
+		return compareDatetime(left, right), nil
 	case EnumEnc:
 		return compareEnum(readEnum(left), readEnum(right)), nil
 	case SetEnc:
 		return compareSet(readSet(left), readSet(right)), nil
 	case StringEnc:
-		return compareString(readString(left), readString(right)), nil
+		return compareString(left, right), nil
 	case ByteStringEnc:
 		return compareByteString(readByteString(left), readByteString(right)), nil
 	case Hash128Enc:
 		return compareHash128(readHash128(left), readHash128(right)), nil
-	case GeomAddrEnc:
-		return compareAddr(readAddr(left), readAddr(right)), nil
-	case BytesAddrEnc:
-		return compareAddr(readAddr(left), readAddr(right)), nil
-	case CommitAddrEnc:
-		return compareAddr(readAddr(left), readAddr(right)), nil
-	case JSONAddrEnc:
-		return compareAddr(readAddr(left), readAddr(right)), nil
-	case StringAddrEnc:
-		return compareAddr(readAddr(left), readAddr(right)), nil
+	case GeomAddrEnc, BytesAddrEnc, CommitAddrEnc, JSONAddrEnc, StringAddrEnc:
+		return compareAddr(left, right), nil
 	case CellEnc:
-		return compareCell(readCell(left), readCell(right)), nil
+		return compareCell(left, right), nil
 	case BytesAdaptiveEnc, StringAdaptiveEnc, GeomAdaptiveEnc, JsonAdaptiveEnc:
 		return vs.CompareAdaptive(ctx, left, right, typ.Enc)
 	default:
