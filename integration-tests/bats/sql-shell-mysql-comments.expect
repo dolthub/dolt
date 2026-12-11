@@ -1,0 +1,52 @@
+#!/usr/bin/expect -f
+# Statements end where the mysql client ends them: # starts a comment, -- starts
+# a comment only before whitespace, and a backslash in backticks is not an
+# escape.
+
+set timeout 10
+set env(NO_COLOR) 1
+spawn dolt sql
+
+set prompt {dolt-repo-[0-9]+/main\*?> }
+
+expect {
+    -re $prompt {}
+    timeout { send_user "\nFAIL: no initial prompt\n"; exit 1 }
+}
+
+# The quote is inside a # comment, so ; on the next line ends the statement.
+send "select 7 as hash # don't\r"
+expect { -exact "-> " {} timeout { send_user "\nFAIL hash: no continuation prompt\n"; exit 1 } }
+send ";\r"
+expect {
+    -re {\| +7 +\|} {}
+    timeout { send_user "\nFAIL hash: quote in comment opened a string\n"; exit 1 }
+}
+expect { -re $prompt {} timeout { send_user "\nFAIL hash: no primary prompt\n"; exit 1 } }
+
+# --1 is not a comment, so the ; ends the statement on this line.
+send "select 1--1;\r"
+expect {
+    -exact "-> " { send_user "\nFAIL dash: --1 treated as a comment\n"; exit 1 }
+    -re "row in set" {}
+    timeout { send_user "\nFAIL dash: no result\n"; exit 1 }
+}
+expect { -re $prompt {} timeout { send_user "\nFAIL dash: no primary prompt\n"; exit 1 } }
+send "select 9 as nine;\r"
+expect {
+    -re {\| +9 +\|} {}
+    timeout { send_user "\nFAIL dash: no result for next statement\n"; exit 1 }
+}
+expect { -re $prompt {} timeout { send_user "\nFAIL dash: no primary prompt after next statement\n"; exit 1 } }
+
+# The backslash does not escape the closing backtick.
+send "select 5 as `a\\`;\r"
+expect {
+    -exact "-> " { send_user "\nFAIL backtick: backslash escaped the backtick\n"; exit 1 }
+    -re {\| +5 +\|} {}
+    timeout { send_user "\nFAIL backtick: no result\n"; exit 1 }
+}
+expect { -re $prompt {} timeout { send_user "\nFAIL backtick: no primary prompt\n"; exit 1 } }
+
+send "exit;\r"
+expect eof
