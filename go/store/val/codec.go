@@ -595,8 +595,8 @@ func writeDate(buf []byte, val time.Time) {
 	}
 }
 
-func compareDate(l, r time.Time) int {
-	return compareDatetime(l, r)
+func compareDate(l, r []byte) int {
+	return compareUint32(ReadUint32(l), ReadUint32(r))
 }
 
 func readTime(val []byte) int64 {
@@ -624,14 +624,8 @@ func writeDatetime(buf []byte, val time.Time) {
 	writeInt64(buf, val.UnixMicro())
 }
 
-func compareDatetime(l, r time.Time) int {
-	if l.Equal(r) {
-		return 0
-	} else if l.Before(r) {
-		return -1
-	} else {
-		return 1
-	}
+func compareDatetime(l, r []byte) int {
+	return compareUint64(readUint64(l), readUint64(r))
 }
 
 func readEnum(val []byte) uint16 {
@@ -663,11 +657,13 @@ func readString(val []byte) string {
 }
 
 func writeString(buf []byte, val string) {
-	writeByteString(buf, []byte(val))
+	expectSize(buf, ByteSize(len(val))+1)
+	copy(buf, val)
+	buf[len(val)] = strTerm
 }
 
-func compareString(l, r string) int {
-	return bytes.Compare([]byte(l), []byte(r))
+func compareString(l, r []byte) int {
+	return bytes.Compare(l, r) // TODO: ignore last byte?
 }
 
 func readByteString(val []byte) []byte {
@@ -712,8 +708,10 @@ func compareHash128(l, r []byte) int {
 	return bytes.Compare(l, r)
 }
 
-func compareAddr(l, r hash.Hash) int {
-	return l.Compare(r)
+func compareAddr(l, r []byte) int {
+	expectSize(l, hash.ByteLen)
+	expectSize(r, hash.ByteLen)
+	return bytes.Compare(l, r)
 }
 
 // CompareCollatedStrings compares two UTF-8 byte slices |left| and |right|
@@ -765,8 +763,10 @@ func stringFromBytes(b []byte) string {
 // The next 16 bytes is the z-value encoding of the minimum point of that subregion
 type Cell [cellSize]byte
 
-func compareCell(l, r Cell) int {
-	return bytes.Compare(l[:], r[:])
+func compareCell(l, r []byte) int {
+	expectSize(l, cellSize)
+	expectSize(r, cellSize)
+	return bytes.Compare(l, r)
 }
 
 func readCell(val []byte) (res Cell) {
