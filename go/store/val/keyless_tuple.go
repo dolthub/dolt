@@ -67,8 +67,9 @@ func ModifyKeylessCardinality(pool pool.BuffPool, value Tuple, delta int64) (upd
 var keySuffix = [...]byte{1, 0}
 
 var KeylessTupleDesc = &TupleDesc{
-	Types: []Type{{Enc: Hash128Enc, Nullable: false}},
-	cmp:   &keylessCompare{},
+	Types:   []Type{{Enc: Hash128Enc, Nullable: false}},
+	cmp:     &keylessCompare{},
+	fastCmp: fastCmpHash128,
 }
 
 var KeylessCardType = Type{

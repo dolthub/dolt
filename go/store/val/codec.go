@@ -517,6 +517,244 @@ func sizeOfDecimal(val *apd.Decimal) ByteSize {
 	return int32Size + int8Size + ByteSize(bsz)
 }
 
+var pow10Uint64 = [20]uint64{
+	1,
+	10,
+	100,
+	1000,
+	10000,
+	100000,
+	1000000,
+	10000000,
+	100000000,
+	1000000000,
+	10000000000,
+	100000000000,
+	1000000000000,
+	10000000000000,
+	100000000000000,
+	1000000000000000,
+	10000000000000000,
+	100000000000000000,
+	1000000000000000000,
+	10000000000000000000,
+}
+
+func decimalSpecialRank(b []byte) int {
+	if len(b) != int(int32Size) {
+		return 0
+	}
+	v := readInt32(b)
+	switch v {
+	case int32(types.DecimalNaN):
+		return 3
+	case int32(types.DecimalPosInf):
+		return 2
+	case int32(types.DecimalNegInf):
+		return -2
+	default:
+		panic("unable to read decimal value")
+	}
+}
+
+func readBigEndianUint64(b []byte) uint64 {
+	if len(b) == 8 {
+		return binary.BigEndian.Uint64(b)
+	}
+	var v uint64
+	for _, c := range b {
+		v = (v << 8) | uint64(c)
+	}
+	return v
+}
+
+func loadBigEndianWords(src []byte, dst []uint64) {
+	n := len(src)
+	for w := 0; n > 0; w++ {
+		start := n - 8
+		if start < 0 {
+			start = 0
+		}
+		dst[w] = readBigEndianUint64(src[start:n])
+		n = start
+	}
+}
+
+// compareDecimalBytes compares two DecimalEnc-encoded byte slices directly without
+// heap-allocating apd.Decimal values, matching compareDecimal(readDecimal(l), readDecimal(r)).
+func compareDecimalBytes(left, right []byte) int {
+	if len(left) == int(int32Size) || len(right) == int(int32Size) {
+		return compareInt(decimalSpecialRank(left), decimalSpecialRank(right))
+	}
+
+	lCoeff := left[int32Size+int8Size:]
+	for len(lCoeff) > 0 && lCoeff[0] == 0 {
+		lCoeff = lCoeff[1:]
+	}
+	rCoeff := right[int32Size+int8Size:]
+	for len(rCoeff) > 0 && rCoeff[0] == 0 {
+		rCoeff = rCoeff[1:]
+	}
+
+	var lSign, rSign int8
+	if len(lCoeff) > 0 {
+		if int8(left[int32Size]) < 0 {
+			lSign = -1
+		} else {
+			lSign = 1
+		}
+	}
+	if len(rCoeff) > 0 {
+		if int8(right[int32Size]) < 0 {
+			rSign = -1
+		} else {
+			rSign = 1
+		}
+	}
+	if lSign != rSign {
+		return compareInt8(lSign, rSign)
+	}
+	if lSign == 0 {
+		return 0
+	}
+
+	lExp := readInt32(left[:int32Size])
+	rExp := readInt32(right[:int32Size])
+	var magCmp int
+	if lExp == rExp {
+		if len(lCoeff) != len(rCoeff) {
+			if len(lCoeff) < len(rCoeff) {
+				magCmp = -1
+			} else {
+				magCmp = 1
+			}
+		} else {
+			magCmp = bytes.Compare(lCoeff, rCoeff)
+		}
+	} else {
+		magCmp = compareDecimalMagnitudeDiffExp(lCoeff, lExp, rCoeff, rExp, lSign, left, right)
+	}
+	if lSign < 0 {
+		return -magCmp
+	}
+	return magCmp
+}
+
+func compareDecimalMagnitudeDiffExp(lCoeff []byte, lExp int32, rCoeff []byte, rExp int32, sign int8, origLeft, origRight []byte) int {
+	// Fast path: both coefficients fit in uint64 (up to 19 significant decimal digits).
+	if len(lCoeff) <= 8 && len(rCoeff) <= 8 {
+		lv := readBigEndianUint64(lCoeff)
+		rv := readBigEndianUint64(rCoeff)
+		diff := int64(lExp) - int64(rExp)
+		if diff > 0 {
+			if diff >= 20 {
+				return 1
+			}
+			hi, lo := bits.Mul64(lv, pow10Uint64[diff])
+			if hi > 0 {
+				return 1
+			}
+			return compareUint64(lo, rv)
+		}
+		d := -diff
+		if d >= 20 {
+			return -1
+		}
+		hi, lo := bits.Mul64(rv, pow10Uint64[d])
+		if hi > 0 {
+			return -1
+		}
+		return compareUint64(lv, lo)
+	}
+
+	// Normalize so diff > 0: compare a * 10^diff vs b.
+	a, b := lCoeff, rCoeff
+	diff := int64(lExp) - int64(rExp)
+	negate := false
+	if diff < 0 {
+		a, b = rCoeff, lCoeff
+		diff = -diff
+		negate = true
+	}
+
+	aBits := int64((len(a)-1)*8 + bits.Len8(a[0]))
+	bBits := int64((len(b)-1)*8 + bits.Len8(b[0]))
+	// 10^diff >= 8^diff = 2^(3*diff), a >= 2^(aBits-1), b < 2^bBits.
+	if aBits-1+3*diff >= bBits {
+		if negate {
+			return -1
+		}
+		return 1
+	}
+	// 10^diff < 16^diff = 2^(4*diff) for diff > 0, a < 2^aBits, b >= 2^(bBits-1).
+	if aBits+4*diff <= bBits-1 {
+		if negate {
+			return 1
+		}
+		return -1
+	}
+
+	// Narrow overlap band: stack-allocated 256-bit arithmetic covers all MySQL DECIMAL(65, s).
+	if len(b) <= 32 {
+		var aw, bw [4]uint64
+		loadBigEndianWords(a, aw[:])
+		loadBigEndianWords(b, bw[:])
+		rem := diff
+		for rem > 0 {
+			chunk := rem
+			if chunk > 19 {
+				chunk = 19
+			}
+			mul := pow10Uint64[chunk]
+			var carry uint64
+			for i := 0; i < 4; i++ {
+				hi, lo := bits.Mul64(aw[i], mul)
+				sum, c := bits.Add64(lo, carry, 0)
+				aw[i] = sum
+				carry = hi + c
+			}
+			if carry > 0 {
+				if negate {
+					return -1
+				}
+				return 1
+			}
+			rem -= chunk
+		}
+		cmp := 0
+		for i := 3; i >= 0; i-- {
+			if aw[i] != bw[i] {
+				if aw[i] < bw[i] {
+					cmp = -1
+				} else {
+					cmp = 1
+				}
+				break
+			}
+		}
+		if negate {
+			return -cmp
+		}
+		return cmp
+	}
+
+	// Fallback for > 256-bit arbitrary-precision decimals.
+	res := compareDecimal(readDecimal(origLeft), readDecimal(origRight))
+	if sign < 0 {
+		return -res
+	}
+	return res
+}
+
+func compareInt(l, r int) int {
+	if l < r {
+		return -1
+	} else if l > r {
+		return 1
+	}
+	return 0
+}
+
 func compareDecimal(l, r *apd.Decimal) int {
 	if (l.Form == apd.NaN && r.Form == apd.NaN) ||
 		(l.Form == apd.Infinite && r.Form == apd.Infinite && l.Negative == r.Negative) {
@@ -599,6 +837,12 @@ func compareDate(l, r time.Time) int {
 	return compareDatetime(l, r)
 }
 
+func compareDateBytes(l, r []byte) int {
+	expectSize(l, dateSize)
+	expectSize(r, dateSize)
+	return compareUint32(ReadUint32(l), ReadUint32(r))
+}
+
 func readTime(val []byte) int64 {
 	expectSize(val, timeSize)
 	return readInt64(val)
@@ -634,6 +878,12 @@ func compareDatetime(l, r time.Time) int {
 	}
 }
 
+func compareDatetimeBytes(l, r []byte) int {
+	expectSize(l, datetimeSize)
+	expectSize(r, datetimeSize)
+	return compareInt64(readInt64(l), readInt64(r))
+}
+
 func readEnum(val []byte) uint16 {
 	return ReadUint16(val)
 }
@@ -663,11 +913,17 @@ func readString(val []byte) string {
 }
 
 func writeString(buf []byte, val string) {
-	writeByteString(buf, []byte(val))
+	expectSize(buf, ByteSize(len(val))+1)
+	copy(buf, val)
+	buf[len(val)] = strTerm
 }
 
 func compareString(l, r string) int {
 	return bytes.Compare([]byte(l), []byte(r))
+}
+
+func compareStringBytes(l, r []byte) int {
+	return bytes.Compare(l[:len(l)-1], r[:len(r)-1])
 }
 
 func readByteString(val []byte) []byte {
@@ -714,6 +970,12 @@ func compareHash128(l, r []byte) int {
 
 func compareAddr(l, r hash.Hash) int {
 	return l.Compare(r)
+}
+
+func compareAddrBytes(l, r []byte) int {
+	expectSize(l, hash.ByteLen)
+	expectSize(r, hash.ByteLen)
+	return bytes.Compare(l, r)
 }
 
 // CompareCollatedStrings compares two UTF-8 byte slices |left| and |right|
@@ -767,6 +1029,12 @@ type Cell [cellSize]byte
 
 func compareCell(l, r Cell) int {
 	return bytes.Compare(l[:], r[:])
+}
+
+func compareCellBytes(l, r []byte) int {
+	expectSize(l, cellSize)
+	expectSize(r, cellSize)
+	return bytes.Compare(l, r)
 }
 
 func readCell(val []byte) (res Cell) {

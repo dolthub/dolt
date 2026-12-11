@@ -15,11 +15,20 @@
 package val
 
 import (
-	"bytes"
 	"context"
+	"encoding/binary"
 
 	"github.com/dolthub/go-mysql-server/sql"
 )
+
+func hasNonDefaultOrder(orders []sql.IndexColumnOrder) bool {
+	for _, o := range orders {
+		if o.Descending || o.NullsLast {
+			return true
+		}
+	}
+	return false
+}
 
 // OrderedTupleComparator compares each field in the sort order it was defined with, wrapping a comparator that orders
 // every field ascending with NULLs first.
@@ -47,9 +56,47 @@ func (c *OrderedTupleComparator) Compare(ctx context.Context, left, right Tuple,
 		start = stop
 	}
 
+	if off >= len(desc.Types) {
+		return 0, nil
+	}
+
+	lCnt := left.Count()
+	rCnt := right.Count()
+	lSplit := len(left) - 2*lCnt
+	rSplit := len(right) - 2*rCnt
+	lStart := uint16(start)
+	rStart := uint16(start)
+
 	for i, typ := range desc.Types[off:] {
 		j := i + off
-		cmp, err = c.CompareValues(ctx, j, left.GetField(j), right.GetField(j), typ)
+		var lf, rf []byte
+		if j < lCnt {
+			var lStop uint16
+			if j < lCnt-1 {
+				pos := lSplit + j*2
+				lStop = binary.LittleEndian.Uint16(left[pos : pos+2])
+			} else {
+				lStop = uint16(lSplit)
+			}
+			if lStart != lStop {
+				lf = left[lStart:lStop]
+			}
+			lStart = lStop
+		}
+		if j < rCnt {
+			var rStop uint16
+			if j < rCnt-1 {
+				pos := rSplit + j*2
+				rStop = binary.LittleEndian.Uint16(right[pos : pos+2])
+			} else {
+				rStop = uint16(rSplit)
+			}
+			if rStart != rStop {
+				rf = right[rStart:rStop]
+			}
+			rStart = rStop
+		}
+		cmp, err = c.CompareValues(ctx, j, lf, rf, typ)
 		if err != nil {
 			return 0, err
 		}
@@ -57,7 +104,7 @@ func (c *OrderedTupleComparator) Compare(ctx context.Context, left, right Tuple,
 			return cmp, nil
 		}
 	}
-	return
+	return 0, nil
 }
 
 // CompareValues implements the TupleComparator interface.
@@ -67,7 +114,7 @@ func (c *OrderedTupleComparator) CompareValues(ctx context.Context, index int, l
 		return c.innerCmp.CompareValues(ctx, index, left, right, typ)
 	}
 	if left == nil || right == nil {
-		if bytes.Equal(left, right) {
+		if left == nil && right == nil {
 			return 0, nil
 		}
 		cmp := 1
@@ -101,7 +148,11 @@ func (c *OrderedTupleComparator) Suffix(n int) TupleComparator {
 func (c *OrderedTupleComparator) Validated(types []Type) TupleComparator {
 	orders := make([]sql.IndexColumnOrder, len(types))
 	copy(orders, c.orders)
-	return &OrderedTupleComparator{innerCmp: c.innerCmp.Validated(types), orders: orders}
+	inner := c.innerCmp.Validated(types)
+	if !hasNonDefaultOrder(orders) {
+		return inner
+	}
+	return &OrderedTupleComparator{innerCmp: inner, orders: orders}
 }
 
 // WithValueStore implements the TupleComparator interface.
