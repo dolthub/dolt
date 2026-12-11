@@ -571,11 +571,14 @@ func (lm *logManager) writeEventsHelper(ctx *sql.Context, binlogEvents ...mysql.
 	return nil
 }
 
+// nextLogPositionOffset is the offset of the next-event position field in a binlog event header.
+const nextLogPositionOffset = 13
+
 // appendEventToFile writes |event| to |file|, which must end at |position|, and returns the position after it.
 // The event's next log position header field is set, and its checksum recomputed, before it is written.
 func (lm *logManager) appendEventToFile(file *os.File, position int, event mysql.BinlogEvent) (int, error) {
 	nextPosition := position + len(event.Bytes())
-	binary.LittleEndian.PutUint32(event.Bytes()[13:13+4], uint32(nextPosition))
+	binary.LittleEndian.PutUint32(event.Bytes()[nextLogPositionOffset:nextLogPositionOffset+4], uint32(nextPosition))
 	mysql.UpdateChecksum(lm.binlogFormat, event)
 	if _, err := file.Write(event.Bytes()); err != nil {
 		return 0, err
