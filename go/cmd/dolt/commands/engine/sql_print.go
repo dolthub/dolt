@@ -232,7 +232,6 @@ func (iter *binaryHexIterator) Next(ctx *sql.Context) (sql.Row, error) {
 		return nil, err
 	}
 
-	// TODO: Add support for BLOB types (TINYBLOB, BLOB, MEDIUMBLOB, LONGBLOB)
 	for i, val := range rowData {
 		if val != nil && i < len(iter.schema) {
 			switch iter.schema[i].Type.Type() {

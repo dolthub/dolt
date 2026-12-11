@@ -217,15 +217,14 @@ func (cmd SqlCmd) Exec(ctx context.Context, commandStr string, args []string, dE
 		}
 	}
 
-	// Determine binary-as-hex behavior from flags
+	// Determine binary-as-hex behavior from flags, defaulting to hex on a terminal
+	// for tabular and vertical output while keeping data export formats explicit.
 	binaryAsHex := apr.Contains(binaryAsHexFlag)
 	if binaryAsHex && apr.Contains(skipBinaryAsHexFlag) { // We stray from MYSQL here to make usage clear for users
 		return HandleVErrAndExitCode(errhand.BuildDError("cannot use both --%s and --%s", binaryAsHexFlag, skipBinaryAsHexFlag).Build(), usage)
 	}
-	// Like the mysql client, default to hex display when connected to a terminal.
-	// Data export formats need the explicit flag.
-	if !binaryAsHex && !apr.Contains(skipBinaryAsHexFlag) &&
-		(format == engine.FormatTabular || format == engine.FormatVertical) {
+	isDisplayFormat := format == engine.FormatTabular || format == engine.FormatVertical
+	if !binaryAsHex && !apr.Contains(skipBinaryAsHexFlag) && isDisplayFormat {
 		binaryAsHex = checkIsTerminal()
 	}
 

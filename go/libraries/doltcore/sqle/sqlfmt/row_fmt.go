@@ -357,6 +357,8 @@ func SqlRowAsUpdateStmt(ctx *sql.Context, r sql.Row, tableName string, tableSch 
 	return b.String(), nil
 }
 
+// interfaceValueAsSqlString formats |value| as a SQL literal according to |ti|
+// using |ctx| for statement generation.
 func interfaceValueAsSqlString(ctx *sql.Context, ti typeinfo.TypeInfo, value interface{}) (string, error) {
 	if value == nil {
 		return "NULL", nil
@@ -386,7 +388,7 @@ func interfaceValueAsSqlString(ctx *sql.Context, ti typeinfo.TypeInfo, value int
 	case querypb.Type_TIME, querypb.Type_YEAR, querypb.Type_DATETIME, querypb.Type_TIMESTAMP, querypb.Type_DATE:
 		return singleQuote + str + singleQuote, nil
 	case querypb.Type_BIT:
-		// str contains the value's raw bytes rather than a decimal string
+		// SqlColToStr returns raw bit-width bytes rather than a decimal string.
 		return hexEncodeBytes([]byte(str)), nil
 	case querypb.Type_BINARY, querypb.Type_VARBINARY, querypb.Type_VECTOR:
 		value, err := sql.UnwrapAny(ctx, value)

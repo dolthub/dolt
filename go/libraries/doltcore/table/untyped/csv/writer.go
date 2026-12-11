@@ -125,6 +125,9 @@ func (csvw *CSVWriter) WriteSqlRow(ctx *sql.Context, r sql.Row) error {
 	return csvw.write(colValStrs)
 }
 
+// toCsvString formats |val| as a CSV field string for |colType| using |ctx|.
+// BIT values are formatted as base-10 integers unless already wrapped for
+// hexadecimal display.
 func toCsvString(ctx *sql.Context, colType sql.Type, val interface{}) (string, error) {
 	// For BIT, emit base-10 int, instead of bytes
 	if _, ok := colType.(types.BitType); ok {

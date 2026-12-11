@@ -149,25 +149,45 @@ func TestSqlRowAsInsertStmtBit(t *testing.T) {
 	// See https://github.com/dolthub/dolt/issues/10132
 	bit3, err := typeinfo.FromSqlType(gmstypes.MustCreateBitType(3))
 	require.NoError(t, err)
+	bit9, err := typeinfo.FromSqlType(gmstypes.MustCreateBitType(9))
+	require.NoError(t, err)
 	bit64, err := typeinfo.FromSqlType(gmstypes.MustCreateBitType(64))
 	require.NoError(t, err)
 	idCol, err := schema.NewColumnWithTypeInfo("id", 0, typeinfo.Int32Type, true, "", false, "")
 	require.NoError(t, err)
 	b3Col, err := schema.NewColumnWithTypeInfo("b3", 1, bit3, false, "", false, "")
 	require.NoError(t, err)
-	b64Col, err := schema.NewColumnWithTypeInfo("b64", 2, bit64, false, "", false, "")
+	b9Col, err := schema.NewColumnWithTypeInfo("b9", 2, bit9, false, "", false, "")
 	require.NoError(t, err)
-	sch, err := schema.SchemaFromCols(schema.NewColCollection(idCol, b3Col, b64Col))
+	b64Col, err := schema.NewColumnWithTypeInfo("b64", 3, bit64, false, "", false, "")
+	require.NoError(t, err)
+	sch, err := schema.SchemaFromCols(schema.NewColCollection(idCol, b3Col, b9Col, b64Col))
 	require.NoError(t, err)
 
-	ctx := sql.NewEmptyContext()
-	stmt, err := sqlfmt.SqlRowAsInsertStmt(ctx, sql.Row{int32(0), uint64(0), nil}, "t", sch)
-	require.NoError(t, err)
-	assert.Equal(t, "INSERT INTO `t` (`id`,`b3`,`b64`) VALUES (0,0x00,NULL);", stmt)
+	tests := []struct {
+		name     string
+		row      sql.Row
+		expected string
+	}{
+		{
+			name:     "zero and null",
+			row:      sql.Row{int32(0), uint64(0), uint64(0), nil},
+			expected: "INSERT INTO `t` (`id`,`b3`,`b9`,`b64`) VALUES (0,0x00,0x0000,NULL);",
+		},
+		{
+			name:     "single and multi-byte values",
+			row:      sql.Row{int32(1), uint64(2), uint64(511), uint64(18446744073709551615)},
+			expected: "INSERT INTO `t` (`id`,`b3`,`b9`,`b64`) VALUES (1,0x02,0x01ff,0xffffffffffffffff);",
+		},
+	}
 
-	stmt, err = sqlfmt.SqlRowAsInsertStmt(ctx, sql.Row{int32(1), uint64(2), uint64(18446744073709551615)}, "t", sch)
-	require.NoError(t, err)
-	assert.Equal(t, "INSERT INTO `t` (`id`,`b3`,`b64`) VALUES (1,0x02,0xffffffffffffffff);", stmt)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stmt, err := sqlfmt.SqlRowAsInsertStmt(sql.NewEmptyContext(), tt.row, "t", sch)
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, stmt)
+		})
+	}
 }
 
 // newGeneratedColSchema returns the schema of a table whose last
