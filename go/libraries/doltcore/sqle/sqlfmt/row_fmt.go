@@ -365,6 +365,14 @@ func interfaceValueAsSqlString(ctx *sql.Context, ti typeinfo.TypeInfo, value int
 	}
 
 	sqlType := ti.ToSqlType()
+	if sqlType.Type() == querypb.Type_BIT {
+		b, err := sqlutil.BitValueBytes(ctx, sqlType, value)
+		if err != nil {
+			return "", err
+		}
+		return hexEncodeBytes(b), nil
+	}
+
 	str, err := sqlutil.SqlColToStr(ctx, sqlType, value)
 	if err != nil {
 		return "", err
@@ -387,9 +395,6 @@ func interfaceValueAsSqlString(ctx *sql.Context, ti typeinfo.TypeInfo, value int
 		}
 	case querypb.Type_TIME, querypb.Type_YEAR, querypb.Type_DATETIME, querypb.Type_TIMESTAMP, querypb.Type_DATE:
 		return singleQuote + str + singleQuote, nil
-	case querypb.Type_BIT:
-		// SqlColToStr returns raw bit-width bytes rather than a decimal string.
-		return hexEncodeBytes([]byte(str)), nil
 	case querypb.Type_BINARY, querypb.Type_VARBINARY, querypb.Type_VECTOR:
 		value, err := sql.UnwrapAny(ctx, value)
 		if err != nil {

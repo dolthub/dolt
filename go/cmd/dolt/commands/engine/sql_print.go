@@ -209,48 +209,71 @@ func printResultSetSummary(numRows int, numWarnings uint16, warningsList string,
 	return nil
 }
 
-// binaryHexIterator wraps a row iterator and transforms binary data to hex format
+// hexColumn pairs a column's row offset with its schema definition so
+// binaryHexIterator inspects only binary and BIT columns on each row.
+type hexColumn struct {
+	col *sql.Column
+	idx int
+}
+
+// binaryHexIterator wraps a [sql.RowIter] and formats binary and BIT column
+// values as uppercase hexadecimal literals.
 type binaryHexIterator struct {
-	inner  sql.RowIter
-	schema sql.Schema
+	inner sql.RowIter
+	cols  []hexColumn
 }
 
 var _ sql.RowIter = (*binaryHexIterator)(nil)
 
-// newBinaryHexIterator creates a new iterator that transforms binary data to hex format
+// newBinaryHexIterator returns a [sql.RowIter] that formats binary and BIT
+// columns in |schema| as hexadecimal literals. If |schema| has no such columns,
+// it returns |inner| unchanged.
 func newBinaryHexIterator(inner sql.RowIter, schema sql.Schema) sql.RowIter {
+	var cols []hexColumn
+	for i, col := range schema {
+		switch col.Type.Type() {
+		case sqltypes.Binary, sqltypes.VarBinary, sqltypes.Bit:
+			cols = append(cols, hexColumn{col: col, idx: i})
+		}
+	}
+	if len(cols) == 0 {
+		return inner
+	}
 	return &binaryHexIterator{
-		inner:  inner,
-		schema: schema,
+		inner: inner,
+		cols:  cols,
 	}
 }
 
-// Next returns the next row with binary data transformed to hex format
+// Next returns the next row from the underlying iterator with binary and BIT
+// column values formatted as hexadecimal literals using |ctx|.
 func (iter *binaryHexIterator) Next(ctx *sql.Context) (sql.Row, error) {
 	rowData, err := iter.inner.Next(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	for i, val := range rowData {
-		if val != nil && i < len(iter.schema) {
-			switch iter.schema[i].Type.Type() {
-			case sqltypes.Binary, sqltypes.VarBinary:
-				switch v := val.(type) {
-				case []byte:
-					rowData[i] = sqlutil.NewBinaryAsHexDisplayValue(v)
-				case string: // handles results from sql-server; MySQL wire protocol returns strings
-					rowData[i] = sqlutil.NewBinaryAsHexDisplayValue([]byte(v))
-				default:
-					return nil, fmt.Errorf("unexpected type %T for binary column %s", val, iter.schema[i].Name)
-				}
-			case sqltypes.Bit:
-				bits, err := sqlutil.BitValueBytes(ctx, iter.schema[i].Type, val)
-				if err != nil {
-					return nil, fmt.Errorf("unexpected value %v for bit column %s: %w", val, iter.schema[i].Name, err)
-				}
-				rowData[i] = sqlutil.NewBinaryAsHexDisplayValue(bits)
+	for _, c := range iter.cols {
+		if c.idx >= len(rowData) || rowData[c.idx] == nil {
+			continue
+		}
+		val := rowData[c.idx]
+		switch c.col.Type.Type() {
+		case sqltypes.Binary, sqltypes.VarBinary:
+			switch v := val.(type) {
+			case []byte:
+				rowData[c.idx] = sqlutil.NewBinaryAsHexDisplayValue(v)
+			case string:
+				rowData[c.idx] = sqlutil.NewBinaryAsHexDisplayValue([]byte(v))
+			default:
+				return nil, fmt.Errorf("unexpected type %T for binary column %s", val, c.col.Name)
 			}
+		case sqltypes.Bit:
+			bits, err := sqlutil.BitValueBytes(ctx, c.col.Type, val)
+			if err != nil {
+				return nil, fmt.Errorf("unexpected value %v for bit column %s: %w", val, c.col.Name, err)
+			}
+			rowData[c.idx] = sqlutil.NewBinaryAsHexDisplayValue(bits)
 		}
 	}
 

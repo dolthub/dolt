@@ -38,8 +38,8 @@ func NewBinaryAsHexDisplayValue(b []byte) BinaryAsHexDisplayValue {
 // BitValueBytes returns |val| as the raw bytes encoding the declared width of
 // |bitType| using |ctx|.
 //
-// Wire-protocol results arrive as a string of raw bytes, while local engine
-// results arrive as a numeric value that |bitType| encodes to the same width.
+// Wire-protocol results arrive as a string of raw bytes, while evaluated column
+// values arrive as a numeric value that |bitType| encodes to the same width.
 func BitValueBytes(ctx *sql.Context, bitType sql.Type, val interface{}) ([]byte, error) {
 	if s, ok := val.(string); ok {
 		return []byte(s), nil
