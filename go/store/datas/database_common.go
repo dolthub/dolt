@@ -355,13 +355,23 @@ func (db *database) doSetHead(ctx context.Context, ds Dataset, addr hash.Hash, w
 	return err
 }
 
-func (db *database) FastForward(ctx context.Context, ds Dataset, newHeadAddr hash.Hash, wsPath string, allowDirtyWorking bool) (Dataset, error) {
+// DirtyWorkingRootUpdate permits a FastForward to proceed when the target working root has changes that the
+// caller has accounted for, and gives the working root to write in its place.
+type DirtyWorkingRootUpdate struct {
+	// ExpectedWorkingRoot is the working root the caller inspected. If the working root has changed since,
+	// the FastForward fails with ErrDirtyWorkspace.
+	ExpectedWorkingRoot hash.Hash
+	// NewWorkingRoot is the working root to write along with the new head.
+	NewWorkingRoot hash.Hash
+}
+
+func (db *database) FastForward(ctx context.Context, ds Dataset, newHeadAddr hash.Hash, wsPath string, dirtyWorking *DirtyWorkingRootUpdate) (Dataset, error) {
 	return db.doHeadUpdate(ctx, ds, func(ds Dataset) error {
-		return db.doFastForward(ctx, ds, newHeadAddr, wsPath, allowDirtyWorking)
+		return db.doFastForward(ctx, ds, newHeadAddr, wsPath, dirtyWorking)
 	})
 }
 
-func (db *database) doFastForward(ctx context.Context, ds Dataset, newHeadAddr hash.Hash, workingSetPath string, allowDirtyWorking bool) error {
+func (db *database) doFastForward(ctx context.Context, ds Dataset, newHeadAddr hash.Hash, workingSetPath string, dirtyWorking *DirtyWorkingRootUpdate) error {
 	newHead, err := db.readHead(ctx, newHeadAddr)
 	if err != nil {
 		return err
@@ -452,8 +462,12 @@ func (db *database) doFastForward(ctx context.Context, ds Dataset, newHeadAddr h
 
 					stagedHash := hash.New(msg.StagedRootAddrBytes())
 					workingSetHash := hash.New(msg.WorkingRootAddrBytes())
-					if !allowDirtyWorking && stagedHash != workingSetHash {
-						return prolly.AddressMap{}, ErrDirtyWorkspace
+					newWorkingRootHash := cmtRtHsh
+					if stagedHash != workingSetHash {
+						if dirtyWorking == nil || dirtyWorking.ExpectedWorkingRoot != workingSetHash {
+							return prolly.AddressMap{}, ErrDirtyWorkspace
+						}
+						newWorkingRootHash = dirtyWorking.NewWorkingRoot
 					}
 
 					targetHead, err := db.ReadValue(ctx, curr)
@@ -470,7 +484,7 @@ func (db *database) doFastForward(ctx context.Context, ds Dataset, newHeadAddr h
 					}
 
 					// TODO - construct new meta instance rather than using the default
-					updateWS := workingset_flatbuffer(cmtRtHsh, &cmtRtHsh, nil, nil, nil)
+					updateWS := workingset_flatbuffer(newWorkingRootHash, &cmtRtHsh, nil, nil, nil)
 					ref, err := db.WriteValue(ctx, types.SerialMessage(updateWS))
 					if err != nil {
 						return prolly.AddressMap{}, err
