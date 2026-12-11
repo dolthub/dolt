@@ -366,7 +366,34 @@ func DoltIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Table) 
 		indexes = append(indexes, idx)
 	}
 
-	return indexes, nil
+	return BindTableToIndexes(indexes, tableAdapter{t: t}), nil
+}
+
+// tableAdapter adapts a static [*doltdb.Table] to DoltTableable.
+type tableAdapter struct {
+	t *doltdb.Table
+}
+
+// DoltTable implements DoltTableable.
+func (a tableAdapter) DoltTable(*sql.Context) (*doltdb.Table, error) {
+	return a.t, nil
+}
+
+// DataCacheKey implements DoltTableable.
+func (a tableAdapter) DataCacheKey(*sql.Context) (doltdb.DataCacheKey, bool, error) {
+	h, err := a.t.HashOf()
+	return doltdb.DataCacheKey{Hash: h}, err == nil, err
+}
+
+// BindTableToIndexes attaches |t| to each doltIndex in |indexes| and
+// returns |indexes|.
+func BindTableToIndexes(indexes []sql.Index, t DoltTableable) []sql.Index {
+	for _, idx := range indexes {
+		if di, ok := idx.(*doltIndex); ok {
+			di.table = t
+		}
+	}
+	return indexes
 }
 
 func TableHasIndex(ctx context.Context, db, tbl string, t *doltdb.Table, i sql.Index) (bool, error) {
@@ -628,6 +655,7 @@ func (i *cachedDurableIndexes) store(v *durableIndexState) {
 }
 
 type doltIndex struct {
+	table       DoltTableable
 	ns          tree.NodeStore
 	vrw         types.ValueReadWriter
 	keyBld      *val.TupleBuilder
@@ -705,9 +733,35 @@ func GetStrictLookups(ctx *sql.Context, schCols *schema.ColCollection, indexes [
 	return lookups
 }
 
+// prollyRowsPerLeafChunk is the conservative lower bound of rows per
+// prolly tree leaf chunk; sampling beyond N/20 visits more chunks than a
+// sequential scan.
+const prollyRowsPerLeafChunk = 20
+
 var _ DoltIndex = (*doltIndex)(nil)
 var _ sql.ExtendedIndex = (*doltIndex)(nil)
 var _ sql.NullsNotDistinctIndex = (*doltIndex)(nil)
+var _ sql.OrdinalIndex = (*doltIndex)(nil)
+
+// Count implements [sql.OrdinalIndex].
+func (di *doltIndex) Count(ctx *sql.Context) (uint64, error) {
+	if di.table == nil {
+		return 0, nil
+	}
+	s, err := di.getDurableState(ctx, di.table)
+	if err != nil || s == nil || s.Secondary == nil {
+		return 0, err
+	}
+	return s.Secondary.Count()
+}
+
+// MaxSampleLimit implements [sql.OrdinalIndex].
+func (di *doltIndex) MaxSampleLimit(_ *sql.Context, totalRows uint64) int64 {
+	if di.tableSch != nil && schema.IsKeyless(di.tableSch) {
+		return 0
+	}
+	return max(1, int64(totalRows/prollyRowsPerLeafChunk))
+}
 
 func (di *doltIndex) String() string {
 	return di.dbName + "." + di.tblName + "." + di.id
