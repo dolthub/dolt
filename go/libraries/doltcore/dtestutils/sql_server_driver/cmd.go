@@ -20,6 +20,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -511,7 +512,7 @@ func GetDSN(user, password, name, host string, port int, driverParams map[string
 func OpenDB(connector driver.Connector) (*sql.DB, error) {
 	db := sql.OpenDB(connector)
 	if err := pingUntilReady(db); err != nil {
-		return nil, err
+		return nil, errors.Join(err, db.Close())
 	}
 	return db, nil
 }
@@ -523,19 +524,33 @@ func ConnectDB(user, password, name, host string, port int, params map[string]st
 		return nil, err
 	}
 	if err := pingUntilReady(db); err != nil {
-		return nil, err
+		return nil, errors.Join(err, db.Close())
 	}
 	return db, nil
 }
 
+// pingUntilReady pings db until it answers or ConnectTimeout passes. The timeout also bounds a ping that hangs in
+// the TCP dial or the MySQL handshake.
 func pingUntilReady(db *sql.DB) error {
-	deadline := time.Now().Add(ConnectTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), ConnectTimeout)
+	defer cancel()
+	ticker := time.NewTicker(RetrySleepDuration)
+	defer ticker.Stop()
+	var lastErr error
 	for {
-		err := db.Ping()
-		if err == nil || time.Now().After(deadline) {
-			return err
+		err := db.PingContext(ctx)
+		if err == nil {
+			return nil
 		}
-		time.Sleep(RetrySleepDuration)
+		// A ping cut off by the timeout only reports the timeout; keep the error from before it.
+		if ctx.Err() == nil || lastErr == nil {
+			lastErr = err
+		}
+		select {
+		case <-ctx.Done():
+			return lastErr
+		case <-ticker.C:
+		}
 	}
 }
 
