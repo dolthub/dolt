@@ -302,6 +302,68 @@ func TestCommitParentsClosure(t *testing.T) {
 	})
 }
 
+// droppingGetManyStore omits |drop| from GetMany results, as if the chunk
+// store had failed to deliver them.
+type droppingGetManyStore struct {
+	chunks.ChunkStore
+	drop hash.HashSet
+}
+
+func (s droppingGetManyStore) GetMany(ctx context.Context, hashes hash.HashSet, found func(context.Context, *chunks.Chunk)) error {
+	return s.ChunkStore.GetMany(ctx, hashes, func(ctx context.Context, c *chunks.Chunk) {
+		if !s.drop.Has(c.Hash()) {
+			found(ctx, c)
+		}
+	})
+}
+
+func TestCommitMissingParentChunks(t *testing.T) {
+	ctx := context.Background()
+	storage := &chunks.TestStorage{}
+	cs := storage.NewViewWithDefaultFormat()
+
+	// base <- l1 <- l2 (left)
+	// base <- r1 <- r2 (right)
+	db := NewDatabase(cs).(*database)
+	base, _ := addCommit(t, db, "left", "base")
+	l1, _ := addCommit(t, db, "left", "l1", base)
+	_, l2Addr := addCommit(t, db, "left", "l2", l1)
+	r1, _ := addCommit(t, db, "right", "r1", base)
+	r2, r2Addr := addCommit(t, db, "right", "r2", r1)
+	_, otherRootAddr := addCommit(t, db, "other", "other root")
+
+	closureAddr := func(v types.Value) hash.Hash {
+		msg, err := serial.TryGetRootAsCommit([]byte(v.(types.SerialMessage)), serial.MessagePrefixSz)
+		require.NoError(t, err)
+		return hash.New(msg.ParentClosureBytes())
+	}
+
+	// mergeWithDropped commits a merge of |parents| onto "left" through a fresh
+	// database, so nothing is served from a cache, whose GetMany drops |drop|.
+	mergeWithDropped := func(t *testing.T, parents []hash.Hash, drop ...hash.Hash) error {
+		mergeDB := NewDatabase(droppingGetManyStore{ChunkStore: cs, drop: hash.NewHashSet(drop...)}).(*database)
+		ds, err := mergeDB.GetDataset(ctx, "left")
+		require.NoError(t, err)
+		epoch := CommitDateAt(time.UnixMilli(0))
+		meta := &CommitMeta{Author: CommitIdent{Date: epoch}, Committer: CommitIdent{Date: epoch}}
+		_, err = mergeDB.Commit(ctx, ds, types.String("merge"), CommitOptions{Parents: parents, Meta: meta})
+		return err
+	}
+
+	t.Run("missing parent closure", func(t *testing.T) {
+		missing := closureAddr(r2)
+		err := mergeWithDropped(t, []hash.Hash{l2Addr, r2Addr}, missing)
+		require.ErrorContains(t, err, missing.String())
+	})
+	t.Run("missing parent commit", func(t *testing.T) {
+		err := mergeWithDropped(t, []hash.Hash{l2Addr, r2Addr}, r2Addr)
+		require.ErrorContains(t, err, r2Addr.String())
+	})
+	t.Run("root parent has no closure to read", func(t *testing.T) {
+		require.NoError(t, mergeWithDropped(t, []hash.Hash{l2Addr, otherRootAddr}))
+	})
+}
+
 // TestMergeCommitParentsClosureSurvivesGetManyKeeperBlock writes a merge
 // commit while a GC keeper blocks one of the two parent closure reads. The
 // merge commit's closure must still contain every ancestor of both parents;
