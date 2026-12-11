@@ -21,11 +21,11 @@ import (
 	"math"
 	"math/bits"
 	"time"
-	"unicode/utf8"
 	"unsafe"
 
 	"github.com/cockroachdb/apd/v3"
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/go-mysql-server/sql/encodings"
 	"github.com/dolthub/go-mysql-server/sql/types"
 
 	"github.com/dolthub/dolt/go/gen/fb/serial"
@@ -413,14 +413,16 @@ func writeFloat32(buf []byte, val float32) {
 	binary.LittleEndian.PutUint32(buf, math.Float32bits(val))
 }
 
+// compareFloat32 orders NaN after every other value and equal to itself, so that a NaN can be found by a lookup.
 func compareFloat32(l, r float32) int {
 	if l == r {
 		return 0
 	} else if l < r {
 		return -1
-	} else {
+	} else if l > r {
 		return 1
 	}
+	return compareNaN(l != l, r != r)
 }
 
 func readFloat64(val []byte) float64 {
@@ -433,14 +435,26 @@ func writeFloat64(buf []byte, val float64) {
 	binary.LittleEndian.PutUint64(buf, math.Float64bits(val))
 }
 
+// compareFloat64 orders NaN after every other value and equal to itself, so that a NaN can be found by a lookup.
 func compareFloat64(l, r float64) int {
 	if l == r {
 		return 0
 	} else if l < r {
 		return -1
-	} else {
+	} else if l > r {
 		return 1
 	}
+	return compareNaN(math.IsNaN(l), math.IsNaN(r))
+}
+
+// compareNaN compares two floats of which at least one is NaN.
+func compareNaN(lNaN, rNaN bool) int {
+	if lNaN && rNaN {
+		return 0
+	} else if lNaN {
+		return 1
+	}
+	return -1
 }
 
 func readBit64(val []byte) uint64 {
@@ -702,68 +716,20 @@ func compareAddr(l, r hash.Hash) int {
 	return l.Compare(r)
 }
 
-// CompareCollatedStrings compares two UTF-8 byte slices using the given collation.
+// CompareCollatedStrings compares two UTF-8 byte slices |left| and |right|
+// using [sql.WeightScanner] for |collation|.
 func CompareCollatedStrings(collation sql.CollationID, left, right []byte) int {
-	i := 0
-	for i < len(left) && i < len(right) {
-		if left[i] != right[i] {
-			break
-		}
-		i++
-	}
-	if i >= len(left) || i >= len(right) {
-		if len(left) < len(right) {
-			return -1
-		} else if len(left) > len(right) {
-			return 1
-		} else {
-			return 0
-		}
-	}
-
-	li := i
-	for ; li > 0 && !utf8.RuneStart(left[li]); li-- {
-	}
-	left = left[li:]
-
-	ri := i
-	for ; ri > 0 && !utf8.RuneStart(right[ri]); ri-- {
-	}
-	right = right[ri:]
-
-	getRuneWeight := collation.Sorter()
-	for len(left) > 0 && len(right) > 0 {
-		leftRune, leftRead := utf8.DecodeRune(left)
-		rightRune, rightRead := utf8.DecodeRune(right)
-		if leftRead == utf8.RuneError || rightRead == utf8.RuneError {
-			if leftRead == utf8.RuneError && rightRead != utf8.RuneError {
-				return 1
-			} else if leftRead != utf8.RuneError && rightRead == utf8.RuneError {
-				return -1
-			} else {
-				return 0
-			}
-		}
-		if leftRune != rightRune {
-			leftWeight := getRuneWeight(leftRune)
-			rightWeight := getRuneWeight(rightRune)
-			if leftWeight < rightWeight {
-				return -1
-			} else if leftWeight > rightWeight {
-				return 1
-			}
-		}
-		left = left[leftRead:]
-		right = right[rightRead:]
-	}
-
-	if len(left) < len(right) {
-		return -1
-	} else if len(left) > len(right) {
-		return 1
-	} else {
+	ls, rs := encodings.BytesToString(left), encodings.BytesToString(right)
+	if ls == rs {
 		return 0
 	}
+	if collation.IsUCA() && collation.IsPadSpace() {
+		ls = collation.TrimRightSpace(ls)
+		rs = collation.TrimRightSpace(rs)
+	}
+	leftScanner := sql.NewWeightScanner(collation, ls)
+	rightScanner := sql.NewWeightScanner(collation, rs)
+	return leftScanner.Compare(&rightScanner)
 }
 
 func writeRaw(buf, val []byte) {

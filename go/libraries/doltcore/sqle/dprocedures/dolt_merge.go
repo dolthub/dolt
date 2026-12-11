@@ -24,7 +24,6 @@ import (
 	goerrors "gopkg.in/src-d/go-errors.v1"
 
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
-	"github.com/dolthub/dolt/go/libraries/doltcore/branch_control"
 	"github.com/dolthub/dolt/go/libraries/doltcore/dconfig"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
@@ -103,7 +102,7 @@ func doDoltMerge(ctx *sql.Context, args []string) (string, int, int, string, err
 	if len(dbName) == 0 {
 		return "", noConflictsOrViolations, threeWayMerge, "", fmt.Errorf("Empty database name.")
 	}
-	if err := branch_control.CheckAccess(ctx, branch_control.Permissions_Merge); err != nil {
+	if err := dsess.CheckMergeAccess(ctx); err != nil {
 		return "", noConflictsOrViolations, threeWayMerge, "", err
 	}
 
@@ -114,7 +113,7 @@ func doDoltMerge(ctx *sql.Context, args []string) (string, int, int, string, err
 		return "", noConflictsOrViolations, threeWayMerge, "", err
 	}
 
-	if len(args) == 0 {
+	if apr.NArg() == 0 && !apr.Contains(cli.AbortParam) {
 		return "", noConflictsOrViolations, threeWayMerge, "", errors.New("error: Please specify a branch to merge")
 	}
 
@@ -127,6 +126,11 @@ func doDoltMerge(ctx *sql.Context, args []string) (string, int, int, string, err
 	if apr.ContainsAll(cli.FFOnlyParam, cli.SquashParam) {
 		return "", noConflictsOrViolations, threeWayMerge, "", fmt.Errorf("error: Flags '--%s' and '--%s' cannot be used together", cli.FFOnlyParam, cli.SquashParam)
 	}
+	if apr.ContainsAll(cli.SquashParam, cli.CommitFlag) {
+		err := fmt.Errorf("error: Flags '--%s' and '--%s' cannot be used together",
+			cli.SquashParam, cli.CommitFlag)
+		return "", noConflictsOrViolations, threeWayMerge, "", err
+	}
 
 	ws, err := sess.WorkingSet(ctx, dbName)
 	if err != nil {
@@ -138,6 +142,20 @@ func doDoltMerge(ctx *sql.Context, args []string) (string, int, int, string, err
 	}
 
 	if apr.Contains(cli.AbortParam) {
+		baseName, _ := doltdb.SplitRevisionDbName(dbName)
+		headRef, err := ws.Ref().ToHeadRef()
+		if err != nil {
+			return "", noConflictsOrViolations, threeWayMerge, "", err
+		}
+
+		// The process of aborting will discard uncommitted changes on all dirty working sets.
+		// Therefore we assert that only the target working set has changes.
+		for _, dirty := range sess.DirtyBranches() {
+			if !strings.EqualFold(dirty.DbName, baseName) || !strings.EqualFold(dirty.Branch, headRef.GetPath()) {
+				return "", noConflictsOrViolations, threeWayMerge, "", ErrUncommittedChanges.New()
+			}
+		}
+
 		if !ws.MergeActive() {
 			return "", noConflictsOrViolations, threeWayMerge, "", fmt.Errorf("fatal: There is no merge to abort")
 		}
@@ -147,7 +165,7 @@ func doDoltMerge(ctx *sql.Context, args []string) (string, int, int, string, err
 			return "", noConflictsOrViolations, threeWayMerge, "", err
 		}
 
-		err := sess.SetWorkingSet(ctx, dbName, ws)
+		err = sess.SetWorkingSet(ctx, dbName, ws)
 		if err != nil {
 			return "", noConflictsOrViolations, threeWayMerge, "", err
 		}
@@ -196,7 +214,7 @@ func doDoltMerge(ctx *sql.Context, args []string) (string, int, int, string, err
 // fast-forward, no fast-forward, merge commit, and merging into working set.
 // Returns a new WorkingSet, whether there were merge conflicts, and whether a
 // fast-forward was performed. This commits the working set if merge is successful and
-// 'no-commit' flag is not defined.
+// neither 'no-commit' nor 'squash' is defined.
 // TODO FF merging commit with constraint violations requires `constraint verify`
 func performMerge(
 	ctx *sql.Context,
@@ -208,10 +226,21 @@ func performMerge(
 	msg string,
 	skipVerification bool,
 ) (*doltdb.WorkingSet, string, int, int, string, error) {
+	// Merge can move HEAD and end the transaction, discarding any changes. We assert that there are no dirty working
+	// sets (on the target branch or otherwise) before allowing a merge.
+	// TODO: it's possible in principle to relax this restriction, but it requires careful product thought and we
+	//  aren't sure how useful it is.
+	if len(sess.DirtyBranches()) != 0 {
+		return ws, "", noConflictsOrViolations, threeWayMerge, "", ErrUncommittedChanges.New()
+	}
+
 	// todo: allow merges even when an existing merge is uncommitted
 	if ws.MergeActive() {
 		return ws, "", noConflictsOrViolations, threeWayMerge, "", doltdb.ErrMergeActive
 	}
+
+	// Like git, a squash merge only stages its changes and never creates a commit.
+	noCommit = noCommit || spec.Squash
 
 	if len(spec.StompedTblNames) != 0 {
 		return ws, "", noConflictsOrViolations, threeWayMerge, "", fmt.Errorf("error: local changes would be stomped by merge:\n\t%s\n Please commit your changes before you merge.", strings.Join(doltdb.FlattenTableNames(spec.StompedTblNames), "\n\t"))
@@ -375,6 +404,11 @@ func executeFFMerge(ctx *sql.Context, dbName string, squash bool, ws *doltdb.Wor
 		}
 	}
 
+	sess := dsess.DSessFromSess(ctx.Session)
+	if err := sess.MergeGlobals(ctx, dbName, workingRoot); err != nil {
+		return ws, err
+	}
+
 	// TODO: This is all incredibly suspect, needs to be replaced with library code that is functional instead of
 	//  altering global state
 	if !squash {
@@ -390,10 +424,10 @@ func executeFFMerge(ctx *sql.Context, dbName string, squash bool, ws *doltdb.Wor
 
 	ws = ws.WithWorkingRoot(workingRoot).WithStagedRoot(stagedRoot)
 
-	// We need to assign the working set to the session but ensure that its state is not labeled as dirty (ffs are clean
-	// merges). Hence, we go ahead and commit the working set to the transaction.
-	sess := dsess.DSessFromSess(ctx.Session)
-
+	// Persist the new working set to the session. In the case of a squash, we're done.
+	// Otherwise, we commit the transaction as well. This serves two purposes:
+	// 1) It marks the working set no longer dirty.
+	// 2) It starts a new transaction, so that the next statement sees the new HEAD we just merged.
 	err = sess.SetWorkingSet(ctx, dbName, ws)
 	if err != nil {
 		return ws, err
@@ -403,7 +437,7 @@ func executeFFMerge(ctx *sql.Context, dbName string, squash bool, ws *doltdb.Wor
 	if !squash {
 		err = sess.CommitWorkingSet(ctx, dbName, sess.GetTransaction())
 		if err != nil {
-			return ws, err
+			return nil, err
 		}
 	}
 
@@ -589,6 +623,10 @@ func mergeRootToWorking(
 	ws = ws.WithWorkingRoot(working)
 	if !merged.HasMergeArtifacts() && !force {
 		ws = ws.WithStagedRoot(staged)
+	}
+
+	if err := dSess.MergeGlobals(ctx, dbName, working); err != nil {
+		return ws, err
 	}
 
 	err = dSess.SetWorkingSet(ctx, dbName, ws)

@@ -19,6 +19,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/dolthub/go-mysql-server/sql"
@@ -26,6 +28,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/durable"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
+	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/index"
 	"github.com/dolthub/dolt/go/store/hash"
 	"github.com/dolthub/dolt/go/store/prolly"
 	"github.com/dolthub/dolt/go/store/prolly/tree"
@@ -83,15 +86,20 @@ func getPrimaryKeylessProllyWriter(ctx context.Context, t *doltdb.Table, schStat
 type indexWriter interface {
 	Name() string
 	Map(ctx context.Context) (prolly.MapInterface, error)
+	// CheckpointMap materializes the index as of the last Commit, excluding uncommitted writes.
+	CheckpointMap(ctx context.Context) (prolly.MapInterface, error)
+	// HasUncommittedEdits returns true if writes have been made since the last Commit.
+	HasUncommittedEdits() bool
+	// CheckpointView returns a view of the index as of the last Commit, or false if the index can't provide one.
+	CheckpointView(ctx context.Context) (prolly.MapView, bool, error)
 	ValidateKeyViolations(ctx context.Context, sqlRow sql.Row) error
 	Insert(ctx context.Context, sqlRow sql.Row) error
 	Delete(ctx context.Context, sqlRow sql.Row) error
 	Update(ctx context.Context, oldRow sql.Row, newRow sql.Row) error
 	Commit(ctx context.Context) error
 	Discard(ctx context.Context) error
-	HasEdits(ctx context.Context) bool
 	IterRange(ctx context.Context, rng prolly.Range) (prolly.MapIter, error)
-	VisitGCRoots(ctx context.Context, roots func(hash.Hash) bool) error
+	VisitGCRoots(ctx context.Context, roots func(hash.Hash)) error
 }
 
 type primaryIndexErrBuilder interface {
@@ -121,6 +129,19 @@ func (m prollyIndexWriter) Name() string {
 
 func (m prollyIndexWriter) Map(ctx context.Context) (prolly.MapInterface, error) {
 	return m.mut.Map(ctx)
+}
+
+func (m prollyIndexWriter) CheckpointMap(ctx context.Context) (prolly.MapInterface, error) {
+	return m.mut.CheckpointMap(ctx)
+}
+
+func (m prollyIndexWriter) HasUncommittedEdits() bool {
+	return m.mut.HasUncheckpointedEdits()
+}
+
+func (m prollyIndexWriter) CheckpointView(ctx context.Context) (prolly.MapView, bool, error) {
+	v, err := prolly.CheckpointView(ctx, m.mut)
+	return v, err == nil, err
 }
 
 func (m prollyIndexWriter) keyFromRow(ctx context.Context, sqlRow sql.Row) (val.Tuple, error) {
@@ -233,17 +254,13 @@ func (m prollyIndexWriter) Commit(ctx context.Context) error {
 	return m.mut.Checkpoint(ctx)
 }
 
-func (m prollyIndexWriter) VisitGCRoots(ctx context.Context, roots func(hash.Hash) bool) error {
+func (m prollyIndexWriter) VisitGCRoots(ctx context.Context, roots func(hash.Hash)) error {
 	return m.mut.VisitGCRoots(ctx, roots)
 }
 
 func (m prollyIndexWriter) Discard(ctx context.Context) error {
 	m.mut.Revert(ctx)
 	return nil
-}
-
-func (m prollyIndexWriter) HasEdits(ctx context.Context) bool {
-	return m.mut.HasEdits()
 }
 
 func (m prollyIndexWriter) IterRange(ctx context.Context, rng prolly.Range) (prolly.MapIter, error) {
@@ -257,21 +274,21 @@ func (m prollyIndexWriter) errForSecondaryUniqueKeyError(ctx context.Context, er
 // uniqueKeyError builds a sql.UniqueKeyError. It fetches the existing row using
 // |key| and passes it as the |existing| row.
 func (m prollyIndexWriter) uniqueKeyError(ctx context.Context, keyStr string, key val.Tuple, isPk bool) error {
-	existing := make(sql.Row, len(m.keyMap)+len(m.valMap))
+	existing := make(sql.Row, mappedRowSize(m.keyMap, m.valMap))
 
 	_ = m.mut.Get(ctx, key, func(key, value val.Tuple) (err error) {
 		kd := m.keyBld.Desc
-		for from := range m.keyMap {
-			to := m.keyMap.MapOrdinal(from)
-			if existing[to], err = tree.GetField(ctx, kd, from, key, m.mut.NodeStore()); err != nil {
+		for tupleOrdinal := range m.keyMap {
+			rowOrdinal := m.keyMap.MapOrdinal(tupleOrdinal)
+			if existing[rowOrdinal], err = tree.GetField(ctx, kd, tupleOrdinal, key, m.mut.NodeStore()); err != nil {
 				return err
 			}
 		}
 
 		vd := m.valBld.Desc
-		for from := range m.valMap {
-			to := m.valMap.MapOrdinal(from)
-			if existing[to], err = tree.GetField(ctx, vd, from, value, m.mut.NodeStore()); err != nil {
+		for tupleOrdinal := range m.valMap {
+			rowOrdinal := m.valMap.MapOrdinal(tupleOrdinal)
+			if existing[rowOrdinal], err = tree.GetField(ctx, vd, tupleOrdinal, value, m.mut.NodeStore()); err != nil {
 				return err
 			}
 		}
@@ -279,6 +296,25 @@ func (m prollyIndexWriter) uniqueKeyError(ctx context.Context, keyStr string, ke
 	})
 
 	return sql.NewUniqueKeyErr(keyStr, isPk, existing)
+}
+
+// mappedRowSize returns the minimum SQL row length required to address every mapped SQL row
+// ordinal across the supplied tuple-to-row mappings. Mapping values may be sparse when the SQL
+// row contains system-hidden virtual columns, so len(mapping) only counts tuple fields and is not
+// sufficient to size the destination row.
+func mappedRowSize(mappings ...val.OrdinalMapping) int {
+	var maxRowOrdinal int
+	var found bool
+	for _, mapping := range mappings {
+		for tupleOrdinal := range mapping {
+			maxRowOrdinal = max(maxRowOrdinal, mapping.MapOrdinal(tupleOrdinal))
+			found = true
+		}
+	}
+	if !found {
+		return 0
+	}
+	return maxRowOrdinal + 1
 }
 
 type prollySecondaryIndexWriter struct {
@@ -302,6 +338,8 @@ type prollySecondaryIndexWriter struct {
 	// number of indexed cols
 	idxCols int
 	unique  bool
+	// nullsNotDistinct is set for unique indexes that treat NULLs as equal to each other.
+	nullsNotDistinct bool
 	// predicate is set for partial indexes; rows not matching are excluded.
 	predicate sql.Expression
 	// virtualExprs is parallel to keyMap; non-nil entries are generating expressions for virtual
@@ -337,8 +375,7 @@ func (m prollySecondaryIndexWriter) matchesPredicate(ctx context.Context, sqlRow
 	if !ok {
 		return false, fmt.Errorf("expected *sql.Context for partial index predicate evaluation")
 	}
-	result, err := m.predicate.Eval(sqlCtx, sqlRow)
-	return result.(bool), err
+	return index.MatchesPredicate(sqlCtx, m.predicate, sqlRow)
 }
 
 var _ indexWriter = prollySecondaryIndexWriter{}
@@ -350,6 +387,24 @@ func (m prollySecondaryIndexWriter) Name() string {
 
 func (m prollySecondaryIndexWriter) Map(ctx context.Context) (prolly.MapInterface, error) {
 	return m.mut.MapInterface(ctx)
+}
+
+func (m prollySecondaryIndexWriter) CheckpointMap(ctx context.Context) (prolly.MapInterface, error) {
+	return m.mut.CheckpointMapInterface(ctx)
+}
+
+func (m prollySecondaryIndexWriter) HasUncommittedEdits() bool {
+	return m.mut.HasUncheckpointedEdits()
+}
+
+func (m prollySecondaryIndexWriter) CheckpointView(ctx context.Context) (prolly.MapView, bool, error) {
+	mut, ok := m.mut.(*prolly.MutableMap)
+	if !ok {
+		// proximity indexes are read from materialized maps
+		return prolly.MapView{}, false, nil
+	}
+	v, err := prolly.CheckpointView(ctx, mut)
+	return v, err == nil, err
 }
 
 func (m prollySecondaryIndexWriter) ValidateKeyViolations(ctx context.Context, sqlRow sql.Row) error {
@@ -391,7 +446,7 @@ func (m prollySecondaryIndexWriter) keyFromRow(ctx context.Context, sqlRow sql.R
 	return m.keyBld.Build(ctx, sharePool)
 }
 
-func (m prollySecondaryIndexWriter) VisitGCRoots(ctx context.Context, roots func(hash.Hash) bool) error {
+func (m prollySecondaryIndexWriter) VisitGCRoots(ctx context.Context, roots func(hash.Hash)) error {
 	return m.mut.VisitGCRoots(ctx, roots)
 }
 
@@ -417,7 +472,7 @@ func (m prollySecondaryIndexWriter) checkForUniqueKeyErr(ctx context.Context, sq
 		if err != nil {
 			return err
 		}
-		if v == nil {
+		if v == nil && !m.nullsNotDistinct {
 			// NULL is incomparable and cannot
 			// trigger a UNIQUE KEY violation
 			m.keyBld.Recycle()
@@ -497,6 +552,18 @@ func isNoopUpdate(oldRow, newRow sql.Row, keyMap val.OrdinalMapping) bool {
 			if !ok || !bytes.Equal(oldBytes, newBytes) {
 				return false
 			}
+		} else if oldFloats, ok := oldVal.([]float32); ok {
+			newFloats, ok := newVal.([]float32)
+			if !ok || !slices.Equal(oldFloats, newFloats) {
+				return false
+			}
+		} else if oldVal == nil || newVal == nil {
+			if oldVal != newVal {
+				return false
+			}
+		} else if !reflect.ValueOf(oldVal).Comparable() || !reflect.ValueOf(newVal).Comparable() {
+			// Other uncomparable values are treated as changed.
+			return false
 		} else if oldVal != newVal {
 			return false
 		}
@@ -567,10 +634,6 @@ func (m prollySecondaryIndexWriter) Commit(ctx context.Context) error {
 func (m prollySecondaryIndexWriter) Discard(ctx context.Context) error {
 	m.mut.Revert(ctx)
 	return nil
-}
-
-func (m prollySecondaryIndexWriter) HasEdits(ctx context.Context) bool {
-	return m.mut.HasEdits()
 }
 
 func (m prollySecondaryIndexWriter) IterRange(ctx context.Context, rng prolly.Range) (prolly.MapIter, error) {

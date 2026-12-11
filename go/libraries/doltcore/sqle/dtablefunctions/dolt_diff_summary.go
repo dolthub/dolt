@@ -22,6 +22,7 @@ import (
 
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/expression"
+	"github.com/dolthub/go-mysql-server/sql/plan"
 	"github.com/dolthub/go-mysql-server/sql/types"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
@@ -150,7 +151,7 @@ func (ds *DiffSummaryTableFunction) WithChildren(ctx *sql.Context, children ...s
 
 // CheckAuth implements the interface sql.AuthorizationCheckerNode.
 func (ds *DiffSummaryTableFunction) CheckAuth(ctx *sql.Context, opChecker sql.PrivilegedOperationChecker) bool {
-	baseDB, _ := doltdb.SplitRevisionDbName(ds.database.Name())
+	baseDB := plan.CheckPrivilegeNameForDatabase(ds.database)
 	if ds.tableNameExpr != nil {
 		if !types.IsText(ds.tableNameExpr.Type(ctx)) {
 			return ExpressionIsDeferred(ctx, ds.tableNameExpr)
@@ -213,6 +214,9 @@ func (ds *DiffSummaryTableFunction) WithExpressions(ctx *sql.Context, exprs ...s
 		}
 		// prepared statements resolve functions beforehand, so above check fails
 		if _, ok := expr.(sql.FunctionExpression); ok {
+			return nil, ErrInvalidNonLiteralArgument.New(ds.Name(), expr.String())
+		}
+		if containsUnsupportedExpression(ctx, expr) {
 			return nil, ErrInvalidNonLiteralArgument.New(ds.Name(), expr.String())
 		}
 	}
@@ -298,7 +302,11 @@ func (ds *DiffSummaryTableFunction) RowIter(ctx *sql.Context, row sql.Row) (sql.
 
 	// If tableNameExpr defined, return a single table diff summary result
 	if ds.tableNameExpr != nil {
-		delta := findMatchingDelta(deltas, tableName)
+		resolvedName, err := resolveDeltaTableName(ctx, fromDetails.root, toDetails.root, tableName)
+		if err != nil {
+			return nil, err
+		}
+		delta := findMatchingDelta(deltas, resolvedName)
 
 		ignore, err := ignorePatterns.ShouldIgnoreDelta(delta.IsAdd(), delta.IsDrop(), delta.ToName, delta.FromName)
 		if err != nil {
@@ -355,12 +363,21 @@ func getSummaryForDelta(ctx *sql.Context, delta diff.TableDelta, sqledb dsess.Sq
 		return summ, nil
 	}
 
-	if !schema.ArePrimaryKeySetsDiffable(delta.FromSch, delta.ToSch) {
+	if schema.ComparePrimaryKeys(delta.FromSch, delta.ToSch) == schema.PrimaryKeysDiffer {
 		if shouldErrorOnPKChange {
 			return nil, fmt.Errorf("failed to compute diff summary for table %s: %w", delta.CurName(), diff.ErrPrimaryKeySetChanged)
 		}
 
 		ctx.Warn(dtables.PrimaryKeyChangeWarningCode, dtables.PrimaryKeyChangeWarning, fromDetails.hashStr, toDetails.hashStr)
+		return nil, nil
+	}
+
+	// A table whose only change is column tags has no observable change.
+	hasChanges, err := delta.HasChangesIgnoringColumnTags(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !hasChanges {
 		return nil, nil
 	}
 

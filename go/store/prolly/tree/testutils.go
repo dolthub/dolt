@@ -227,7 +227,7 @@ func newLeafNode(keys, values []Item) *Node {
 		vv[i] = values[i]
 	}
 
-	s := message.NewProllyMapSerializer(&val.TupleDesc{}, sharedPool)
+	s := message.NewProllyMapSerializer(&val.TupleDesc{}, &val.TupleDesc{}, sharedPool)
 	msg := s.Serialize(kk, vv, nil, 0)
 	n, _, err := NodeFromBytes(msg)
 	if err != nil {
@@ -342,6 +342,10 @@ type nodeStoreValidator struct {
 
 var _ NodeStore = &nodeStoreValidator{}
 
+func (v *nodeStoreValidator) ChunkFileID(ctx context.Context, ref hash.Hash) (string, error) {
+	return v.ns.ChunkFileID(ctx, ref)
+}
+
 func (v *nodeStoreValidator) ReadBytes(ctx context.Context, h hash.Hash) (result []byte, err error) {
 	n, err := v.ns.Read(ctx, h)
 	if err != nil {
@@ -452,7 +456,7 @@ func MakeTreeForTest(tuples [][2]val.Tuple) (*Node, error) {
 	ns := NewTestNodeStore()
 
 	// todo(andy): move this test
-	s := message.NewProllyMapSerializer(&val.TupleDesc{}, ns.Pool())
+	s := message.NewProllyMapSerializer(&val.TupleDesc{}, &val.TupleDesc{}, ns.Pool())
 	chunker, err := newEmptyChunker(ctx, ns, s)
 	if err != nil {
 		return nil, err

@@ -103,14 +103,14 @@ func (sc *StatsController) Stop() chan struct{} {
 // RefreshFromSysVars reads the environment variables and updates controller
 // parameters. If the queue is not started this will hang.
 func (sc *StatsController) RefreshFromSysVars(ctx *sql.Context) {
-	_, memOnly, _ := sql.SystemVariables.GetGlobal(dsess.DoltStatsMemoryOnly)
+	_, memOnly, _ := ctx.SystemVariables().GetGlobal(dsess.DoltStatsMemoryOnly)
 	sc.SetMemOnly(memOnly.(int8) == 1)
 
-	_, gcEnabled, _ := sql.SystemVariables.GetGlobal(dsess.DoltStatsGCEnabled)
+	_, gcEnabled, _ := ctx.SystemVariables().GetGlobal(dsess.DoltStatsGCEnabled)
 	sc.SetEnableGc(gcEnabled.(int8) == 1)
 
-	typ, jobI, _ := sql.SystemVariables.GetGlobal(dsess.DoltStatsJobInterval)
-	_, gcI, _ := sql.SystemVariables.GetGlobal(dsess.DoltStatsGCInterval)
+	typ, jobI, _ := ctx.SystemVariables().GetGlobal(dsess.DoltStatsJobInterval)
+	_, gcI, _ := ctx.SystemVariables().GetGlobal(dsess.DoltStatsGCInterval)
 
 	jobInterval, _, _ := typ.GetType().Convert(ctx, jobI)
 	gcInterval, _, _ := typ.GetType().Convert(ctx, gcI)
@@ -167,7 +167,8 @@ func (sc *StatsController) Init(ctx context.Context, pro dsess.DoltDatabaseProvi
 	sql.SessionCommandBegin(sqlCtx.Session)
 	defer sql.SessionCommandEnd(sqlCtx.Session)
 
-	for i, db := range dbs {
+	backingDbChosen := false
+	for _, db := range dbs {
 		if db, ok := db.(sqle.Database); ok { // exclude read replica dbs
 			fs, err := sc.pro.FileSystemForDatabase(db.AliasedName())
 			if err != nil {
@@ -176,10 +177,11 @@ func (sc *StatsController) Init(ctx context.Context, pro dsess.DoltDatabaseProvi
 			if err := sc.AddFs(sqlCtx, db, fs, false); err != nil {
 				return err
 			}
-			if i > 0 || sc.memOnly {
+			db.DbData().Ddb.PrependCommitHooks(ctx, sc.commithook())
+			if backingDbChosen || sc.memOnly {
 				continue
 			}
-			db.DbData().Ddb.PrependCommitHooks(ctx, sc.commithook())
+			backingDbChosen = true
 			// attempt to access previously written stats
 			statsFs, err := fs.WithWorkingDir(dbfactory.DoltStatsDir)
 			if err != nil {

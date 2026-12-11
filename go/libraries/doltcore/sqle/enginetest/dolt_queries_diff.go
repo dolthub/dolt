@@ -26,6 +26,28 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dtables"
 )
 
+// dropAndRecreateScript returns a script that drops and recreates
+// t1 in one commit with a primary key of type |keyType|.
+func dropAndRecreateScript(keyType string) []string {
+	return []string{
+		fmt.Sprintf("create table t1 (id %s primary key, name varchar(10));", keyType),
+		"insert into t1 values (1, 'dolt');",
+		"set @Commit1 = '';",
+		"CALL DOLT_COMMIT_HASH_OUT(@Commit1, '-Am', 'create_table');",
+
+		"update t1 set name = 'doltgres' where id = 1;",
+		"set @Commit2 = '';",
+		"CALL DOLT_COMMIT_HASH_OUT(@Commit2, '-Am', 'update_value');",
+
+		fmt.Sprintf("create table temp__t1 (id %s primary key, name varchar(10));", keyType),
+		"insert into temp__t1 values (1, 'dolt');",
+		"drop table t1;",
+		"rename table temp__t1 to t1;",
+		"set @Commit3 = '';",
+		"CALL DOLT_COMMIT_HASH_OUT(@Commit3, '-Am', 'drop and recreate');",
+	}
+}
+
 var DiffSystemTableScriptTests = []queries.ScriptTest{
 	{
 		// See https://github.com/dolthub/dolt/issues/11159
@@ -44,10 +66,10 @@ var DiffSystemTableScriptTests = []queries.ScriptTest{
 				// The harness skips assertions containing "show indexes from", so this uses the singular synonym.
 				Query: "SHOW INDEX FROM dolt_diff_foo;",
 				Expected: []sql.Row{
-					{"dolt_diff_foo", 0, "to_pks", 1, "to_id", nil, int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
-					{"dolt_diff_foo", 0, "from_pks", 1, "from_id", nil, int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
-					{"dolt_diff_foo", 1, "to_commit", 1, "to_commit", nil, int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
-					{"dolt_diff_foo", 1, "from_commit", 1, "from_commit", nil, int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
+					{"dolt_diff_foo", 0, "to_pks", 1, "to_id", "A", int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
+					{"dolt_diff_foo", 0, "from_pks", 1, "from_id", "A", int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
+					{"dolt_diff_foo", 1, "to_commit", 1, "to_commit", "A", int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
+					{"dolt_diff_foo", 1, "from_commit", 1, "from_commit", "A", int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
 				},
 			},
 		},
@@ -818,6 +840,400 @@ var DiffSystemTableScriptTests = []queries.ScriptTest{
 			},
 		},
 	},
+	// https://github.com/dolthub/dolt/issues/12067
+	{
+		Name:        "table drop and recreate with identical primary key keeps per-commit diff history",
+		SetUpScript: dropAndRecreateScript("int"),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT COUNT(*) FROM dolt_diff_t1;",
+				Expected: []sql.Row{{3}},
+			},
+			{
+				Query:    "SELECT to_id, to_name, from_id, from_name, diff_type FROM dolt_diff_t1 WHERE to_commit=@Commit3;",
+				Expected: []sql.Row{{1, "dolt", 1, "doltgres", "modified"}},
+			},
+			{
+				Query:    "SELECT to_id, to_name, from_id, from_name, diff_type FROM dolt_diff_t1 WHERE to_commit=@Commit2;",
+				Expected: []sql.Row{{1, "doltgres", 1, "dolt", "modified"}},
+			},
+			{
+				Query:    "SELECT to_id, to_name, from_id, from_name, diff_type FROM dolt_diff_t1 WHERE to_commit=@Commit1;",
+				Expected: []sql.Row{{1, "dolt", nil, nil, "added"}},
+			},
+		},
+	},
+	{
+		Name:        "table drop and recreate with identical decimal primary key keeps per-commit diff history",
+		SetUpScript: dropAndRecreateScript("decimal(10,2)"),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT COUNT(*) FROM dolt_diff_t1;",
+				Expected: []sql.Row{{3}},
+			},
+			{
+				Query:    "SELECT to_name, from_name, diff_type FROM dolt_diff_t1 WHERE to_commit=@Commit3;",
+				Expected: []sql.Row{{"dolt", "doltgres", "modified"}},
+			},
+		},
+	},
+	{
+		Name:        "table drop and recreate with identical enum primary key keeps per-commit diff history",
+		SetUpScript: dropAndRecreateScript("enum('a','b')"),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT COUNT(*) FROM dolt_diff_t1;",
+				Expected: []sql.Row{{3}},
+			},
+			{
+				Query:    "SELECT to_name, from_name, diff_type FROM dolt_diff_t1 WHERE to_commit=@Commit3;",
+				Expected: []sql.Row{{"dolt", "doltgres", "modified"}},
+			},
+		},
+	},
+	{
+		Name: "crossed primary key tags warn in diff instead of diffing",
+		SetUpScript: []string{
+			"create table t1 (a int, b int, primary key (a, b));",
+			"CALL dolt_update_column_tag('t1', 'a', '9001');",
+			"CALL dolt_update_column_tag('t1', 'b', '9002');",
+			"insert into t1 values (1, 2);",
+			"set @Commit1 = '';",
+			"CALL DOLT_COMMIT_HASH_OUT(@Commit1, '-Am', 'create_table');",
+			"CALL dolt_update_column_tag('t1', 'b', '9003');",
+			"CALL dolt_update_column_tag('t1', 'a', '9002');",
+			"set @Commit2 = '';",
+			"CALL DOLT_COMMIT_HASH_OUT(@Commit2, '-Am', 'cross tags');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:                           "SELECT COUNT(*) FROM dolt_diff_t1;",
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "due to primary key set change",
+				Expected:                        []sql.Row{{0}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/12139
+		Name: "dolt_diff_<table> to_commit and from_commit lookups for commits sharing a parent",
+		SetUpScript: []string{
+			"create table t (pk int primary key, v varchar(10));",
+			"insert into t values (1, 'a'), (2, 'b');",
+			"call dolt_commit('-Am', 'c1');",
+			"call dolt_branch('feat');",
+			"call dolt_checkout('feat');",
+			"update t set v = 'b2' where pk = 2;",
+			"call dolt_commit('-am', 'c2');",
+			"call dolt_checkout('main');",
+			"update t set v = 'a2' where pk = 1;",
+			"call dolt_commit('-am', 'c3');",
+			"call dolt_merge('--no-ff', 'feat', '-m', 'merge');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: `SELECT (SELECT message FROM dolt_log WHERE commit_hash = to_commit) AS to_c,
+						(SELECT message FROM dolt_log WHERE commit_hash = from_commit) AS from_c,
+						to_pk, to_v
+					FROM dolt_diff_t
+					WHERE to_commit IN (hashof('feat'), hashof('main~1'))
+					ORDER BY to_c, to_pk;`,
+				Expected: []sql.Row{
+					{"c2", "c1", 2, "b2"},
+					{"c3", "c1", 1, "a2"},
+				},
+			},
+			{
+				Query: `SELECT (SELECT message FROM dolt_log WHERE commit_hash = to_commit) AS to_c,
+						(SELECT message FROM dolt_log WHERE commit_hash = from_commit) AS from_c,
+						to_pk, to_v
+					FROM dolt_diff_t
+					WHERE to_commit IN (hashof('main'), hashof('feat'), hashof('main~1'))
+					ORDER BY to_c, from_c, to_pk;`,
+				Expected: []sql.Row{
+					{"c2", "c1", 2, "b2"},
+					{"c3", "c1", 1, "a2"},
+					{"merge", "c2", 1, "a2"},
+					{"merge", "c3", 2, "b2"},
+				},
+			},
+			{
+				Query: `SELECT (SELECT message FROM dolt_log WHERE commit_hash = to_commit) AS to_c,
+						(SELECT message FROM dolt_log WHERE commit_hash = from_commit) AS from_c,
+						to_pk, to_v
+					FROM dolt_diff_t
+					WHERE from_commit = hashof('main~2')
+					ORDER BY to_c, to_pk;`,
+				Expected: []sql.Row{
+					{"c2", "c1", 2, "b2"},
+					{"c3", "c1", 1, "a2"},
+				},
+			},
+			{
+				Query: `SELECT (SELECT message FROM dolt_log WHERE commit_hash = to_commit) AS to_c,
+						(SELECT message FROM dolt_log WHERE commit_hash = from_commit) AS from_c,
+						to_pk, to_v
+					FROM dolt_diff_t
+					WHERE from_commit = hashof('feat~1')
+					ORDER BY to_c, to_pk;`,
+				Expected: []sql.Row{
+					{"c2", "c1", 2, "b2"},
+					{"c3", "c1", 1, "a2"},
+				},
+			},
+			{
+				Query: `SELECT (SELECT message FROM dolt_log WHERE commit_hash = to_commit) AS to_c,
+						(SELECT message FROM dolt_log WHERE commit_hash = from_commit) AS from_c,
+						to_pk, to_v
+					FROM dolt_diff_t
+					WHERE from_commit IN (hashof('main~2'), hashof('feat'), hashof('main~1'))
+					ORDER BY to_c, from_c, to_pk;`,
+				Expected: []sql.Row{
+					{"c2", "c1", 2, "b2"},
+					{"c3", "c1", 1, "a2"},
+					{"merge", "c2", 1, "a2"},
+					{"merge", "c3", 2, "b2"},
+				},
+			},
+			{
+				Query: `SELECT to_pk, to_v
+					FROM dolt_diff_t
+					WHERE from_commit = hashof('main');`,
+				Expected: []sql.Row{},
+			},
+			{
+				Query: `SELECT (SELECT message FROM dolt_log WHERE commit_hash = to_commit) AS to_c,
+						(SELECT message FROM dolt_log WHERE commit_hash = from_commit) AS from_c,
+						to_pk, to_v, diff_type
+					FROM dolt_diff_t
+					ORDER BY to_c, from_c, to_pk;`,
+				Expected: []sql.Row{
+					{"c1", "checkpoint enginetest database mydb", 1, "a", "added"},
+					{"c1", "checkpoint enginetest database mydb", 2, "b", "added"},
+					{"c2", "c1", 2, "b2", "modified"},
+					{"c3", "c1", 1, "a2", "modified"},
+					{"merge", "c2", 1, "a2", "modified"},
+					{"merge", "c3", 2, "b2", "modified"},
+				},
+			},
+			{
+				Query:    "INSERT INTO t VALUES (3, 'c');",
+				Expected: []sql.Row{{gmstypes.NewOkResult(1)}},
+			},
+			{
+				Query: `SELECT CASE WHEN to_commit = 'WORKING' THEN 'WORKING'
+						ELSE (SELECT message FROM dolt_log WHERE commit_hash = to_commit) END AS to_c,
+						(SELECT message FROM dolt_log WHERE commit_hash = from_commit) AS from_c,
+						to_pk, to_v, diff_type
+					FROM dolt_diff_t
+					WHERE to_commit IN ('WORKING', 'WORKING', hashof('feat'), hashof('feat'))
+					ORDER BY to_c, to_pk;`,
+				Expected: []sql.Row{
+					{"WORKING", "merge", 3, "c", "added"},
+					{"c2", "c1", 2, "b2", "modified"},
+				},
+			},
+			{
+				Query: `SELECT to_commit,
+						(SELECT message FROM dolt_log WHERE commit_hash = from_commit) AS from_c,
+						to_pk, to_v, diff_type
+					FROM dolt_diff_t
+					WHERE from_commit = hashof('main');`,
+				Expected: []sql.Row{
+					{"WORKING", "merge", 3, "c", "added"},
+				},
+			},
+			{
+				Query: `SELECT CASE WHEN to_commit = 'WORKING' THEN 'WORKING'
+						ELSE (SELECT message FROM dolt_log WHERE commit_hash = to_commit) END AS to_c,
+						(SELECT message FROM dolt_log WHERE commit_hash = from_commit) AS from_c,
+						to_pk, to_v, diff_type
+					FROM dolt_diff_t
+					WHERE from_commit IN (hashof('main'), hashof('main~1'))
+					ORDER BY to_c, from_c, to_pk;`,
+				Expected: []sql.Row{
+					{"WORKING", "merge", 3, "c", "added"},
+					{"merge", "c3", 2, "b2", "modified"},
+				},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/12139
+		Name: "dolt_diff_<table> lookups skip commits where table was dropped",
+		SetUpScript: []string{
+			"create table t (pk int primary key, v varchar(10));",
+			"insert into t values (1, 'a');",
+			"call dolt_commit('-Am', 'c1');",
+			"insert into t values (2, 'b');",
+			"call dolt_commit('-am', 'c2');",
+			"drop table t;",
+			"call dolt_commit('-am', 'drop');",
+			"create table t (pk int primary key, v varchar(10));",
+			"insert into t values (3, 'c');",
+			"call dolt_commit('-Am', 'c4');",
+			"insert into t values (4, 'd');",
+			"call dolt_commit('-am', 'c5');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: `SELECT (SELECT message FROM dolt_log WHERE commit_hash = to_commit) AS to_c,
+						to_pk, to_v
+					FROM dolt_diff_t
+					WHERE to_commit IN (hashof('HEAD~3'), hashof('HEAD~2'))
+					ORDER BY to_c, to_pk;`,
+				Expected: []sql.Row{
+					{"c2", 2, "b"},
+				},
+			},
+			{
+				Query: `SELECT (SELECT message FROM dolt_log WHERE commit_hash = to_commit) AS to_c,
+						to_pk, to_v
+					FROM dolt_diff_t
+					WHERE to_commit IN (hashof('HEAD~2'), hashof('HEAD'))
+					ORDER BY to_c, to_pk;`,
+				Expected: []sql.Row{
+					{"c5", 4, "d"},
+				},
+			},
+			{
+				Query: `SELECT (SELECT message FROM dolt_log WHERE commit_hash = to_commit) AS to_c,
+						to_pk, to_v
+					FROM dolt_diff_t
+					ORDER BY to_c, to_pk;`,
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "due to primary key set change",
+				Expected: []sql.Row{
+					{"c4", 3, "c"},
+					{"c5", 4, "d"},
+				},
+			},
+			{
+				Query: `SELECT to_pk, to_v
+					FROM dolt_diff_t
+					WHERE from_commit = hashof('HEAD~3');`,
+				Expected: []sql.Row{},
+			},
+			{
+				Query: `SELECT (SELECT message FROM dolt_log WHERE commit_hash = to_commit) AS to_c,
+						to_pk, to_v
+					FROM dolt_diff_t
+					WHERE from_commit IN (hashof('HEAD~4'), hashof('HEAD~3'))
+					ORDER BY to_c, to_pk;`,
+				Expected: []sql.Row{
+					{"c2", 2, "b"},
+				},
+			},
+		},
+	},
+}
+
+// diffSystemTableShallowCloneScripts returns script tests for dolt_diff_<table>
+// on shallow clones backed by |remoteURL|.
+func diffSystemTableShallowCloneScripts(remoteURL string) []queries.ScriptTest {
+	return []queries.ScriptTest{
+		{
+			// https://github.com/dolthub/dolt/issues/12139
+			Name: "dolt_diff_<table> shallow clone diffs grafted boundaries against empty",
+			SetUpScript: []string{
+				"create table t (pk int primary key, v varchar(10));",
+				"insert into t values (1, 'a'), (2, 'b');",
+				"call dolt_commit('-Am', 'c0');",
+				"call dolt_branch('feat');",
+				"call dolt_checkout('feat');",
+				"update t set v = 'b1' where pk = 2;",
+				"call dolt_commit('-am', 'f1');",
+				"update t set v = 'b2' where pk = 2;",
+				"call dolt_commit('-am', 'f2');",
+				"call dolt_checkout('main');",
+				"update t set v = 'a1' where pk = 1;",
+				"call dolt_commit('-am', 'c1');",
+				"update t set v = 'a2' where pk = 1;",
+				"call dolt_commit('-am', 'c2');",
+				"update t set v = 'a3' where pk = 1;",
+				"call dolt_commit('-am', 'c3');",
+				"update t set v = 'a4' where pk = 1;",
+				"call dolt_commit('-am', 'c4');",
+				"call dolt_merge('--no-ff', 'feat', '-m', 'merge');",
+				fmt.Sprintf("call dolt_backup('sync-url', '%s');", remoteURL),
+				fmt.Sprintf("call dolt_clone('--depth', '3', '%s', 'shallow3');", remoteURL),
+				fmt.Sprintf("call dolt_clone('--depth', '1', '%s', 'shallow1');", remoteURL),
+				"use shallow3;",
+			},
+			Assertions: []queries.ScriptTestAssertion{
+				{
+					Query: `SELECT (SELECT message FROM dolt_log WHERE commit_hash = to_commit) AS to_c,
+							(SELECT message FROM dolt_log WHERE commit_hash = from_commit) AS from_c,
+							to_pk, to_v, diff_type
+						FROM dolt_diff_t
+						ORDER BY to_c, from_c, to_pk;`,
+					Expected: []sql.Row{
+						{"c3", nil, 1, "a3", "added"},
+						{"c3", nil, 2, "b", "added"},
+						{"c4", "c3", 1, "a4", "modified"},
+						{"f1", nil, 1, "a", "added"},
+						{"f1", nil, 2, "b1", "added"},
+						{"f2", "f1", 2, "b2", "modified"},
+						{"merge", "c4", 2, "b2", "modified"},
+						{"merge", "f2", 1, "a4", "modified"},
+					},
+				},
+				{
+					Query: `SELECT (SELECT message FROM dolt_log WHERE commit_hash = to_commit) AS to_c,
+							(SELECT message FROM dolt_log WHERE commit_hash = from_commit) AS from_c,
+							to_pk, to_v, diff_type
+						FROM dolt_diff_t
+						WHERE from_commit = hashof('main^2~1')
+						ORDER BY to_c, to_pk;`,
+					Expected: []sql.Row{
+						{"f2", "f1", 2, "b2", "modified"},
+					},
+				},
+				{
+					Query: `SELECT (SELECT message FROM dolt_log WHERE commit_hash = to_commit) AS to_c,
+							(SELECT message FROM dolt_log WHERE commit_hash = from_commit) AS from_c,
+							to_pk, to_v, diff_type
+						FROM dolt_diff_t
+						WHERE to_commit IN (hashof('main~2'), hashof('main^2'))
+						ORDER BY to_c, to_pk;`,
+					Expected: []sql.Row{
+						{"c3", nil, 1, "a3", "added"},
+						{"c3", nil, 2, "b", "added"},
+						{"f2", "f1", 2, "b2", "modified"},
+					},
+				},
+				{
+					Query: `SELECT (SELECT message FROM dolt_log WHERE commit_hash = to_commit) AS to_c,
+							from_commit, from_commit_date, to_pk, to_v, diff_type
+						FROM dolt_diff_t
+						WHERE from_commit IS NULL
+						ORDER BY to_c, to_pk;`,
+					Expected: []sql.Row{
+						{"c3", nil, nil, 1, "a3", "added"},
+						{"c3", nil, nil, 2, "b", "added"},
+						{"f1", nil, nil, 1, "a", "added"},
+						{"f1", nil, nil, 2, "b1", "added"},
+					},
+				},
+				{
+					Query:    "USE shallow1;",
+					Expected: []sql.Row{},
+				},
+				{
+					Query: `SELECT (SELECT message FROM dolt_log WHERE commit_hash = to_commit) AS to_c,
+							from_commit, from_commit_date, to_pk, to_v, diff_type
+						FROM dolt_diff_t
+						ORDER BY to_pk;`,
+					Expected: []sql.Row{
+						{"merge", nil, nil, 1, "a4", "added"},
+						{"merge", nil, nil, 2, "b2", "added"},
+					},
+				},
+			},
+		},
+	}
 }
 
 var Dolt1DiffSystemTableScripts = []queries.ScriptTest{
@@ -2016,6 +2432,50 @@ on a.to_pk = b.to_pk;`,
 			},
 		},
 	},
+	{
+		Name: "dolt_diff with subquery arguments",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk int primary key, c1 varchar(100));",
+			"INSERT INTO t VALUES (1, 'a');",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"UPDATE t SET c1 = 'b' WHERE pk = 1;",
+			"CALL DOLT_COMMIT('-am', 'change');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT to_pk, to_c1, from_c1 FROM dolt_diff((SELECT commit_hash FROM dolt_log ORDER BY date DESC LIMIT 1 OFFSET 1), (SELECT commit_hash FROM dolt_log ORDER BY date DESC LIMIT 1), 't');",
+				Expected: []sql.Row{{1, "b", "a"}},
+			},
+			{
+				Query:    "SELECT to_pk, to_c1, from_c1 FROM dolt_diff((SELECT commit_hash FROM dolt_log WHERE NOW() IS NOT NULL ORDER BY date DESC LIMIT 1 OFFSET 1), (SELECT commit_hash FROM dolt_log WHERE NOW() IS NOT NULL ORDER BY date DESC LIMIT 1), 't');",
+				Expected: []sql.Row{{1, "b", "a"}},
+			},
+			{
+				Query:       "SELECT to_pk FROM dolt_diff((SELECT commit_hash FROM dolt_log), 'HEAD', 't');",
+				ExpectedErr: sql.ErrExpectedSingleRow,
+			},
+			{
+				Query:          "SELECT to_pk FROM dolt_diff((SELECT commit_hash FROM dolt_log WHERE 1 = 0), 'HEAD', 't');",
+				ExpectedErrStr: "received '<nil>' when expecting commit hash string",
+			},
+			{
+				Query:       "SELECT * FROM t WHERE EXISTS (SELECT to_pk FROM dolt_diff((SELECT commit_hash FROM dolt_log WHERE message = t.c1 LIMIT 1), 'HEAD', 't'));",
+				ExpectedErr: dtablefunctions.ErrInvalidNonLiteralArgument,
+			},
+			{
+				Query:       "SELECT to_pk FROM dolt_diff(CAST((SELECT 1) AS CHAR), 'HEAD', 't');",
+				ExpectedErr: dtablefunctions.ErrInvalidNonLiteralArgument,
+			},
+			{
+				Query:       "SELECT to_pk FROM dolt_diff(CONCAT((SELECT commit_hash FROM dolt_log LIMIT 1), '~1'), 'HEAD', 't');",
+				ExpectedErr: dtablefunctions.ErrInvalidNonLiteralArgument,
+			},
+			{
+				Query:       "PREPARE diff_subq_stmt FROM 'SELECT to_pk FROM dolt_diff((SELECT commit_hash FROM dolt_log LIMIT 1 OFFSET ?), ''HEAD'', ''t'')';",
+				ExpectedErr: dtablefunctions.ErrInvalidNonLiteralArgument,
+			},
+		},
+	},
 }
 
 var DiffStatTableFunctionScriptTests = []queries.ScriptTest{
@@ -2236,6 +2696,31 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 			{
 				Query:       "SELECT * from dolt_diff_stat(@Commit1, @Commit5, 't');",
 				ExpectedErr: sql.ErrTableNotFound,
+			},
+		},
+	},
+	{
+		Name: "keyless table with a duplicate row",
+		SetUpScript: []string{
+			"create table t (id int, c1 varchar(20));",
+			"insert into t values (1, 'one');",
+			"call dolt_add('.')",
+			"set @Commit1 = '';",
+			"call dolt_commit_hash_out(@Commit1, '-am', 'inserting 1 into table t');",
+
+			// insert the same row again
+			"insert into t values (1, 'one');",
+			"set @Commit2 = '';",
+			"call dolt_commit_hash_out(@Commit2, '-am', 'inserting a duplicate of 1 into table t');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT * from dolt_diff_stat(@Commit1, @Commit2, 't');",
+				Expected: []sql.Row{{"t", nil, 1, 0, nil, nil, nil, nil, nil, nil, nil, nil}},
+			},
+			{
+				Query:    "SELECT * from dolt_diff_stat(@Commit2, @Commit1, 't');",
+				Expected: []sql.Row{{"t", nil, 0, 1, nil, nil, nil, nil, nil, nil, nil, nil}},
 			},
 		},
 	},
@@ -2715,6 +3200,17 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 				},
 				ExpectedWarning:       dtables.PrimaryKeyChangeWarningCode,
 				ExpectedWarningsCount: 1,
+			},
+		},
+	},
+	// https://github.com/dolthub/dolt/issues/12067
+	{
+		Name:        "table drop and recreate with identical primary key reports modified row in diff stat",
+		SetUpScript: dropAndRecreateScript("int"),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT rows_modified, cells_modified, old_row_count, new_row_count FROM dolt_diff_stat(@Commit2, @Commit3, 't1');",
+				Expected: []sql.Row{{1, 1, 1, 1}},
 			},
 		},
 	},
@@ -3490,6 +3986,17 @@ var DiffSummaryTableFunctionScriptTests = []queries.ScriptTest{
 				Expected: []sql.Row{
 					{"t", "t", "modified", false, true},
 				},
+			},
+		},
+	},
+	// https://github.com/dolthub/dolt/issues/12067
+	{
+		Name:        "table drop and recreate with identical primary key reports modified data in diff summary",
+		SetUpScript: dropAndRecreateScript("int"),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT diff_type, data_change FROM dolt_diff_summary(@Commit2, @Commit3, 't1');",
+				Expected: []sql.Row{{"modified", true}},
 			},
 		},
 	},
@@ -4300,6 +4807,17 @@ var PatchTableFunctionScriptTests = []queries.ScriptTest{
 				Query: "SELECT DISTINCT table_name FROM dolt_patch('HEAD~2', 'HEAD~1', 'the_table');",
 				// the_table was committed before the ignore pattern existed, so it must appear.
 				Expected: []sql.Row{{"the_table"}},
+			},
+		},
+	},
+	// https://github.com/dolthub/dolt/issues/12067
+	{
+		Name:        "table drop and recreate with identical primary key generates an UPDATE in diff patch",
+		SetUpScript: dropAndRecreateScript("int"),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT statement_order, table_name, diff_type, statement FROM dolt_patch(@Commit2, @Commit3, 't1');",
+				Expected: []sql.Row{{1, "t1", "data", "UPDATE `t1` SET `name`='dolt' WHERE `id`=1;"}},
 			},
 		},
 	},
@@ -5961,6 +6479,34 @@ var CommitDiffSystemTableScriptTests = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		Name: "dolt_commit_diff filtered by subqueries",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk int primary key, c1 varchar(100));",
+			"INSERT INTO t VALUES (1, 'a');",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"UPDATE t SET c1 = 'b' WHERE pk = 1;",
+			"CALL DOLT_COMMIT('-am', 'change');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT to_pk FROM dolt_commit_diff_t WHERE to_commit = (SELECT commit_hash FROM dolt_log ORDER BY date DESC LIMIT 1) AND from_commit = (SELECT commit_hash FROM dolt_log ORDER BY date DESC LIMIT 1 OFFSET 1);",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "SELECT d.to_pk FROM dolt_commit_diff_t d WHERE d.to_commit = (SELECT commit_hash FROM dolt_log ORDER BY date DESC LIMIT 1) AND d.from_commit = HASHOF('HEAD~');",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:       "SELECT to_pk FROM dolt_commit_diff_t WHERE to_commit = (SELECT commit_hash FROM dolt_log) AND from_commit = HASHOF('HEAD~');",
+				ExpectedErr: sql.ErrExpectedSingleRow,
+			},
+			{
+				Query:    "SELECT to_pk FROM dolt_commit_diff_t WHERE to_commit = (SELECT commit_hash FROM dolt_log WHERE 1 = 0) AND from_commit = HASHOF('HEAD~');",
+				Expected: []sql.Row{},
+			},
+		},
+	},
 }
 
 var SchemaDiffTableFunctionScriptTests = []queries.ScriptTest{
@@ -6964,7 +7510,7 @@ left join dolt_commit_diff_xy cd
 		},
 	},
 	{
-		name: "from_commit at multiple heights, choose highest",
+		name: "from_commit with children at multiple heights",
 		setup: []string{
 			"create table x (x int primary key)",
 			"call dolt_add('.');",
@@ -6988,7 +7534,7 @@ left join dolt_commit_diff_xy cd
 		queries: []systabQuery{
 			{
 				query: "select count(*) from dolt_diff_x where from_commit = @m2h2",
-				exp:   []sql.Row{{4}},
+				exp:   []sql.Row{{6}},
 			},
 		},
 	},
@@ -7221,6 +7767,130 @@ var QueryDiffTableScriptTests = []queries.ScriptTest{
 				Query: "SELECT to_table_name, diff_type FROM dolt_diff_summary('HEAD~2', 'HEAD~1');",
 				// the_table was committed before the ignore pattern existed, so it must appear.
 				Expected: []sql.Row{{"the_table", "added"}},
+			},
+		},
+	},
+	{
+		Name: "dolt_query_diff in read-only transaction",
+		SetUpScript: []string{
+			"create table t (i int primary key, j int);",
+			"insert into t values (1, 1), (2, 2);",
+			"create table tt (i int primary key, j int);",
+			"insert into tt values (1, 1), (2, 3);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "START TRANSACTION READ ONLY;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query: "SELECT * FROM dolt_query_diff('SELECT * FROM t', 'SELECT * FROM tt');",
+				Expected: []sql.Row{
+					{1, 1, nil, nil, "deleted"},
+					{2, 2, nil, nil, "deleted"},
+					{nil, nil, 1, 1, "added"},
+					{nil, nil, 2, 3, "added"},
+				},
+			},
+			{
+				Query:    "COMMIT;",
+				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/12262
+		Name: "case-only text changes under case-insensitive collation and decimal NULL transitions are modified",
+		SetUpScript: []string{
+			`CREATE TABLE t (
+				id INT PRIMARY KEY,
+				s VARCHAR(20) COLLATE utf8mb4_0900_ai_ci,
+				x TEXT,
+				n DECIMAL(5,2)
+			);`,
+			`INSERT INTO t VALUES
+				(1, 'a', REPEAT('a', 2048), NULL),
+				(2, 'same', NULL, 1.5),
+				(3, 'same', 'same', NULL),
+				(4, 'same', REPEAT('a', 2048), NULL),
+				(5, 'same', NULL, NULL);`,
+			"CALL dolt_commit('-Am', 'c1');",
+			"UPDATE t SET s = 'A', n = 2 WHERE id = 1;",
+			"UPDATE t SET n = NULL WHERE id = 2;",
+			"UPDATE t SET n = 1.5 WHERE id = 3;",
+			"UPDATE t SET x = CONCAT('A', SUBSTRING(x, 2)) WHERE id = 4;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: `SELECT to_id, diff_type FROM dolt_query_diff(
+					'SELECT id, s FROM t AS OF HEAD WHERE id = 1',
+					'SELECT id, s FROM t WHERE id = 1');`,
+				Expected: []sql.Row{{1, "modified"}},
+			},
+			{
+				Query: `SELECT to_id, diff_type FROM dolt_query_diff(
+					'SELECT id, s, x, n FROM t AS OF HEAD',
+					'SELECT id, s, x, n FROM t');`,
+				Expected: []sql.Row{{1, "modified"}, {2, "modified"}, {3, "modified"}, {4, "modified"}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/12262
+		Name: "rows with equal decimal, json, out-of-band text, varbinary, binary, and blob values are not reported as modified",
+		SetUpScript: []string{
+			`CREATE TABLE t (
+				id INT PRIMARY KEY,
+				n INT,
+				d DECIMAL(5,2),
+				j JSON,
+				s TEXT,
+				v VARBINARY(5),
+				b BINARY(5),
+				x BLOB
+			);`,
+			`INSERT INTO t VALUES
+				(1, 1, 1.5, '{"a": 1}', REPEAT('a', 2048), 'a', 'a', 'a'),
+				(2, 2, 2.5, '{"a": 2}', REPEAT('b', 2048), 'b', 'b', 'b');`,
+			"CALL dolt_commit('-Am', 'c1');",
+			"UPDATE t SET n = 5 WHERE id = 2;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: `SELECT to_id, diff_type FROM dolt_query_diff(
+					'SELECT id, n, d FROM t AS OF HEAD', 'SELECT id, n, d FROM t');`,
+				Expected: []sql.Row{{2, "modified"}},
+			},
+			{
+				Query: `SELECT to_id, diff_type FROM dolt_query_diff(
+					'SELECT id, n, j FROM t AS OF HEAD', 'SELECT id, n, j FROM t');`,
+				Expected: []sql.Row{{2, "modified"}},
+			},
+			{
+				Query: `SELECT to_id, diff_type FROM dolt_query_diff(
+					'SELECT id, n, s FROM t AS OF HEAD', 'SELECT id, n, s FROM t');`,
+				Expected: []sql.Row{{2, "modified"}},
+			},
+			{
+				Query: `SELECT to_id, diff_type FROM dolt_query_diff(
+					'SELECT id, n, v FROM t AS OF HEAD', 'SELECT id, n, v FROM t');`,
+				Expected: []sql.Row{{2, "modified"}},
+			},
+			{
+				Query: `SELECT to_id, diff_type FROM dolt_query_diff(
+					'SELECT id, n, b FROM t AS OF HEAD', 'SELECT id, n, b FROM t');`,
+				Expected: []sql.Row{{2, "modified"}},
+			},
+			{
+				Query: `SELECT to_id, diff_type FROM dolt_query_diff(
+					'SELECT id, n, x FROM t AS OF HEAD', 'SELECT id, n, x FROM t');`,
+				Expected: []sql.Row{{2, "modified"}},
+			},
+			{
+				Query: `SELECT * FROM dolt_query_diff(
+					'SELECT SUM(d) AS total FROM t AS OF HEAD',
+					'SELECT SUM(d) AS total FROM t');`,
+				Expected: []sql.Row{},
 			},
 		},
 	},

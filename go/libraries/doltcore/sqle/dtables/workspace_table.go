@@ -386,9 +386,7 @@ func (wtd *WorkspaceTableDeleter) StatementComplete(ctx *sql.Context) error {
 
 func (wtm *WorkspaceTableModifier) getWorkspaceTableWriter(ctx *sql.Context, targetStaging bool) (dsess.WriteSession, dsess.TableWriter, error) {
 	ds := dsess.DSessFromSess(ctx.Session)
-	var setter dsess.SessionRootSetter
 	if targetStaging {
-		setter = ds.SetStagingRoot
 		// Ensure table exists in staging root before getting writer.
 		// This is necessary when staging rows from a new table that exists
 		// in working but not yet in staging (e.g., 'dolt add -p' on a new table).
@@ -396,8 +394,6 @@ func (wtm *WorkspaceTableModifier) getWorkspaceTableWriter(ctx *sql.Context, tar
 		if err != nil {
 			return nil, nil, err
 		}
-	} else {
-		setter = ds.SetWorkingRoot
 	}
 
 	gst, err := dsess.NewAutoIncrementTracker(ctx, "dolt", wtm.ws)
@@ -405,7 +401,11 @@ func (wtm *WorkspaceTableModifier) getWorkspaceTableWriter(ctx *sql.Context, tar
 		return nil, nil, err
 	}
 
-	writeSession := writer.NewWriteSession(ctx.GetCurrentDatabase(), wtm.ws, gst, setter, editor.Options{TargetStaging: targetStaging})
+	owner, err := ds.ForkWorkingSet(ctx, ctx.GetCurrentDatabase(), wtm.ws, targetStaging)
+	if err != nil {
+		return nil, nil, err
+	}
+	writeSession := writer.NewWriteSession(ctx.GetCurrentDatabase(), owner, gst, editor.Options{TargetStaging: targetStaging})
 	tableWriter, err := writeSession.GetTableWriter(ctx, wtm.tableName)
 	if err != nil {
 		return nil, nil, err
@@ -915,7 +915,7 @@ func getWorkspaceTableRow(
 	return row, nil
 }
 
-// queueWorkspaceRows is similar to prollyDiffIter.queueRows, but for workspaces. It performs two seperate calls
+// queueWorkspaceRows is similar to prollyDiffIter.queueRows, but for workspaces. It performs two separate calls
 // to prolly.DiffMaps, one for staging and one for working. The end result is queueing the rows from both maps
 // into the "rows" channel of the workspaceDiffIter.
 func (itr *workspaceDiffIter) queueWorkspaceRows(ctx context.Context) {
@@ -1104,6 +1104,7 @@ func newWorkspaceDiffIter(ctx *sql.Context, wp WorkspacePartition) (workspaceDif
 	}
 
 	go func() {
+		defer sendRecoveredPanic(child, iter.errChan)
 		iter.queueWorkspaceRows(child)
 	}()
 

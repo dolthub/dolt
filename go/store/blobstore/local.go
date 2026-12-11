@@ -15,6 +15,7 @@
 package blobstore
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -22,7 +23,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/dolthub/fslock"
+	filelocks "github.com/dolthub/file-locks"
 	"github.com/google/uuid"
 
 	"github.com/dolthub/dolt/go/libraries/utils/file"
@@ -169,8 +170,8 @@ func (bs *LocalBlobstore) Put(ctx context.Context, key string, totalSize int64, 
 	return info.ModTime().String(), nil
 }
 
-func fLock(lockFilePath string) (*fslock.Lock, error) {
-	lck, err := fslock.New(lockFilePath)
+func fLock(lockFilePath string) (*filelocks.Lock, error) {
+	lck, err := filelocks.New(lockFilePath)
 	if err != nil {
 		return nil, err
 	}
@@ -182,9 +183,8 @@ func fLock(lockFilePath string) (*fslock.Lock, error) {
 	return lck, nil
 }
 
-// CheckAndPut will check the current version of a blob against an expectedVersion, and if the
-// versions match it will update the data and version associated with the key
-func (bs *LocalBlobstore) CheckAndPut(ctx context.Context, expectedVersion, key string, totalSize int64, reader io.Reader) (string, error) {
+func (bs *LocalBlobstore) CheckAndPutManifest(ctx context.Context, expectedVersion string, contents []byte) (string, error) {
+	key := ManifestKey
 	path := filepath.Join(bs.RootDir, key) + bsExt
 	lockFilePath := path + lockExt
 	lck, err := fLock(lockFilePath)
@@ -213,7 +213,7 @@ func (bs *LocalBlobstore) CheckAndPut(ctx context.Context, expectedVersion, key 
 		return "", CheckAndPutError{key, expectedVersion, ver}
 	}
 
-	return bs.Put(ctx, key, totalSize, reader)
+	return bs.Put(ctx, key, int64(len(contents)), bytes.NewReader(contents))
 }
 
 // Exists returns true if a blob exists for the given key, and false if it does not.

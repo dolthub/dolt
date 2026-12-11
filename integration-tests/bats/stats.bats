@@ -41,6 +41,59 @@ teardown() {
     cd $BATS_TMPDIR
 }
 
+# genCnt goes up once every time stats is swapped.
+get_stats_gen() {
+    dolt sql -r csv -q 'call dolt_stats_info()' | tail -n 1 | sed -e 's|.*genCnt"":||' -e 's|,.*||'
+}
+
+# Poll until the generation counter holds steady, i.e. the worker has
+# stopped running. Fails if it keeps advancing, which is what a
+# non-quiescing worker would do.
+wait_for_quiesced() {
+    local prev cur stable
+    prev=$(get_stats_gen)
+    stable=0
+    for _ in $(seq 1 20); do
+        sleep 0.2
+        cur=$(get_stats_gen)
+        if [[ "$cur" == "$prev" ]]; then
+            stable=$((stable+1))
+            if [[ "$stable" -ge 5 ]]; then
+                return 0
+            fi
+        else
+            stable=0
+        fi
+        prev=$cur
+    done
+    echo "stats worker never quiesced; generation still advancing (last=$cur)"
+    return 1
+}
+
+# Assert a trigger made the worker run, then quiesce, a small finite
+# number of times. $1 is the generation before the trigger.
+assert_ran_and_quiesced() {
+    local base=$1 cur delta
+    # First confirm the trigger actually woke the worker.
+    for _ in $(seq 1 20); do
+        cur=$(get_stats_gen)
+        [[ "$cur" != "$base" ]] && break
+        sleep 0.2
+    done
+    if [[ "$cur" == "$base" ]]; then
+        echo "stats did not run after a write; generation stuck at $base"
+        return 1
+    fi
+    # Then confirm it stops, after only a few runs.
+    wait_for_quiesced
+    cur=$(get_stats_gen)
+    delta=$((cur - base))
+    if [[ "$delta" -gt 6 ]]; then
+        echo "stats ran more times than expected for one change ($base -> $cur)"
+        return 1
+    fi
+}
+
 @test "stats: dolt_stats_once" {
     # running once populates stats and returns valid json response
     cd repo2
@@ -476,59 +529,6 @@ EOF
 }
 
 @test "stats: worker thread quiesces and then runs again on new writes" {
-    # genCnt goes up once every time stats is swapped.
-    get_stats_gen() {
-        dolt sql -r csv -q 'call dolt_stats_info()' | tail -n 1 | sed -e 's|.*genCnt"":||' -e 's|,.*||'
-    }
-
-    # Poll until the generation counter holds steady, i.e. the worker has
-    # stopped running. Fails if it keeps advancing, which is what a
-    # non-quiescing worker would do.
-    wait_for_quiesced() {
-        local prev cur stable
-        prev=$(get_stats_gen)
-        stable=0
-        for _ in $(seq 1 20); do
-            sleep 0.2
-            cur=$(get_stats_gen)
-            if [[ "$cur" == "$prev" ]]; then
-                stable=$((stable+1))
-                if [[ "$stable" -ge 5 ]]; then
-                    return 0
-                fi
-            else
-                stable=0
-            fi
-            prev=$cur
-        done
-        echo "stats worker never quiesced; generation still advancing (last=$cur)"
-        return 1
-    }
-
-    # Assert a trigger made the worker run, then quiesce, a small finite
-    # number of times. $1 is the generation before the trigger.
-    assert_ran_and_quiesced() {
-        local base=$1 cur delta
-        # First confirm the trigger actually woke the worker.
-        for _ in $(seq 1 20); do
-            cur=$(get_stats_gen)
-            [[ "$cur" != "$base" ]] && break
-            sleep 0.2
-        done
-        if [[ "$cur" == "$base" ]]; then
-            echo "stats did not run after a write; generation stuck at $base"
-            return 1
-        fi
-        # Then confirm it stops, after only a few runs.
-        wait_for_quiesced
-        cur=$(get_stats_gen)
-        delta=$((cur - base))
-        if [[ "$delta" -gt 6 ]]; then
-            echo "stats ran more times than expected for one change ($base -> $cur)"
-            return 1
-        fi
-    }
-
     start_sql_server
 
     # After it runs, stats quiesces until a new write.
@@ -548,4 +548,20 @@ EOF
     # Writing against the new database makes it run again
     dolt sql -q 'create table `newdb`.`newtable` (id int primary key)'
     assert_ran_and_quiesced "$base"
+}
+
+@test "stats: writes to any database wake the stats worker on a multi-database server" {
+    # repo1 sorts first, so it was the only database that woke the worker.
+    start_sql_server
+
+    wait_for_quiesced
+    gen=$(get_stats_gen)
+    dolt --use-db repo2 sql -q "insert into xy values (0,0), (1,1)"
+    assert_ran_and_quiesced "$gen"
+
+    dolt sql -q "drop database repo1"
+    wait_for_quiesced
+    gen=$(get_stats_gen)
+    dolt --use-db repo2 sql -q "insert into xy values (2,2), (3,3)"
+    assert_ran_and_quiesced "$gen"
 }

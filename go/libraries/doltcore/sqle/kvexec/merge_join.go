@@ -84,6 +84,12 @@ type mergeJoinKvIter struct {
 	nextRightVal val.Tuple
 
 	matchPos int
+	// resumeMatch indicates that the previous call returned a
+	// null-extended left row in the middle of the match stage, and the
+	// next call must resume matching the current |l.leftKey| against the
+	// existing right-side match set rather than re-entering the compare
+	// stage (which would refill the lookahead buffer and skip rows).
+	resumeMatch bool
 
 	// LEFT_JOIN impl details
 	excludeNulls bool
@@ -116,7 +122,8 @@ func (l *mergeJoinKvIter) Next(ctx *sql.Context) (sql.Row, error) {
 		return l.exhaustLeftReturn(ctx)
 	}
 
-	if len(l.lookaheadBuf) > 0 || l.matchPos > 0 {
+	if l.resumeMatch || len(l.lookaheadBuf) > 0 || l.matchPos > 0 {
+		l.resumeMatch = false
 		goto match
 	}
 
@@ -204,7 +211,7 @@ match:
 				return nil, err
 			}
 			l.matchPos += 2
-			l.matchedLeft = ok
+			l.matchedLeft = l.matchedLeft || ok
 			if ok {
 				return candidate, nil
 			}
@@ -213,7 +220,7 @@ match:
 			if err != nil {
 				return nil, err
 			}
-			l.matchedLeft = ok
+			l.matchedLeft = l.matchedLeft || ok
 			l.matchPos++
 			if ok {
 				return candidate, nil
@@ -228,6 +235,19 @@ match:
 			tmpKey, tmpVal := l.leftKey, l.leftVal
 			l.leftKey, l.leftVal, err = l.leftIter.Next(ctx)
 			if err != nil {
+				if errors.Is(err, io.EOF) && l.isLeftJoin && !l.matchedLeft {
+					// the just-completed left row never matched; emit its
+					// null-extended row before surfacing EOF
+					l.exhaustLeft = true
+					l.leftKey = nil
+					ret, ok, buildErr := l.buildResultRow(ctx, tmpKey, tmpVal, nil, nil)
+					if buildErr != nil {
+						return nil, buildErr
+					}
+					if ok {
+						return ret, nil
+					}
+				}
 				return nil, err
 			}
 			cmp, cmpErr := l.llCmp(tmpKey, tmpVal, l.leftKey, l.leftVal)
@@ -263,6 +283,9 @@ match:
 					return nil, err
 				}
 				if ok {
+					// the new left key shares the current right-side
+					// match set, so the next call must resume matching
+					l.resumeMatch = cmp == 0
 					return ret, nil
 				}
 			}

@@ -384,6 +384,55 @@ SQL
     [[ "$output" =~ 'CREATE PROCEDURE dorepeat2(p2' ]] || false
 }
 
+@test "dump: SQL type - triggers and procedures with compound bodies" {
+    # The END_TRIGGER and END_TRIGGER_1 columns appear unquoted in the trigger body, and END_PROCEDURE in the procedure
+    # body, so the dump must pick delimiters that do not occur in either.
+    dolt sql <<SQL
+CREATE TABLE people (id INT PRIMARY KEY, title VARCHAR(20), age INT, END_TRIGGER INT, END_TRIGGER_1 INT);
+CREATE TABLE log (END_PROCEDURE INT PRIMARY KEY, n INT);
+delimiter //
+CREATE TRIGGER people_bi BEFORE INSERT ON people FOR EACH ROW
+BEGIN
+  SET NEW.title = 'Trainee';
+  SET NEW.age = 18;
+  SET NEW.END_TRIGGER = 1;
+  SET NEW.END_TRIGGER_1 = 2;
+END//
+CREATE PROCEDURE add_log(x INT)
+BEGIN
+  INSERT INTO log VALUES (x, 0);
+  UPDATE log SET n = END_PROCEDURE * 2 WHERE END_PROCEDURE = x;
+END//
+SQL
+    dolt add .
+    dolt commit -m "create trigger and procedure"
+
+    run dolt dump
+    [ "$status" -eq 0 ]
+    [ -f doltdump.sql ]
+
+    run grep -c "^delimiter END_TRIGGER_2$" doltdump.sql
+    [ "$output" -eq 1 ]
+    run grep -c "^delimiter END_PROCEDURE_1$" doltdump.sql
+    [ "$output" -eq 1 ]
+
+    rm -rf ./.dolt
+    dolt init
+
+    run dolt sql < doltdump.sql
+    [ "$status" -eq 0 ]
+
+    dolt sql -q "INSERT INTO people (id) VALUES (1);"
+    run dolt sql -r csv -q "SELECT * FROM people;"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "1,Trainee,18,1,2" ]] || false
+
+    dolt sql -q "CALL add_log(3);"
+    run dolt sql -r csv -q "SELECT * FROM log;"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "3,6" ]] || false
+}
+
 @test "dump: SQL type - with keyless tables" {
     dolt sql -q "CREATE TABLE new_table(pk int primary key);"
     dolt sql -q "INSERT INTO new_table VALUES (1);"
@@ -983,6 +1032,98 @@ SQL
     [[ "$output" =~ "0x12345678" ]] || false
 
     # need to test binary, bit and blob types
+}
+
+@test "dump: SQL type - with a generated column" {
+    # See https://github.com/dolthub/dolt/issues/11439
+    create_generated_column_table
+
+    run dolt dump -r sql
+    [[ "$output" =~ "Successfully exported data." ]] || false
+    [ -f doltdump.sql ]
+    grep -qF 'DROP TABLE IF EXISTS `repro`;' doltdump.sql
+
+    dolt sql < doltdump.sql
+
+    run dolt sql -r csv -q "SELECT id, a, b, c FROM repro ORDER BY id"
+    [[ "${lines[1]}" = "1,x,,x" ]] || false
+    [[ "${lines[2]}" = "2,,y,y" ]] || false
+}
+
+@test "dump: CSV type - with a generated column" {
+    # See https://github.com/dolthub/dolt/issues/11439
+    create_generated_column_table
+
+    run dolt dump -r csv
+    [[ "$output" =~ "Successfully exported data." ]] || false
+    [ -f doltdump/repro.csv ]
+
+    run cat doltdump/repro.csv
+    [[ "${lines[0]}" = "id,a,b,c" ]] || false
+    [[ "${lines[1]}" = "1,x,,x" ]] || false
+    [[ "${lines[2]}" = "2,,y,y" ]] || false
+}
+
+@test "dump: parquet type - with a generated column" {
+    # See https://github.com/dolthub/dolt/issues/11439
+    create_generated_column_table
+
+    run dolt dump -r parquet
+    [[ "$output" =~ "Successfully exported data." ]] || false
+    [ -f doltdump/repro.parquet ]
+
+    dolt sql -q "CREATE TABLE roundtrip (id INT PRIMARY KEY, a VARCHAR(50), b VARCHAR(50), c VARCHAR(50))"
+    dolt table import -r roundtrip doltdump/repro.parquet
+
+    run dolt sql -r csv -q "SELECT id, a, b, c FROM roundtrip ORDER BY id"
+    [[ "${lines[1]}" = "1,x,,x" ]] || false
+    [[ "${lines[2]}" = "2,,y,y" ]] || false
+}
+
+@test "dump: SQL type - with a stored generated column" {
+    # See https://github.com/dolthub/dolt/issues/11439
+    dolt sql <<'SQL'
+    CREATE TABLE repro (id INT PRIMARY KEY, a INT, b INT GENERATED ALWAYS AS (a + 1) STORED);
+    INSERT INTO repro (id, a) VALUES (1, 10), (2, 20);
+SQL
+
+    run dolt dump -r sql
+    [[ "$output" =~ "Successfully exported data." ]] || false
+    [ -f doltdump.sql ]
+    grep -qF 'DROP TABLE IF EXISTS `repro`;' doltdump.sql
+
+    dolt sql < doltdump.sql
+
+    run dolt sql -r csv -q "SELECT id, a, b FROM repro ORDER BY id"
+    [[ "${lines[1]}" = "1,10,11" ]] || false
+    [[ "${lines[2]}" = "2,20,21" ]] || false
+}
+
+@test "dump: SQL type - with a generated column between two columns" {
+    # See https://github.com/dolthub/dolt/issues/11439
+    dolt sql <<'SQL'
+    CREATE TABLE repro (id INT PRIMARY KEY, a VARCHAR(20), g VARCHAR(20) GENERATED ALWAYS AS (concat(a, '!')), z VARCHAR(20));
+    INSERT INTO repro (id, a, z) VALUES (1, 'x', 'end'), (2, NULL, 'tail');
+SQL
+
+    run dolt dump -r sql
+    [[ "$output" =~ "Successfully exported data." ]] || false
+    [ -f doltdump.sql ]
+    grep -qF 'DROP TABLE IF EXISTS `repro`;' doltdump.sql
+
+    dolt sql < doltdump.sql
+
+    # z holds its own value, so the column after the omitted one did not shift.
+    run dolt sql -r csv -q "SELECT id, a, g, z FROM repro ORDER BY id"
+    [[ "${lines[1]}" = "1,x,x!,end" ]] || false
+    [[ "${lines[2]}" = "2,,,tail" ]] || false
+}
+
+function create_generated_column_table() {
+  dolt sql <<'SQL'
+  CREATE TABLE repro (id INT PRIMARY KEY, a VARCHAR(50), b VARCHAR(50), c VARCHAR(50) GENERATED ALWAYS AS (coalesce(a, b)));
+  INSERT INTO repro (id, a, b) VALUES (1, 'x', NULL), (2, NULL, 'y');
+SQL
 }
 
 function create_tables() {

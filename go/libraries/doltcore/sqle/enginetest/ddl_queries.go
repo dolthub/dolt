@@ -296,7 +296,7 @@ var ModifyAndChangeColumnScripts = []queries.ScriptTest{
 		Assertions: []queries.ScriptTestAssertion{
 			{
 				Query:          "alter table people modify rating double default 'not a number'",
-				ExpectedErrStr: "incompatible type for default value: Truncated incorrect double value: not a number",
+				ExpectedErrStr: "incompatible type for default value: Truncated incorrect double value: 'not a number'",
 			},
 		},
 	},
@@ -474,13 +474,13 @@ var ModifyColumnTypeScripts = []queries.ScriptTest{
 	{
 		Name: "alter modify column type incompatible types with non-empty table",
 		SetUpScript: []string{
-			"create table test(pk bigint primary key, v1 bit(20), index (v1))",
-			"insert into test values (1, 1)",
+			"create table test(pk bigint primary key, v1 bit(20), index (v1));",
+			"insert into test values (1, 1);",
 		},
 		Assertions: []queries.ScriptTestAssertion{
 			{
-				Query:       "alter table test modify column pk datetime",
-				ExpectedErr: types.ErrConvertingToTime,
+				Query:       "alter table test modify column pk datetime;",
+				ExpectedErr: sql.ErrInvalidValue,
 			},
 		},
 	},
@@ -721,6 +721,65 @@ var BrokenDDLScripts = []queries.ScriptTest{
 
 var AddIndexScripts = []queries.ScriptTest{
 	{
+		Name: "duplicate key after adding a column to a table with an expression index",
+		SetUpScript: []string{
+			"CREATE TABLE test (id int PRIMARY KEY, name text UNIQUE);",
+			"CREATE INDEX lower_name ON test ((lower(name)));",
+			"CREATE INDEX upper_name ON test ((upper(name)));",
+			"ALTER TABLE test ADD COLUMN extra datetime;",
+			"INSERT INTO test (id, name) VALUES (1, 'v1');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:       "INSERT INTO test (id, name) VALUES (1, 'duplicate');",
+				ExpectedErr: sql.ErrPrimaryKeyViolation,
+			},
+			{
+				Query:       "INSERT INTO test (id, name) VALUES (2, 'v1');",
+				ExpectedErr: sql.ErrUniqueKeyViolation,
+			},
+			{
+				Query:    "INSERT IGNORE INTO test (id, name) VALUES (1, 'ignored');",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:    "INSERT INTO test (id, name) VALUES (1, 'updated') ON DUPLICATE KEY UPDATE name = VALUES(name);",
+				Expected: []sql.Row{{types.NewOkResult(2)}},
+			},
+			{
+				Query:    "SELECT id, name, extra FROM test;",
+				Expected: []sql.Row{{1, "updated", nil}},
+			},
+		},
+	},
+	{
+		Name: "duplicate unique key on keyless table after adding a column with an expression index",
+		SetUpScript: []string{
+			"CREATE TABLE keyless_test (id int, name text UNIQUE);",
+			"CREATE INDEX keyless_lower_name ON keyless_test ((lower(name)));",
+			"ALTER TABLE keyless_test ADD COLUMN extra datetime;",
+			"INSERT INTO keyless_test (id, name) VALUES (1, 'v1');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:       "INSERT INTO keyless_test (id, name) VALUES (2, 'v1');",
+				ExpectedErr: sql.ErrUniqueKeyViolation,
+			},
+			{
+				Query:    "INSERT IGNORE INTO keyless_test (id, name) VALUES (2, 'v1');",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:    "INSERT INTO keyless_test (id, name) VALUES (3, 'v1') ON DUPLICATE KEY UPDATE id = VALUES(id);",
+				Expected: []sql.Row{{types.NewOkResult(2)}},
+			},
+			{
+				Query:    "SELECT id, name, extra FROM keyless_test;",
+				Expected: []sql.Row{{3, "v1", nil}},
+			},
+		},
+	},
+	{
 		Name: "add unique constraint on keyless table",
 		SetUpScript: []string{
 			"CREATE TABLE test (uk int);",
@@ -730,6 +789,59 @@ var AddIndexScripts = []queries.ScriptTest{
 			{
 				Query:       "create unique index m on test (uk);",
 				ExpectedErr: sql.ErrUniqueKeyViolation,
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/12342
+		Name:    "add unique index with UCA ignorable characters",
+		Dialect: "mysql",
+		SetUpScript: []string{
+			"CREATE TABLE u (pk VARCHAR(64) COLLATE utf8mb4_unicode_ci PRIMARY KEY, uk VARCHAR(64) COLLATE utf8mb4_unicode_ci UNIQUE);",
+			"INSERT INTO u VALUES ('bob', 'alice');",
+			"CREATE TABLE existing (id INT PRIMARY KEY, uk VARCHAR(64) COLLATE utf8mb4_unicode_ci, doc LONGTEXT COLLATE utf8mb4_unicode_ci);",
+			"INSERT INTO existing VALUES (1, 'bob', CONCAT(REPEAT(_utf8mb4 0xE4BABA, 760), 'bob')), (2, _utf8mb4 0x62E2808B6F62, CONCAT(REPEAT(_utf8mb4 0xE4BABA, 760), _utf8mb4 0x62E2808B6F62));",
+			"CREATE TABLE uc (pk CHAR(10) COLLATE utf8mb4_unicode_ci PRIMARY KEY);",
+			"INSERT INTO uc VALUES ('a');",
+			"CREATE TABLE tc_idx (id INT PRIMARY KEY, c_uca CHAR(10) COLLATE utf8mb4_unicode_ci, c_0900 CHAR(10) COLLATE utf8mb4_0900_ai_ci, KEY (c_uca), KEY (c_0900));",
+			"INSERT INTO tc_idx VALUES (1, _utf8mb4 0x6120E2808B, _utf8mb4 0x6120E2808B), (2, 'a', 'a');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:       "INSERT INTO u VALUES (_utf8mb4 0x62E2808B6F62, 'charlie');",
+				ExpectedErr: sql.ErrPrimaryKeyViolation,
+			},
+			{
+				Query:       "INSERT INTO u VALUES ('charlie', _utf8mb4 0x61E2808B6C696365);",
+				ExpectedErr: sql.ErrUniqueKeyViolation,
+			},
+			{
+				Query:    "SELECT pk, uk FROM u;",
+				Expected: []sql.Row{{"bob", "alice"}},
+			},
+			{
+				Query:       "CREATE UNIQUE INDEX uk_idx ON existing (uk);",
+				ExpectedErr: sql.ErrUniqueKeyViolation,
+			},
+			{
+				Query:       "CREATE UNIQUE INDEX doc_idx ON existing (doc(768));",
+				ExpectedErr: sql.ErrUniqueKeyViolation,
+			},
+			{
+				Query:       "INSERT INTO uc VALUES (_utf8mb4 0x6120E2808B);",
+				ExpectedErr: sql.ErrPrimaryKeyViolation,
+			},
+			{
+				Query:       "CREATE UNIQUE INDEX c_uca_uniq ON tc_idx (c_uca);",
+				ExpectedErr: sql.ErrUniqueKeyViolation,
+			},
+			{
+				Query:    "SELECT t1.id, t2.id FROM tc_idx t1 JOIN tc_idx t2 ON t1.c_uca = t2.c_uca WHERE t1.id < t2.id;",
+				Expected: []sql.Row{{1, 2}},
+			},
+			{
+				Query:    "SELECT t1.id, t2.id FROM tc_idx t1 JOIN tc_idx t2 ON t1.c_0900 = t2.c_0900 WHERE t1.id < t2.id;",
+				Expected: []sql.Row{},
 			},
 		},
 	},

@@ -26,6 +26,7 @@ import (
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
+	"github.com/dolthub/dolt/go/libraries/doltcore/env/actions/commitwalk"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/expreval"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/index"
@@ -61,15 +62,15 @@ type DiffTable struct {
 	targetSch schema.Schema
 	// the schema for the diff table itself. Once from and to are converted to
 	// targetSch, the commit names and dates are inserted.
-	diffTableSch      schema.Schema
-	ddb               *doltdb.DoltDB
-	head              *doltdb.Commit
-	headCommitClosure *prolly.CommitClosure
-	table             *doltdb.Table
-	tableName         doltdb.TableName
-	sqlSch            sql.PrimaryKeySchema
-	partitionFilters  []sql.Expression
-	headHash          hash.Hash
+	diffTableSch     schema.Schema
+	ddb              *doltdb.DoltDB
+	head             *doltdb.Commit
+	headAncestry     *doltdb.CommitAncestry
+	table            *doltdb.Table
+	tableName        doltdb.TableName
+	sqlSch           sql.PrimaryKeySchema
+	partitionFilters []sql.Expression
+	headHash         hash.Hash
 }
 
 var PrimaryKeyChangeWarning = "cannot render full diff between commits %s and %s due to primary key set change"
@@ -157,53 +158,10 @@ func (dt *DiffTable) Collation() sql.CollationID {
 	return sql.Collation_Default
 }
 
+// Partitions implements [sql.Table], returning a [sql.PartitionIter] over all
+// commits reachable from HEAD plus the working root when it differs from HEAD.
 func (dt *DiffTable) Partitions(ctx *sql.Context) (sql.PartitionIter, error) {
-	return dt.PartitionRanges(ctx, nil)
-}
-
-func (dt *DiffTable) PartitionRanges(ctx *sql.Context, ranges []prolly.Range) (sql.PartitionIter, error) {
-	cmItr := doltdb.CommitItrForRoots[*sql.Context](dt.ddb, dt.head)
-
-	sf, err := SelectFuncForFilters(ctx, dt.partitionFilters)
-	if err != nil {
-		return nil, err
-	}
-
-	table, exists, err := dt.workingRoot.GetTable(ctx, dt.tableName)
-	if err != nil {
-		return nil, err
-	}
-	if !exists {
-		return nil, fmt.Errorf("table: %s does not exist", dt.tableName.String())
-	}
-
-	wrTblHash, _, err := dt.workingRoot.GetTableHash(ctx, dt.tableName)
-	if err != nil {
-		return nil, err
-	}
-
-	cmHash, _, _, _, err := cmItr.Next(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	cmHashToTblInfo := make(map[hash.Hash]TblInfoAtCommit)
-	cmHashToTblInfo[cmHash] = TblInfoAtCommit{name: "WORKING", tbl: table, tblHash: wrTblHash}
-
-	err = cmItr.Reset(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	return &DiffPartitions{
-		tblName:         dt.tableName,
-		cmItr:           cmItr,
-		cmHashToTblInfo: cmHashToTblInfo,
-		selectFunc:      sf,
-		toSch:           dt.targetSch,
-		fromSch:         dt.targetSch,
-		ranges:          ranges,
-	}, nil
+	return dt.partitionsForRanges(ctx, nil)
 }
 
 var commitMetaColumns = set.NewStrSet([]string{toCommit, fromCommit, toCommitDate, fromCommitDate})
@@ -211,29 +169,22 @@ var commitMetaColumns = set.NewStrSet([]string{toCommit, fromCommit, toCommitDat
 // CommitIsInScope returns true if a given commit hash is head or is
 // visible from the current head's ancestry graph.
 func (dt *DiffTable) CommitIsInScope(ctx context.Context, height uint64, h hash.Hash) (bool, error) {
-	cc, err := dt.HeadCommitClosure(ctx)
+	a, err := dt.HeadAncestry(ctx)
 	if err != nil {
 		return false, err
 	}
-	headHash, err := dt.HeadHash()
-	if err != nil {
-		return false, err
-	}
-	if headHash == h {
-		return true, nil
-	}
-	return cc.ContainsKey(ctx, h, height)
+	return a.Contains(ctx, h, height)
 }
 
-func (dt *DiffTable) HeadCommitClosure(ctx context.Context) (*prolly.CommitClosure, error) {
-	if dt.headCommitClosure == nil {
-		cc, err := dt.head.GetCommitClosure(ctx)
-		dt.headCommitClosure = &cc
+func (dt *DiffTable) HeadAncestry(ctx context.Context) (*doltdb.CommitAncestry, error) {
+	if dt.headAncestry == nil {
+		a, err := dt.head.GetAncestry(ctx)
 		if err != nil {
 			return nil, err
 		}
+		dt.headAncestry = a
 	}
-	return dt.headCommitClosure, nil
+	return dt.headAncestry, nil
 }
 
 func (dt *DiffTable) HeadHash() (hash.Hash, error) {
@@ -252,6 +203,8 @@ func (dt *DiffTable) PartitionRows(ctx *sql.Context, part sql.Partition) (sql.Ro
 	return dp.GetRowIter(ctx)
 }
 
+// LookupPartitions implements [sql.IndexedTable], returning a
+// [sql.PartitionIter] scoped to |lookup|.
 func (dt *DiffTable) LookupPartitions(ctx *sql.Context, lookup sql.IndexLookup) (sql.PartitionIter, error) {
 	switch lookup.Index.ID() {
 	case index.ToCommitIndexId:
@@ -263,7 +216,7 @@ func (dt *DiffTable) LookupPartitions(ctx *sql.Context, lookup sql.IndexLookup) 
 		if len(hashes) == 0 {
 			return sql.PartitionsToPartitionIter(), nil
 		}
-		return dt.toCommitLookupPartitions(ctx, hashes, commits)
+		return dt.partitionsForToCommits(ctx, hashes, commits)
 	case index.FromCommitIndexId:
 		hs, ok := index.LookupToPointSelectStr(lookup)
 		if !ok {
@@ -273,251 +226,149 @@ func (dt *DiffTable) LookupPartitions(ctx *sql.Context, lookup sql.IndexLookup) 
 		if len(hashes) == 0 {
 			return sql.PartitionsToPartitionIter(), nil
 		}
-		return dt.fromCommitLookupPartitions(ctx, hashes, commits)
+		return dt.partitionsForFromCommits(ctx, hashes, commits)
 	default:
 		ranges, err := index.ProllyRangesFromIndexLookup(ctx, lookup)
 		if err != nil {
 			return nil, err
 		}
-		return dt.PartitionRanges(ctx, ranges)
+		return dt.partitionsForRanges(ctx, ranges)
 	}
 }
 
-// fromCommitLookupPartitions creates a diff partition iterator for a set
-// of commits. The structure of the iter requires we pre-populate the
-// children of from_commit for diffing. We walk the commit graph looking
-// for commits that reference |from_commit| as a parent, and forward populate
-// for the |from_commit| diff partitions we will iterate.
-// TODO the structure of the diff iterator doesn't appear to accommodate
-// several children for a parent hash.
-func (dt *DiffTable) fromCommitLookupPartitions(ctx *sql.Context, hashes []hash.Hash, commits []*doltdb.Commit) (sql.PartitionIter, error) {
-	tbl, ok, err := dt.workingRoot.GetTable(ctx, dt.tableName)
+// partitionsForRanges creates a [sql.PartitionIter] across all commits
+// reachable from HEAD, limiting rows to the primary key |ranges|.
+//
+// [commitwalk.GetTopologicalOrderIterator] visits each reachable commit once in
+// reverse topological order, skipping ghost commits in shallow clones. The
+// working root lives outside the commit graph and is queued upfront when the
+// table differs from HEAD.
+func (dt *DiffTable) partitionsForRanges(ctx *sql.Context, ranges []prolly.Range) (sql.PartitionIter, error) {
+	headHash, err := dt.HeadHash()
 	if err != nil {
 		return nil, err
-	} else if !ok {
-		return nil, fmt.Errorf("table: %s does not exist", dt.tableName.String())
 	}
 
-	var parentHashes []hash.Hash
-	cmHashToTblInfo := make(map[hash.Hash]TblInfoAtCommit)
-	var pCommits []*doltdb.Commit
-	for i, hs := range hashes {
-		headHash, err := dt.head.HashOf()
-		if err != nil {
-			return nil, err
-		}
-		if hs.Equal(headHash) {
-			// If from_commit specifies the 'HEAD' commit, we need to include
-			// the working root in the parent commits because 'WORKING' is one step
-			// above 'HEAD'.
-			wrTblHash, _, err := dt.workingRoot.GetTableHash(ctx, dt.tableName)
-			if err != nil {
+	dpi, err := dt.newDiffPartitionIter(ctx, ranges)
+	if err != nil {
+		return nil, err
+	}
+	dpi.cachedInfo = make(map[hash.Hash]TblInfoAtCommit)
+
+	cmItr, err := commitwalk.GetTopologicalOrderIterator[*sql.Context](ctx, dt.ddb, []hash.Hash{headHash}, isResolvedCommit)
+	if err != nil {
+		return nil, err
+	}
+	dpi.cmItr = cmItr
+
+	if err := dt.queueWorkingPartition(ctx, dpi); err != nil {
+		return nil, err
+	}
+
+	return dpi, nil
+}
+
+// partitionsForFromCommits creates a [sql.PartitionIter] that walks history
+// from HEAD to find every child of the parent entries in |hashes| and
+// |commits|.
+//
+// The walk stops at the minimum height of the in-scope parents because no
+// descendant at or below that height can reference them. In-scope parent
+// |hashes| are stored in diffPartitionIter.parentHashFilter so only matching
+// children are loaded.
+func (dt *DiffTable) partitionsForFromCommits(ctx *sql.Context, hashes []hash.Hash, commits []*doltdb.Commit) (sql.PartitionIter, error) {
+	headHash, err := dt.HeadHash()
+	if err != nil {
+		return nil, err
+	}
+
+	dpi, err := dt.newDiffPartitionIter(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	dpi.skipMissingTarget = true
+
+	parentHashFilter := make(hash.HashSet, len(hashes))
+	var minHeight uint64
+
+	for i, h := range hashes {
+		if h == headHash {
+			if err := dt.queueWorkingPartition(ctx, dpi); err != nil {
 				return nil, err
 			}
-			toCmInfo := TblInfoAtCommit{name: "WORKING", tbl: tbl, tblHash: wrTblHash}
-			cmHashToTblInfo[hs] = toCmInfo
-			parentHashes = append(parentHashes, hs)
-			pCommits = append(pCommits, dt.head)
 			continue
 		}
 
 		cm := commits[i]
-
-		// scope check
 		height, err := cm.Height()
 		if err != nil {
 			return nil, err
 		}
-
-		childCm, childHs, err := dt.scanHeightForChild(ctx, hs, height+1)
+		ok, err := dt.CommitIsInScope(ctx, height, h)
 		if err != nil {
 			return nil, err
 		}
-		if childCm == nil {
-			// non-linear commit graph, fallback to top-down scan
-			childCm, childHs, err = dt.reverseIterForChild(ctx, hs)
-			if err != nil {
-				return nil, err
-			}
-		}
-
-		if childCm != nil {
-			ti, err := tableInfoForCommit(ctx, dt.tableName, childCm, childHs)
-			if err != nil {
-				return nil, err
-			}
-			cmHashToTblInfo[hs] = ti
-			parentHashes = append(parentHashes, hs)
-			pCommits = append(pCommits, cm)
-		}
-	}
-
-	if len(parentHashes) == 0 {
-		return sql.PartitionsToPartitionIter(), nil
-	}
-
-	sf, err := SelectFuncForFilters(ctx, dt.partitionFilters)
-	if err != nil {
-		return nil, err
-	}
-
-	cmItr := doltdb.NewCommitSliceIter[*sql.Context](pCommits, parentHashes)
-
-	return &DiffPartitions{
-		tblName:         dt.tableName,
-		cmItr:           cmItr,
-		cmHashToTblInfo: cmHashToTblInfo,
-		selectFunc:      sf,
-		toSch:           dt.targetSch,
-		fromSch:         dt.targetSch,
-	}, nil
-}
-
-// scanHeightForChild searches for a child commit that references a target parent hash
-// at a specific height. This is an optimization for the common case where a parent and
-// its child are one level apart, and there is no branching that creates the potential
-// for a child higher in the graph.
-func (dt *DiffTable) scanHeightForChild(ctx *sql.Context, parent hash.Hash, height uint64) (*doltdb.Commit, hash.Hash, error) {
-	cc, err := dt.HeadCommitClosure(ctx)
-	if err != nil {
-		return nil, hash.Hash{}, err
-	}
-	iter, err := cc.IterHeight(ctx, height)
-	if err != nil {
-		return nil, hash.Hash{}, err
-	}
-	var childHs hash.Hash
-	var childCm *doltdb.Commit
-	var cnt int
-	for {
-		k, _, err := iter.Next(ctx)
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return nil, hash.Hash{}, err
-		}
-		cnt++
-		if cnt > 1 {
-			return nil, hash.Hash{}, nil
-		}
-
-		c, err := doltdb.HashToCommit(ctx, dt.ddb.ValueReadWriter(), dt.ddb.NodeStore(), k.Addr())
-		phs, err := c.ParentHashes(ctx)
-		if err != nil {
-			return nil, hash.Hash{}, err
-		}
-		for _, ph := range phs {
-			if ph == parent {
-				childCm = c
-				childHs = k.Addr()
-				break
-			}
-		}
-	}
-	return childCm, childHs, nil
-}
-
-// reverseIterForChild finds the commit with the largest height that
-// is a child of the |parent| hash, or nil if no commit is found.
-func (dt *DiffTable) reverseIterForChild(ctx *sql.Context, parent hash.Hash) (*doltdb.Commit, hash.Hash, error) {
-	iter := doltdb.CommitItrForRoots[*sql.Context](dt.ddb, dt.head)
-	for {
-		childHs, optCmt, _, _, err := iter.Next(ctx)
-		if errors.Is(err, io.EOF) {
-			return nil, hash.Hash{}, nil
-		} else if err != nil {
-			return nil, hash.Hash{}, err
-		}
-
-		childCm, ok := optCmt.ToCommit()
 		if !ok {
-			// Should have been caught above from the Next() call on the iter. This is a runtime error.
-			return nil, hash.Hash{}, doltdb.ErrGhostCommitRuntimeFailure
+			continue
 		}
-
-		phs, err := childCm.ParentHashes(ctx)
-		if err != nil {
-			return nil, hash.Hash{}, err
+		if len(parentHashFilter) == 0 || height < minHeight {
+			minHeight = height
 		}
-		for _, ph := range phs {
-			if ph == parent {
-				return childCm, childHs, nil
-			}
-		}
-	}
-}
-
-func tableInfoForCommit(ctx *sql.Context, tableName doltdb.TableName, cm *doltdb.Commit, hs hash.Hash) (TblInfoAtCommit, error) {
-	r, err := cm.GetRootValue(ctx)
-	if err != nil {
-		return TblInfoAtCommit{}, err
+		parentHashFilter.Insert(h)
 	}
 
-	tbl, exists, err := r.GetTable(ctx, tableName)
-	if err != nil {
-		return TblInfoAtCommit{}, err
-	}
-	if !exists {
-		return TblInfoAtCommit{}, nil
+	if len(parentHashFilter) == 0 {
+		return dpi, nil
 	}
 
-	tblHash, _, err := r.GetTableHash(ctx, tableName)
-	if err != nil {
-		return TblInfoAtCommit{}, err
-	}
-
-	meta, err := cm.GetCommitMeta(ctx)
-	if err != nil {
-		return TblInfoAtCommit{}, err
-	}
-
-	ts := types.Timestamp(meta.Committer.Date.Time())
-	return NewTblInfoAtCommit(hs.String(), &ts, tbl, tblHash), nil
-}
-
-// toCommitLookupPartitions creates a diff partition iterator for a set of
-// commits. The structure of the iter requires we pre-populate the parents
-// of to_commit for diffing.
-func (dt *DiffTable) toCommitLookupPartitions(ctx *sql.Context, hashes []hash.Hash, commits []*doltdb.Commit) (sql.PartitionIter, error) {
-	t, ok, err := dt.workingRoot.GetTable(ctx, dt.tableName)
+	cmItr, err := commitwalk.GetTopologicalOrderIterator[*sql.Context](ctx, dt.ddb, []hash.Hash{headHash}, isResolvedCommit)
 	if err != nil {
 		return nil, err
-	} else if !ok {
-		return nil, fmt.Errorf("table: %s does not exist", dt.tableName.String())
 	}
+	dpi.cmItr = cmItr
+	dpi.parentHashFilter = parentHashFilter
+	dpi.minHeight = minHeight
 
-	working, err := dt.head.HashOf()
+	return dpi, nil
+}
+
+// partitionsForToCommits creates a [sql.PartitionIter] that pairs each in-scope
+// entry in |hashes| and |commits| with its immediate parents.
+//
+// Each entry references its parents directly, so in-scope entries are wrapped
+// in a [doltdb.CommitSliceIter] and resolved lazily without walking the graph.
+// Commits where the table does not exist are skipped so unrelated entries in
+// the same lookup are still returned.
+func (dt *DiffTable) partitionsForToCommits(ctx *sql.Context, hashes []hash.Hash, commits []*doltdb.Commit) (sql.PartitionIter, error) {
+	headHash, err := dt.HeadHash()
 	if err != nil {
 		return nil, err
 	}
 
-	var parentHashes []hash.Hash
-	cmHashToTblInfo := make(map[hash.Hash]TblInfoAtCommit)
-	var pCommits []*doltdb.Commit
-	for i, hs := range hashes {
-		cm := commits[i]
+	dpi, err := dt.newDiffPartitionIter(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	dpi.skipMissingTarget = true
 
-		var toCmInfo TblInfoAtCommit
-		if hs == working && cm == nil {
-			wrTblHash, _, err := dt.workingRoot.GetTableHash(ctx, dt.tableName)
-			if err != nil {
+	inScopeHashes := make([]hash.Hash, 0, len(hashes))
+	inScopeCommits := make([]*doltdb.Commit, 0, len(commits))
+
+	for i, h := range hashes {
+		// HashesToCommits marks the working root with headHash and a nil commit.
+		if h == headHash && commits[i] == nil {
+			if err := dt.queueWorkingPartition(ctx, dpi); err != nil {
 				return nil, err
 			}
-
-			toCmInfo = TblInfoAtCommit{name: "WORKING", tbl: t, tblHash: wrTblHash}
-			cmHashToTblInfo[hs] = toCmInfo
-			parentHashes = append(parentHashes, hs)
-			pCommits = append(pCommits, dt.head)
 			continue
 		}
 
-		// scope check
+		cm := commits[i]
 		height, err := cm.Height()
 		if err != nil {
 			return nil, err
 		}
-		ok, err = dt.CommitIsInScope(ctx, height, hs)
+		ok, err := dt.CommitIsInScope(ctx, height, h)
 		if err != nil {
 			return nil, err
 		}
@@ -525,55 +376,65 @@ func (dt *DiffTable) toCommitLookupPartitions(ctx *sql.Context, hashes []hash.Ha
 			continue
 		}
 
-		ti, err := tableInfoForCommit(ctx, dt.tableName, cm, hs)
-		if err != nil {
-			return nil, err
-		}
-		if ti.IsEmpty() {
-			continue
-		}
-
-		ph, err := cm.ParentHashes(ctx)
-		if err != nil {
-			return nil, err
-		}
-
-		for i, pj := range ph {
-			optCmt, err := cm.GetParent(ctx, i)
-			if err != nil {
-				return nil, err
-			}
-			pc, ok := optCmt.ToCommit()
-			if !ok {
-				return nil, doltdb.ErrGhostCommitEncountered
-			}
-
-			cmHashToTblInfo[pj] = toCmInfo
-			cmHashToTblInfo[pj] = ti
-			pCommits = append(pCommits, pc)
-		}
-		parentHashes = append(parentHashes, ph...)
+		inScopeHashes = append(inScopeHashes, h)
+		inScopeCommits = append(inScopeCommits, cm)
 	}
 
-	if len(parentHashes) == 0 {
-		return sql.PartitionsToPartitionIter(), nil
+	if len(inScopeCommits) == 0 {
+		return dpi, nil
 	}
 
+	dpi.cmItr = doltdb.NewCommitSliceIter[*sql.Context](inScopeCommits, inScopeHashes)
+	return dpi, nil
+}
+
+// newDiffPartitionIter initializes a diffPartitionIter for |ranges|.
+func (dt *DiffTable) newDiffPartitionIter(ctx *sql.Context, ranges []prolly.Range) (*diffPartitionIter, error) {
 	sf, err := SelectFuncForFilters(ctx, dt.partitionFilters)
 	if err != nil {
 		return nil, err
 	}
 
-	cmItr := doltdb.NewCommitSliceIter[*sql.Context](pCommits, parentHashes)
-
-	return &DiffPartitions{
-		tblName:         dt.tableName,
-		cmItr:           cmItr,
-		cmHashToTblInfo: cmHashToTblInfo,
-		selectFunc:      sf,
-		toSch:           dt.targetSch,
-		fromSch:         dt.targetSch,
+	return &diffPartitionIter{
+		tblName:    dt.tableName,
+		selectFunc: sf,
+		toSch:      dt.targetSch,
+		fromSch:    dt.targetSch,
+		ranges:     ranges,
 	}, nil
+}
+
+// queueWorkingPartition queues the uncommitted working root diff against HEAD
+// into |dpi| when the table differs from HEAD.
+func (dt *DiffTable) queueWorkingPartition(ctx *sql.Context, dpi *diffPartitionIter) error {
+	headHash, err := dt.HeadHash()
+	if err != nil {
+		return err
+	}
+	workingTblHash, _, err := dt.workingRoot.GetTableHash(ctx, dt.tableName)
+	if err != nil {
+		return err
+	}
+	workingInfo := TblInfoAtCommit{
+		name:    doltdb.Working,
+		tbl:     dt.table,
+		tblHash: workingTblHash,
+	}
+	headInfo, err := tableInfoForCommit(ctx, dt.tableName, dt.head, headHash)
+	if err != nil {
+		return err
+	}
+	if dpi.cachedInfo != nil {
+		dpi.cachedInfo[headHash] = headInfo
+	}
+	return dpi.queue(ctx, headInfo, workingInfo)
+}
+
+// isResolvedCommit reports whether |optCmt| holds a loaded commit rather than a
+// ghost placeholder from a shallow clone.
+func isResolvedCommit(optCmt *doltdb.OptionalCommit) (bool, error) {
+	_, ok := optCmt.ToCommit()
+	return ok, nil
 }
 
 // GetIndexes implements sql.IndexAddressable
@@ -649,10 +510,11 @@ func (dp DiffPartition) GetRowIter(ctx *sql.Context) (sql.RowIter, error) {
 }
 
 // isDiffablePartition checks if the commit pair for this partition is "diffable".
-// If the primary key sets changed between the two commits, it may not be
-// possible to diff them. We return two bools: simpleDiff is returned if the primary key sets are close enough that we
-// can confidently merge the diff (using schema.ArePrimaryKeySetsDiffable). fuzzyDiff is returned if the primary key
-// sets are not close enough to merge the diff, but we can still make an approximate comparison (using schema.MapSchemaBasedOnTagAndName).
+//
+// simpleDiff is returned when [schema.ComparePrimaryKeys] does not return
+// [schema.PrimaryKeysDiffer]. fuzzyDiff is returned when the keys can still be
+// mapped by [schema.MapSchemaBasedOnTagAndName]. Neither is returned when the
+// partition cannot be diffed.
 func (dp *DiffPartition) isDiffablePartition(ctx *sql.Context) (simpleDiff bool, fuzzyDiff bool, err error) {
 	// dp.to is nil when a table has been deleted previously. In this case, we return
 	// false, to stop processing diffs, since that previously deleted table is considered
@@ -676,7 +538,7 @@ func (dp *DiffPartition) isDiffablePartition(ctx *sql.Context) (simpleDiff bool,
 		return false, false, err
 	}
 
-	easyDiff := schema.ArePrimaryKeySetsDiffable(fromSch, toSch)
+	easyDiff := schema.ComparePrimaryKeys(fromSch, toSch) != schema.PrimaryKeysDiffer
 	if easyDiff {
 		return true, false, nil
 	}
@@ -690,6 +552,8 @@ func (dp *DiffPartition) isDiffablePartition(ctx *sql.Context) (simpleDiff bool,
 
 type partitionSelectFunc func(*sql.Context, DiffPartition) (bool, error)
 
+// SelectFuncForFilters compiles |filters| into a partitionSelectFunc that
+// evaluates commit metadata predicates against each DiffPartition.
 func SelectFuncForFilters(ctx *sql.Context, filters []sql.Expression) (partitionSelectFunc, error) {
 	sch := sql.Schema{
 		{Name: toCommit, Type: gmstypes.LongText},
@@ -704,125 +568,60 @@ func SelectFuncForFilters(ctx *sql.Context, filters []sql.Expression) (partition
 	}
 
 	return func(ctx *sql.Context, partition DiffPartition) (bool, error) {
-		var toDate, fromDate interface{}
+		var fromName, toDate, fromDate interface{}
+		if partition.fromName != "" {
+			fromName = partition.fromName
+		}
 		if partition.toDate != nil {
 			toDate = time.Time(*partition.toDate)
 		}
 		if partition.fromDate != nil {
 			fromDate = time.Time(*partition.fromDate)
 		}
-		row := sql.Row{partition.toName, partition.fromName, toDate, fromDate}
+		row := sql.Row{partition.toName, fromName, toDate, fromDate}
 		return expFunc(ctx, row)
 	}, nil
 }
 
-var _ sql.PartitionIter = &DiffPartitions{}
+var _ sql.PartitionIter = &diffPartitionIter{}
 
-// DiffPartitions a collection of partitions. Implements PartitionItr
-type DiffPartitions struct {
-	cmItr           doltdb.CommitItr[*sql.Context]
-	toSch           schema.Schema
-	fromSch         schema.Schema
-	cmHashToTblInfo map[hash.Hash]TblInfoAtCommit
-	selectFunc      partitionSelectFunc
-	tblName         doltdb.TableName
-	ranges          []prolly.Range
-	stopNext        bool
+// diffPartitionIter iterates DiffPartition values across commit-parent pairs.
+type diffPartitionIter struct {
+	tblName          doltdb.TableName
+	cmItr            doltdb.CommitItr[*sql.Context]
+	toSch            schema.Schema
+	fromSch          schema.Schema
+	selectFunc       partitionSelectFunc
+	parentHashFilter hash.HashSet
+	cachedInfo       map[hash.Hash]TblInfoAtCommit
+	ranges           []prolly.Range
+	buf              []DiffPartition
+	// minHeight halts Next on the first commit at or below this height.
+	minHeight uint64
+	// skipMissingTarget skips commits where the table is absent.
+	skipMissingTarget bool
+	stopNext          bool
 }
 
-// processCommit is called in a commit iteration loop. Adds partitions when it finds a commit and its parent that have
-// different values for the hash of the table being looked at.
-func (dps *DiffPartitions) processCommit(ctx *sql.Context, cmHash hash.Hash, cm *doltdb.Commit, root doltdb.RootValue, tbl *doltdb.Table) (*DiffPartition, error) {
-	tblHash, _, err := root.GetTableHash(ctx, dps.tblName)
-
-	if err != nil {
-		return nil, err
-	}
-
-	toInfoForCommit := dps.cmHashToTblInfo[cmHash]
-	cmHashStr := cmHash.String()
-	meta, err := cm.GetCommitMeta(ctx)
-
-	if err != nil {
-		return nil, err
-	}
-
-	ts := types.Timestamp(meta.Committer.Date.Time())
-
-	var nextPartition *DiffPartition
-	if tblHash != toInfoForCommit.tblHash {
-		partition := DiffPartition{
-			to:       toInfoForCommit.tbl,
-			from:     tbl,
-			toName:   toInfoForCommit.name,
-			fromName: cmHashStr,
-			toDate:   toInfoForCommit.date,
-			fromDate: &ts,
-			fromSch:  dps.fromSch,
-			toSch:    dps.toSch,
-			ranges:   dps.ranges,
-		}
-		selected, err := dps.selectFunc(ctx, partition)
-
-		if err != nil {
-			return nil, err
-		}
-
-		if selected {
-			nextPartition = &partition
-		}
-	}
-
-	newInfo := TblInfoAtCommit{name: cmHashStr, date: &ts, tbl: tbl, tblHash: tblHash}
-	parentHashes, err := cm.ParentHashes(ctx)
-
-	if err != nil {
-		return nil, err
-	}
-
-	for _, h := range parentHashes {
-		dps.cmHashToTblInfo[h] = newInfo
-	}
-
-	return nextPartition, nil
-}
-
-func (dps *DiffPartitions) Next(ctx *sql.Context) (sql.Partition, error) {
-	if dps.stopNext {
+// Next implements [sql.PartitionIter], advancing the commit iterator to yield
+// each matching DiffPartition.
+//
+// Partitions are buffered when a commit yields multiple parent edges (such as a
+// merge commit) or when the uncommitted working root diff is queued upfront.
+//
+// If primary key definitions or types differ across a partition, Next emits a
+// warning. A partition with mappable keys is returned before halting subsequent
+// calls with [io.EOF] so older incompatible commits are not diffed.
+func (dpi *diffPartitionIter) Next(ctx *sql.Context) (sql.Partition, error) {
+	if dpi.stopNext {
 		return nil, io.EOF
 	}
 
 	for {
-		cmHash, optCmt, _, _, err := dps.cmItr.Next(ctx)
-		if err != nil {
-			return nil, err
-		}
-		cm, ok := optCmt.ToCommit()
-		if !ok {
-			// Should have been caught above from the Next() call on the iter. This is a runtime error.
-			return nil, doltdb.ErrGhostCommitRuntimeFailure
-		}
+		if len(dpi.buf) > 0 {
+			next := dpi.buf[0]
+			dpi.buf = dpi.buf[1:]
 
-		root, err := cm.GetRootValue(ctx)
-
-		if err != nil {
-			return nil, err
-		}
-
-		tbl, _, _, err := doltdb.GetTableInsensitive(ctx, root, dps.tblName)
-
-		if err != nil {
-			return nil, err
-		}
-
-		next, err := dps.processCommit(ctx, cmHash, cm, root, tbl)
-
-		if err != nil {
-			return nil, err
-		}
-
-		if next != nil {
-			// If we can't diff this commit with its parent, don't traverse any lower
 			simpleDiff, fuzzyDiff, err := next.isDiffablePartition(ctx)
 			if err != nil {
 				return nil, err
@@ -830,21 +629,169 @@ func (dps *DiffPartitions) Next(ctx *sql.Context) (sql.Partition, error) {
 
 			if !simpleDiff && !fuzzyDiff {
 				ctx.Warn(PrimaryKeyChangeWarningCode, PrimaryKeyChangeWarning, next.fromName, next.toName)
+				dpi.stopNext = true
 				return nil, io.EOF
 			}
 
 			if !simpleDiff && fuzzyDiff {
 				ctx.Warn(PrimaryKeyChangeWarningCode, PrimaryKeyChangeWarning, next.fromName, next.toName)
-				dps.stopNext = true
+				// TODO(#11140): Halting drops unrelated partitions in sibling branches.
+				dpi.stopNext = true
 			}
 
-			return *next, nil
+			return next, nil
+		}
+
+		if dpi.cmItr == nil {
+			return nil, io.EOF
+		}
+
+		cmHash, optCmt, _, height, err := dpi.cmItr.Next(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if dpi.minHeight > 0 && height <= dpi.minHeight {
+			return nil, io.EOF
+		}
+		cm, ok := optCmt.ToCommit()
+		if !ok {
+			return nil, doltdb.ErrGhostCommitRuntimeFailure
+		}
+
+		if err := dpi.queueForCommit(ctx, cmHash, cm); err != nil {
+			return nil, err
 		}
 	}
 }
 
-func (dps *DiffPartitions) Close(*sql.Context) error {
+// Close implements [sql.PartitionIter].
+func (dpi *diffPartitionIter) Close(*sql.Context) error {
 	return nil
+}
+
+// queueForCommit pairs |cm| at |cmHash| with each reachable parent and queues a
+// DiffPartition whenever the table differs.
+//
+// When every parent of |cm| is a ghost commit from a shallow clone, |cm| is
+// diffed once against an empty table with no parent commit so all rows appear
+// as added. When |cm| has both resolved and ghost parents, only the resolved
+// parents are diffed and ghost edges are skipped.
+func (dpi *diffPartitionIter) queueForCommit(ctx *sql.Context, cmHash hash.Hash, cm *doltdb.Commit) error {
+	phs, err := cm.ParentHashes(ctx)
+	if err != nil {
+		return err
+	}
+
+	var toInfo TblInfoAtCommit
+	var hasRealParent, hasGhostParent bool
+	for i, ph := range phs {
+		if dpi.parentHashFilter != nil && !dpi.parentHashFilter.Has(ph) {
+			continue
+		}
+		// Delay loading |cm|'s table until a parent passes the filter.
+		if toInfo.IsEmpty() {
+			if info, ok := dpi.cachedInfo[cmHash]; ok {
+				toInfo = info
+				delete(dpi.cachedInfo, cmHash)
+			} else {
+				toInfo, err = tableInfoForCommit(ctx, dpi.tblName, cm, cmHash)
+				if err != nil {
+					return err
+				}
+			}
+			if dpi.skipMissingTarget && toInfo.tbl == nil {
+				return nil
+			}
+		}
+		optParent, err := cm.GetParent(ctx, i)
+		if err != nil {
+			return err
+		}
+		parentCm, ok := optParent.ToCommit()
+		if !ok {
+			hasGhostParent = true
+			continue
+		}
+		hasRealParent = true
+		fromInfo, ok := dpi.cachedInfo[optParent.Addr]
+		if !ok {
+			fromInfo, err = tableInfoForCommit(ctx, dpi.tblName, parentCm, optParent.Addr)
+			if err != nil {
+				return err
+			}
+			if dpi.cachedInfo != nil {
+				dpi.cachedInfo[optParent.Addr] = fromInfo
+			}
+		}
+		if err := dpi.queue(ctx, fromInfo, toInfo); err != nil {
+			return err
+		}
+	}
+	if hasGhostParent && !hasRealParent {
+		return dpi.queue(ctx, TblInfoAtCommit{}, toInfo)
+	}
+	return nil
+}
+
+// queue appends a DiffPartition for |fromInfo| and |toInfo| to the buffer when
+// the table changed and satisfies the configured partition filters.
+func (dpi *diffPartitionIter) queue(ctx *sql.Context, fromInfo, toInfo TblInfoAtCommit) error {
+	if toInfo.tblHash == fromInfo.tblHash {
+		return nil
+	}
+	partition := DiffPartition{
+		to:       toInfo.tbl,
+		from:     fromInfo.tbl,
+		toName:   toInfo.name,
+		fromName: fromInfo.name,
+		toDate:   toInfo.date,
+		fromDate: fromInfo.date,
+		fromSch:  dpi.fromSch,
+		toSch:    dpi.toSch,
+		ranges:   dpi.ranges,
+	}
+	selected, err := dpi.selectFunc(ctx, partition)
+	if err != nil || !selected {
+		return err
+	}
+	dpi.buf = append(dpi.buf, partition)
+	return nil
+}
+
+// tableInfoForCommit loads the TblInfoAtCommit for |tableName| at |cm| and
+// commit address |hs|.
+//
+// Commit metadata is still returned with a nil table and zero hash when
+// |tableName| is absent in |cm|. That allows table creation to diff against a
+// nil parent table, while full scans halt on a nil child table and lookups
+// skip absent-table commits.
+func tableInfoForCommit(ctx *sql.Context, tableName doltdb.TableName, cm *doltdb.Commit, hs hash.Hash) (TblInfoAtCommit, error) {
+	r, err := cm.GetRootValue(ctx)
+	if err != nil {
+		return TblInfoAtCommit{}, err
+	}
+
+	tbl, correctedName, ok, err := doltdb.GetTableInsensitive(ctx, r, tableName)
+	if err != nil {
+		return TblInfoAtCommit{}, err
+	}
+
+	var tblHash hash.Hash
+	if ok {
+		resolvedName := doltdb.TableName{Name: correctedName, Schema: tableName.Schema}
+		tblHash, _, err = r.GetTableHash(ctx, resolvedName)
+		if err != nil {
+			return TblInfoAtCommit{}, err
+		}
+	}
+
+	meta, err := cm.GetCommitMeta(ctx)
+	if err != nil {
+		return TblInfoAtCommit{}, err
+	}
+
+	ts := types.Timestamp(meta.Committer.Date.Time())
+	return NewTblInfoAtCommit(hs.String(), &ts, tbl, tblHash), nil
 }
 
 // GetDiffTableSchemaAndJoiner returns the schema for the diff table given a

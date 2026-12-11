@@ -20,7 +20,6 @@ import (
 	"github.com/dolthub/go-mysql-server/sql"
 
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
-	"github.com/dolthub/dolt/go/libraries/doltcore/branch_control"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env/actions"
@@ -44,7 +43,7 @@ func doDoltReset(ctx *sql.Context, args []string) (int, error) {
 	if len(dbName) == 0 {
 		return 1, fmt.Errorf("Empty database name.")
 	}
-	if err := branch_control.CheckAccess(ctx, branch_control.Permissions_Write); err != nil {
+	if err := dsess.CheckWriteAccess(ctx); err != nil {
 		return 1, err
 	}
 
@@ -258,6 +257,15 @@ func resetHard(
 		return err
 	}
 
+	// Raise global sequence state before the new roots become reachable.
+	// Doing this before landing the update ensures the tracker is not
+	// behind immediately after the update lands and it prevents us from
+	// landing the update at all if the tracker update fails.
+	err = dSess.MergeGlobals(ctx, dbName, roots.Working)
+	if err != nil {
+		return err
+	}
+
 	// TODO: this overrides the transaction setting, needs to happen at commit, not here
 	if newHead != nil {
 		headRef, err := dbData.Rsr.CWBHeadRef(ctx)
@@ -275,10 +283,6 @@ func resetHard(
 		return err
 	}
 	err = dSess.SetWorkingSet(ctx, dbName, ws.WithWorkingRoot(roots.Working).WithStagedRoot(roots.Staged).ClearMerge().ClearRebase())
-	if err != nil {
-		return err
-	}
-	err = dSess.ResetGlobals(ctx, dbName, roots.Working)
 	if err != nil {
 		return err
 	}

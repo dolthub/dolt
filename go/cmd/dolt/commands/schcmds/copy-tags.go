@@ -88,10 +88,13 @@ func (cmd CopyTagsCmd) ArgParser() *argparser.ArgParser {
 
 // Exec implements the cli.Command interface.
 func (cmd CopyTagsCmd) Exec(ctx context.Context, commandStr string, args []string, dEnv *env.DoltEnv, cliCtx cli.CliContext) int {
-	fromBranchName, fromRoots, toRoots, usage, err := cmd.validateArgs(ctx, commandStr, args, dEnv)
-	if err != nil {
+	ap := cmd.ArgParser()
+	help, usage := cli.HelpAndUsagePrinters(cli.CommandDocsForCommandString(commandStr, copyTagsDocs, ap))
+	apr := cli.ParseArgsOrDie(ap, args, help)
+
+	if len(apr.Args) != 1 {
 		verr := errhand.BuildDError("error validating arguments")
-		return commands.HandleVErrAndExitCode(verr.AddCause(err).Build(), usage)
+		return commands.HandleVErrAndExitCode(verr.AddCause(fmt.Errorf("must provide <from-branch>")).Build(), usage)
 	}
 
 	queryist, err := cliCtx.QueryEngine(ctx)
@@ -101,6 +104,12 @@ func (cmd CopyTagsCmd) Exec(ctx context.Context, commandStr string, args []strin
 	}
 	sqlCtx := queryist.Context
 
+	fromBranchName, fromRoots, toRoots, err := cmd.validateArgs(sqlCtx, apr.Args[0], dEnv)
+	if err != nil {
+		verr := errhand.BuildDError("error validating arguments")
+		return commands.HandleVErrAndExitCode(verr.AddCause(err).Build(), usage)
+	}
+
 	tableResolver, err := dsess.GetTableResolver(sqlCtx, sqlCtx.GetCurrentDatabase())
 	if err != nil {
 		cli.PrintErrln(errhand.VerboseErrorFromError(err))
@@ -108,11 +117,11 @@ func (cmd CopyTagsCmd) Exec(ctx context.Context, commandStr string, args []strin
 	}
 
 	// Load all the tags from fromBranch and toBranch
-	fromBranchTags, err := getAllTagsForRoots(ctx, fromRoots.Head)
+	fromBranchTags, err := getAllTagsForRoots(sqlCtx, fromRoots.Head)
 	if err != nil {
 		return commands.HandleVErrAndExitCode(errhand.BuildDError("failed to get tags").AddCause(err).Build(), usage)
 	}
-	toBranchTags, err := getAllTagsForRoots(ctx, toRoots.Head)
+	toBranchTags, err := getAllTagsForRoots(sqlCtx, toRoots.Head)
 	if err != nil {
 		return commands.HandleVErrAndExitCode(errhand.BuildDError("failed to get tags").AddCause(err).Build(), usage)
 	}
@@ -146,14 +155,14 @@ func (cmd CopyTagsCmd) Exec(ctx context.Context, commandStr string, args []strin
 
 			// Only count the tag we are syncing from the source branch, not the tag we are moving out of the way
 			tagsSynced += 1
-			workingRoot, err = updateRootWithNewColumnTag(ctx, workingRoot, toTableAndColumn.table, toTableAndColumn.column, newTag)
+			workingRoot, err = updateRootWithNewColumnTag(sqlCtx, workingRoot, toTableAndColumn.table, toTableAndColumn.column, newTag)
 			if err != nil {
 				return commands.HandleVErrAndExitCode(errhand.BuildDError("failed to update column tag").AddCause(err).Build(), usage)
 			}
 			toBranchTags[newTag] = toTableAndColumn
 
 			// Now sync the tag on the target branch from the source branch
-			workingRoot, err = updateRootWithNewColumnTag(ctx, workingRoot, fromTableAndColumn.table, fromTableAndColumn.column, tag)
+			workingRoot, err = updateRootWithNewColumnTag(sqlCtx, workingRoot, fromTableAndColumn.table, fromTableAndColumn.column, tag)
 			if err != nil {
 				return commands.HandleVErrAndExitCode(errhand.BuildDError("failed to update column tag").AddCause(err).Build(), usage)
 			}
@@ -164,7 +173,7 @@ func (cmd CopyTagsCmd) Exec(ctx context.Context, commandStr string, args []strin
 				fromTableAndColumn.table, fromTableAndColumn.column, tag)
 
 			tagsSynced += 1
-			workingRoot, err = updateRootWithNewColumnTag(ctx, workingRoot, fromTableAndColumn.table, fromTableAndColumn.column, tag)
+			workingRoot, err = updateRootWithNewColumnTag(sqlCtx, workingRoot, fromTableAndColumn.table, fromTableAndColumn.column, tag)
 			if err != nil {
 				return commands.HandleVErrAndExitCode(errhand.BuildDError("failed to update column tag").AddCause(err).Build(), usage)
 			}
@@ -185,25 +194,15 @@ func (cmd CopyTagsCmd) Exec(ctx context.Context, commandStr string, args []strin
 	return 0
 }
 
-// validateArgs validates the |commandStr| and |args| that the user specified on the command line. Returns the name of
-// the branch where column tags are taken from, as well as the roots for the target branch as well as the source branch,
-// and usage information. An error is returned if any validation errors are detected, such as not finding the specified
-// branch or the target branch's working set not being clean.
-func (cmd CopyTagsCmd) validateArgs(ctx context.Context, commandStr string, args []string, dEnv *env.DoltEnv) (fromBranchName string, fromRoots, toRoots *doltdb.Roots, usage cli.UsagePrinter, err error) {
-	ap := cmd.ArgParser()
-	help, usage := cli.HelpAndUsagePrinters(cli.CommandDocsForCommandString(commandStr, copyTagsDocs, ap))
-	apr := cli.ParseArgsOrDie(ap, args, help)
-
+// validateArgs validates |fromBranchName| and the destination branch state. Returns the branch name as well as the
+// roots for the source branch and target branch. An error is returned if any validation errors are detected, such as
+// not finding the specified branch or the target branch's working set not being clean.
+func (cmd CopyTagsCmd) validateArgs(ctx context.Context, fromBranchName string, dEnv *env.DoltEnv) (string, *doltdb.Roots, *doltdb.Roots, error) {
 	doltDB := dEnv.DoltDB(ctx)
-
-	if len(apr.Args) != 1 {
-		return "", nil, nil, nil, fmt.Errorf("must provide <from-branch>")
-	}
-	fromBranchName = apr.Args[0]
 
 	branches, err := doltDB.GetBranches(ctx)
 	if err != nil {
-		return "", nil, nil, nil, fmt.Errorf("failed to get branches")
+		return "", nil, nil, fmt.Errorf("failed to get branches")
 	}
 
 	var fromBranchRef *ref.BranchRef
@@ -215,25 +214,25 @@ func (cmd CopyTagsCmd) validateArgs(ctx context.Context, commandStr string, args
 	}
 
 	if fromBranchRef == nil {
-		return "", nil, nil, nil, fmt.Errorf("failed to find branch %s", fromBranchName)
+		return "", nil, nil, fmt.Errorf("failed to find branch %s", fromBranchName)
 	}
 
 	sourceBranchRoots, err := doltDB.ResolveBranchRoots(ctx, *fromBranchRef)
 	if err != nil {
-		return "", nil, nil, nil, err
+		return "", nil, nil, err
 	}
 
 	currentBranchRoots, err := dEnv.Roots(ctx)
 	if err != nil {
-		return "", nil, nil, nil, err
+		return "", nil, nil, err
 	}
 
 	// Assert that the destination branch does not have any outstanding changes
 	if err = validateDestinationBranch(ctx, &currentBranchRoots); err != nil {
-		return "", nil, nil, nil, err
+		return "", nil, nil, err
 	}
 
-	return fromBranchName, &sourceBranchRoots, &currentBranchRoots, usage, nil
+	return fromBranchName, &sourceBranchRoots, &currentBranchRoots, nil
 }
 
 // validateDestinationBranch checks that the working set of the destination branch does not have outstanding changes
@@ -283,19 +282,29 @@ func doltCommitUpdatedTags(ctx *sql.Context, tableResolver doltdb.TableResolver,
 		return err
 	}
 
-	headRef, err := dEnv.RepoStateReader().CWBHeadRef(ctx)
-	if err != nil {
-		return err
-	}
 	prevHash, err := workingSet.HashOf()
 	if err != nil {
 		return err
 	}
 
-	_, err = doltDB.CommitWithWorkingSet(ctx, headRef, workingSet.Ref(), pendingCommit, workingSet, prevHash, &datas.WorkingSetMeta{
-		Name:  commitStagedProps.Committer.Name,
-		Email: commitStagedProps.Committer.Email,
-	}, nil)
+	headRef, err := workingSet.Ref().ToHeadRef()
+	if err != nil {
+		return err
+	}
+	_, err = doltDB.CommitHeadUpdates(ctx, []doltdb.HeadUpdate{doltdb.WorkingSetUpdate{
+		WorkingSet: workingSet,
+		PrevHash:   prevHash,
+		Meta: &datas.WorkingSetMeta{
+			Name:  commitStagedProps.Committer.Name,
+			Email: commitStagedProps.Committer.Email,
+		},
+	}, doltdb.BranchHeadUpdate{
+		HeadRef:       headRef,
+		Root:          pendingCommit.Roots.Staged,
+		CommitOptions: pendingCommit.CommitOptions,
+		WorkingSetRef: workingSet.Ref(),
+		PrevWsHash:    prevHash,
+	}}, nil)
 	return err
 }
 
@@ -329,38 +338,13 @@ func updateRootWithNewColumnTag(ctx context.Context, root doltdb.RootValue, tabl
 		return nil, err
 	}
 
-	if _, ok := sch.GetAllCols().GetByName(columnName); !ok {
+	col, ok := sch.GetAllCols().GetByName(columnName)
+	if !ok {
 		// If a matching column doesn't exist on the target table, just skip it
 		return root, nil
 	}
 
-	// Update the column tag in the schema
-	updatedSchema, err := updateColumnTag(sch, columnName, tag)
-	if err != nil {
-		return nil, err
-	}
-
-	// Push the updated table schema to a new root
-	return updateTableSchema(ctx, root, tableName, updatedSchema)
-}
-
-// updateTableSchema returns a new RootValue, based on |root|, where |tableName| has been updated to have schema |sch|.
-func updateTableSchema(ctx context.Context, root doltdb.RootValue, tableName string, sch schema.Schema) (doltdb.RootValue, error) {
-	// Put the updated table schemas
-	tbl, ok, err := root.GetTable(ctx, doltdb.TableName{Name: tableName})
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("table %s not found", tableName)
-	}
-
-	tbl, err = tbl.UpdateSchema(ctx, sch)
-	if err != nil {
-		return nil, err
-	}
-
-	return root.PutTable(ctx, doltdb.TableName{Name: tableName}, tbl)
+	return doltdb.UpdateColumnTags(ctx, root, doltdb.TableName{Name: tableName}, map[uint64]uint64{col.Tag: tag})
 }
 
 // tagMapping is a map of column tags to the table and column name that uses that tag.

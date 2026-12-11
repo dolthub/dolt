@@ -41,7 +41,7 @@ const (
 func TestCanCreateDatabaseAtPathAllowsGitRemoteCache(t *testing.T) {
 	dir := "/user/bheni/datasets/allow_git_remote_cache"
 	doltDir := filepath.Join(dir, dbfactory.DoltDir)
-	cacheDir := filepath.Join(doltDir, "git-remote-cache")
+	cacheDir := filepath.Join(doltDir, dbfactory.GitRemoteCacheDirName)
 
 	// Any contents under .dolt/git-remote-cache should be ignored by CanCreateDatabaseAtPath.
 	fs := filesys.NewInMemFS(
@@ -239,8 +239,10 @@ func TestMigrateWorkingSet(t *testing.T) {
 
 	// Now write the repo state file to disk and re-load the repo
 	require.NoError(t, rs.save(dEnv.FS))
+	require.NoError(t, dEnv.Close())
 
 	dEnv = Load(context.Background(), testHomeDirFunc, dEnv.FS, doltdb.LocalDirDoltDB, "test")
+	defer dEnv.Close()
 	assert.NoError(t, dEnv.RSLoadErr)
 	assert.NoError(t, dEnv.CfgLoadErr)
 

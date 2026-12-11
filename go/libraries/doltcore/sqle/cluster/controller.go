@@ -67,7 +67,7 @@ const RolePrimary Role = "primary"
 const RoleStandby Role = "standby"
 const RoleDetectedBrokenConfig Role = "detected_broken_config"
 
-const PersistentConfigPrefix = "sqlserver.cluster"
+const PersistentConfigPrefix = env.SqlServerClusterPrefix
 
 // State for any ongoing DROP DATABASE replication attempts we have
 // outstanding. When we create a database, we cancel all on going DROP DATABASE
@@ -120,8 +120,10 @@ type Controller struct {
 
 	role Role
 
-	mysqlDb          *mysql_db.MySQLDb
-	mysqlDbPersister *replicatingMySQLDbPersister
+	// replicaAuthPersister applies auth payloads replicated from a primary when this server is a standby.
+	replicaAuthPersister ReplicaAuthPersister
+
+	authDbPersister *replicatingAuthDbPersister
 
 	branchControlController *branch_control.Controller
 	bcReplication           *branchControlReplication
@@ -129,8 +131,11 @@ type Controller struct {
 	lgr *logrus.Logger
 
 	replicationClients []*replicationServiceClient
-	mysqlDbReplicas    []*mysqlDbReplica
+	authDbReplicas     []*authDbReplica
 	commithooks        []*commithook
+	// commitHooksStarted is set by RunCommitHooks. Until then, newly
+	// registered hooks are left for RunCommitHooks to start.
+	commitHooksStarted bool
 
 	priv ed25519.PrivateKey
 	pub  ed25519.PublicKey
@@ -218,18 +223,18 @@ func NewController(lgr *logrus.Logger, cfg servercfg.ClusterConfig, pCfg config.
 	if err != nil {
 		return nil, err
 	}
-	ret.mysqlDbReplicas = make([]*mysqlDbReplica, len(ret.replicationClients))
-	for i := range ret.mysqlDbReplicas {
+	ret.authDbReplicas = make([]*authDbReplica, len(ret.replicationClients))
+	for i := range ret.authDbReplicas {
 		bo := backoff.NewExponentialBackOff()
 		bo.InitialInterval = time.Second
 		bo.MaxInterval = time.Minute
 		bo.MaxElapsedTime = 0
-		ret.mysqlDbReplicas[i] = &mysqlDbReplica{
+		ret.authDbReplicas[i] = &authDbReplica{
 			lgr:     lgr.WithFields(logrus.Fields{}),
 			client:  ret.replicationClients[i],
 			backoff: bo,
 		}
-		ret.mysqlDbReplicas[i].cond = sync.NewCond(&ret.mysqlDbReplicas[i].mu)
+		ret.authDbReplicas[i].cond = sync.NewCond(&ret.authDbReplicas[i].mu)
 	}
 
 	ret.outstandingDropDatabases = make(map[string]*databaseDropReplication)
@@ -240,7 +245,7 @@ func NewController(lgr *logrus.Logger, cfg servercfg.ClusterConfig, pCfg config.
 func (c *Controller) Run() {
 	var wg sync.WaitGroup
 	wg.Go(c.jwks.Run)
-	wg.Go(c.mysqlDbPersister.Run)
+	wg.Go(c.authDbPersister.Run)
 	wg.Go(c.bcReplication.Run)
 	wg.Wait()
 	for _, client := range c.replicationClients {
@@ -250,7 +255,7 @@ func (c *Controller) Run() {
 
 func (c *Controller) GracefulStop() error {
 	c.jwks.GracefulStop()
-	c.mysqlDbPersister.GracefulStop()
+	c.authDbPersister.GracefulStop()
 	c.bcReplication.GracefulStop()
 	return nil
 }
@@ -339,13 +344,29 @@ func (c *Controller) applyCommitHooks(ctx context.Context, name string, denv *en
 	return hooks, nil
 }
 
-func (c *Controller) RunCommitHooks(bt *sql.BackgroundThreads, ctxF SqlContextFactory) error {
+func (c *Controller) SetSqlContextFactory(ctxF SqlContextFactory) {
+	if c == nil {
+		return
+	}
+	c.sqlCtxFactory = ctxF
+}
+
+// RunCommitHooks starts replicating the databases registered so far, and
+// any database created later starts replicating when it is registered.
+// Call it only once the cluster remotesapi server is listening: a standby
+// authenticates our replication requests by fetching our JWKS from it.
+func (c *Controller) RunCommitHooks(bt *sql.BackgroundThreads) error {
 	if c == nil {
 		return nil
 	}
-	c.sqlCtxFactory = ctxF
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.commitHooksStarted {
+		return nil
+	}
+	c.commitHooksStarted = true
 	for _, hook := range c.commithooks {
-		err := hook.Run(bt, ctxF)
+		err := hook.Run(bt, c.sqlCtxFactory)
 		if err != nil {
 			return err
 		}
@@ -705,7 +726,7 @@ func (c *Controller) setRoleAndEpoch(role string, epoch int, opts roleTransition
 		for _, h := range c.commithooks {
 			h.setRole(c.role)
 		}
-		c.mysqlDbPersister.setRole(c.role)
+		c.authDbPersister.setRole(c.role)
 		c.bcReplication.setRole(c.role)
 	}
 	_ = c.persistVariables()
@@ -721,10 +742,17 @@ func (c *Controller) roleAndEpoch() (Role, int) {
 	return c.role, c.epoch
 }
 
-func (c *Controller) registerCommitHook(hook *commithook) {
+// registerCommitHook adds a hook for a newly created database. If
+// replication has already started, it starts the hook; otherwise
+// RunCommitHooks will.
+func (c *Controller) registerCommitHook(hook *commithook, bt *sql.BackgroundThreads) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.commithooks = append(c.commithooks, hook)
+	if !c.commitHooksStarted {
+		return nil
+	}
+	return hook.Run(bt, c.sqlCtxFactory)
 }
 
 func (c *Controller) GetClusterStatus() []clusterdb.ReplicaStatus {
@@ -738,7 +766,7 @@ func (c *Controller) GetClusterStatus() []clusterdb.ReplicaStatus {
 	c.mu.Unlock()
 	ret := make([]clusterdb.ReplicaStatus, len(commithooks))
 	for i, c := range commithooks {
-		lag, lastUpdate, currentErrorStr := c.status()
+		lag, lastUpdate, lastContact, currentErrorStr := c.status()
 		ret[i] = clusterdb.ReplicaStatus{
 			Database:       c.dbname,
 			Remote:         c.remotename,
@@ -746,6 +774,7 @@ func (c *Controller) GetClusterStatus() []clusterdb.ReplicaStatus {
 			Epoch:          epoch,
 			ReplicationLag: lag,
 			LastUpdate:     lastUpdate,
+			LastContact:    lastContact,
 			CurrentError:   currentErrorStr,
 		}
 	}
@@ -792,17 +821,44 @@ func (c *Controller) RemoteSrvServerArgs(ctxFactory func(context.Context) (*sql.
 	return args, nil
 }
 
-func (c *Controller) HookMySQLDbPersister(persister MySQLDbPersister, mysqlDb *mysql_db.MySQLDb) MySQLDbPersister {
+func (c *Controller) HookMySQLDbPersister(persister AuthDbPersister, mysqlDb *mysql_db.MySQLDb) AuthDbPersister {
 	if c != nil {
-		c.mysqlDb = mysqlDb
-		c.mysqlDbPersister = &replicatingMySQLDbPersister{
+		c.replicaAuthPersister = mysqlDbReplicaPersister{mysqlDb}
+		c.authDbPersister = &replicatingAuthDbPersister{
 			base:     persister,
-			replicas: c.mysqlDbReplicas,
+			replicas: c.authDbReplicas,
 		}
-		c.mysqlDbPersister.setRole(c.role)
-		persister = c.mysqlDbPersister
+		c.authDbPersister.setRole(c.role)
+		persister = c.authDbPersister
 	}
 	return persister
+}
+
+// ReplicatingAuthPersister is an AuthDbPersister whose Persist replicates the
+// payload to cluster standbys and blocks until they ack, subject to
+// dolt_cluster_ack_writes_timeout_secs.
+type ReplicatingAuthPersister interface {
+	AuthDbPersister
+	// SendToReplicas is the same as Persist, but does not block until standbys ack.
+	// Waiters installed on |rsc|, and can then be waited on by the caller with dsess.WaitForReplicationController.
+	SendToReplicas(ctx *sql.Context, data []byte, rsc *doltdb.ReplicationStatusController) error
+}
+
+// SetAuthReplicator sets the auth replicator for this controller.
+//
+// Dolt installs a users-and-grants (mysql.db) implementation via HookMySQLDbPersister during engine construction;
+// applications with their own auth store (e.g. Doltgres's auth.db) override this default later, but before replication begins.
+func (c *Controller) SetAuthReplicator(base AuthDbPersister, replicaPersister ReplicaAuthPersister) ReplicatingAuthPersister {
+	if c == nil {
+		return nil
+	}
+	c.replicaAuthPersister = replicaPersister
+	c.authDbPersister = &replicatingAuthDbPersister{
+		base:     base,
+		replicas: c.authDbReplicas,
+	}
+	c.authDbPersister.setRole(c.role)
+	return c.authDbPersister
 }
 
 func (c *Controller) HookBranchControlPersistence(controller *branch_control.Controller, fs filesys.Filesys) {
@@ -845,7 +901,7 @@ func (c *Controller) HookBranchControlPersistence(controller *branch_control.Con
 func (c *Controller) RegisterGrpcServices(ctxFactory func(context.Context) (*sql.Context, error), srv *grpc.Server) {
 	replicationapi.RegisterReplicationServiceServer(srv, &replicationServiceServer{
 		ctxFactory:           ctxFactory,
-		mysqlDb:              c.mysqlDb,
+		authPersistence:      c.replicaAuthPersister,
 		branchControl:        c.branchControlController,
 		branchControlFilesys: c.branchControlFilesys,
 		dropDatabase:         c.dropDatabase,
@@ -904,7 +960,7 @@ func (c *Controller) gracefulTransitionToStandby(saveConnID, minCaughtUpStandbys
 		hookStates, hookErr = c.waitForHooksToReplicate(waitForHooksToReplicateTimeout)
 	})
 	wg.Go(func() {
-		mysqlStates, mysqlErr = c.mysqlDbPersister.waitForReplication(waitForHooksToReplicateTimeout)
+		mysqlStates, mysqlErr = c.authDbPersister.waitForReplication(waitForHooksToReplicateTimeout)
 	})
 	wg.Go(func() {
 		bcStates, bcErr = c.bcReplication.waitForReplication(waitForHooksToReplicateTimeout)
@@ -1112,22 +1168,25 @@ func (c *Controller) refreshAutoIncrementTrackersForSessionDatabases() error {
 			// Non-versioned DBs don't participate in AUTO_INCREMENT global state
 			continue
 		}
-		ai, err := gsp.GetGlobalState().AutoIncrementTracker(sqlCtx)
-		if err != nil {
-			return fmt.Errorf("cluster/controller: auto-inc refresh: %s: tracker: %w", name, err)
-		}
 
 		// Get working set roots only
 		state, ok, err := sess.LookupDbState(sqlCtx, name)
 		if err != nil {
 			return fmt.Errorf("cluster/controller: auto-inc refresh: %s: lookup db state: %w", name, err)
 		}
-		if !ok || state.WorkingSet() == nil {
+		if !ok {
 			// Not loaded in session; defer to lazy initialization on first use
 			continue
 		}
-		if err := ai.InitWithRoots(sqlCtx, state.WorkingSet()); err != nil {
-			return fmt.Errorf("cluster/controller: auto-inc refresh: %s: init: %w", name, err)
+		ws, err := state.WorkingSet(sqlCtx)
+		if err != nil {
+			return fmt.Errorf("cluster/controller: auto-inc refresh: %s: working set: %w", name, err)
+		}
+		if ws == nil {
+			continue
+		}
+		if err := gsp.GetGlobalState().MergeRoots(sqlCtx, ws); err != nil {
+			return fmt.Errorf("cluster/controller: auto-inc refresh: %s: merge: %w", name, err)
 		}
 	}
 	return nil
@@ -1320,6 +1379,11 @@ func (c *Controller) standbyRemotesJWKS() *jwtauth.MultiJWKS {
 		Transport: &http.Transport{
 			TLSClientConfig:   c.tlsCfg,
 			ForceAttemptHTTP2: true,
+			// Drop pooled connections to peers which have gone silent.
+			HTTP2: &http.HTTP2Config{
+				SendPingTimeout: 15 * time.Second,
+				PingTimeout:     5 * time.Second,
+			},
 		},
 	}
 	urls := make([]string, len(c.cfg.StandbyRemotes()))
@@ -1352,8 +1416,11 @@ func (c *Controller) replicationServiceDialOptions() []grpc.DialOption {
 
 	ret = append(ret, grpc.WithPerRPCCredentials(c.grpcCreds))
 
-	// Use the failure-driven re-resolving load-balancing policy.
+	// Use the failure-driven re-resolving load-balancing policy. Do not
+	// look up a service config in DNS: one found there would replace this
+	// default, and the lookup slows every name resolution.
 	ret = append(ret, grpc.WithDefaultServiceConfig(grpcreresolve.ServiceConfigJSON))
+	ret = append(ret, grpc.WithDisableServiceConfig())
 
 	return ret
 }

@@ -45,6 +45,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema/typeinfo"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dtables"
+	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/expranalysis"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/fk"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/index"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/sqlutil"
@@ -52,6 +53,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/table/editor"
 	"github.com/dolthub/dolt/go/libraries/doltcore/table/editor/creation"
 	"github.com/dolthub/dolt/go/store/hash"
+	"github.com/dolthub/dolt/go/store/prolly"
 	"github.com/dolthub/dolt/go/store/types"
 	"github.com/dolthub/dolt/go/store/val"
 )
@@ -153,11 +155,20 @@ func (t *DoltTable) LookupForExpressions(ctx *sql.Context, exprs ...sql.Expressi
 
 	colset := sets.NewFastIntSet()
 	schCols := t.sch.GetAllCols()
-	for _, c := range lookupCols {
+	keys := make([]interface{}, len(lookupCols))
+	for i, c := range lookupCols {
 		col := schCols.LowerNameToCol[c.Col]
-		if !sql.IsConvertibleKeyType(col.TypeInfo.ToSqlType(), c.Lit.Type(ctx)) {
+		colType := col.TypeInfo.ToSqlType()
+		if !sql.IsConvertibleKeyType(colType, c.Lit.Type(ctx)) {
 			return sql.IndexLookup{}, nil, nil, false, nil
 		}
+
+		key, ok, err := strictLookupKey(ctx, colType, c.Lit)
+		if err != nil || !ok {
+			return sql.IndexLookup{}, nil, nil, false, nil
+		}
+
+		keys[i] = key
 		idx := schCols.TagToIdx[col.Tag]
 		colset.Add(idx + 1)
 	}
@@ -183,7 +194,7 @@ func (t *DoltTable) LookupForExpressions(ctx *sql.Context, exprs ...sql.Expressi
 		// (1) assign lookup columns to range expressions in the appropriate order for the given lookup.
 		// (2) aggregate the unused expressions into the return filter.
 		rb := sql.NewEqualityIndexBuilder(lookup.Idx)
-		for _, c2 := range lookupCols {
+		for keyIdx, c2 := range lookupCols {
 			matchIdx := -1
 			for i, ord := range lookup.Ordinals {
 				// the ordinals redirection accounts for index
@@ -196,7 +207,7 @@ func (t *DoltTable) LookupForExpressions(ctx *sql.Context, exprs ...sql.Expressi
 				}
 			}
 			if matchIdx != -1 {
-				if err = rb.AddEquality(ctx, matchIdx, c2.Lit.Value()); err != nil {
+				if err = rb.AddEquality(ctx, matchIdx, keys[keyIdx]); err != nil {
 					return sql.IndexLookup{}, nil, nil, false, nil
 				}
 				continue
@@ -218,6 +229,46 @@ func (t *DoltTable) LookupForExpressions(ctx *sql.Context, exprs ...sql.Expressi
 
 	return sql.IndexLookup{}, nil, nil, false, nil
 
+}
+
+// strictLookupKey returns the value of |lit| as a key of a column of type |colType|. Extended types can represent the
+// same value differently, so a literal of another extended type is converted to the column's type. Returns false when
+// the literal has no exact equivalent in the column's type, such as 1.5 for an integer column, in which case the strict
+// lookup must not be used.
+func strictLookupKey(ctx *sql.Context, colType sql.Type, lit *expression.Literal) (interface{}, bool, error) {
+	key := lit.Value()
+	colEt, ok := colType.(sql.ExtendedType)
+	if !ok || key == nil {
+		return key, true, nil
+	}
+
+	litType := lit.Type(ctx)
+	if colType.Equals(litType) {
+		return key, true, nil
+	}
+
+	litEt, ok := litType.(sql.ExtendedType)
+	if !ok {
+		return nil, false, nil
+	}
+
+	converted, inRange, err := colEt.ConvertToType(ctx, litEt, key, 'a')
+	if err != nil || inRange != sql.InRange {
+		return nil, false, err
+	}
+
+	// Assignment casts can round, so the key is only used when it converts back to the literal's value.
+	restored, inRange, err := litEt.ConvertToType(ctx, colEt, converted, 'a')
+	if err != nil || inRange != sql.InRange {
+		return nil, false, err
+	}
+
+	cmp, err := litEt.Compare(ctx, key, restored)
+	if err != nil || cmp != 0 {
+		return nil, false, err
+	}
+
+	return converted, true, nil
 }
 
 func NewDoltTable(ctx *sql.Context, name string, sch schema.Schema, tbl *doltdb.Table, db dsess.SqlDatabase, opts editor.Options) (*DoltTable, error) {
@@ -318,13 +369,105 @@ func (t *DoltTable) IndexedAccess(ctx *sql.Context, lookup sql.IndexLookup) sql.
 	return NewIndexedDoltTable(t, lookup.Index.(index.DoltIndex))
 }
 
-// DoltTable returns the underlying doltTable from the current session
+// DoltTable returns the underlying doltTable from the current session. If the session has edits to this table that
+// have not been materialized, they're materialized first; use PendingRows to read them without doing so.
 func (t *DoltTable) DoltTable(ctx *sql.Context) (*doltdb.Table, error) {
+	if err := t.materializeIfPending(ctx); err != nil {
+		return nil, err
+	}
 	root, err := t.workingRoot(ctx)
 	if err != nil {
 		return nil, err
 	}
+	return t.tableFromRoot(ctx, root)
+}
 
+// PendingRows implements index.PendingRowsTable
+func (t *DoltTable) PendingRows(ctx *sql.Context) (*index.PendingRows, error) {
+	rows, _, err := t.pendingRows(ctx)
+	return rows, err
+}
+
+// pendingRows returns views of this table's rows that include edits the session has not materialized, and whether
+// there are any such edits. The views are nil if there are none, or if they can't be read without materializing
+// them.
+func (t *DoltTable) pendingRows(ctx *sql.Context) (*index.PendingRows, bool, error) {
+	if t.lockedToRoot != nil {
+		return nil, false, nil
+	}
+	sess, ok := ctx.Session.(*dsess.DoltSession)
+	if !ok {
+		return nil, false, nil
+	}
+	state, ok, err := sess.LookupDbState(ctx, t.db.RevisionQualifiedName())
+	if err != nil || !ok || state.WriteSession() == nil {
+		return nil, false, err
+	}
+	rows, pending, err := state.WriteSession().PendingRows(ctx, t.TableName())
+	if t.overriddenSchema != nil {
+		// the views have the table's schema, so a table with an overridden schema reads materialized rows
+		rows = nil
+	}
+	return rows, pending, err
+}
+
+// RowMap returns the rows of this table's primary index, including edits the session has not materialized, and the
+// schema of the table.
+func (t *DoltTable) RowMap(ctx *sql.Context) (prolly.MapReader, schema.Schema, error) {
+	rows, _, err := t.pendingRows(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if rows != nil {
+		return rows.Primary, t.sch, nil
+	}
+
+	table, err := t.DoltTable(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	sch, err := table.GetSchema(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	idx, err := table.GetRowData(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	m, err := durable.ProllyMapFromIndex(idx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return m, sch, nil
+}
+
+// HasPendingEdits returns whether the session has edits to this table that have not been materialized.
+func (t *DoltTable) HasPendingEdits(ctx *sql.Context) (bool, error) {
+	_, pending, err := t.pendingRows(ctx)
+	return pending, err
+}
+
+// materializeIfPending materializes the session's pending edits if this table has any, so that the working root
+// contains all of its rows.
+func (t *DoltTable) materializeIfPending(ctx *sql.Context) error {
+	_, pending, err := t.pendingRows(ctx)
+	if err != nil || !pending {
+		return err
+	}
+	return materializePending(ctx, t.db)
+}
+
+// schemaTable returns the underlying doltTable for reading its schema, indexes, and checks. Its rows may not include
+// the session's pending edits; use DoltTable to read them.
+func (t *DoltTable) schemaTable(ctx *sql.Context) (*doltdb.Table, error) {
+	root, err := t.workingRoot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return t.tableFromRoot(ctx, root)
+}
+
+func (t *DoltTable) tableFromRoot(ctx *sql.Context, root doltdb.RootValue) (*doltdb.Table, error) {
 	table, ok, err := root.GetTable(ctx, t.TableName())
 	if err != nil {
 		return nil, err
@@ -346,6 +489,16 @@ func (t *DoltTable) DoltTable(ctx *sql.Context) (*doltdb.Table, error) {
 //
 // Returns |false| for |ok| if this table's data is not cacheable.
 func (t *DoltTable) DataCacheKey(ctx *sql.Context) (doltdb.DataCacheKey, bool, error) {
+	rows, _, err := t.pendingRows(ctx)
+	if err != nil {
+		return doltdb.DataCacheKey{}, false, err
+	}
+	if rows != nil {
+		return rows.Key, true, nil
+	}
+	if err = t.materializeIfPending(ctx); err != nil {
+		return doltdb.DataCacheKey{}, false, err
+	}
 	r, err := t.workingRoot(ctx)
 	if err != nil {
 		return doltdb.DataCacheKey{}, false, err
@@ -372,15 +525,18 @@ func (t *DoltTable) IndexCacheKey(ctx *sql.Context) (doltdb.DataCacheKey, bool, 
 	return doltdb.DataCacheKey{Hash: key}, true, nil
 }
 
+// workingRoot returns the root this table resolves its schema, indexes and foreign keys from, without materializing the
+// session's pending edits. Its rows of a table with pending edits aren't current; read them through PendingRows or
+// DoltTable.
 func (t *DoltTable) workingRoot(ctx *sql.Context) (doltdb.RootValue, error) {
 	root := t.lockedToRoot
 	if root == nil {
-		return t.getRoot(ctx)
+		return schemaRoot(ctx, t.db)
 	}
 	return root, nil
 }
 
-// getRoot returns the current root value for this session, to be used for all table data access.
+// getRoot returns the current root value for this session, with pending edits materialized, for deriving a new root.
 func (t *DoltTable) getRoot(ctx *sql.Context) (doltdb.RootValue, error) {
 	return t.db.GetRoot(ctx)
 }
@@ -400,7 +556,7 @@ func (t *DoltTable) GetIndexes(ctx *sql.Context) ([]sql.Index, error) {
 	}
 
 	if !tableIsCacheable {
-		tbl, err := t.DoltTable(ctx)
+		tbl, err := t.schemaTable(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -422,7 +578,7 @@ func (t *DoltTable) GetIndexes(ctx *sql.Context) ([]sql.Index, error) {
 		return indexes, nil
 	}
 
-	tbl, err := t.DoltTable(ctx)
+	tbl, err := t.schemaTable(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -442,7 +598,7 @@ func (t *DoltTable) PreciseMatch() bool {
 
 // HasIndex returns whether the given index is present in the table
 func (t *DoltTable) HasIndex(ctx *sql.Context, idx sql.Index) (bool, error) {
-	tbl, err := t.DoltTable(ctx)
+	tbl, err := t.schemaTable(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -456,7 +612,11 @@ func (t *DoltTable) PeekNextAutoIncrementValue(ctx *sql.Context) (uint64, error)
 	if err != nil {
 		return 0, err
 	}
-	return table.GetAutoIncrementValue(ctx)
+	seq, err := table.GetAutoIncrementValue(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return uint64(seq), err
 }
 
 // Name returns the name of the table.
@@ -488,19 +648,30 @@ func (t *DoltTable) DebugString() string {
 	return p.String()
 }
 
-// NumRows returns the unfiltered count of rows contained in the table
-func (t *DoltTable) numRows(ctx *sql.Context) (uint64, error) {
+// NumRows returns the unfiltered count of rows contained in the table, and whether the count is exact. The count is
+// estimated when the table has edits that have not been materialized.
+func (t *DoltTable) numRows(ctx *sql.Context) (uint64, bool, error) {
+	rows, _, err := t.pendingRows(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	if rows != nil {
+		cnt, err := rows.Primary.EstimateCount()
+		return uint64(cnt), false, err
+	}
+
 	table, err := t.DoltTable(ctx)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	m, err := table.GetRowData(ctx)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
-	return m.Count()
+	cnt, err := m.Count()
+	return cnt, true, err
 }
 
 // Format returns the NomsBinFormat for the underlying table
@@ -560,6 +731,15 @@ func (t *DoltTable) sqlSchema(ctx *sql.Context) sql.PrimaryKeySchema {
 
 // Partitions returns the partitions for this table.
 func (t *DoltTable) Partitions(ctx *sql.Context) (sql.PartitionIter, error) {
+	pending, _, err := t.pendingRows(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if pending != nil {
+		// edits that have not been materialized can't be partitioned by ordinal
+		return sql.PartitionsToPartitionIter(pendingTablePartition{rows: pending.Primary}), nil
+	}
+
 	table, err := t.DoltTable(ctx)
 	if err != nil {
 		return nil, err
@@ -584,7 +764,7 @@ func (t *DoltTable) IsTemporary() bool {
 // DataLength implements the sql.StatisticsTable interface.
 func (t *DoltTable) DataLength(ctx *sql.Context) (uint64, error) {
 	numBytesPerRow := schema.SchemaAvgLength(t.Schema(ctx))
-	numRows, err := t.numRows(ctx)
+	numRows, _, err := t.numRows(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -593,8 +773,7 @@ func (t *DoltTable) DataLength(ctx *sql.Context) (uint64, error) {
 
 // RowCount implements the sql.StatisticsTable interface.
 func (t *DoltTable) RowCount(ctx *sql.Context) (uint64, bool, error) {
-	rows, err := t.numRows(ctx)
-	return rows, true, err
+	return t.numRows(ctx)
 }
 
 func (t *DoltTable) PrimaryKeySchema(ctx *sql.Context) sql.PrimaryKeySchema {
@@ -614,6 +793,23 @@ func (t *DoltTable) PrimaryKeySchema(ctx *sql.Context) sql.PrimaryKeySchema {
 
 // PartitionRows returns the table rows for the partition given
 func (t *DoltTable) PartitionRows(ctx *sql.Context, partition sql.Partition) (sql.RowIter, error) {
+	return t.PartitionValueRowWriter(ctx, partition, sql.ColSet{})
+}
+
+func (t *DoltTable) PartitionValueRowWriter(ctx *sql.Context, partition sql.Partition, columnIds sql.ColSet) (sql.ValueRowWriter, error) {
+	if p, ok := partition.(pendingTablePartition); ok {
+		iter, err := p.rows.IterAll(ctx)
+		if err != nil {
+			return nil, err
+		}
+		projCols := t.projectedCols
+		if projCols == nil {
+			projCols = t.sch.GetAllCols().Tags
+		}
+		kd, vd := p.rows.Descriptors()
+		return index.NewProllyRowIterForSchema(t.sch, iter, kd, vd, projCols, p.rows.NodeStore(), columnIds), nil
+	}
+
 	table, err := t.DoltTable(ctx)
 	if err != nil {
 		return nil, err
@@ -634,7 +830,7 @@ func (t *DoltTable) PartitionRows(ctx *sql.Context, partition sql.Partition) (sq
 		}
 	}
 
-	originalRowIter, err := partitionRows(ctx, table, projCols, partition)
+	originalRowIter, err := partitionRows(ctx, table, projCols, partition, columnIds)
 	if err != nil {
 		return originalRowIter, err
 	}
@@ -646,15 +842,27 @@ func (t *DoltTable) PartitionRows(ctx *sql.Context, partition sql.Partition) (sq
 	}
 }
 
-func partitionRows(ctx *sql.Context, t *doltdb.Table, projCols []uint64, partition sql.Partition) (sql.RowIter, error) {
+func partitionRows(ctx *sql.Context, t *doltdb.Table, projCols []uint64, partition sql.Partition, columnIds sql.ColSet) (sql.ValueRowWriter, error) {
 	switch typedPartition := partition.(type) {
 	case doltTablePartition:
-		return newRowIterator(ctx, t, projCols, typedPartition)
+		return newRowIterator(ctx, t, projCols, typedPartition, columnIds)
 	case index.SinglePartition:
-		return newRowIterator(ctx, t, projCols, doltTablePartition{rowData: typedPartition.RowData, end: NoUpperBound})
+		return newRowIterator(ctx, t, projCols, doltTablePartition{rowData: typedPartition.RowData, end: NoUpperBound}, columnIds)
 	}
 
 	return nil, errors.New("unsupported partition type")
+}
+
+// pendingTablePartition is the single partition of a table with edits that have not been materialized.
+type pendingTablePartition struct {
+	rows prolly.MapView
+}
+
+var _ sql.Partition = pendingTablePartition{}
+
+// Key implements sql.Partition
+func (p pendingTablePartition) Key() []byte {
+	return []byte("pending")
 }
 
 // WritableDoltTable allows updating, deleting, and inserting new rows. It implements sql.UpdatableTable and friends.
@@ -687,7 +895,7 @@ type doltTableInterface interface {
 }
 
 func (t *WritableDoltTable) Database() string {
-	return t.db.baseName
+	return t.db.name.Base
 }
 
 func (t *WritableDoltTable) setRoot(ctx *sql.Context, newRoot doltdb.RootValue) error {
@@ -1015,8 +1223,7 @@ func (t *WritableDoltTable) Truncate(ctx *sql.Context) (int, error) {
 	}
 	numOfRows := int(c)
 
-	sess := dsess.DSessFromSess(ctx.Session)
-	newTable, err := t.truncate(ctx, table, sch, sess)
+	newTable, err := emptyTableWithSchema(ctx, table, sch)
 	if err != nil {
 		return 0, err
 	}
@@ -1030,6 +1237,17 @@ func (t *WritableDoltTable) Truncate(ctx *sql.Context) (int, error) {
 		return 0, err
 	}
 
+	if schema.HasAutoIncrement(sch) {
+		ws, err := t.db.GetWorkingSet(ctx)
+		if err != nil {
+			return 0, err
+		}
+		err = t.db.removeTableFromAutoIncrementTracker(ctx, t.TableName(), t.db.GetDoltDB(), ws.Ref())
+		if err != nil {
+			return 0, err
+		}
+	}
+
 	err = t.setRoot(ctx, newRoot)
 	if err != nil {
 		return 0, err
@@ -1038,13 +1256,11 @@ func (t *WritableDoltTable) Truncate(ctx *sql.Context) (int, error) {
 	return numOfRows, nil
 }
 
-// truncate returns an empty copy of the table given by setting the rows and indexes to empty. The schema can be
-// updated at the same time.
-func (t *WritableDoltTable) truncate(
+// emptyTableWithSchema creates an empty table with the given schema and preserves the source table's artifacts.
+func emptyTableWithSchema(
 	ctx *sql.Context,
 	table *doltdb.Table,
 	sch schema.Schema,
-	sess *dsess.DoltSession,
 ) (*doltdb.Table, error) {
 	idxSet, err := table.GetIndexSet(ctx)
 	if err != nil {
@@ -1063,25 +1279,11 @@ func (t *WritableDoltTable) truncate(
 		}
 	}
 
-	ws, err := sess.WorkingSet(ctx, t.db.RevisionQualifiedName())
-	if err != nil {
-		return nil, err
-	}
-
-	if schema.HasAutoIncrement(sch) {
-		ddb, _ := sess.GetDoltDB(ctx, t.db.RevisionQualifiedName())
-		err = t.db.removeTableFromAutoIncrementTracker(ctx, t.Name(), ddb, ws.Ref())
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	empty, err := durable.NewEmptyPrimaryIndex(ctx, table.ValueReadWriter(), table.NodeStore(), sch)
 	if err != nil {
 		return nil, err
 	}
 
-	// truncate table resets auto-increment value
 	newEmptyTable, err := doltdb.NewTable(ctx, table.ValueReadWriter(), table.NodeStore(), sch, empty, idxSet, nil)
 	if err != nil {
 		return nil, err
@@ -1111,7 +1313,7 @@ func (t *WritableDoltTable) Updater(ctx *sql.Context) sql.RowUpdater {
 		// through its own check. Honor that marker so a merge-permission
 		// caller is not rejected here. The marker is keyed by (db, branch,
 		// table), so a marker for a different table will not match.
-		dbName, branch := doltdb.SplitRevisionDbName(t.db.RevisionQualifiedName())
+		dbName, branch := t.db.AliasedName(), t.db.Revision()
 		if !dsess.ConflictsBypassFor(ctx, dbName, branch, t.TableName()) {
 			return sqlutil.NewStaticErrorEditor(err)
 		}
@@ -1150,20 +1352,16 @@ func (t *WritableDoltTable) GetNextAutoIncrementValue(ctx *sql.Context, potentia
 		return 0, sql.ErrNoAutoIncrementCol
 	}
 
-	ed, err := t.getTableEditor(ctx)
+	// This only reads the tracker, so it doesn't take a table writer that would then need closing.
+	ait, err := dsess.GetAutoIncrementTracker(ctx, t.db.gs)
 	if err != nil {
 		return 0, err
 	}
-
-	if multiTableEditor, ok := ed.(fulltext.MultiTableEditor); ok {
-		return multiTableEditor.PrimaryEditor().(writer.AutoIncrementGetter).GetNextAutoIncrementValue(ctx, potentialVal)
-	} else {
-		return ed.(writer.AutoIncrementGetter).GetNextAutoIncrementValue(ctx, potentialVal)
-	}
+	return ait.Next(ctx, t.TableName(), potentialVal)
 }
 
 func (t *DoltTable) GetChecks(ctx *sql.Context) ([]sql.CheckDefinition, error) {
-	table, err := t.DoltTable(ctx)
+	table, err := t.schemaTable(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1226,6 +1424,9 @@ func checksInSchema(sch schema.Schema) []sql.CheckDefinition {
 
 // GetForeignKeyEditor implements sql.ForeignKeyTable
 func (t *WritableDoltTable) GetForeignKeyEditor(ctx *sql.Context) sql.ForeignKeyEditor {
+	if err := dsess.CheckAccessForDb(ctx, t.db, branch_control.Permissions_Write); err != nil {
+		return sqlutil.NewStaticErrorEditor(err)
+	}
 	te, err := t.getTableEditor(ctx)
 	if err != nil {
 		return sqlutil.NewStaticErrorEditor(err)
@@ -1291,7 +1492,7 @@ func (t *DoltTable) GetDeclaredForeignKeys(ctx *sql.Context) ([]sql.ForeignKeyCo
 
 // GetReferencedForeignKeys implements sql.ForeignKeyTable
 func (t *DoltTable) GetReferencedForeignKeys(ctx *sql.Context) ([]sql.ForeignKeyConstraint, error) {
-	root, err := t.getRoot(ctx)
+	root, err := t.workingRoot(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1560,22 +1761,20 @@ func (t *AlterableDoltTable) AddColumn(ctx *sql.Context, column *sql.Column, ord
 		return errors.New("adding primary keys is not supported")
 	}
 
-	nullable := NotNull
-	if col.IsNullable() {
-		nullable = Null
-	}
-
-	updatedTable, err := addColumnToTable(ctx, root, table, t.tableName, col.Tag, col.Name, col.TypeInfo, nullable, column.Default, col.Comment, order)
+	updatedTable, err := addColumnToTable(ctx, root, table, t.tableName, col, order)
 	if err != nil {
 		return err
 	}
 
 	if column.AutoIncrement {
-		ait, err := t.db.gs.AutoIncrementTracker(ctx)
+		ait, err := dsess.GetAutoIncrementTracker(ctx, t.db.gs)
 		if err != nil {
 			return err
 		}
-		ait.AddNewTable(t.tableName)
+		err = ait.AddNewRelation(ctx, t.TableName(), doltdb.AutoIncrementState(1))
+		if err != nil {
+			return err
+		}
 	}
 
 	newRoot, err := root.PutTable(ctx, t.TableName(), updatedTable)
@@ -1623,6 +1822,12 @@ func (t *AlterableDoltTable) columnChangeRequiresRewrite(oldColumn *sql.Column, 
 		panic(err) // should be impossible, we check compatibility before this point
 	}
 
+	if extendedTypeChanged(existingCol.TypeInfo, newCol.TypeInfo) {
+		// Values of an extended type are encoded according to their type, so every value must be rewritten when the
+		// type changes.
+		return true
+	}
+
 	if !existingCol.TypeInfo.Equals(newCol.TypeInfo) {
 		if schema.IsColSpatialType(newCol) {
 			// TODO: we need to do this because some spatial type changes require a full table check, but not all.
@@ -1637,6 +1842,15 @@ func (t *AlterableDoltTable) columnChangeRequiresRewrite(oldColumn *sql.Column, 
 	}
 
 	return false
+}
+
+// extendedTypeChanged returns whether either of the given types is an extended type, and the types differ.
+func extendedTypeChanged(oldTI, newTI typeinfo.TypeInfo) bool {
+	if oldTI.NomsKind() != types.ExtendedKind && newTI.NomsKind() != types.ExtendedKind {
+		return false
+	}
+
+	return !oldTI.ToSqlType().Equals(newTI.ToSqlType())
 }
 
 func isColumnDrop(oldSchema sql.PrimaryKeySchema, newSchema sql.PrimaryKeySchema) bool {
@@ -1688,7 +1902,10 @@ func (t *AlterableDoltTable) RewriteInserter(
 		return nil, fmt.Errorf("database %s not found in session", t.db.Name())
 	}
 
-	ws := dbState.WorkingSet()
+	ws, err := dbState.WorkingSet(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if ws == nil {
 		return nil, doltdb.ErrOperationNotSupportedInDetachedHead
 	}
@@ -1720,10 +1937,23 @@ func (t *AlterableDoltTable) RewriteInserter(
 	newSch = schema.CopyChecksConstraints(oldSch, newSch)
 
 	isModifyColumn := newColumn != nil && oldColumn != nil
+	var fkc *doltdb.ForeignKeyCollection
 	if isColumnDrop(oldSchema, newSchema) {
 		newSch, err = dropIndexesOnDroppedColumn(newSch, oldSch, oldSchema, newSchema, err)
 		if err != nil {
 			return nil, err
+		}
+		fkc, err = ws.WorkingRoot().GetForeignKeyCollection(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var fkcChanged bool
+		fkc, fkcChanged, err = rebindForeignKeyIndexes(t.TableName(), newSch, fkc)
+		if err != nil {
+			return nil, err
+		}
+		if !fkcChanged {
+			fkc = nil
 		}
 	} else if isModifyColumn {
 		newSch, err = modifyIndexesForTableRewrite(ctx, oldSch, oldColumn, newColumn, newSch)
@@ -1749,42 +1979,54 @@ func (t *AlterableDoltTable) RewriteInserter(
 		}
 	}
 
-	// If we have an auto increment column, we need to set it here before we begin the rewrite process (it may have changed)
-	err = newSch.GetAllCols().Iter(func(tag uint64, col schema.Column) (stop bool, err error) {
-		if col.AutoIncrement {
-			t.autoIncCol = col
-			return true, nil
-		}
-		return false, nil
-	})
+	rewrittenTable, err := emptyTableWithSchema(ctx, dt, newSch)
 	if err != nil {
 		return nil, err
 	}
 
-	// Grab the next auto_increment value before we call truncate, since truncate will delete the table
-	// and clear out the auto_increment tracking for this table.
-	var nextAutoIncValue uint64
+	ait, err := dsess.GetAutoIncrementTracker(ctx, t.db.gs)
+	if err != nil {
+		return nil, err
+	}
+
+	t.autoIncCol, _ = schema.GetAutoIncrementColumn(newSch)
 	if t.autoIncCol.AutoIncrement {
-		nextAutoIncValue, err = t.PeekNextAutoIncrementValue(ctx)
+		if schema.HasAutoIncrement(oldSch) {
+			next, err := dt.GetAutoIncrementValue(ctx)
+			if err != nil {
+				return nil, err
+			}
+			rewrittenTable, err = rewrittenTable.SetAutoIncrementValue(ctx, next)
+			if err != nil {
+				return nil, err
+			}
+			// Keep any higher value already allocated on another branch.
+			err = ait.AddNewRelation(ctx, t.TableName(), next)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			err = ait.InitSequenceForRewrite(ctx, t.TableName(), t.db.GetDoltDB(), ws.Ref(), 1)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	newRoot, err := ws.WorkingRoot().PutTable(ctx, t.TableName(), rewrittenTable)
+	if err != nil {
+		return nil, err
+	}
+	if fkc != nil {
+		newRoot, err = newRoot.PutForeignKeyCollection(ctx, fkc)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	// TODO: test for this when the table is auto increment and exists on another branch
-	dt, err = t.truncate(ctx, dt, newSch, sess)
-	if err != nil {
-		return nil, err
-	}
-
-	newRoot, err := ws.WorkingRoot().PutTable(ctx, t.TableName(), dt)
-	if err != nil {
-		return nil, err
-	}
-
 	isPrimaryKeyDrop := len(oldSchema.PkOrdinals) > 0 && len(newSchema.PkOrdinals) == 0
 	if isPrimaryKeyDrop {
-		newRoot, err = t.adjustForeignKeysForDroppedPk(ctx, t.Name(), newRoot)
+		newRoot, err = t.adjustForeignKeysForDroppedPk(ctx, t.TableName(), newRoot)
 		if err != nil {
 			return nil, err
 		}
@@ -1793,31 +2035,21 @@ func (t *AlterableDoltTable) RewriteInserter(
 	// We can't just call getTableEditor for this operation because it uses the session state, which we can't update
 	// until after the rewrite operation
 	if newSch.Indexes().ContainsFullTextIndex() {
-		return fullTextRewriteEditor(ctx, t, newSch, dt, ws, sess, dbState, newRoot)
-	}
-
-	// TODO: figure out locking. Other DBs automatically lock a table during this kind of operation, we should probably
-	//  do the same. We're messing with global auto-increment values here and it's not safe.
-	ait, err := t.db.gs.AutoIncrementTracker(ctx)
-	if err != nil {
-		return nil, err
+		return fullTextRewriteEditor(ctx, t, newSch, rewrittenTable, ws, sess, dbState, newRoot, ait)
 	}
 
 	newWs := ws.WithWorkingRoot(newRoot)
-
-	// Restore the next auto increment value, since it was cleared when we truncated the table
-	if t.autoIncCol.AutoIncrement {
-		err = t.AutoIncrementSetter(ctx).SetAutoIncrementValue(ctx, nextAutoIncValue)
-		if err != nil {
-			return nil, err
-		}
-	}
 
 	if ws := dbState.WriteSession(); ws == nil {
 		return nil, fmt.Errorf("cannot rebuild index on a headless branch")
 	}
 
-	writeSession := writer.NewWriteSession(t.db.RevisionQualifiedName(), newWs, ait, sess.SetWorkingRoot, dbState.WriteSession().GetOptions())
+	opts := dbState.WriteSession().GetOptions()
+	owner, err := sess.ForkWorkingSet(ctx, t.db.RevisionQualifiedName(), newWs, opts.TargetStaging)
+	if err != nil {
+		return nil, err
+	}
+	writeSession := writer.NewWriteSession(t.db.RevisionQualifiedName(), owner, ait, opts)
 	ed, err := writeSession.GetTableWriter(ctx, t.TableName())
 	if err != nil {
 		return nil, err
@@ -1835,6 +2067,7 @@ func fullTextRewriteEditor(
 	sess *dsess.DoltSession,
 	dbState dsess.SessionState,
 	workingRoot doltdb.RootValue,
+	ait *dsess.AutoIncrementTracker,
 ) (sql.RowInserter, error) {
 	// We need our own write session for the rewrite operation. The connection's session must continue to return rows of
 	// the table as it existed before the rewrite operation began until it completes, at which point we update the
@@ -1853,17 +2086,12 @@ func fullTextRewriteEditor(
 	}
 	newWs := ws.WithWorkingRoot(updatedRoot)
 
-	// TODO: figure out locking. Other DBs automatically lock a table during this kind of operation, we should probably
-	//  do the same. We're messing with global auto-increment values here and it's not safe.
-	ait, err := t.db.gs.AutoIncrementTracker(ctx)
+	opts := dbState.WriteSession().GetOptions()
+	owner, err := sess.ForkWorkingSet(ctx, t.db.RevisionQualifiedName(), newWs, opts.TargetStaging)
 	if err != nil {
 		return nil, err
 	}
-
-	// We need our own write session for the rewrite operation. The connection's session must continue to return rows of
-	// the table as it existed before the rewrite operation began until it completes, at which point we update the
-	// session with the rewritten table.
-	writeSession := writer.NewWriteSession(t.db.RevisionQualifiedName(), newWs, ait, sess.SetWorkingRoot, dbState.WriteSession().GetOptions())
+	writeSession := writer.NewWriteSession(t.db.RevisionQualifiedName(), owner, ait, opts)
 	parentEditor, err := writeSession.GetTableWriter(ctx, t.TableName())
 	if err != nil {
 		return nil, err
@@ -2032,6 +2260,9 @@ func modifyIndexesForTableRewrite(ctx *sql.Context, oldSch schema.Schema, oldCol
 				IsVector:           index.IsVector(),
 				IsUserDefined:      index.IsUserDefined(),
 				Comment:            index.Comment(),
+				ColumnOrders:       index.ColumnOrders(),
+				OpClasses:          index.OpClasses(),
+				NullsNotDistinct:   index.NullsNotDistinct(),
 				FullTextProperties: index.FullTextProperties(),
 				VectorProperties:   index.VectorProperties(),
 			})
@@ -2107,7 +2338,14 @@ func preserveSurvivingColumnEncodings(oldSch, newSch schema.Schema) schema.Schem
 		if oldCol.Kind != cols[i].Kind {
 			continue
 		}
-		preserved := typeinfo.PreserveAdaptiveEncoding(oldCol.TypeInfo, cols[i].TypeInfo)
+
+		// Every value is rewritten, so extended types use the default encoding of their type. Older encodings of
+		// extended types may not be able to represent every value of the type.
+		if cols[i].Kind == types.ExtendedKind {
+			continue
+		}
+
+		preserved := typeinfo.PreserveOldEncoding(oldCol.TypeInfo, cols[i].TypeInfo)
 		if preserved == cols[i].TypeInfo {
 			continue
 		}
@@ -2182,7 +2420,7 @@ func validateSchemaChange(
 	return nil
 }
 
-func (t *AlterableDoltTable) adjustForeignKeysForDroppedPk(ctx *sql.Context, tbl string, root doltdb.RootValue) (doltdb.RootValue, error) {
+func (t *AlterableDoltTable) adjustForeignKeysForDroppedPk(ctx *sql.Context, tbl doltdb.TableName, root doltdb.RootValue) (doltdb.RootValue, error) {
 	err := sql.ValidatePrimaryKeyDrop(ctx, t, t.PrimaryKeySchema(ctx))
 	if err != nil {
 		return nil, err
@@ -2198,7 +2436,7 @@ func (t *AlterableDoltTable) adjustForeignKeysForDroppedPk(ctx *sql.Context, tbl
 		return nil, err
 	}
 
-	err = fkc.UpdateIndexes(ctx, t.sch, fkcUpdates)
+	fkc, err = fkc.UpdateIndexes(ctx, t.sch, fkcUpdates)
 	if err != nil {
 		return nil, err
 	}
@@ -2249,7 +2487,12 @@ func (t *AlterableDoltTable) ModifyColumn(ctx *sql.Context, columnName string, c
 	}
 
 	if existingCol.Kind == col.Kind {
-		col.TypeInfo = typeinfo.PreserveAdaptiveEncoding(existingCol.TypeInfo, col.TypeInfo)
+		col.TypeInfo = typeinfo.PreserveOldEncoding(existingCol.TypeInfo, col.TypeInfo)
+	}
+
+	if extendedTypeChanged(existingCol.TypeInfo, col.TypeInfo) {
+		return fmt.Errorf("cannot change the type of column %s from %s to %s without rewriting the table",
+			columnName, existingCol.TypeInfo.ToSqlType().String(), col.TypeInfo.ToSqlType().String())
 	}
 
 	// TODO: move this logic into ShouldRewrite
@@ -2272,21 +2515,24 @@ func (t *AlterableDoltTable) ModifyColumn(ctx *sql.Context, columnName string, c
 			return err
 		}
 
-		updatedTable, err = updatedTable.SetAutoIncrementValue(ctx, seq)
+		updatedTable, err = updatedTable.SetAutoIncrementValue(ctx, doltdb.AutoIncrementState(seq))
 		if err != nil {
 			return err
 		}
 
-		ait, err := t.db.gs.AutoIncrementTracker(ctx)
+		ait, err := dsess.GetAutoIncrementTracker(ctx, t.db.gs)
 		if err != nil {
 			return err
 		}
 
 		// TODO: this isn't transactional, and it should be (but none of the auto increment tracking is)
-		ait.AddNewTable(t.tableName)
+		err = ait.AddNewRelation(ctx, t.TableName(), doltdb.AutoIncrementState(1))
+		if err != nil {
+			return err
+		}
 		// Since this is a new auto increment table, we don't need to exclude the current working set from consideration
 		// when computing its new sequence value, hence the empty ref
-		_, err = ait.Set(ctx, t.tableName, updatedTable, ref.WorkingSetRef{}, seq)
+		_, err = ait.Set(ctx, t.TableName(), updatedTable, ref.WorkingSetRef{}, doltdb.AutoIncrementState(seq))
 		if err != nil {
 			return err
 		}
@@ -2297,7 +2543,7 @@ func (t *AlterableDoltTable) ModifyColumn(ctx *sql.Context, columnName string, c
 		// TODO: this isn't transactional, and it should be
 		sess := dsess.DSessFromSess(ctx.Session)
 		ddb, _ := sess.GetDoltDB(ctx, t.db.RevisionQualifiedName())
-		err = t.db.removeTableFromAutoIncrementTracker(ctx, t.Name(), ddb, ws.Ref())
+		err = t.db.removeTableFromAutoIncrementTracker(ctx, t.TableName(), ddb, ws.Ref())
 		if err != nil {
 			return err
 		}
@@ -2337,7 +2583,7 @@ func (t *AlterableDoltTable) getFirstAutoIncrementValue(
 
 	// Note that we aren't calling the public PartitionRows, because it always gets the table data from the session
 	// root, which hasn't been updated yet
-	rowIter, err := partitionRows(ctx, table, t.projectedCols, index.SinglePartition{RowData: rowData})
+	rowIter, err := partitionRows(ctx, table, t.projectedCols, index.SinglePartition{RowData: rowData}, sql.ColSet{})
 	if err != nil {
 		return 0, err
 	}
@@ -2362,7 +2608,7 @@ func (t *AlterableDoltTable) getFirstAutoIncrementValue(
 		}
 	}
 
-	seq, err := dsess.CoerceAutoIncrementValue(ctx, initialValue)
+	seq, err := doltdb.CoerceAutoIncrementValue(ctx, initialValue)
 	if err != nil {
 		return 0, err
 	}
@@ -2400,13 +2646,20 @@ func (t *AlterableDoltTable) CreateIndex(ctx *sql.Context, idx sql.IndexDef) err
 		return err
 	}
 	if idx.Constraint != sql.IndexConstraint_None && idx.Constraint != sql.IndexConstraint_Unique && idx.Constraint != sql.IndexConstraint_Spatial && idx.Constraint != sql.IndexConstraint_Vector {
-		return fmt.Errorf("only the following types of index constraints are supported: none, unique, spatial")
+		return fmt.Errorf("only the following types of index constraints are supported: none, unique, spatial, vector")
 	}
 
 	var vectorProperties schema.VectorProperties
 	if idx.Constraint == sql.IndexConstraint_Vector {
+		if schema.IsKeyless(t.sch) {
+			return fmt.Errorf("vector indexes on keyless tables are not supported")
+		}
+		distanceType := idx.VectorProperties.DistanceType
+		if distanceType == nil {
+			distanceType = vector.DistanceL2Squared{}
+		}
 		vectorProperties = schema.VectorProperties{
-			DistanceType: vector.DistanceL2Squared{},
+			DistanceType: distanceType,
 		}
 	}
 	return t.createIndex(ctx, idx, fulltext.KeyColumns{}, fulltext.IndexTableNames{}, vectorProperties)
@@ -2469,6 +2722,10 @@ func (t *AlterableDoltTable) RenameIndex(ctx *sql.Context, fromIndexName string,
 	if err != nil {
 		return err
 	}
+	root, err = t.updateForeignKeyIndexNames(ctx, root, fromIndexName, toIndexName)
+	if err != nil {
+		return err
+	}
 	newRoot, err := root.PutTable(ctx, t.TableName(), newTable)
 	if err != nil {
 		return err
@@ -2516,16 +2773,23 @@ func (t *AlterableDoltTable) createIndex(ctx *sql.Context, idx sql.IndexDef, key
 	var predicateStr string
 	if idx.Predicate != nil {
 		predicateStr = idx.Predicate.String()
+		idx.Predicate, err = expranalysis.ResolveExpression(ctx, t.TableName(), predicateStr)
+		if err != nil {
+			return fmt.Errorf("failed to resolve partial index predicate: %w", err)
+		}
 	}
 
 	idxProperties := schema.IndexProperties{
-		IsUnique:      idx.Constraint == sql.IndexConstraint_Unique,
-		IsSpatial:     idx.Constraint == sql.IndexConstraint_Spatial,
-		IsFullText:    idx.Constraint == sql.IndexConstraint_Fulltext,
-		IsVector:      idx.Constraint == sql.IndexConstraint_Vector,
-		IsUserDefined: true,
-		Comment:       idx.Comment,
-		Predicate:     predicateStr,
+		IsUnique:         idx.Constraint == sql.IndexConstraint_Unique,
+		IsSpatial:        idx.Constraint == sql.IndexConstraint_Spatial,
+		IsFullText:       idx.Constraint == sql.IndexConstraint_Fulltext,
+		IsVector:         idx.Constraint == sql.IndexConstraint_Vector,
+		IsUserDefined:    true,
+		Comment:          idx.Comment,
+		Predicate:        predicateStr,
+		ColumnOrders:     idx.ColumnOrders(),
+		OpClasses:        idx.OpClasses(),
+		NullsNotDistinct: idx.NullsNotDistinct,
 		FullTextProperties: schema.FullTextProperties{
 			ConfigTable:      tableNames.Config,
 			PositionTable:    tableNames.Position,
@@ -2548,25 +2812,7 @@ func (t *AlterableDoltTable) createIndex(ctx *sql.Context, idx sql.IndexDef, key
 		return err
 	}
 	if ret.OldIndex != nil && ret.OldIndex != ret.NewIndex { // old index was replaced, so we update foreign keys
-		fkc, err := root.GetForeignKeyCollection(ctx)
-		if err != nil {
-			return err
-		}
-		for _, fk := range fkc.AllKeys() {
-			newFk := fk
-			if t.TableName() == fk.TableName && fk.TableIndex == ret.OldIndex.Name() {
-				newFk.TableIndex = ret.NewIndex.Name()
-			}
-			if t.TableName() == fk.ReferencedTableName && fk.ReferencedTableIndex == ret.OldIndex.Name() {
-				newFk.ReferencedTableIndex = ret.NewIndex.Name()
-			}
-			fkc.RemoveKeys(fk)
-			err = fkc.AddKeys(newFk)
-			if err != nil {
-				return err
-			}
-		}
-		root, err = root.PutForeignKeyCollection(ctx, fkc)
+		root, err = t.updateForeignKeyIndexNames(ctx, root, ret.OldIndex.Name(), ret.NewIndex.Name())
 		if err != nil {
 			return err
 		}
@@ -2581,6 +2827,36 @@ func (t *AlterableDoltTable) createIndex(ctx *sql.Context, idx sql.IndexDef, key
 		return err
 	}
 	return t.updateFromRoot(ctx, newRoot)
+}
+
+// updateForeignKeyIndexNames replaces the old index name with the new one in every foreign key that uses this table's
+// index.
+func (t *AlterableDoltTable) updateForeignKeyIndexNames(ctx *sql.Context, root doltdb.RootValue, oldIndexName string, newIndexName string) (doltdb.RootValue, error) {
+	fkc, err := root.GetForeignKeyCollection(ctx)
+	if err != nil {
+		return nil, err
+	}
+	renamed := fkc.Builder()
+	for _, fk := range fkc.AllKeys() {
+		usesTableIndex := t.TableName() == fk.TableName && strings.EqualFold(fk.TableIndex, oldIndexName)
+		usesReferencedTableIndex := t.TableName() == fk.ReferencedTableName && strings.EqualFold(fk.ReferencedTableIndex, oldIndexName)
+		if !usesTableIndex && !usesReferencedTableIndex {
+			continue
+		}
+		newFk := fk
+		if usesTableIndex {
+			newFk.TableIndex = newIndexName
+		}
+		if usesReferencedTableIndex {
+			newFk.ReferencedTableIndex = newIndexName
+		}
+		renamed.RemoveKeys(fk)
+		err = renamed.AddKeys(newFk)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return root.PutForeignKeyCollection(ctx, renamed.Build())
 }
 
 // createForeignKey creates a doltdb.ForeignKey from a sql.ForeignKeyConstraint
@@ -2707,12 +2983,17 @@ func (t *WritableDoltTable) createForeignKey(
 		refTableIndexName = refTableIndex.Name()
 	}
 
+	parentSchema := sqlFk.ParentSchema
+	if sqlFk.IsSelfReferential() && parentSchema == "" {
+		parentSchema = t.db.SchemaName()
+	}
+
 	return doltdb.ForeignKey{
 		Name:                   sqlFk.Name,
 		TableName:              doltdb.TableName{Name: sqlFk.Table, Schema: t.db.SchemaName()},
 		TableIndex:             tableIndexName,
 		TableColumns:           colTags,
-		ReferencedTableName:    doltdb.TableName{Name: sqlFk.ParentTable, Schema: sqlFk.ParentSchema},
+		ReferencedTableName:    doltdb.TableName{Name: sqlFk.ParentTable, Schema: parentSchema},
 		ReferencedTableIndex:   refTableIndexName,
 		ReferencedTableColumns: refColTags,
 		OnUpdate:               onUpdateRefAction,
@@ -2807,7 +3088,7 @@ func (t *AlterableDoltTable) AddForeignKey(ctx *sql.Context, sqlFk sql.ForeignKe
 		return err
 	}
 
-	err = fkc.AddKeys(doltFk)
+	fkc, err = fkc.AddKeys(doltFk)
 	if err != nil {
 		return err
 	}
@@ -2836,7 +3117,12 @@ func (t *AlterableDoltTable) DropForeignKey(ctx *sql.Context, fkName string, tab
 	if err != nil {
 		return err
 	}
-	if !fkc.RemoveKeyByName(fkName, doltdb.TableName{Name: tableName, Schema: schemaName}) {
+	// The engine doesn't always supply a schema name. A foreign key is declared in the schema of its table, so use that.
+	if schemaName == "" {
+		schemaName = t.db.Schema()
+	}
+	fkc, removed := fkc.RemoveKeyByName(fkName, doltdb.TableName{Name: tableName, Schema: schemaName})
+	if !removed {
 		return sql.ErrForeignKeyNotFound.New(fkName, t.tableName)
 	}
 	newRoot, err := root.PutForeignKeyCollection(ctx, fkc)
@@ -2878,14 +3164,25 @@ func (t *WritableDoltTable) UpdateForeignKey(ctx *sql.Context, fkName string, sq
 	}
 	tblName := doltdb.TableName{Name: sqlFk.Table, Schema: schemaName}
 
-	doltFk, ok := fkc.GetByNameCaseInsensitive(fkName, tblName)
+	// sqlFk.Table may already be the table's new name when this call is part of a rename (the rename itself is
+	// applied afterward), so look up the existing entry by the table's current name, not sqlFk.Table.
+	currentTblName := t.TableName()
+	doltFk, ok := fkc.GetByNameCaseInsensitive(fkName, currentTblName)
 	if !ok {
 		return sql.ErrForeignKeyNotFound.New(fkName, t.tableName)
 	}
-	fkc.RemoveKeyByName(doltFk.Name, tblName)
+	fkc, _ = fkc.RemoveKeyByName(doltFk.Name, currentTblName)
+	parentSchema := sqlFk.ParentSchema
+	if parentSchema == "" {
+		parentSchema = doltFk.ReferencedTableName.Schema
+	}
+	if parentSchema == "" {
+		parentSchema = schemaName
+	}
+
 	doltFk.Name = sqlFk.Name
 	doltFk.TableName = tblName
-	doltFk.ReferencedTableName = doltdb.TableName{Name: sqlFk.ParentTable, Schema: schemaName}
+	doltFk.ReferencedTableName = doltdb.TableName{Name: sqlFk.ParentTable, Schema: parentSchema}
 	doltFk.UnresolvedFKDetails.TableColumns = sqlFk.Columns
 	doltFk.UnresolvedFKDetails.ReferencedTableColumns = sqlFk.ParentColumns
 
@@ -2905,7 +3202,7 @@ func (t *WritableDoltTable) UpdateForeignKey(ctx *sql.Context, fkName string, sq
 	doltFk.IsNotValid = sqlFk.IsNotValid
 	doltFk.MatchType = doltdb.ForeignKeyMatchType(sqlFk.MatchType)
 
-	err = fkc.AddKeys(doltFk)
+	fkc, err = fkc.AddKeys(doltFk)
 	if err != nil {
 		return err
 	}
@@ -2922,6 +3219,9 @@ func (t *WritableDoltTable) UpdateForeignKey(ctx *sql.Context, fkName string, sq
 
 // CreateIndexForForeignKey implements sql.ForeignKeyTable
 func (t *AlterableDoltTable) CreateIndexForForeignKey(ctx *sql.Context, idx sql.IndexDef) error {
+	if err := dsess.CheckAccessForDb(ctx, t.db, branch_control.Permissions_Write); err != nil {
+		return err
+	}
 	if idx.Constraint != sql.IndexConstraint_None && idx.Constraint != sql.IndexConstraint_Unique && idx.Constraint != sql.IndexConstraint_Spatial {
 		return fmt.Errorf("only the following types of index constraints are supported for foreign keys: none, unique, spatial")
 	}
@@ -3000,8 +3300,9 @@ func (t *AlterableDoltTable) dropIndex(ctx *sql.Context, indexName string) (*dol
 	if err != nil {
 		return nil, nil, err
 	}
+	rebound := fkc.Builder()
 	for _, fk := range fkc.AllKeys() {
-		if fk.ReferencedTableIndex != oldIdx.Name() {
+		if !fk.ReferencedTableName.EqualFold(t.TableName()) || fk.ReferencedTableIndex != oldIdx.Name() {
 			continue
 		}
 		// get column names from tags in foreign key
@@ -3021,13 +3322,13 @@ func (t *AlterableDoltTable) dropIndex(ctx *sql.Context, indexName string) (*dol
 			// if a replacement index wasn't found; it matched on primary key, so use empty string
 			newFk.ReferencedTableIndex = ""
 		}
-		fkc.RemoveKeys(fk)
-		err = fkc.AddKeys(newFk)
+		rebound.RemoveKeys(fk)
+		err = rebound.AddKeys(newFk)
 		if err != nil {
 			return nil, nil, err
 		}
 	}
-	root, err = root.PutForeignKeyCollection(ctx, fkc)
+	root, err = root.PutForeignKeyCollection(ctx, rebound.Build())
 	if err != nil {
 		return nil, nil, err
 	}

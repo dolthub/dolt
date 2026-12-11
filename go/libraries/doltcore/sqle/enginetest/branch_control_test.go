@@ -27,6 +27,7 @@ import (
 	"gopkg.in/src-d/go-errors.v1"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/branch_control"
+	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
 )
 
 // BranchControlTest is used to define a test using the branch control system. The root account is used with any queries
@@ -75,6 +76,31 @@ var TestUserSetUpScripts = []string{
 	"CALL DOLT_BRANCH('other');",
 }
 
+// foreignKeySetUpScript creates tables with foreign keys on main. Writes to any table in a foreign key relationship are
+// routed through GetForeignKeyEditor rather than the table's Inserter/Updater/Deleter, so these tables exercise that path.
+var foreignKeySetUpScript = []string{
+	"CREATE TABLE parent (id BIGINT PRIMARY KEY, v BIGINT);",
+	"CREATE TABLE child (id BIGINT PRIMARY KEY, parent_id BIGINT, FOREIGN KEY (parent_id) REFERENCES parent(id) ON DELETE CASCADE ON UPDATE CASCADE);",
+	"CREATE TABLE rparent (id BIGINT PRIMARY KEY);",
+	"CREATE TABLE rchild (id BIGINT PRIMARY KEY, pid BIGINT, v BIGINT, FOREIGN KEY (pid) REFERENCES rparent(id) ON DELETE RESTRICT);",
+	"CREATE TABLE tree (id BIGINT PRIMARY KEY, parent_id BIGINT, FOREIGN KEY (parent_id) REFERENCES tree(id) ON DELETE CASCADE);",
+	"INSERT INTO parent VALUES (1, 1), (2, 2), (3, 3);",
+	"INSERT INTO child VALUES (10, 1), (30, 3);",
+	"INSERT INTO rparent VALUES (1), (2);",
+	"INSERT INTO rchild VALUES (1, 1, 1);",
+	"INSERT INTO tree VALUES (1, NULL), (2, 1);",
+}
+
+// otherForeignKeySetUpScript creates tables with foreign keys on the "other" branch.
+var otherForeignKeySetUpScript = []string{
+	"CALL DOLT_CHECKOUT('other');",
+	"CREATE TABLE parent (id BIGINT PRIMARY KEY, v BIGINT);",
+	"CREATE TABLE child (id BIGINT PRIMARY KEY, parent_id BIGINT, FOREIGN KEY (parent_id) REFERENCES parent(id) ON DELETE CASCADE ON UPDATE CASCADE);",
+	"INSERT INTO parent VALUES (1, 1), (2, 2), (3, 3);",
+	"INSERT INTO child VALUES (10, 1), (30, 3);",
+	"CALL DOLT_CHECKOUT('main');",
+}
+
 var BranchControlBlockTests = []BranchControlBlockTest{
 	{
 		Name:        "INSERT",
@@ -102,6 +128,13 @@ var BranchControlBlockTests = []BranchControlBlockTest{
 		ExpectedErr: branch_control.ErrIncorrectPermissions,
 	},
 	{
+		// A no-op UPDATE never calls RowUpdater.Update, so the permission error
+		// must still surface when the statement editor is closed.
+		Name:        "no-op UPDATE",
+		Query:       "UPDATE test SET v1 = v1 WHERE pk = 1;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
 		Name:        "DELETE",
 		Query:       "DELETE FROM test WHERE pk >= 0;",
 		ExpectedErr: branch_control.ErrIncorrectPermissions,
@@ -109,6 +142,13 @@ var BranchControlBlockTests = []BranchControlBlockTest{
 	{
 		Name:        "DELETE from branch table",
 		Query:       "DELETE FROM `mydb/other`.test WHERE pk >= 0;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		// A DELETE that matches no rows never calls RowDeleter.Delete, so the
+		// permission error must still surface when the statement editor is closed.
+		Name:        "DELETE without matching rows",
+		Query:       "DELETE FROM test WHERE pk = 0;",
 		ExpectedErr: branch_control.ErrIncorrectPermissions,
 	},
 	{
@@ -378,6 +418,21 @@ var BranchControlBlockTests = []BranchControlBlockTest{
 		ExpectedErr: branch_control.ErrCannotDeleteBranch,
 	},
 	{
+		Name:        "DOLT_BRANCH Force Create",
+		Query:       "CALL DOLT_BRANCH('-f', 'other', 'HEAD');",
+		ExpectedErr: branch_control.ErrCannotDeleteBranch,
+	},
+	{
+		Name:        "DOLT_BRANCH Force Orphan",
+		Query:       "CALL DOLT_BRANCH('--orphan', '-f', 'other');",
+		ExpectedErr: branch_control.ErrCannotDeleteBranch,
+	},
+	{
+		Name:        "DOLT_CHECKOUT Force Create",
+		Query:       "CALL DOLT_CHECKOUT('-B', 'other', 'HEAD');",
+		ExpectedErr: branch_control.ErrCannotDeleteBranch,
+	},
+	{
 		Name:        "DOLT_BRANCH Delete",
 		Query:       "CALL DOLT_BRANCH('-d', 'other');",
 		ExpectedErr: branch_control.ErrCannotDeleteBranch,
@@ -425,6 +480,102 @@ var BranchControlBlockTests = []BranchControlBlockTest{
 	{
 		Name:        "DOLT_VERIFY_CONSTRAINTS",
 		Query:       "CALL DOLT_VERIFY_CONSTRAINTS('-a');",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "DELETE on FK parent",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "DELETE FROM parent WHERE id = 2;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "DELETE on FK parent with ON DELETE CASCADE",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "DELETE FROM parent WHERE id = 3;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "DELETE on FK parent without matching rows",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "DELETE FROM parent WHERE id = 999;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "DELETE on FK parent with ON DELETE RESTRICT",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "DELETE FROM rparent WHERE id = 2;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "DELETE JOIN on FK parent and child",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "DELETE parent, child FROM parent JOIN child ON child.parent_id = parent.id WHERE parent.id = 3;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "UPDATE on FK parent with ON UPDATE CASCADE",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "UPDATE parent SET id = 100 WHERE id = 1;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "no-op UPDATE on FK parent",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "UPDATE parent SET v = v WHERE id = 1;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "INSERT on FK child",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "INSERT INTO child VALUES (20, 1);",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "INSERT SELECT on FK child",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "INSERT INTO child SELECT 40, id FROM parent WHERE id = 1;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "UPDATE on FK child",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "UPDATE child SET parent_id = 3 WHERE id = 10;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "UPDATE JOIN on FK child",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "UPDATE child c JOIN parent p ON c.parent_id = p.id SET c.parent_id = 3 WHERE p.id = 1;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "REPLACE on FK child",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "REPLACE INTO child VALUES (10, 3);",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "INSERT ON DUPLICATE KEY UPDATE on FK child",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "INSERT INTO child VALUES (10, 3) ON DUPLICATE KEY UPDATE parent_id = 3;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "INSERT on self-referential FK table",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "INSERT INTO tree VALUES (3, 1);",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "DELETE on self-referential FK table",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "DELETE FROM tree WHERE id = 1;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "ALTER TABLE ADD FOREIGN KEY",
+		SetUpScript: foreignKeySetUpScript,
+		Query:       "ALTER TABLE rchild ADD CONSTRAINT fk_new FOREIGN KEY (v) REFERENCES parent(id);",
 		ExpectedErr: branch_control.ErrIncorrectPermissions,
 	},
 }
@@ -642,9 +793,87 @@ var BranchControlOtherDbBlockTests = []BranchControlBlockTest{
 		Query:       "DROP TABLE `mydb/other`.test;",
 		ExpectedErr: branch_control.ErrIncorrectPermissions,
 	},
+	{
+		Name:        "DELETE on FK parent",
+		SetUpScript: otherForeignKeySetUpScript,
+		Query:       "DELETE FROM `mydb/other`.parent WHERE id = 2;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "DELETE on FK parent with ON DELETE CASCADE",
+		SetUpScript: otherForeignKeySetUpScript,
+		Query:       "DELETE FROM `mydb/other`.parent WHERE id = 3;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "UPDATE on FK parent with ON UPDATE CASCADE",
+		SetUpScript: otherForeignKeySetUpScript,
+		Query:       "UPDATE `mydb/other`.parent SET id = 100 WHERE id = 1;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "INSERT on FK child",
+		SetUpScript: otherForeignKeySetUpScript,
+		Query:       "INSERT INTO `mydb/other`.child VALUES (20, 1);",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "UPDATE on FK child",
+		SetUpScript: otherForeignKeySetUpScript,
+		Query:       "UPDATE `mydb/other`.child SET parent_id = 3 WHERE id = 10;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "REPLACE on FK child",
+		SetUpScript: otherForeignKeySetUpScript,
+		Query:       "REPLACE INTO `mydb/other`.child VALUES (10, 3);",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "INSERT ON DUPLICATE KEY UPDATE on FK child",
+		SetUpScript: otherForeignKeySetUpScript,
+		Query:       "INSERT INTO `mydb/other`.child VALUES (10, 3) ON DUPLICATE KEY UPDATE parent_id = 3;",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
 }
 
 var BranchControlTests = []BranchControlTest{
+	{
+		Name: "Namespace entries block dolt_checkout from creating a branch",
+		SetUpScript: []string{
+			"DELETE FROM dolt_branch_control WHERE user = '%';",
+			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
+			"CREATE USER testuser@localhost;",
+			"GRANT ALL ON *.* TO testuser@localhost;",
+			"INSERT INTO dolt_branch_namespace_control VALUES ('%', 'locked%', 'root', 'localhost');",
+		},
+		Assertions: []BranchControlTestAssertion{
+			{
+				User:        "testuser",
+				Host:        "localhost",
+				Query:       "CALL DOLT_CHECKOUT('-b', 'lockedbranch');",
+				ExpectedErr: branch_control.ErrCannotCreateBranch,
+			},
+			{
+				User:        "testuser",
+				Host:        "localhost",
+				Query:       "CALL DOLT_CHECKOUT('-B', 'lockedbranch');",
+				ExpectedErr: branch_control.ErrCannotCreateBranch,
+			},
+			{
+				User:     "testuser",
+				Host:     "localhost",
+				Query:    "SELECT name FROM dolt_branches WHERE name LIKE 'locked%';",
+				Expected: []sql.Row{},
+			},
+			{
+				User:     "testuser",
+				Host:     "localhost",
+				Query:    "CALL DOLT_CHECKOUT('-b', 'openbranch');",
+				Expected: []sql.Row{{0, "Switched to branch 'openbranch'"}},
+			},
+		},
+	},
 	{
 		Name: "Namespace entries block",
 		SetUpScript: []string{
@@ -1159,6 +1388,115 @@ var BranchControlTests = []BranchControlTest{
 		},
 	},
 	{
+		Name: "Rebase working branch requires permissions on the rebased branch",
+		SetUpScript: []string{
+			"DELETE FROM dolt_branch_control WHERE user = '%';",
+			"INSERT INTO dolt_branch_control VALUES ('%','%','root','%','admin');",
+			"CREATE USER alice@localhost;",
+			"GRANT ALL ON *.* TO alice@localhost;",
+			"CREATE USER bob@localhost;",
+			"GRANT ALL ON *.* TO bob@localhost;",
+			"INSERT INTO dolt_branch_control VALUES ('%','main','alice','%','write');",
+			// bob can write every branch except main.
+			"INSERT INTO dolt_branch_control VALUES ('%','%','bob','%','write');",
+			"INSERT INTO dolt_branch_control VALUES ('%','main','bob','%','read');",
+			"CREATE TABLE t (pk int primary key);",
+			"CALL dolt_commit('-Am', 'base');",
+			"INSERT INTO t VALUES (1);",
+			"CALL dolt_commit('-am', 'c1');",
+			"INSERT INTO t VALUES (2);",
+			"CALL dolt_commit('-am', 'c2');",
+		},
+		Assertions: []BranchControlTestAssertion{
+			{
+				User:  "alice",
+				Host:  "localhost",
+				Query: "CALL dolt_rebase('-i', 'HEAD~2');",
+				Expected: []sql.Row{
+					{0, "interactive rebase started on branch dolt_rebase_main; adjust the rebase plan in the dolt_rebase table, then continue rebasing by calling dolt_rebase('--continue')"},
+				},
+			},
+			{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "SELECT count(*) FROM dolt_rebase WHERE action = 'pick';",
+				Expected: []sql.Row{{2}},
+			},
+			{
+				User:        "bob",
+				Host:        "localhost",
+				Query:       "UPDATE dolt_rebase SET action = 'drop';",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "bob",
+				Host:        "localhost",
+				Query:       "DELETE FROM dolt_rebase;",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "bob",
+				Host:        "localhost",
+				Query:       "CALL dolt_commit('--allow-empty', '-m', 'bob');",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "bob",
+				Host:        "localhost",
+				Query:       "CALL dolt_rebase('--continue');",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "bob",
+				Host:        "localhost",
+				Query:       "CALL dolt_rebase('--abort');",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "bob",
+				Host:        "localhost",
+				Query:       "CALL dolt_branch('-D', 'dolt_rebase_main');",
+				ExpectedErr: branch_control.ErrCannotDeleteBranch,
+			},
+			{
+				User:        "bob",
+				Host:        "localhost",
+				Query:       "CALL dolt_branch('-f', '-m', 'dolt_rebase_main', 'renamed');",
+				ExpectedErr: branch_control.ErrCannotDeleteBranch,
+			},
+			{
+				User:        "bob",
+				Host:        "localhost",
+				Query:       "CALL dolt_branch('-f', '-c', 'main', 'dolt_rebase_main');",
+				ExpectedErr: branch_control.ErrCannotDeleteBranch,
+			},
+			{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "SELECT count(*) FROM dolt_rebase WHERE action = 'pick';",
+				Expected: []sql.Row{{2}},
+			},
+			{
+				User:     "alice",
+				Host:     "localhost",
+				Query:    "UPDATE dolt_rebase SET action = 'reword', commit_message = 'c2 reworded' WHERE commit_message = 'c2';",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, Info: plan.UpdateInfo{Matched: 1, Updated: 1}}}},
+			},
+			{
+				User:     "alice",
+				Host:     "localhost",
+				Query:    "CALL dolt_rebase('--continue');",
+				Expected: []sql.Row{{0, "Successfully rebased and updated refs/heads/main"}},
+			},
+			{
+				User:     "alice",
+				Host:     "localhost",
+				Query:    "SELECT message FROM dolt_log LIMIT 2;",
+				Expected: []sql.Row{{"c2 reworded"}, {"c1"}},
+			},
+		},
+	},
+	{
 		Name: "Creating branch creates new entry",
 		SetUpScript: []string{
 			"DELETE FROM dolt_branch_control WHERE user = '%';",
@@ -1270,11 +1608,447 @@ var BranchControlTests = []BranchControlTest{
 		},
 	},
 	{
+		Name: "Recreated branch does not inherit the entries of a deleted branch",
+		SetUpScript: []string{
+			"DELETE FROM dolt_branch_control WHERE user = '%';",
+			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
+			"CREATE TABLE test (pk BIGINT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'setup');",
+			"CREATE USER alice@localhost;",
+			"GRANT ALL ON *.* TO alice@localhost;",
+			"CREATE USER bob@localhost;",
+			"GRANT ALL ON *.* TO bob@localhost;",
+		},
+		Assertions: []BranchControlTestAssertion{
+			{
+				User:     "alice",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('feat');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				User:     "alice",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('-D', 'feat');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_branch_control WHERE branch = 'feat';",
+				Expected: []sql.Row{},
+			},
+			{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('feat');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query: "SELECT * FROM dolt_branch_control WHERE branch = 'feat';",
+				Expected: []sql.Row{
+					{"mydb", "feat", "bob", "localhost", "admin"},
+				},
+			},
+			{
+				User:        "alice",
+				Host:        "localhost",
+				Query:       "INSERT INTO `mydb/feat`.test VALUES (1);",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "alice",
+				Host:        "localhost",
+				Query:       "CALL DOLT_BRANCH('-D', 'feat');",
+				ExpectedErr: branch_control.ErrCannotDeleteBranch,
+			},
+			{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('-m', 'feat', 'feat2');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query: "SELECT * FROM dolt_branch_control WHERE branch LIKE 'feat%';",
+				Expected: []sql.Row{
+					{"mydb", "feat2", "bob", "localhost", "admin"},
+				},
+			},
+		},
+	},
+	{
+		Name: "Recreated branches do not keep the entries of deleted branches",
+		SetUpScript: []string{
+			"DELETE FROM dolt_branch_control WHERE user = '%';",
+			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
+			"CREATE TABLE test (pk BIGINT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'setup');",
+			"CALL DOLT_BRANCH('src');",
+			"CREATE USER alice@localhost;",
+			"GRANT ALL ON *.* TO alice@localhost;",
+			"CREATE USER bob@localhost;",
+			"GRANT ALL ON *.* TO bob@localhost;",
+			"INSERT INTO dolt_branch_control VALUES ('%', 'src', 'bob', 'localhost', 'write');",
+			"CALL DOLT_BRANCH('b1');",
+			"CALL DOLT_BRANCH('b2');",
+			"CALL DOLT_BRANCH('b3');",
+			"CALL DOLT_BRANCH('b4');",
+			"INSERT INTO dolt_branch_control VALUES ('mydb', 'b1', 'alice', 'localhost', 'admin');",
+			"INSERT INTO dolt_branch_control VALUES ('mydb', 'b2', 'alice', 'localhost', 'admin');",
+			"INSERT INTO dolt_branch_control VALUES ('mydb', 'b3', 'alice', 'localhost', 'admin');",
+			"INSERT INTO dolt_branch_control VALUES ('mydb', 'b4', 'alice', 'localhost', 'admin');",
+			"INSERT INTO dolt_branch_control VALUES ('mydb', 'b1', 'carol', 'localhost', 'write');",
+			// Entries for patterns do not refer to any one branch, so they are kept.
+			"INSERT INTO dolt_branch_control VALUES ('%', 'b1', 'alice', 'localhost', 'admin');",
+			"CALL DOLT_BRANCH('-D', 'b1');",
+			"CALL DOLT_BRANCH('-D', 'b2');",
+			"CALL DOLT_BRANCH('-D', 'b3');",
+			"CALL DOLT_BRANCH('-D', 'b4');",
+		},
+		Assertions: []BranchControlTestAssertion{
+			{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('b1');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('-c', 'src', 'b2');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "CALL DOLT_CHECKOUT('-b', 'b3');",
+				Expected: []sql.Row{{0, "Switched to branch 'b3'"}},
+			},
+			{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('-m', 'src', 'b4');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query: "SELECT * FROM dolt_branch_control WHERE branch LIKE 'b%' ORDER BY branch, `database`;",
+				Expected: []sql.Row{
+					{"%", "b1", "alice", "localhost", "admin"},
+					{"mydb", "b1", "bob", "localhost", "admin"},
+					{"mydb", "b2", "bob", "localhost", "admin"},
+					{"mydb", "b3", "bob", "localhost", "admin"},
+					{"mydb", "b4", "bob", "localhost", "admin"},
+				},
+			},
+			{
+				User:        "alice",
+				Host:        "localhost",
+				Query:       "INSERT INTO `mydb/b2`.test VALUES (1);",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+		},
+	},
+	{
+		Name: "Creator admin entries match only the created branch",
+		SetUpScript: []string{
+			"DELETE FROM dolt_branch_control WHERE user = '%';",
+			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
+			"CREATE TABLE test (pk BIGINT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'setup');",
+			"CREATE USER al_ice@localhost;",
+			"GRANT ALL ON *.* TO al_ice@localhost;",
+			"CREATE USER 'al-ice'@localhost;",
+			"GRANT ALL ON *.* TO 'al-ice'@localhost;",
+			"INSERT INTO dolt_branch_control VALUES ('mydb', 'main', 'al_ice', 'localhost', 'write');",
+		},
+		Assertions: []BranchControlTestAssertion{
+			{
+				User:     "al_ice",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('feat_1');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "CALL DOLT_BRANCH('feat-1');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query: "SELECT * FROM dolt_branch_control WHERE branch LIKE 'feat%';",
+				Expected: []sql.Row{
+					{"mydb", `feat\_1`, `al\_ice`, "localhost", "admin"},
+				},
+			},
+			{
+				User:     "al_ice",
+				Host:     "localhost",
+				Query:    "INSERT INTO `mydb/feat_1`.test VALUES (1);",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				User:        "al_ice",
+				Host:        "localhost",
+				Query:       "INSERT INTO `mydb/feat-1`.test VALUES (1);",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "al-ice",
+				Host:        "localhost",
+				Query:       "INSERT INTO `mydb/feat_1`.test VALUES (1);",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "al_ice",
+				Host:        "localhost",
+				Query:       "CALL DOLT_BRANCH('-D', 'feat-1');",
+				ExpectedErr: branch_control.ErrCannotDeleteBranch,
+			},
+			{
+				User:     "al_ice",
+				Host:     "localhost",
+				Query:    `INSERT INTO dolt_branch_control VALUES ('mydb', 'feat\\_1', 'bob', '%', 'write');`,
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				User:        "al_ice",
+				Host:        "localhost",
+				Query:       "INSERT INTO dolt_branch_control VALUES ('mydb', 'feat_1', 'bob', '%', 'write');",
+				ExpectedErr: branch_control.ErrInsertingAccessRow,
+			},
+			{
+				User:     "al_ice",
+				Host:     "localhost",
+				Query:    `INSERT INTO dolt_branch_namespace_control VALUES ('mydb', 'feat\\_1', 'bob', '%');`,
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+		},
+	},
+	{
+		Name: "Failed statements leave dolt_branch_control unchanged",
+		SetUpScript: []string{
+			"DELETE FROM dolt_branch_control WHERE user = '%';",
+			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
+			"CREATE USER testuser@localhost;",
+			"GRANT ALL ON *.* TO testuser@localhost;",
+			"CALL DOLT_BRANCH('a');",
+			"CALL DOLT_BRANCH('b');",
+			"CALL DOLT_BRANCH('c');",
+			"INSERT INTO dolt_branch_control VALUES ('mydb', 'a', 'testuser', 'localhost', 'admin');",
+			"INSERT INTO dolt_branch_control VALUES ('mydb', 'a', 'u1', '%', 'write'), ('mydb', 'b', 'u1', '%', 'write');",
+		},
+		Assertions: []BranchControlTestAssertion{
+			{
+				Query:       "INSERT INTO dolt_branch_control VALUES ('mydb', 'c', 'u1', '%', 'write'), ('mydb', 'a', 'u1', '%', 'write');",
+				ExpectedErr: sql.ErrPrimaryKeyViolation,
+			},
+			{
+				Query:    "SELECT branch, permissions FROM dolt_branch_control WHERE user = 'u1' ORDER BY branch;",
+				Expected: []sql.Row{{"a", "write"}, {"b", "write"}},
+			},
+			{
+				Query:       "UPDATE dolt_branch_control SET branch = 'c' WHERE user = 'u1';",
+				ExpectedErr: sql.ErrPrimaryKeyViolation,
+			},
+			{
+				Query:    "SELECT branch, permissions FROM dolt_branch_control WHERE user = 'u1' ORDER BY branch;",
+				Expected: []sql.Row{{"a", "write"}, {"b", "write"}},
+			},
+			{
+				User:        "testuser",
+				Host:        "localhost",
+				Query:       "DELETE FROM dolt_branch_control WHERE user = 'u1';",
+				ExpectedErr: branch_control.ErrDeletingRow,
+			},
+			{
+				Query:    "SELECT branch, permissions FROM dolt_branch_control WHERE user = 'u1' ORDER BY branch;",
+				Expected: []sql.Row{{"a", "write"}, {"b", "write"}},
+			},
+			{
+				// testuser may replace the row for a, but not the one for b
+				User:        "testuser",
+				Host:        "localhost",
+				Query:       "REPLACE INTO dolt_branch_control VALUES ('mydb', 'a', 'u1', '%', 'read'), ('mydb', 'b', 'u1', '%', 'read');",
+				ExpectedErr: branch_control.ErrInsertingAccessRow,
+			},
+			{
+				Query:    "SELECT branch, permissions FROM dolt_branch_control WHERE user = 'u1' ORDER BY branch;",
+				Expected: []sql.Row{{"a", "write"}, {"b", "write"}},
+			},
+			{
+				Query:    "INSERT IGNORE INTO dolt_branch_control VALUES ('mydb', 'c', 'u1', '%', 'write'), ('mydb', 'a', 'u1', '%', 'write');",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "SELECT branch, permissions FROM dolt_branch_control WHERE user = 'u1' ORDER BY branch;",
+				Expected: []sql.Row{{"a", "write"}, {"b", "write"}, {"c", "write"}},
+			},
+		},
+	},
+	{
+		Name: "Failed statements leave dolt_branch_namespace_control unchanged",
+		SetUpScript: []string{
+			"INSERT INTO dolt_branch_namespace_control VALUES ('mydb', 'a', 'u1', '%'), ('mydb', 'b', 'u1', '%');",
+		},
+		Assertions: []BranchControlTestAssertion{
+			{
+				Query:       "INSERT INTO dolt_branch_namespace_control VALUES ('mydb', 'c', 'u1', '%'), ('mydb', 'a', 'u1', '%');",
+				ExpectedErr: sql.ErrPrimaryKeyViolation,
+			},
+			{
+				Query:    "SELECT branch FROM dolt_branch_namespace_control WHERE user = 'u1' ORDER BY branch;",
+				Expected: []sql.Row{{"a"}, {"b"}},
+			},
+			{
+				Query:       "UPDATE dolt_branch_namespace_control SET branch = 'c' WHERE user = 'u1';",
+				ExpectedErr: sql.ErrPrimaryKeyViolation,
+			},
+			{
+				Query:    "SELECT branch FROM dolt_branch_namespace_control WHERE user = 'u1' ORDER BY branch;",
+				Expected: []sql.Row{{"a"}, {"b"}},
+			},
+		},
+	},
+	{
+		Name: "Entries for exactly one branch require the branch to exist",
+		SetUpScript: []string{
+			"DELETE FROM dolt_branch_control WHERE user = '%';",
+			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
+			"CREATE USER bob@localhost;",
+			"GRANT ALL ON *.* TO bob@localhost;",
+			"CALL DOLT_BRANCH('feat');",
+			"CALL DOLT_BRANCH('feat_1');",
+		},
+		Assertions: []BranchControlTestAssertion{
+			{
+				Query:       "INSERT INTO dolt_branch_control VALUES ('mydb', 'nope', 'u1', '%', 'write');",
+				ExpectedErr: branch_control.ErrNoSuchBranch,
+			},
+			{
+				Query:       "INSERT INTO dolt_branch_control VALUES ('nodb', 'main', 'u1', '%', 'write');",
+				ExpectedErr: branch_control.ErrNoSuchDatabase,
+			},
+			{
+				// Users who may not add the entry learn nothing about which branches exist
+				User:        "bob",
+				Host:        "localhost",
+				Query:       "INSERT INTO dolt_branch_control VALUES ('mydb', 'nope', 'u1', '%', 'write');",
+				ExpectedErr: branch_control.ErrInsertingAccessRow,
+			},
+			{
+				Query:    "INSERT INTO dolt_branch_control VALUES ('mydb', 'nope%', 'u1', '%', 'write'), ('%', 'nope', 'u1', '%', 'write');",
+				Expected: []sql.Row{{types.NewOkResult(2)}},
+			},
+			{
+				Query:    "INSERT INTO dolt_branch_control VALUES ('MyDB', 'FEAT', 'u1', '%', 'write');",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    `INSERT INTO dolt_branch_control VALUES ('mydb', 'feat\\_1', 'u1', '%', 'write'), ('mydb', 'feat_2', 'u1', '%', 'write');`,
+				Expected: []sql.Row{{types.NewOkResult(2)}},
+			},
+			{
+				Query:       "UPDATE dolt_branch_control SET branch = 'missing' WHERE branch = 'feat' AND user = 'u1';",
+				ExpectedErr: branch_control.ErrNoSuchBranch,
+			},
+			{
+				Query:    "UPDATE dolt_branch_control SET permissions = 'admin' WHERE branch = 'feat' AND user = 'u1';",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, Info: plan.UpdateInfo{Matched: 1, Updated: 1}}}},
+			},
+			{
+				Query:       "INSERT INTO dolt_branch_control VALUES ('mydb', 'feat', 'u2', '%', 'write'), ('mydb', 'nope', 'u2', '%', 'write');",
+				ExpectedErr: branch_control.ErrNoSuchBranch,
+			},
+			{
+				Query:    "CALL DOLT_BRANCH('-D', 'feat');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "CALL DOLT_BRANCH('-D', 'feat_1');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query: "SELECT `database`, branch, user FROM dolt_branch_control WHERE user LIKE 'u%' ORDER BY branch, `database`;",
+				Expected: []sql.Row{
+					{"mydb", "feat_2", "u1"},
+					{"%", "nope", "u1"},
+					{"mydb", "nope%", "u1"},
+				},
+			},
+		},
+	},
+	{
+		Name: "Entries for exactly one database require the database to exist",
+		SetUpScript: []string{
+			"DELETE FROM dolt_branch_control WHERE user = '%';",
+			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
+			"CREATE DATABASE olddb;",
+			"CREATE USER alice@localhost;",
+			"GRANT ALL ON *.* TO alice@localhost;",
+			"INSERT INTO dolt_branch_control VALUES ('olddb', 'main', 'alice', 'localhost', 'admin');",
+			"INSERT INTO dolt_branch_control VALUES ('olddb', '%', 'bob', 'localhost', 'write');",
+			// Entries for database patterns do not refer to any one database, so they are kept
+			"INSERT INTO dolt_branch_control VALUES ('%', 'main', 'dave', 'localhost', 'admin');",
+			"INSERT INTO dolt_branch_control VALUES ('olddb%', '%', 'erin', 'localhost', 'write');",
+		},
+		Assertions: []BranchControlTestAssertion{
+			{
+				Query:       "INSERT INTO dolt_branch_control VALUES ('newdb', '%', 'bob', 'localhost', 'write');",
+				ExpectedErr: branch_control.ErrNoSuchDatabase,
+			},
+			{
+				Query:       "INSERT INTO dolt_branch_control VALUES ('newdb', 'main', 'bob', 'localhost', 'write');",
+				ExpectedErr: branch_control.ErrNoSuchDatabase,
+			},
+			{
+				Query:       "UPDATE dolt_branch_control SET `database` = 'newdb' WHERE user = 'bob';",
+				ExpectedErr: branch_control.ErrNoSuchDatabase,
+			},
+			{
+				Query:    "DROP DATABASE olddb;",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query: "SELECT `database`, user FROM dolt_branch_control WHERE user <> 'root' ORDER BY user;",
+				Expected: []sql.Row{
+					{"%", "dave"},
+					{"olddb%", "erin"},
+				},
+			},
+			{
+				Query:       "INSERT INTO dolt_branch_control VALUES ('olddb', '%', 'bob', 'localhost', 'write');",
+				ExpectedErr: branch_control.ErrNoSuchDatabase,
+			},
+			{
+				Query:    "CREATE DATABASE olddb;",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				User:        "alice",
+				Host:        "localhost",
+				Query:       "CREATE TABLE olddb.test (pk BIGINT PRIMARY KEY);",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				Query:    "INSERT INTO dolt_branch_control VALUES ('olddb', '%', 'bob', 'localhost', 'write');",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				// Undropping a database does not restore the entries that dropping it removed
+				Query:    "DROP DATABASE olddb;",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "CALL DOLT_UNDROP('olddb');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_branch_control WHERE `database` = 'olddb';",
+				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
 		Name: "Proper database scoping",
 		SetUpScript: []string{
 			"DELETE FROM dolt_branch_control WHERE user = '%';",
-			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin')," +
-				"('dba', 'main', 'testuser', 'localhost', 'write'), ('dbb', 'other', 'testuser', 'localhost', 'write');",
+			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
 			"CREATE DATABASE dba;", // Implicitly creates "main" branch
 			"CREATE DATABASE dbb;", // Implicitly creates "main" branch
 			"CREATE USER testuser@localhost;",
@@ -1283,6 +2057,8 @@ var BranchControlTests = []BranchControlTest{
 			"CALL DOLT_BRANCH('other');",
 			"USE dbb;",
 			"CALL DOLT_BRANCH('other');",
+			"INSERT INTO dolt_branch_control VALUES ('dba', 'main', 'testuser', 'localhost', 'write'), " +
+				"('dbb', 'other', 'testuser', 'localhost', 'write');",
 		},
 		Assertions: []BranchControlTestAssertion{
 			{
@@ -1398,6 +2174,11 @@ var BranchControlTests = []BranchControlTest{
 			// Currently, dolt system tables are scoped to the current database, so this is a workaround for that
 			"GRANT ALL ON mydb.* TO a@localhost;",
 			"GRANT ALL ON mydb.* TO b@localhost;",
+			"USE dba;",
+			"CALL DOLT_BRANCH('dummy1');",
+			"USE dbb;",
+			"CALL DOLT_BRANCH('dummy6');",
+			"USE mydb;",
 		},
 		Assertions: []BranchControlTestAssertion{
 			{
@@ -2445,10 +3226,566 @@ var BranchControlTests = []BranchControlTest{
 			},
 		},
 	},
+	{
+		Name: "Read permission does not allow writes through foreign key handling",
+		SetUpScript: []string{
+			"DELETE FROM dolt_branch_control WHERE user = '%';",
+			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
+			"CREATE USER testuser@localhost;",
+			"GRANT ALL ON *.* TO testuser@localhost;",
+			"CREATE USER testuser2@localhost;",
+			"GRANT ALL ON *.* TO testuser2@localhost;",
+			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'testuser', 'localhost', 'read');",
+			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'testuser2', 'localhost', 'write');",
+			"CREATE TABLE parent (id BIGINT PRIMARY KEY, v BIGINT);",
+			"CREATE TABLE child (id BIGINT PRIMARY KEY, parent_id BIGINT, FOREIGN KEY (parent_id) REFERENCES parent(id) ON DELETE CASCADE ON UPDATE CASCADE);",
+			"INSERT INTO parent VALUES (1, 1), (2, 2), (3, 3);",
+			"INSERT INTO child VALUES (10, 1), (30, 3);",
+			"CALL DOLT_ADD('-A');",
+			"CALL DOLT_COMMIT('-m', 'setup commit');",
+		},
+		Assertions: []BranchControlTestAssertion{
+			{
+				User:        "testuser",
+				Host:        "localhost",
+				Query:       "DELETE FROM parent WHERE id = 2;",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "testuser",
+				Host:        "localhost",
+				Query:       "DELETE FROM parent WHERE id = 3;",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "testuser",
+				Host:        "localhost",
+				Query:       "UPDATE parent SET id = 100 WHERE id = 1;",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "testuser",
+				Host:        "localhost",
+				Query:       "INSERT INTO child VALUES (20, 1);",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "testuser",
+				Host:        "localhost",
+				Query:       "UPDATE child SET parent_id = 3 WHERE id = 10;",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "testuser",
+				Host:        "localhost",
+				Query:       "REPLACE INTO child VALUES (10, 3);",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "testuser",
+				Host:        "localhost",
+				Query:       "INSERT INTO child VALUES (10, 3) ON DUPLICATE KEY UPDATE parent_id = 3;",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:        "testuser",
+				Host:        "localhost",
+				Query:       "DELETE FROM `mydb/main`.parent WHERE id = 2;",
+				ExpectedErr: branch_control.ErrIncorrectPermissions,
+			},
+			{
+				User:     "root",
+				Host:     "localhost",
+				Query:    "SELECT * FROM parent ORDER BY id;",
+				Expected: []sql.Row{{1, 1}, {2, 2}, {3, 3}},
+			},
+			{
+				User:     "root",
+				Host:     "localhost",
+				Query:    "SELECT * FROM child ORDER BY id;",
+				Expected: []sql.Row{{10, 1}, {30, 3}},
+			},
+			{
+				User:     "root",
+				Host:     "localhost",
+				Query:    "SELECT * FROM dolt_status;",
+				Expected: []sql.Row{},
+			},
+			{
+				User:     "testuser2",
+				Host:     "localhost",
+				Query:    "DELETE FROM parent WHERE id = 3;",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				User:  "testuser2",
+				Host:  "localhost",
+				Query: "UPDATE parent SET id = 100 WHERE id = 1;",
+				Expected: []sql.Row{
+					{types.OkResult{RowsAffected: 1, Info: plan.UpdateInfo{Matched: 1, Updated: 1}}},
+				},
+			},
+			{
+				User:     "testuser2",
+				Host:     "localhost",
+				Query:    "INSERT INTO child VALUES (20, 2);",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				User:     "root",
+				Host:     "localhost",
+				Query:    "SELECT * FROM parent ORDER BY id;",
+				Expected: []sql.Row{{2, 2}, {100, 1}},
+			},
+			{
+				User:     "root",
+				Host:     "localhost",
+				Query:    "SELECT * FROM child ORDER BY id;",
+				Expected: []sql.Row{{10, 100}, {20, 2}},
+			},
+		},
+	},
+}
+
+// workingSetWriteProcedureCalls are calls of procedures that require branch_control write and a SQL write privilege:
+// they change the current branch's working set, or delete or overwrite a branch. They expect a committed table named
+// "test" and branches named "other" and "feature".
+var workingSetWriteProcedureCalls = []string{
+	"CALL DOLT_RESET('--hard');",
+	"CALL DOLT_RESET();",
+	"CALL DOLT_CLEAN();",
+	"CALL DOLT_STASH('push', 'stash1');",
+	"CALL DOLT_ADD('-A');",
+	"CALL DOLT_RM('test');",
+	"CALL DOLT_CHECKOUT('test');",
+	"CALL DOLT_CHECKOUT('other', '--', 'test');",
+	"CALL DOLT_REVERT('HEAD');",
+	"CALL DOLT_CHERRY_PICK('feature');",
+	"CALL DOLT_REBASE('-i', 'other');",
+	"CALL DOLT_SQUASH_HISTORY();",
+	"CALL DOLT_VERIFY_CONSTRAINTS();",
+	"CALL DOLT_CONFLICTS_RESOLVE('--ours', 'test');",
+	"CALL DOLT_BRANCH('-d', 'other');",
+	"CALL DOLT_BRANCH('-D', 'other');",
+	"CALL DOLT_BRANCH('-m', 'other', 'renamed');",
+	"CALL DOLT_BRANCH('-f', 'other', 'feature');",
+	"CALL DOLT_BRANCH('-c', '-f', 'feature', 'other');",
+	"CALL DOLT_CHECKOUT('-B', 'other');",
+}
+
+// mergeProcedureCalls are calls gated on branch_control merge, which need a SQL write privilege unless the caller is
+// limited to merge.
+var mergeProcedureCalls = []string{
+	"CALL DOLT_COMMIT('-am', 'commit pending row');",
+	"CALL DOLT_COMMIT_ALL('-am', 'commit pending row');",
+	"CALL DOLT_MERGE('feature');",
+}
+
+// deniedProcedureAssertions returns an assertion that each of |calls| fails for |user|@localhost with |errKind|.
+func deniedProcedureAssertions(user string, errKind *errors.Kind, calls []string) []BranchControlTestAssertion {
+	assertions := make([]BranchControlTestAssertion, len(calls))
+	for i, call := range calls {
+		assertions[i] = BranchControlTestAssertion{
+			User:        user,
+			Host:        "localhost",
+			Query:       call,
+			ExpectedErr: errKind,
+		}
+	}
+	return assertions
+}
+
+// procedureWritePrivilegeSetUp leaves an uncommitted row (2, 2) on main, a committed row (1, 1), a branch "other" at
+// the first commit and a branch "feature" with one more commit adding (3, 3).
+var procedureWritePrivilegeSetUp = []string{
+	"CREATE TABLE test (pk BIGINT PRIMARY KEY, v1 BIGINT);",
+	"INSERT INTO test VALUES (1, 1);",
+	"CALL DOLT_COMMIT('-Am', 'initial commit');",
+	"CALL DOLT_BRANCH('other');",
+	"CALL DOLT_CHECKOUT('-b', 'feature');",
+	"INSERT INTO test VALUES (3, 3);",
+	"CALL DOLT_COMMIT('-am', 'feature commit');",
+	"CALL DOLT_CHECKOUT('main');",
+	"INSERT INTO test VALUES (2, 2);",
+}
+
+var ProcedureWritePrivilegeTests = []BranchControlTest{
+	{
+		Name: "SELECT and EXECUTE with the default branch_control row cannot call write procedures",
+		SetUpScript: append(append([]string{}, procedureWritePrivilegeSetUp...),
+			"CREATE USER bob@localhost;",
+			"GRANT SELECT, EXECUTE ON mydb.* TO bob@localhost;",
+		),
+		Assertions: append(append(deniedProcedureAssertions("bob", sql.ErrPrivilegeCheckFailed, append(append([]string{}, workingSetWriteProcedureCalls...), mergeProcedureCalls...)),
+			BranchControlTestAssertion{
+				Query:    "SELECT * FROM test ORDER BY pk;",
+				Expected: []sql.Row{{1, 1}, {2, 2}},
+			},
+			BranchControlTestAssertion{
+				Query:    "SELECT name FROM dolt_branches ORDER BY name;",
+				Expected: []sql.Row{{"feature"}, {"main"}, {"other"}},
+			}),
+			// Creating a new branch and switching branches need no SQL write privilege.
+			BranchControlTestAssertion{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('bob1');",
+				Expected: []sql.Row{{0}},
+			},
+			BranchControlTestAssertion{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "CALL DOLT_CHECKOUT('-b', 'bob2');",
+				Expected: []sql.Row{{0, "Switched to branch 'bob2'"}},
+			},
+			BranchControlTestAssertion{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "CALL DOLT_CHECKOUT('main');",
+				Expected: []sql.Row{{0, "Switched to branch 'main'"}},
+			},
+		),
+	},
+	{
+		Name: "ALL on the database can call write procedures",
+		SetUpScript: append(append([]string{}, procedureWritePrivilegeSetUp...),
+			"CREATE USER alice@localhost;",
+			"GRANT ALL ON mydb.* TO alice@localhost;",
+		),
+		Assertions: []BranchControlTestAssertion{
+			{
+				User:     "alice",
+				Host:     "localhost",
+				Query:    "CALL DOLT_ADD('-A');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				User:     "alice",
+				Host:     "localhost",
+				Query:    "CALL DOLT_RESET('--hard');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				User:     "alice",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('-f', 'other', 'feature');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				User:     "alice",
+				Host:     "localhost",
+				Query:    "CALL DOLT_BRANCH('-D', 'other');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SELECT * FROM test ORDER BY pk;",
+				Expected: []sql.Row{{1, 1}},
+			},
+		},
+	},
+	{
+		Name: "INSERT on a single table satisfies the write privilege",
+		SetUpScript: append(append([]string{}, procedureWritePrivilegeSetUp...),
+			"CREATE TABLE other_table (pk BIGINT PRIMARY KEY);",
+			"CREATE USER erin@localhost;",
+			"GRANT SELECT, EXECUTE ON mydb.* TO erin@localhost;",
+			"GRANT INSERT ON mydb.other_table TO erin@localhost;",
+		),
+		Assertions: []BranchControlTestAssertion{
+			{
+				User:     "erin",
+				Host:     "localhost",
+				Query:    "CALL DOLT_RESET('--hard');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SELECT * FROM test ORDER BY pk;",
+				Expected: []sql.Row{{1, 1}},
+			},
+		},
+	},
+	{
+		Name: "write privileges granted through a role count",
+		SetUpScript: append(append([]string{}, procedureWritePrivilegeSetUp...),
+			"CREATE ROLE writer;",
+			"GRANT DELETE ON mydb.* TO writer;",
+			"CREATE USER dave@localhost;",
+			"GRANT SELECT, EXECUTE ON mydb.* TO dave@localhost;",
+		),
+		Assertions: []BranchControlTestAssertion{
+			{
+				User:        "dave",
+				Host:        "localhost",
+				Query:       "CALL DOLT_ADD('-A');",
+				ExpectedErr: sql.ErrPrivilegeCheckFailed,
+			},
+			{
+				Query:    "GRANT writer TO dave@localhost;",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				User:     "dave",
+				Host:     "localhost",
+				Query:    "CALL DOLT_ADD('-A');",
+				Expected: []sql.Row{{0}},
+			},
+		},
+	},
+	{
+		Name: "write privileges on another database do not count",
+		SetUpScript: append(append([]string{}, procedureWritePrivilegeSetUp...),
+			"CREATE DATABASE otherdb;",
+			"CREATE USER carol@localhost;",
+			"GRANT SELECT, EXECUTE ON mydb.* TO carol@localhost;",
+			"GRANT INSERT, UPDATE, DELETE ON otherdb.* TO carol@localhost;",
+		),
+		Assertions: []BranchControlTestAssertion{
+			{
+				User:        "carol",
+				Host:        "localhost",
+				Query:       "CALL DOLT_RESET('--hard');",
+				ExpectedErr: sql.ErrPrivilegeCheckFailed,
+			},
+		},
+	},
+	{
+		Name: "dolt_procedures_require_write_privilege disables the SQL write privilege check",
+		SetUpScript: append(append([]string{}, procedureWritePrivilegeSetUp...),
+			"CREATE USER bob@localhost;",
+			"GRANT SELECT, EXECUTE ON mydb.* TO bob@localhost;",
+		),
+		Assertions: []BranchControlTestAssertion{
+			{
+				Query:    "SELECT @@GLOBAL.dolt_procedures_require_write_privilege;",
+				Expected: []sql.Row{{int8(1)}},
+			},
+			{
+				User:        "bob",
+				Host:        "localhost",
+				Query:       "CALL DOLT_RESET('--hard');",
+				ExpectedErr: sql.ErrPrivilegeCheckFailed,
+			},
+			{
+				Query:    "SET GLOBAL dolt_procedures_require_write_privilege = 0;",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				User:     "bob",
+				Host:     "localhost",
+				Query:    "CALL DOLT_RESET('--hard');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SELECT * FROM test ORDER BY pk;",
+				Expected: []sql.Row{{1, 1}},
+			},
+		},
+	},
+	{
+		Name: "an explicit merge row overrides the default row for a merge-only user",
+		SetUpScript: append(append([]string{}, procedureWritePrivilegeSetUp...),
+			"CALL DOLT_COMMIT('-am', 'commit pending row');",
+			"INSERT INTO dolt_branch_control VALUES ('mydb', 'main', 'merger', 'localhost', 'merge');",
+			"CREATE USER merger@localhost;",
+			"GRANT SELECT, EXECUTE ON mydb.* TO merger@localhost;",
+		),
+		Assertions: append(append(deniedProcedureAssertions("merger", branch_control.ErrIncorrectPermissions, []string{
+			"CALL DOLT_RESET('--hard', 'HEAD~1');",
+		}),
+			BranchControlTestAssertion{
+				User:     "merger",
+				Host:     "localhost",
+				Query:    "CALL DOLT_MERGE('feature');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			BranchControlTestAssertion{
+				Query:    "SELECT * FROM test ORDER BY pk;",
+				Expected: []sql.Row{{1, 1}, {2, 2}, {3, 3}},
+			},
+			// The default row gives merger write on other branches, which needs a SQL write privilege.
+			BranchControlTestAssertion{
+				User:     "merger",
+				Host:     "localhost",
+				Query:    "CALL DOLT_CHECKOUT('other');",
+				Expected: []sql.Row{{0, "Switched to branch 'other'"}},
+			}),
+			deniedProcedureAssertions("merger", sql.ErrPrivilegeCheckFailed, []string{
+				"CALL DOLT_MERGE('feature');",
+				"CALL DOLT_COMMIT('--allow-empty', '-m', 'empty');",
+			})...),
+	},
+	{
+		Name: "merge-only user can merge and commit without a SQL write privilege",
+		SetUpScript: []string{
+			"DELETE FROM dolt_branch_control WHERE user = '%';",
+			"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
+			"INSERT INTO dolt_branch_control VALUES ('%', 'main', 'merger', 'localhost', 'merge');",
+			"INSERT INTO dolt_branch_control VALUES ('%', 'feature/%', 'merger', 'localhost', 'write');",
+			"CREATE USER merger@localhost;",
+			"GRANT SELECT, EXECUTE ON mydb.* TO merger@localhost;",
+			"CREATE TABLE test (pk BIGINT PRIMARY KEY, v1 BIGINT);",
+			"INSERT INTO test VALUES (1, 1);",
+			"CALL DOLT_COMMIT('-Am', 'initial commit');",
+			"CALL DOLT_CHECKOUT('-b', 'feature/conflict');",
+			"UPDATE test SET v1 = 100 WHERE pk = 1;",
+			"CALL DOLT_COMMIT('-am', 'conflicting commit');",
+			"CALL DOLT_CHECKOUT('main');",
+			"CALL DOLT_CHECKOUT('-b', 'feature/other');",
+			"UPDATE test SET v1 = 300 WHERE pk = 1;",
+			"CALL DOLT_COMMIT('-am', 'other conflicting commit');",
+			"CALL DOLT_CHECKOUT('main');",
+			"UPDATE test SET v1 = 200 WHERE pk = 1;",
+			"CALL DOLT_COMMIT('-am', 'main commit');",
+			"CALL DOLT_CHECKOUT('-b', 'feature/ff');",
+			"INSERT INTO test VALUES (2, 2);",
+			"CALL DOLT_COMMIT('-am', 'ff commit');",
+			"CALL DOLT_CHECKOUT('main');",
+		},
+		Assertions: append(append(deniedProcedureAssertions("merger", branch_control.ErrIncorrectPermissions, []string{
+			"CALL DOLT_RESET('--hard');",
+			"CALL DOLT_CLEAN();",
+			"CALL DOLT_STASH('push', 'stash1');",
+			"CALL DOLT_ADD('-A');",
+			"CALL DOLT_CONFLICTS_RESOLVE('--ours', 'test');",
+		}),
+			BranchControlTestAssertion{
+				User:     "merger",
+				Host:     "localhost",
+				Query:    "CALL DOLT_MERGE('feature/ff');",
+				Expected: []sql.Row{{doltCommit, 1, 0, "merge successful"}},
+			},
+			BranchControlTestAssertion{
+				User:     "merger",
+				Host:     "localhost",
+				Query:    "SET @@dolt_allow_commit_conflicts = 1;",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			BranchControlTestAssertion{
+				User:     "merger",
+				Host:     "localhost",
+				Query:    "CALL DOLT_MERGE('feature/conflict');",
+				Expected: []sql.Row{{"", 0, 1, "conflicts found"}},
+			},
+			BranchControlTestAssertion{
+				User:     "merger",
+				Host:     "localhost",
+				Query:    "CALL DOLT_CONFLICTS_RESOLVE('--ours', 'test');",
+				Expected: []sql.Row{{0}},
+			},
+			BranchControlTestAssertion{
+				User:     "merger",
+				Host:     "localhost",
+				Query:    "CALL DOLT_COMMIT('-am', 'resolved');",
+				Expected: []sql.Row{{doltCommit}},
+			},
+			BranchControlTestAssertion{
+				Query:    "SELECT * FROM test ORDER BY pk;",
+				Expected: []sql.Row{{1, 200}, {2, 2}},
+			},
+			// Write on feature/% without a SQL write privilege grants nothing, including merge and commit.
+			BranchControlTestAssertion{
+				User:     "merger",
+				Host:     "localhost",
+				Query:    "CALL DOLT_CHECKOUT('feature/other');",
+				Expected: []sql.Row{{0, "Switched to branch 'feature/other'"}},
+			}),
+			deniedProcedureAssertions("merger", sql.ErrPrivilegeCheckFailed, []string{
+				"CALL DOLT_RESET('--hard');",
+				"CALL DOLT_BRANCH('-d', 'feature/ff');",
+				"CALL DOLT_MERGE('main');",
+				"CALL DOLT_COMMIT('--allow-empty', '-m', 'empty');",
+			})...),
+	},
+}
+
+type databaseChangeRecordingSession struct {
+	sql.Session
+	changes []string
+}
+
+func (s *databaseChangeRecordingSession) SetCurrentDatabase(name string) {
+	s.changes = append(s.changes, name)
+	s.Session.SetCurrentDatabase(name)
+}
+
+func TestDoltCommitAllChecksEveryBranch(t *testing.T) {
+	for _, query := range []string{
+		"CALL dolt_commit_all('-am', 'denied')",
+		"CALL dolt_commit('-am', 'denied')",
+		"COMMIT",
+	} {
+		t.Run(query, func(t *testing.T) {
+			harness := newDoltHarness(t)
+			defer harness.Close()
+			engine, err := harness.NewEngine(t)
+			require.NoError(t, err)
+			defer engine.Close()
+			ctx := enginetest.NewContext(harness)
+			ctx.WithClient(sql.Client{
+				User:    "root",
+				Address: "localhost",
+			})
+			engine.EngineAnalyzer().Catalog.MySQLDb.AddRootAccount()
+			engine.EngineAnalyzer().Catalog.MySQLDb.SetPersister(&mysql_db.NoopPersister{})
+			for _, query := range append(append([]string{}, TestUserSetUpScripts...),
+				"INSERT INTO dolt_branch_control VALUES ('%', 'main', 'testuser', 'localhost', 'merge')",
+				"SET autocommit = 0",
+				"INSERT INTO test VALUES (2, 2)",
+				"INSERT INTO `mydb/other`.test VALUES (3, 3)") {
+				enginetest.RunQueryWithContext(t, engine, harness, ctx, query)
+			}
+			ctx = ctx.WithClient(sql.Client{
+				User:    "testuser",
+				Address: "localhost",
+			})
+			enginetest.RunQueryWithContext(t, engine, harness, ctx, "SET @@dolt_multi_branch_commit=1")
+			enginetest.RunQueryWithContext(t, engine, harness, ctx, "SET @@dolt_transaction_commit=1")
+			sess := dsess.DSessFromSess(ctx.Session)
+			recorder := &databaseChangeRecordingSession{
+				Session: sess.Session,
+			}
+			sess.Session = recorder
+			enginetest.AssertErrWithCtx(t, engine, harness, ctx, query, nil, branch_control.ErrIncorrectPermissions)
+			require.Empty(t, recorder.changes, "permission checks must not switch databases, even temporarily")
+			enginetest.TestQueryWithContext(t, ctx, engine, harness, "SELECT database()", []sql.Row{
+				{"mydb"},
+			}, nil, nil, nil)
+			ctx = ctx.WithClient(sql.Client{
+				User:    "root",
+				Address: "localhost",
+			})
+			for _, dbName := range []string{
+				"mydb",
+				"mydb/other",
+			} {
+				enginetest.TestQueryWithContext(t, ctx, engine, harness, "SELECT * FROM `"+dbName+"`.test AS OF 'HEAD'", []sql.Row{
+					{1, 1},
+				}, nil, nil, nil)
+			}
+			enginetest.RunQueryWithContext(t, engine, harness, ctx, query)
+			require.Empty(t, recorder.changes, "successful batch preparation must not switch databases")
+			enginetest.TestQueryWithContext(t, ctx, engine, harness, "SELECT * FROM test AS OF 'HEAD'", []sql.Row{
+				{1, 1},
+				{2, 2},
+			}, nil, nil, nil)
+			enginetest.TestQueryWithContext(t, ctx, engine, harness, "SELECT * FROM `mydb/other`.test AS OF 'HEAD'", []sql.Row{
+				{1, 1},
+				{3, 3},
+			}, nil, nil, nil)
+		})
+	}
 }
 
 func TestBranchControl(t *testing.T) {
-	for _, test := range BranchControlTests {
+	runBranchControlTests(t, BranchControlTests)
+}
+
+func TestProcedureWritePrivileges(t *testing.T) {
+	runBranchControlTests(t, ProcedureWritePrivilegeTests)
+}
+
+func runBranchControlTests(t *testing.T, tests []BranchControlTest) {
+	for _, test := range tests {
 		harness := newDoltHarness(t)
 		defer harness.Close()
 		t.Run(test.Name, func(t *testing.T) {
@@ -2669,4 +4006,46 @@ func TestInformationSchemaDoesNotBypassBranchControl(t *testing.T) {
 				"INSERT INTO vals VALUES (2, 2);", nil, branch_control.ErrIncorrectPermissions)
 		})
 	}
+}
+
+// TestBranchControlForeignKeyIndexNotLeaked verifies that a user without write permission cannot leave behind the index
+// that ALTER TABLE ... ADD FOREIGN KEY creates before it adds the foreign key itself. The statement fails either way, but
+// inside an explicit transaction the index used to remain in the working set and was persisted on COMMIT.
+func TestBranchControlForeignKeyIndexNotLeaked(t *testing.T) {
+	harness := newDoltHarness(t)
+	defer harness.Close()
+
+	engine, err := harness.NewEngine(t)
+	require.NoError(t, err)
+	defer engine.Close()
+
+	rootCtx := enginetest.NewContext(harness)
+	rootCtx.WithClient(sql.Client{User: "root", Address: "localhost"})
+	engine.EngineAnalyzer().Catalog.MySQLDb.AddRootAccount()
+	engine.EngineAnalyzer().Catalog.MySQLDb.SetPersister(&mysql_db.NoopPersister{})
+
+	for _, q := range []string{
+		"DELETE FROM dolt_branch_control WHERE user = '%';",
+		"INSERT INTO dolt_branch_control VALUES ('%', '%', 'root', 'localhost', 'admin');",
+		"INSERT INTO dolt_branch_control VALUES ('%', '%', 'testuser', 'localhost', 'read');",
+		"CREATE USER testuser@localhost;",
+		"GRANT ALL ON *.* TO testuser@localhost;",
+		"CREATE TABLE p (id BIGINT PRIMARY KEY);",
+		"CREATE TABLE c (id BIGINT PRIMARY KEY, pid BIGINT);",
+		"CALL DOLT_ADD('-A');",
+		"CALL DOLT_COMMIT('-m', 'setup commit');",
+	} {
+		enginetest.RunQueryWithContext(t, engine, harness, rootCtx, q)
+	}
+
+	userCtx := enginetest.NewContextWithClient(harness, sql.Client{User: "testuser", Address: "localhost"})
+	enginetest.RunQueryWithContext(t, engine, harness, userCtx, "BEGIN;")
+	enginetest.AssertErrWithCtx(t, engine, harness, userCtx,
+		"ALTER TABLE c ADD CONSTRAINT fkx FOREIGN KEY (pid) REFERENCES p(id);", nil, branch_control.ErrIncorrectPermissions)
+	enginetest.RunQueryWithContext(t, engine, harness, userCtx, "COMMIT;")
+
+	enginetest.TestQueryWithContext(t, rootCtx, engine, harness,
+		"SELECT index_name FROM information_schema.statistics WHERE table_schema = 'mydb' AND table_name = 'c';",
+		[]sql.Row{{"PRIMARY"}}, nil, nil, nil)
+	enginetest.TestQueryWithContext(t, rootCtx, engine, harness, "SELECT * FROM dolt_status;", []sql.Row{}, nil, nil, nil)
 }

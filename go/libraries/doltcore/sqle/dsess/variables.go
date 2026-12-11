@@ -38,8 +38,8 @@ const (
 // General system variables
 const (
 	DoltCommitOnTransactionCommit        = "dolt_transaction_commit"
+	DoltMultiBranchCommit                = "dolt_multi_branch_commit"
 	DoltCommitOnTransactionCommitMessage = "dolt_transaction_commit_message"
-	TransactionsDisabledSysVar           = "dolt_transactions_disabled"
 	ForceTransactionCommit               = "dolt_force_transaction_commit"
 	CurrentBatchModeKey                  = "batch_mode"
 	DoltOverrideSchema                   = "dolt_override_schema"
@@ -59,6 +59,10 @@ const (
 	DoltLogLevel                         = "dolt_log_level"
 	ShowSystemTables                     = "dolt_show_system_tables"
 	AllowCICreation                      = "dolt_allow_ci_creation"
+
+	// DoltProceduresRequireWritePrivilege makes procedures that need branch_control write also require a SQL
+	// INSERT, UPDATE or DELETE privilege on the database.
+	DoltProceduresRequireWritePrivilege = "dolt_procedures_require_write_privilege"
 
 	DoltClusterRoleVariable         = "dolt_cluster_role"
 	DoltClusterRoleEpochVariable    = "dolt_cluster_role_epoch"
@@ -84,12 +88,13 @@ const (
 
 const URLTemplateDatabasePlaceholder = "{database}"
 
-// DefineSystemVariablesForDB defines per database dolt-session variables in the engine as necessary
-func DefineSystemVariablesForDB(name string) {
+// DefineSystemVariablesForDBInRegistry defines the variables for one database
+// in the supplied engine registry.
+func DefineSystemVariablesForDBInRegistry(vars sql.SystemVariableRegistry, name string) {
 	name, _ = doltdb.SplitRevisionDbName(name)
 
-	if _, _, ok := sql.SystemVariables.GetGlobal(name + HeadKeySuffix); !ok {
-		sql.SystemVariables.AddSystemVariables([]sql.SystemVariable{
+	if _, _, ok := vars.GetGlobal(name + HeadKeySuffix); !ok {
+		vars.AddSystemVariables([]sql.SystemVariable{
 			&sql.MysqlSystemVariable{
 				Name:              HeadRefKey(name),
 				Scope:             sql.GetMysqlScope(sql.SystemVariableScope_Session),
@@ -202,10 +207,9 @@ func GetBooleanSystemVar(ctx *sql.Context, varName string) (bool, error) {
 	return i8 == int8(1), nil
 }
 
-// IgnoreReplicationErrors returns true if the dolt_skip_replication_errors system variable is set to true, which means
-// that errors that occur during replication should be logged and ignored.
-func IgnoreReplicationErrors() bool {
-	_, skip, ok := sql.SystemVariables.GetGlobal(SkipReplicationErrors)
+// IgnoreReplicationErrorsWithRegistry reads the current value from the owning engine.
+func IgnoreReplicationErrorsWithRegistry(vars sql.SystemVariableRegistry) bool {
+	_, skip, ok := vars.GetGlobal(SkipReplicationErrors)
 	if !ok {
 		panic("dolt system variables not loaded")
 	}

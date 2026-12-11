@@ -266,7 +266,9 @@ func validatePkIndex(ctx context.Context, sch schema.Schema, def schema.Index, p
 	if err != nil {
 		return err
 	}
-	if totalSecondaryCount != totalPrimaryCount {
+	// A vector index has no entries for rows whose indexed value is NULL, so its count is compared against the number
+	// of non-NULL keys built during the walk below instead.
+	if !def.IsVector() && totalSecondaryCount != totalPrimaryCount {
 		return fmt.Errorf("primary index row count (%d) does not match secondary index row count (%d)",
 			totalPrimaryCount, totalSecondaryCount)
 	}
@@ -277,9 +279,14 @@ func validatePkIndex(ctx context.Context, sch schema.Schema, def schema.Index, p
 		return err
 	}
 
+	nonNullKeyCount := 0
 	for {
 		key, value, err := iter.Next(ctx)
 		if err == io.EOF {
+			if def.IsVector() && totalSecondaryCount != nonNullKeyCount {
+				return fmt.Errorf("non-NULL primary index row count (%d) does not match secondary index row count (%d)",
+					nonNullKeyCount, totalSecondaryCount)
+			}
 			return nil
 		}
 		if err != nil {
@@ -294,17 +301,22 @@ func validatePkIndex(ctx context.Context, sch schema.Schema, def schema.Index, p
 			} else {
 				field := value.GetField(j - pkSize)
 
-				if def.IsSpatial() {
+				// geometry columns are stored as cells in both spatial and non-spatial indexes
+				if def.IsSpatial() || idxDesc.Types[i].Enc == val.CellEnc {
 					geom, err := dereferenceGeometry(ctx, vd, j-pkSize, value, secondary.NodeStore())
 					if err != nil {
 						return err
 					}
-					geom, _, err = sqltypes.GeometryType{}.Convert(ctx, geom)
-					if err != nil {
-						return err
+
+					if geom != nil {
+						geom, _, err = sqltypes.GeometryType{}.Convert(ctx, geom)
+						if err != nil {
+							return err
+						}
+
+						cell := tree.ZCell(geom.(sqltypes.GeometryValue))
+						field = cell[:]
 					}
-					cell := tree.ZCell(geom.(sqltypes.GeometryValue))
-					field = cell[:]
 				} else if shouldDereferenceContent(j-pkSize, vd, i, idxDesc) {
 					field, err = dereferenceContent(ctx, vd, j-pkSize, value, secondary.NodeStore())
 					if err != nil {
@@ -324,6 +336,11 @@ func validatePkIndex(ctx context.Context, sch schema.Schema, def schema.Index, p
 		if err != nil {
 			return err
 		}
+
+		if def.IsVector() && idxDesc.HasNulls(k) {
+			continue
+		}
+		nonNullKeyCount++
 
 		ok, err := secondary.Has(ctx, k)
 		if err != nil {

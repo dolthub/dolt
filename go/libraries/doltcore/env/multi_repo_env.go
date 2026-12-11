@@ -51,6 +51,8 @@ type MultiRepoEnv struct {
 	fs           filesys.Filesys
 	cfg          config.ReadWriteConfig
 	dialProvider dbfactory.GRPCDialProvider
+	// carried is the caller's env, which the caller closes. Close closes every other env.
+	carried *DoltEnv
 }
 
 // StorageMetadataMap is a map of table file and archive paths to their metadata. It is used to surface specific
@@ -141,22 +143,24 @@ func MultiEnvForSingleEnv(ctx context.Context, env *DoltEnv) (*MultiRepoEnv, err
 func MultiEnvForConfigAndDirectory(ctx context.Context, config config.ReadWriteConfig, fs filesys.Filesys, dbLoadParams map[string]any) (*MultiRepoEnv, error) {
 	dEnv := LoadWithoutDB(ctx, GetCurrentUserHomeDir, fs, doltdb.LocalDirDoltDB, "")
 	dEnv.DBLoadParams = dbLoadParams
-	return multiEnvForConfigDirectoryEnv(ctx, config, fs, dEnv)
+	return multiEnvForConfigDirectoryEnv(ctx, config, fs, dEnv, nil)
 }
 
 // MultiEnvForDirectory returns a MultiRepoEnv for the directory rooted at the file system given. The doltEnv from the
 // invoking context is included. If it's non-nil and valid, it will be included in the returned MultiRepoEnv, and will
-// be the first database in all iterations.
+// be the first database in all iterations. The caller still owns |dEnv|: [MultiRepoEnv.Close] leaves it open.
 func MultiEnvForDirectory(
 	ctx context.Context,
 	dataDirFS filesys.Filesys,
 	dEnv *DoltEnv,
 ) (*MultiRepoEnv, error) {
 	config := dEnv.Config.WriteableConfig()
-	return multiEnvForConfigDirectoryEnv(ctx, config, dataDirFS, dEnv)
+	return multiEnvForConfigDirectoryEnv(ctx, config, dataDirFS, dEnv, dEnv)
 }
 
-func multiEnvForConfigDirectoryEnv(ctx context.Context, config config.ReadWriteConfig, dataDirFS filesys.Filesys, dEnv *DoltEnv) (*MultiRepoEnv, error) {
+// multiEnvForConfigDirectoryEnv builds a MultiRepoEnv rooted at |dEnv|. |carried| is |dEnv| when the caller owns it,
+// or nil when the MultiRepoEnv does.
+func multiEnvForConfigDirectoryEnv(ctx context.Context, config config.ReadWriteConfig, dataDirFS filesys.Filesys, dEnv, carried *DoltEnv) (*MultiRepoEnv, error) {
 	// Load current dataDirFS and put into mr env
 	var dbName string = "dolt"
 
@@ -186,10 +190,13 @@ func multiEnvForConfigDirectoryEnv(ctx context.Context, config config.ReadWriteC
 		fs:           dataDirFS,
 		cfg:          config,
 		dialProvider: NewGRPCDialProviderFromDoltEnv(dEnv),
+		carried:      carried,
 	}
 
 	envSet := map[string]*DoltEnv{}
 	var openedEnvs []*DoltEnv
+
+	seenDbNames := make(map[string]string)
 
 	// Anything that looks like it has a dolt database belongs here.
 	if dEnv.HasDoltDataDir() && dbfactory.IsDatabaseInProgress(dEnv.FS) {
@@ -213,6 +220,7 @@ func multiEnvForConfigDirectoryEnv(ctx context.Context, config config.ReadWriteC
 			}
 		}
 		envSet[dbName] = dEnv
+		seenDbNames[strings.ToLower(dbName)] = dbName
 		openedEnvs = append(openedEnvs, dEnv)
 	}
 
@@ -249,7 +257,14 @@ func multiEnvForConfigDirectoryEnv(ctx context.Context, config config.ReadWriteC
 			newEnv.DBLoadParams = maps.Clone(dbLoadParams)
 		}
 		if newEnv.Valid() {
-			envSet[dbfactory.DirToDBName(dir)] = newEnv
+			subDbName := dbfactory.DirToDBName(dir)
+			subDbNameLower := strings.ToLower(subDbName)
+			if existing, exists := seenDbNames[subDbNameLower]; exists {
+				WarnDuplicateDatabase(subDbName, existing, path)
+				return false
+			}
+			seenDbNames[subDbNameLower] = subDbName
+			envSet[subDbName] = newEnv
 			openedEnvs = append(openedEnvs, newEnv)
 		} else {
 			if cfgErr := newEnv.CfgLoadErr; cfgErr != nil {
@@ -266,7 +281,9 @@ func multiEnvForConfigDirectoryEnv(ctx context.Context, config config.ReadWriteC
 	})
 	if err != nil {
 		for _, dEnv := range openedEnvs {
-			dEnv.Close()
+			if dEnv != carried {
+				dEnv.Close()
+			}
 		}
 		return nil, err
 	}
@@ -340,14 +357,16 @@ func (mrEnv *MultiRepoEnv) Config() config.ReadWriteConfig {
 	return mrEnv.cfg
 }
 
-// Close closes all DoltDBs held by environments in this MultiRepoEnv.
+// Close closes the environments this MultiRepoEnv opened. It leaves open the env passed to [MultiEnvForDirectory],
+// which belongs to the caller. Closing more than once is safe.
 func (mrEnv *MultiRepoEnv) Close(ctx context.Context) error {
 	var errs []error
 	for _, namedEnv := range mrEnv.envs {
-		if ddb := namedEnv.env.DoltDB(ctx); ddb != nil {
-			if err := ddb.Close(); err != nil {
-				errs = append(errs, err)
-			}
+		if namedEnv.env == mrEnv.carried {
+			continue
+		}
+		if err := namedEnv.env.Close(); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
@@ -403,6 +422,20 @@ func (mrEnv *MultiRepoEnv) GetFirstDatabase() string {
 	return currentDb
 }
 
+// WarnDuplicateDatabase emits a structured warning when a duplicate
+// database is detected and skipped.
+func WarnDuplicateDatabase(name, existing, path string) {
+	entry := logrus.WithFields(logrus.Fields{
+		"database":          name,
+		"existing_database": existing,
+	})
+	if path != "" {
+		entry.WithField("path", path).Warn("skipping duplicate database directory")
+		return
+	}
+	entry.Warn("skipping duplicate database")
+}
+
 func getRepoRootDir(path, pathSeparator string) string {
 	if pathSeparator != "/" {
 		path = strings.ReplaceAll(path, pathSeparator, "/")
@@ -421,7 +454,9 @@ func getRepoRootDir(path, pathSeparator string) string {
 		return ""
 	}
 
-	if tokens[len(tokens)-1] == dbfactory.DataDir && tokens[len(tokens)-2] == dbfactory.DoltDir {
+	// Strip trailing .dolt/noms directory tokens to locate the repository
+	// root folder name.
+	if len(tokens) >= 2 && tokens[len(tokens)-1] == dbfactory.DataDir && tokens[len(tokens)-2] == dbfactory.DoltDir {
 		tokens = tokens[:len(tokens)-2]
 	}
 

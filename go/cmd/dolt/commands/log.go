@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/fatih/color"
@@ -31,6 +32,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
 	"github.com/dolthub/dolt/go/libraries/doltcore/merge"
 	"github.com/dolthub/dolt/go/libraries/utils/argparser"
+	"github.com/dolthub/dolt/go/store/datas"
 	"github.com/dolthub/dolt/go/store/util/outputpager"
 	eventsapi "github.com/dolthub/eventsapi_schema/dolt/services/eventsapi/v1alpha1"
 )
@@ -106,97 +108,216 @@ func (cmd LogCmd) logWithLoggerFunc(ctx context.Context, commandStr string, args
 		return handleErrAndExit(err)
 	}
 
-	query, err := constructInterpolatedDoltLogQuery(apr, queryist.Queryist, queryist.Context)
+	refs, err := getLogRefs(queryist.Queryist, queryist.Context)
 	if err != nil {
 		return handleErrAndExit(err)
 	}
+
+	query, err := constructInterpolatedDoltLogQuery(apr, queryist.Queryist, queryist.Context, refs)
+	if err != nil {
+		return handleErrAndExit(err)
+	}
+	// TODO: instead of exhausting the iterator right away, we should incorporate some sort of pagination
 	logRows, err := cli.GetRowsForSql(queryist.Queryist, queryist.Context, query)
 	if err != nil {
 		return handleErrAndExit(err)
 	}
 
-	return handleErrAndExit(logCommits(apr, logRows, queryist.Queryist, queryist.Context))
+	return handleErrAndExit(logCommits(apr, logRows, queryist.Queryist, queryist.Context, refs))
 }
 
-func collectRevisions(apr *argparser.ArgParseResults, queryist cli.Queryist, sqlCtx *sql.Context) ([]string, int, error) {
-	revisions := make(map[string]bool, apr.NArg())
-	tablesIndex := 0
+// logRefs is the HEAD hash and every branch, remote branch and tag, read with one query. They are used to tell
+// revision arguments from table arguments, and to print the ref names next to the commits they point to.
+type logRefs struct {
+	headHash string
+	// Each map is keyed by commit hash.
+	localBranches  map[string][]string
+	remoteBranches map[string][]string
+	tags           map[string][]string
+	hashByName     map[string]string
+}
 
-	if apr.PositionalArgsSeparatorIndex >= 0 {
-		for i := 0; i < apr.PositionalArgsSeparatorIndex; i++ {
-			revisions[apr.Args[i]] = true
+func getLogRefs(queryist cli.Queryist, sqlCtx *sql.Context) (*logRefs, error) {
+	rows, err := cli.GetRowsForSql(queryist, sqlCtx, "select 'head', 'HEAD', dolt_hashof('HEAD') "+
+		"union all select 'branch', name, hash from dolt_branches "+
+		"union all select 'remote', name, hash from dolt_remote_branches "+
+		"union all select 'tag', tag_name, tag_hash from dolt_tags")
+	if err != nil {
+		return nil, fmt.Errorf("error getting refs: %v", err)
+	}
+
+	refs := &logRefs{
+		localBranches:  make(map[string][]string),
+		remoteBranches: make(map[string][]string),
+		tags:           make(map[string][]string),
+		hashByName:     make(map[string]string),
+	}
+	for _, row := range rows {
+		kind, name, hash := row[0].(string), row[1].(string), row[2].(string)
+		refs.hashByName[name] = hash
+		switch kind {
+		case "head":
+			refs.headHash = hash
+		case "branch":
+			refs.localBranches[hash] = append(refs.localBranches[hash], name)
+		case "remote":
+			refs.remoteBranches[hash] = append(refs.remoteBranches[hash], name)
+		case "tag":
+			refs.tags[hash] = append(refs.tags[hash], name)
 		}
-		tablesIndex = apr.PositionalArgsSeparatorIndex
-	} else {
-		for _, arg := range apr.Args {
-			if strings.Contains(arg, "..") || strings.HasPrefix(arg, "^") || strings.HasPrefix(arg, "refs/") || strings.HasPrefix(arg, "remotes/") {
-				tablesIndex++
-				revisions[arg] = true
-			} else {
-				_, err := cli.GetRowsForSql(queryist, sqlCtx, "select hashof('"+arg+"')")
+	}
+	return refs, nil
+}
 
-				// Once we get a non-revision argument, we treat the remaining args as tables
-				if _, ok := revisions[arg]; ok || err != nil {
-					break
-				} else {
-					tablesIndex++
-					revisions[arg] = true
-				}
+// branchHashes returns the commit hash of every local and remote tracking branch.
+func (refs *logRefs) branchHashes() []string {
+	var hashes []string
+	for _, byHash := range []map[string][]string{refs.localBranches, refs.remoteBranches} {
+		for hash := range byHash {
+			hashes = append(hashes, hash)
+		}
+	}
+	return hashes
+}
+
+// collectRevisions returns the leading positional arguments that are revisions, and the index of the first argument
+// that is not a revision. Without a -- separator, the revisions end at the first argument that does not resolve to
+// a commit.
+func collectRevisions(apr *argparser.ArgParseResults, queryist cli.Queryist, sqlCtx *sql.Context, refs *logRefs) ([]string, int, error) {
+	if apr.PositionalArgsSeparatorIndex >= 0 {
+		return uniqueStrings(apr.Args[:apr.PositionalArgsSeparatorIndex]), apr.PositionalArgsSeparatorIndex, nil
+	}
+
+	var revisions []string
+	seen := make(map[string]struct{}, apr.NArg())
+	tablesIndex := 0
+	for _, arg := range apr.Args {
+		_, isRepeat := seen[arg]
+		if !isRevisionSyntax(arg) {
+			// A repeated name is read as a table, so that "dolt log t t" logs table t on revision t.
+			if isRepeat {
+				break
+			}
+			isRevision, err := isLogRevision(arg, queryist, sqlCtx, refs)
+			if err != nil {
+				return nil, 0, err
+			}
+			if !isRevision {
+				break
 			}
 		}
-	}
-
-	if apr.Contains(cli.AllFlag) {
-		branches, err := getBranches(sqlCtx, queryist, false, true)
-		if err != nil {
-			return nil, 0, err
-		}
-
-		for _, branch := range branches {
-			revisions[branch.name] = true
+		tablesIndex++
+		if !isRepeat {
+			seen[arg] = struct{}{}
+			revisions = append(revisions, arg)
 		}
 	}
-
-	var revisionNames []string
-	for arg, ok := range revisions {
-		if ok {
-			revisionNames = append(revisionNames, arg)
-		}
-	}
-
-	return revisionNames, tablesIndex, nil
+	return revisions, tablesIndex, nil
 }
 
-func collectTables(apr *argparser.ArgParseResults, queryist cli.Queryist, sqlCtx *sql.Context, selectedBranches []string, startIndex int) ([]string, error) {
-	var existingTables map[string]bool
-	var tableNames []string
+// isRevisionSyntax reports whether |arg| is a range, an exclusion or a fully qualified ref, which are revisions
+// without needing to be resolved.
+func isRevisionSyntax(arg string) bool {
+	return strings.Contains(arg, "..") || strings.HasPrefix(arg, "^") || strings.HasPrefix(arg, "refs/") || strings.HasPrefix(arg, "remotes/")
+}
 
-	existingTables, err := getExistingTables(selectedBranches, queryist, sqlCtx)
+// isLogRevision reports whether |arg| resolves to a commit. Known refs are recognized without a query; anything
+// else is resolved with dolt_hashof.
+func isLogRevision(arg string, queryist cli.Queryist, sqlCtx *sql.Context, refs *logRefs) (bool, error) {
+	if _, ok := refs.hashByName[arg]; ok {
+		return true, nil
+	}
+	q, err := dbr.InterpolateForDialect("select dolt_hashof(?)", []interface{}{arg}, dialect.MySQL)
+	if err != nil {
+		return false, err
+	}
+	_, err = cli.GetRowsForSql(queryist, sqlCtx, q)
+	return err == nil, nil
+}
+
+func uniqueStrings(strs []string) []string {
+	var unique []string
+	seen := make(map[string]struct{}, len(strs))
+	for _, str := range strs {
+		if _, ok := seen[str]; !ok {
+			seen[str] = struct{}{}
+			unique = append(unique, str)
+		}
+	}
+	return unique
+}
+
+// collectTables returns the positional arguments from |startIndex| on as table names. Tables after a -- separator
+// are not checked. Otherwise each table must exist in at least one of the searched commits: |revisions|, or HEAD if
+// there are none. With --all, HEAD and every branch are searched as well.
+func collectTables(apr *argparser.ArgParseResults, queryist cli.Queryist, sqlCtx *sql.Context, refs *logRefs, revisions []string, startIndex int) ([]string, error) {
+	tableNames := apr.Args[startIndex:]
+	if apr.PositionalArgsSeparatorIndex >= 0 {
+		return tableNames, nil
+	}
+
+	searchRevisions := revisions
+	if len(searchRevisions) == 0 || apr.Contains(cli.AllFlag) {
+		searchRevisions = append([]string{"HEAD"}, searchRevisions...)
+	}
+	if apr.Contains(cli.AllFlag) {
+		searchRevisions = append(searchRevisions, refs.branchHashes()...)
+	}
+
+	missing, err := findMissingTables(tableNames, searchRevisions, queryist, sqlCtx, refs)
 	if err != nil {
 		return nil, err
 	}
-
-	for i := startIndex; i < apr.NArg(); i++ {
-		if _, ok := existingTables[apr.Args[i]]; !ok && apr.PositionalArgsSeparatorIndex < 0 {
-			return nil, fmt.Errorf("error: table %s does not exist", apr.Args[i])
+	for _, tableName := range tableNames {
+		if _, ok := missing[tableName]; ok {
+			return nil, fmt.Errorf("error: table %s does not exist", tableName)
 		}
-		tableNames = append(tableNames, apr.Args[i])
+	}
+	return tableNames, nil
+}
+
+// findMissingTables returns the subset of |tableNames| that exists in none of |revisions|. It reads the tables of
+// one revision at a time, skips revisions that point at a commit already read, and stops once every table is found.
+func findMissingTables(tableNames []string, revisions []string, queryist cli.Queryist, sqlCtx *sql.Context, refs *logRefs) (map[string]struct{}, error) {
+	missing := make(map[string]struct{}, len(tableNames))
+	for _, tableName := range tableNames {
+		missing[tableName] = struct{}{}
 	}
 
-	return tableNames, nil
+	readCommits := make(map[string]struct{}, len(revisions))
+	for _, rev := range revisions {
+		if len(missing) == 0 {
+			break
+		}
+		commit := rev
+		if hash, ok := refs.hashByName[rev]; ok {
+			commit = hash
+		}
+		if _, ok := readCommits[commit]; ok {
+			continue
+		}
+		readCommits[commit] = struct{}{}
 
+		q, err := dbr.InterpolateForDialect("show tables as of ?", []interface{}{rev}, dialect.MySQL)
+		if err != nil {
+			return nil, err
+		}
+		rows, err := cli.GetRowsForSql(queryist, sqlCtx, q)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			delete(missing, row[0].(string))
+		}
+	}
+	return missing, nil
 }
 
 // constructInterpolatedDoltLogQuery generates the sql query necessary to call the DOLT_LOG() function.
 // Also interpolates this query to prevent sql injection.
-func constructInterpolatedDoltLogQuery(apr *argparser.ArgParseResults, queryist cli.Queryist, sqlCtx *sql.Context) (string, error) {
-
+func constructInterpolatedDoltLogQuery(apr *argparser.ArgParseResults, queryist cli.Queryist, sqlCtx *sql.Context, refs *logRefs) (string, error) {
 	var buffer bytes.Buffer
-	var first bool
-	first = true
-
-	buffer.WriteString("select commit_hash from dolt_log(")
-
+	first := true
 	writeToBuffer := func(s string) {
 		if !first {
 			buffer.WriteString(", ")
@@ -204,8 +325,11 @@ func constructInterpolatedDoltLogQuery(apr *argparser.ArgParseResults, queryist 
 		buffer.WriteString(s)
 		first = false
 	}
+	buffer.WriteString("select * from dolt_log(")
 
-	params, tablesIndex, err := collectRevisions(apr, queryist, sqlCtx)
+	// TODO: we can avoid some logic if we make `--table` parameter required like it is in `dolt_log()`
+	//  This way, we can easily see which arguments are refs and which are tables without `select hashof(...)`
+	params, tablesIndex, err := collectRevisions(apr, queryist, sqlCtx, refs)
 	if err != nil {
 		return "", err
 	}
@@ -213,8 +337,12 @@ func constructInterpolatedDoltLogQuery(apr *argparser.ArgParseResults, queryist 
 		writeToBuffer("?")
 	}
 
+	if apr.Contains(cli.AllFlag) {
+		writeToBuffer("'--all'")
+	}
+
 	if tablesIndex < len(apr.Args) {
-		tableNames, err := collectTables(apr, queryist, sqlCtx, params, tablesIndex)
+		tableNames, err := collectTables(apr, queryist, sqlCtx, refs, params, tablesIndex)
 		if err != nil {
 			return "", err
 		}
@@ -251,6 +379,11 @@ func constructInterpolatedDoltLogQuery(apr *argparser.ArgParseResults, queryist 
 		params = append(params, "--decorate="+resolveDecorateAuto(decorate))
 	}
 
+	writeToBuffer("'--parents'")
+	if apr.Contains(cli.ShowSignatureFlag) {
+		writeToBuffer("'--show-signature'")
+	}
+
 	buffer.WriteString(")")
 
 	if numLines, hasNumLines := apr.GetValue(cli.NumberFlag); hasNumLines {
@@ -274,48 +407,105 @@ func constructInterpolatedDoltLogQuery(apr *argparser.ArgParseResults, queryist 
 	return interpolatedQuery, nil
 }
 
-// getExistingTables returns a map of table names that exist in the commit history of the given revisions
-func getExistingTables(revisions []string, queryist cli.Queryist, sqlCtx *sql.Context) (map[string]bool, error) {
-	tableNames := make(map[string]bool)
+func logCommits(apr *argparser.ArgParseResults, rows []sql.Row, queryist cli.Queryist, sqlCtx *sql.Context, refs *logRefs) error {
 
-	if len(revisions) == 0 {
-		revisions = []string{"HEAD"}
-	}
-
-	for _, rev := range revisions {
-		rows, err := cli.GetRowsForSql(queryist, sqlCtx, "show tables as of '"+rev+"'")
+	commitInfos := make([]*CommitInfo, 0, len(rows))
+	for _, row := range rows {
+		commitHashStr, ok := row[0].(string)
+		if !ok {
+			return fmt.Errorf("unexpected type for commit hash: %T", row[0])
+		}
+		committerName, ok := row[1].(string)
+		if !ok {
+			return fmt.Errorf("unexpected type for committer name: %T", row[1])
+		}
+		committerEmail, ok := row[2].(string)
+		if !ok {
+			return fmt.Errorf("unexpected type for committer email: %T", row[2])
+		}
+		committerDate, err := getTimestampColAsUint64(row[3])
 		if err != nil {
-			return nil, err
+			return fmt.Errorf("error parsing committer timestamp '%v': %w", row[3], err)
 		}
-		for _, r := range rows {
-			tableNames[r[0].(string)] = true
+		commitMessage, ok := row[4].(string)
+		if !ok {
+			return fmt.Errorf("unexpected type for commit message: %T", row[4])
 		}
-	}
 
-	return tableNames, nil
-}
+		var commitOrder uint64
+		switch v := row[5].(type) {
+		case uint64:
+			commitOrder = v
+		case string:
+			commitOrder, err = strconv.ParseUint(v, 10, 64)
+			if err != nil {
+				return fmt.Errorf("error parsing commit_order '%s': %v", v, err)
+			}
+		default:
+			return fmt.Errorf("unexpected type for commit_order: %T", v)
+		}
 
-// logCommits takes a list of sql rows that have only 1 column, commit hash, and retrieves the commit info for each hash to be printed to std out
-func logCommits(apr *argparser.ArgParseResults, commitHashes []sql.Row, queryist cli.Queryist, sqlCtx *sql.Context) error {
-	opts := commitInfoOptions{showSignature: apr.Contains(cli.ShowSignatureFlag)}
-	var commitsInfo []CommitInfo
-	for _, hash := range commitHashes {
-		cmHash := hash[0].(string)
-		commit, err := getCommitInfoWithOptions(sqlCtx, queryist, cmHash, opts)
+		var parentHashStrs []string
+		if parentStr, ok := row[6].(string); ok && parentStr != "" {
+			parentHashStrs = strings.Split(parentStr, ", ")
+		}
+
+		// signature is NULL when --show-signature was not requested, so a non-string value here is
+		// expected; fall through with an empty default.
+		var signature string
+		if s, ok := row[8].(string); ok {
+			signature = s
+		}
+
+		authorName, ok := row[9].(string)
+		if !ok {
+			return fmt.Errorf("unexpected type for author name: %T", row[9])
+		}
+		authorEmail, ok := row[10].(string)
+		if !ok {
+			return fmt.Errorf("unexpected type for author email: %T", row[10])
+		}
+		authorDate, err := getTimestampColAsUint64(row[11])
 		if err != nil {
-			return err
+			return fmt.Errorf("error parsing author timestamp '%v': %w", row[11], err)
 		}
-		if commit == nil {
-			return fmt.Errorf("no commits found for ref %s", cmHash)
+		commitMeta := &datas.CommitMeta{
+			Author: datas.CommitIdent{
+				Name:  authorName,
+				Email: authorEmail,
+				Date:  datas.CommitDateAt(time.UnixMilli(int64(authorDate))),
+			},
+			Committer: datas.CommitIdent{
+				Name:  committerName,
+				Email: committerEmail,
+				Date:  datas.CommitDateAt(time.UnixMilli(int64(committerDate))),
+			},
+			Description: commitMessage,
+			Signature:   signature,
 		}
-		commitsInfo = append(commitsInfo, *commit)
+
+		localBranches := refs.localBranches[commitHashStr]
+		remoteBranches := refs.remoteBranches[commitHashStr]
+		tags := refs.tags[commitHashStr]
+
+		commitInfo := &CommitInfo{
+			commitMeta:        commitMeta,
+			commitHash:        commitHashStr,
+			height:            commitOrder,
+			isHead:            commitHashStr == refs.headHash,
+			parentHashes:      parentHashStrs,
+			localBranchNames:  localBranches,
+			remoteBranchNames: remoteBranches,
+			tagNames:          tags,
+		}
+		commitInfos = append(commitInfos, commitInfo)
 	}
 
 	// Resolve auto before opening the pager. checkIsTerminal uses ExecuteWithStdioRestored,
 	// which mutates os.Stdout, and the pager block calls ExecuteWithStdioRestored too.
 	// Calling it from inside the pager block leaves the pager holding a stale stdout handle.
 	decoration := resolveDecorateAuto(apr.GetValueOrDefault(cli.DecorateFlag, cli.DecorateAuto))
-	return logToStdOut(apr, commitsInfo, sqlCtx, queryist, decoration)
+	return logToStdOut(apr, commitInfos, sqlCtx, queryist, decoration)
 }
 
 // resolveDecorateAuto returns DecorateShort when stdout is a terminal and DecorateNo
@@ -330,7 +520,7 @@ func resolveDecorateAuto(decorate string) string {
 	return cli.DecorateNo
 }
 
-func logCompact(pager *outputpager.Pager, apr *argparser.ArgParseResults, commits []CommitInfo, sqlCtx *sql.Context, queryist cli.Queryist, decoration string) error {
+func logCompact(pager *outputpager.Pager, apr *argparser.ArgParseResults, commits []*CommitInfo, sqlCtx *sql.Context, queryist cli.Queryist, decoration string) error {
 	color.NoColor = false
 	for _, comm := range commits {
 		if len(comm.parentHashes) < apr.GetIntOrDefault(cli.MinParentsFlag, 0) {
@@ -349,7 +539,7 @@ func logCompact(pager *outputpager.Pager, apr *argparser.ArgParseResults, commit
 		pager.Writer.Write([]byte(color.YellowString("%s ", chStr)))
 
 		if decoration != cli.DecorateNo {
-			printRefs(pager, &comm, decoration)
+			printRefs(pager, comm, decoration)
 		}
 
 		formattedDesc := strings.Replace(comm.commitMeta.Description, "\n", " ", -1) + "\n"
@@ -370,9 +560,9 @@ func logCompact(pager *outputpager.Pager, apr *argparser.ArgParseResults, commit
 	return nil
 }
 
-func logDefault(pager *outputpager.Pager, apr *argparser.ArgParseResults, commits []CommitInfo, sqlCtx *sql.Context, queryist cli.Queryist, decoration string) error {
+func logDefault(pager *outputpager.Pager, apr *argparser.ArgParseResults, commits []*CommitInfo, sqlCtx *sql.Context, queryist cli.Queryist, decoration string) error {
 	for _, comm := range commits {
-		PrintCommitInfo(pager, apr.GetIntOrDefault(cli.MinParentsFlag, 0), apr.Contains(cli.ParentsFlag), apr.Contains(cli.ShowSignatureFlag), decoration, &comm)
+		PrintCommitInfo(pager, apr.GetIntOrDefault(cli.MinParentsFlag, 0), apr.Contains(cli.ParentsFlag), apr.Contains(cli.ShowSignatureFlag), decoration, comm)
 		if apr.Contains(cli.StatFlag) {
 			if comm.parentHashes != nil && len(comm.parentHashes) == 1 { // don't print stats for merge commits
 				diffStats := make(map[string]*merge.MergeStats)
@@ -389,7 +579,7 @@ func logDefault(pager *outputpager.Pager, apr *argparser.ArgParseResults, commit
 	return nil
 }
 
-func logToStdOut(apr *argparser.ArgParseResults, commits []CommitInfo, sqlCtx *sql.Context, queryist cli.Queryist, decoration string) (err error) {
+func logToStdOut(apr *argparser.ArgParseResults, commits []*CommitInfo, sqlCtx *sql.Context, queryist cli.Queryist, decoration string) (err error) {
 	if cli.ExecuteWithStdioRestored == nil {
 		return nil
 	}

@@ -34,7 +34,9 @@ type rootValueStorage interface {
 	GetFeatureVersion() (FeatureVersion, bool, error)
 
 	GetTablesMap(ctx context.Context, vr types.ValueReadWriter, ns tree.NodeStore, databaseSchema string) (tableMap, error)
+	GetAddressMap(vrw types.ValueReadWriter, ns tree.NodeStore) (prolly.AddressMap, error)
 	GetForeignKeys(ctx context.Context, vr types.ValueReader) (types.Value, bool, error)
+	GetForeignKeysAddr() hash.Hash
 	GetCollation(ctx context.Context) (schema.Collation, error)
 	GetSchemas(ctx context.Context) ([]schema.DatabaseSchema, error)
 
@@ -144,7 +146,7 @@ func (r fbRvStorage) GetFeatureVersion() (FeatureVersion, bool, error) {
 	return FeatureVersion(r.srv.FeatureVersion()), true, nil
 }
 
-func (r fbRvStorage) getAddressMap(vrw types.ValueReadWriter, ns tree.NodeStore) (prolly.AddressMap, error) {
+func (r fbRvStorage) GetAddressMap(vrw types.ValueReadWriter, ns tree.NodeStore) (prolly.AddressMap, error) {
 	tbytes := r.srv.TablesBytes()
 	node, fileId, err := shim.NodeFromValue(types.SerialMessage(tbytes))
 	if err != nil {
@@ -157,7 +159,7 @@ func (r fbRvStorage) getAddressMap(vrw types.ValueReadWriter, ns tree.NodeStore)
 }
 
 func (r fbRvStorage) GetTablesMap(ctx context.Context, vrw types.ValueReadWriter, ns tree.NodeStore, databaseSchema string) (tableMap, error) {
-	am, err := r.getAddressMap(vrw, ns)
+	am, err := r.GetAddressMap(vrw, ns)
 	if err != nil {
 		return nil, err
 	}
@@ -177,6 +179,10 @@ func (r fbRvStorage) GetForeignKeys(ctx context.Context, vr types.ValueReader) (
 	return v.(types.SerialMessage), true, nil
 }
 
+func (r fbRvStorage) GetForeignKeysAddr() hash.Hash {
+	return hash.New(r.srv.ForeignKeyAddrBytes())
+}
+
 func (r fbRvStorage) GetCollation(ctx context.Context) (schema.Collation, error) {
 	collation := r.srv.Collation()
 	// Pre-existing repositories will return invalid here
@@ -187,7 +193,7 @@ func (r fbRvStorage) GetCollation(ctx context.Context) (schema.Collation, error)
 }
 
 func (r fbRvStorage) EditTablesMap(ctx context.Context, vrw types.ValueReadWriter, ns tree.NodeStore, edits []tableEdit) (rootValueStorage, error) {
-	am, err := r.getAddressMap(vrw, ns)
+	am, err := r.GetAddressMap(vrw, ns)
 	if err != nil {
 		return nil, err
 	}
@@ -304,9 +310,9 @@ func encodeTableNameForSerialization(name TableName) string {
 	return fmt.Sprintf("\000%s\000%s", name.Schema, name.Name)
 }
 
-// decodeTableNameFromSerialization decodes a table name from a serialized string. See notes on serialization in
-// |encodeTableNameForSerialization|
-func decodeTableNameFromSerialization(encodedName string) (TableName, bool) {
+// DecodeTableNameFromSerialization decodes a table name from a serialized address map key.
+// See notes on serialization in |encodeTableNameForSerialization|.
+func DecodeTableNameFromSerialization(encodedName string) (TableName, bool) {
 	if len(encodedName) == 0 {
 		return TableName{}, false
 	}
@@ -315,10 +321,12 @@ func decodeTableNameFromSerialization(encodedName string) (TableName, bool) {
 		return TableName{Name: encodedName}, true
 	} else if len(encodedName) >= 4 { // 2 null bytes plus at least one char for schema and table name
 		schemaEnd := strings.LastIndexByte(encodedName, 0)
-		return TableName{
-			Schema: encodedName[1:schemaEnd],
-			Name:   encodedName[schemaEnd+1:],
-		}, true
+		if schemaEnd > 1 && schemaEnd < len(encodedName)-1 {
+			return TableName{
+				Schema: encodedName[1:schemaEnd],
+				Name:   encodedName[schemaEnd+1:],
+			}, true
+		}
 	}
 
 	// invalid encoding
@@ -327,15 +335,38 @@ func decodeTableNameFromSerialization(encodedName string) (TableName, bool) {
 
 // decodeTableNameForAddressMap decodes a table name from an address map key, expecting a particular schema name. See
 // notes on serialization in |encodeTableNameForSerialization|
-func decodeTableNameForAddressMap(encodedName, schemaName string) (string, bool) {
+func decodeTableNameForAddressMap(encodedName []byte, schemaName string) (string, bool) {
+	if len(encodedName) == 0 {
+		return "", false
+	}
+
 	if schemaName == "" && encodedName[0] != 0 {
-		return encodedName, true
+		return string(encodedName), true
 	} else if schemaName != "" && encodedName[0] == 0 &&
 		len(encodedName) > len(schemaName)+2 &&
-		encodedName[1:len(schemaName)+1] == schemaName {
-		return encodedName[len(schemaName)+2:], true
+		string(encodedName[1:len(schemaName)+1]) == schemaName &&
+		encodedName[len(schemaName)+1] == 0 {
+		return string(encodedName[len(schemaName)+2:]), true
 	}
+
 	return "", false
+}
+
+// SchemaKeyRange returns the half-open [start, stop) key range in an address map
+// covering all tables belonging to |schemaName|.
+func SchemaKeyRange(schemaName string) (start, stop []byte) {
+	if schemaName == "" {
+		return []byte{1}, nil
+	}
+
+	start = make([]byte, len(schemaName)+2)
+	copy(start[1:], schemaName)
+
+	stop = make([]byte, len(schemaName)+2)
+	copy(stop[1:], schemaName)
+	stop[len(stop)-1] = 1
+
+	return start, stop
 }
 
 type fbTableMap struct {
@@ -348,14 +379,13 @@ func (m fbTableMap) Get(ctx context.Context, name string) (hash.Hash, error) {
 }
 
 func (m fbTableMap) Iter(ctx context.Context, cb func(string, hash.Hash) (bool, error)) error {
-	var stop bool
-	return m.AddressMap.IterAll(ctx, func(n string, a hash.Hash) error {
-		n, ok := decodeTableNameForAddressMap(n, m.schemaName)
-		if !stop && ok {
-			var err error
-			stop, err = cb(n, a)
-			return err
+	start, stop := SchemaKeyRange(m.schemaName)
+	return m.AddressMap.IterKeyRangeBytes(ctx, start, stop, func(n []byte, a hash.Hash) (bool, error) {
+		name, ok := decodeTableNameForAddressMap(n, m.schemaName)
+		if !ok {
+			return false, nil
 		}
-		return nil
+
+		return cb(name, a)
 	})
 }

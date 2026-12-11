@@ -21,6 +21,7 @@ import (
 
 	gms "github.com/dolthub/go-mysql-server"
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/go-mysql-server/sql/analyzer"
 	goerrors "gopkg.in/src-d/go-errors.v1"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
@@ -55,8 +56,8 @@ const (
 // getCommitRunTestGroups returns the test groups to run for commit operations
 // Returns empty slice if no tests should be run, ["*"] if all tests should be run,
 // or specific group names if only those groups should be run
-func getCommitRunTestGroups() []string {
-	_, val, ok := sql.SystemVariables.GetGlobal(DoltCommitVerificationGroups)
+func getCommitRunTestGroups(ctx *sql.Context) []string {
+	_, val, ok := ctx.SystemVariables().GetGlobal(DoltCommitVerificationGroups)
 	if !ok {
 		return nil
 	}
@@ -111,46 +112,46 @@ func GetCommitStaged(
 		}
 	}
 
-	stagedTables, notStaged, err := diff.GetStagedUnstagedTableDeltas(ctx, roots)
-	if err != nil {
-		return nil, err
-	}
-
-	var stagedTblNames []doltdb.TableName
-	for _, td := range stagedTables {
-		n := td.ToName
-		if td.IsDrop() {
-			n = td.FromName
+	if !allowEmpty || props.SkipEmpty {
+		stagedTables, err := diff.GetTableDeltas(ctx, roots.Head, roots.Staged)
+		if err != nil {
+			return nil, err
 		}
-		stagedTblNames = append(stagedTblNames, n)
-	}
 
-	stagedSchemas, _, err := diff.GetStagedUnstagedDatabaseSchemaDeltas(ctx, roots)
-	if err != nil {
-		return nil, err
-	}
+		isEmpty := len(stagedTables) == 0
+		if isEmpty {
+			stagedSchemas, err := diff.GetDatabaseSchemaDeltas(ctx, roots.Head, roots.Staged)
+			if err != nil {
+				return nil, err
+			}
 
-	isEmpty := len(stagedTables) == 0 && len(stagedSchemas) == 0
+			isEmpty = len(stagedSchemas) == 0
+		}
 
-	if isEmpty && props.SkipEmpty {
-		return nil, nil
-	}
-	if isEmpty && !allowEmpty {
-		return nil, NothingStaged{notStaged}
+		if isEmpty && props.SkipEmpty {
+			return nil, nil
+		}
+
+		if isEmpty && !allowEmpty {
+			notStaged, err := diff.GetTableDeltas(ctx, roots.Staged, roots.Working)
+			if err != nil {
+				return nil, err
+			}
+
+			return nil, NothingStaged{notStaged}
+		}
 	}
 
 	if !props.Force {
-		inConflict, err := doltdb.TablesWithDataConflicts(ctx, roots.Working)
+		inConflict, violatesConstraints, err := diff.TablesWithIntroducedConflictsAndViolations(ctx, roots.Head, roots.Working)
 		if err != nil {
 			return nil, err
 		}
+
 		if len(inConflict) > 0 {
 			return nil, NewTblInConflictError(inConflict)
 		}
-		violatesConstraints, err := doltdb.TablesWithConstraintViolations(ctx, roots.Working)
-		if err != nil {
-			return nil, err
-		}
+
 		if len(violatesConstraints) > 0 {
 			return nil, NewTblHasConstraintViolations(violatesConstraints)
 		}
@@ -176,7 +177,7 @@ func GetCommitStaged(
 	}
 
 	if !props.SkipVerification {
-		testGroups := getCommitRunTestGroups()
+		testGroups := getCommitRunTestGroups(ctx)
 		if len(testGroups) > 0 {
 			err := runCommitVerification(ctx, testGroups)
 			if err != nil {
@@ -208,7 +209,12 @@ func runCommitVerification(ctx *sql.Context, testGroups []string) error {
 	}
 
 	provider := session.GenericProvider()
-	engine := gms.NewDefault(provider)
+	vars := ctx.EngineVariables()
+	if vars == nil {
+		return fmt.Errorf("commit verification requires an engine variable owner")
+	}
+	engine := gms.New(analyzer.NewDefault(provider), &gms.Config{EngineVariables: vars})
+	defer engine.Close()
 
 	return runTestsUsingDtablefunctions(ctx, engine, testGroups)
 }

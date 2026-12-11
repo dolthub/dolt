@@ -804,6 +804,48 @@ SQL
     [[ "$output" =~ "8,8" ]] || false
 }
 
+@test "auto_increment: rewriting a table preserves IDs allocated on a remote branch" {
+    dolt sql -q "CREATE TABLE articles (id INT AUTO_INCREMENT PRIMARY KEY, body TEXT, n INT, FULLTEXT INDEX (body))"
+    dolt commit -Am "create articles"
+    dolt checkout -b side
+    dolt sql -q "INSERT INTO articles (id, body) VALUES (1, 'first'), (500, 'last')"
+    dolt commit -am "add articles on side"
+
+    dolt remote add origin file://./remote
+    dolt push origin main
+    dolt push origin side
+    dolt clone file://./remote clone
+    cd clone
+
+    # Use one session so the insert sees the tracker left by the rewrite.
+    run dolt sql -r csv -q "ALTER TABLE articles DROP COLUMN n;
+        INSERT INTO articles (body) VALUES ('local');
+        SELECT id FROM articles;"
+    [ "$status" -eq 0 ]
+    [ "$output" = $'id\n501' ]
+}
+
+@test "auto_increment: adding a column uses the same column's sequence on a remote branch" {
+    dolt sql -q "CREATE TABLE articles (id INT PRIMARY KEY); INSERT INTO articles VALUES (1)"
+    dolt commit -Am "create articles"
+    dolt checkout -b side
+    dolt sql -q "ALTER TABLE articles ADD COLUMN seq INT NOT NULL AUTO_INCREMENT UNIQUE;
+        INSERT INTO articles (id, seq) VALUES (2, 700)"
+    dolt commit -am "allocate seq on side"
+
+    dolt remote add origin file://./remote
+    dolt push origin main
+    dolt push origin side
+    dolt clone file://./remote clone
+    cd clone
+
+    run dolt sql -r csv -q "ALTER TABLE articles ADD COLUMN seq INT NOT NULL AUTO_INCREMENT UNIQUE;
+        INSERT INTO articles (id) VALUES (3);
+        SELECT seq FROM articles WHERE id = 3;"
+    [ "$status" -eq 0 ]
+    [ "$output" = $'seq\n701' ]
+}
+
 @test "auto_increment: manually set auto increment to original value" {
     dolt sql  <<SQL
 drop table test;
@@ -1024,4 +1066,31 @@ SQL
     run dolt sql -q "INSERT INTO bigint_overflow (data) VALUES ('should_fail');"
     [ "$status" -ne 0 ]
     [[ "$output" =~ "duplicate primary key given: [9223372036854775807]" ]] || false
+}
+
+@test "auto_increment: dolt_reset --hard restores a sequence lowered by TRUNCATE" {
+    # TRUNCATE drops the table from the tracker and re-derives its sequence from the other
+    # branches in scope, which can leave the tracker below the branch it truncated on. A
+    # hard reset makes those rows live again, so it has to raise the tracker back over them
+    # or the next insert collides with a row it just restored.
+    run dolt sql <<SQL
+CREATE TABLE t (pk int PRIMARY KEY AUTO_INCREMENT, c0 int);
+INSERT INTO t (c0) VALUES (1),(2),(3);
+CALL DOLT_COMMIT('-Am','c1');
+CALL DOLT_CHECKOUT('-b','other');
+CALL DOLT_CHECKOUT('main');
+INSERT INTO t (c0) VALUES (4),(5),(6),(7),(8),(9),(10);
+CALL DOLT_COMMIT('-Am','c2');
+TRUNCATE t;
+CALL DOLT_RESET('--hard');
+INSERT INTO t (c0) VALUES (100);
+SQL
+    [ "$status" -eq 0 ] || false
+    [[ ! "$output" =~ "duplicate primary key" ]] || false
+
+    run dolt sql -q "SELECT pk FROM t ORDER BY pk;" -r csv
+    [ "$status" -eq 0 ]
+    [[ "${lines[1]}" =~ "1" ]] || false
+    [[ "${lines[11]}" =~ "11" ]] || false
+    [ "${#lines[@]}" -eq 12 ]
 }

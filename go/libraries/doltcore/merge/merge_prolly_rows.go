@@ -140,8 +140,8 @@ func mergeAutoIncrementValues(ctx context.Context, tbl, otherTbl, resultTbl *dol
 	if err != nil {
 		return nil, err
 	}
-	if autoVal < mergeAutoVal {
-		autoVal = mergeAutoVal
+	if mergeAutoVal.GreaterThan(autoVal) {
+		return resultTbl.SetAutoIncrementValue(ctx, mergeAutoVal)
 	}
 	return resultTbl.SetAutoIncrementValue(ctx, autoVal)
 }
@@ -158,7 +158,9 @@ func computeProllyTreePatches(
 	s *MergeStats) (*secondaryMerger, *conflictMerger, error) {
 	ns := tm.ns
 
-	iter, err := threeWayDiffer(ctx, tm, valueMerger, diffInfo)
+	rowPolicy := tm.treeRowMergePolicy(finalSch)
+
+	iter, err := threeWayDiffer(ctx, tm, valueMerger, diffInfo, rowPolicy)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -193,7 +195,16 @@ func computeProllyTreePatches(
 	if err != nil {
 		return nil, nil, err
 	}
-	artEditor := durable.ProllyMapFromArtifactIndex(ai).Editor()
+	artifacts := durable.ProllyMapFromArtifactIndex(ai)
+	if mergeInfo.InvalidateSecondaryIndexes {
+		// Rebuilding all unique indexes records the violations present in the merged rows.
+		// Discard inherited unique violations, including those resolved by this merge.
+		artifacts, err = artifacts.ClearArtifactsOfType(ctx, prolly.ArtifactTypeUniqueKeyViol)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	artEditor := artifacts.Editor()
 
 	keyless := schema.IsKeyless(tm.leftSch)
 
@@ -222,10 +233,13 @@ func computeProllyTreePatches(
 		return nil, nil, err
 	}
 
-	// validator shares an artifact editor with conflict merge
-	uniq, err := newUniqValidator(ctx, finalSch, tm, valueMerger, artEditor)
-	if err != nil {
-		return nil, nil, err
+	var uniq uniqValidator
+	if !mergeInfo.InvalidateSecondaryIndexes {
+		// The incremental validator reads existing unique keys, which may use a different encoding when rebuilt.
+		uniq, err = newUniqValidator(ctx, finalSch, tm, valueMerger, pri, artEditor)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 
 	nullChk, err := newNullValidator(ctx, finalSch, tm, valueMerger, artEditor, patchBuffer, sec.leftIdxes)
@@ -257,14 +271,18 @@ func computeProllyTreePatches(
 	needsSecondaryIndexMerge := len(sec.leftIdxes) > 0 && !mergeInfo.InvalidateSecondaryIndexes
 	// either skip if there's secondary indexes, or merge secondary indexes.
 	needsSchemaMigration := mergeInfo.RightNeedsRewrite || mergeInfo.LeftNeedsRewrite
-	canFastMergeProllyTrees := !keyless &&
+	cellChecker := tm.NewVirtualBaseConflictChecker(valueMerger, ancRows)
+	canFastMergeProllyTrees := !cellChecker.HasConflictedCells() &&
+		!keyless &&
 		!needsUniquenessValidation &&
 		!needsCheckValidation &&
 		!needsNullValidation &&
 		!needsSecondaryIndexMerge &&
 		!needsSchemaMigration &&
 		!diffInfo.RightSchemaChange &&
-		!diffInfo.LeftSchemaChange
+		!diffInfo.LeftSchemaChange &&
+		// The three-way differ defers to the default row merge when the policy would see different schemas.
+		(rowPolicy == nil || !diffInfo.LeftAndRightSchemasDiffer)
 	if canFastMergeProllyTrees {
 		lDiff, err := tree.PatchGeneratorFromRoots(ctx, ns, ns, ancRows.Node(), leftRows.Node(), leftRows.Tuples().Order)
 		if err != nil {
@@ -275,13 +293,39 @@ func computeProllyTreePatches(
 			return nil, nil, err
 		}
 		err = tree.SendPatches(ctx, lDiff, rDiff, patchBuffer, func(left, right tree.Diff) (tree.Diff, bool) {
-			// On conflict, attempt to merge rows
-			m, b, err := valueMerger.TryMerge(ctx, val.Tuple(left.To), val.Tuple(right.To), val.Tuple(left.From))
-			if err != nil {
-				mergeErr = err
+			var mergedRow val.Tuple
+			var resolved bool
+			policyDecided := false
+			if rowPolicy != nil {
+				handled, merged, conflict, pErr := tree.RunRowMergePolicy(ctx, rowPolicy,
+					val.Tuple(left.To), val.Tuple(right.To), val.Tuple(left.From))
+				if pErr != nil {
+					mergeErr = pErr
+					return tree.Diff{}, false
+				}
+				if handled {
+					// The policy settled the row: take its merged value, or
+					// record a conflict (an unresolved row) when it declined.
+					mergedRow = merged
+					resolved = !conflict
+					policyDecided = true
+				}
+			}
+			if !policyDecided && left.To == nil && right.To == nil {
+				// Convergent delete: nothing to merge, and TryMerge panics on
+				// two nil sides.
 				return tree.Diff{}, false
 			}
-			if !b {
+			if !policyDecided {
+				// On conflict, attempt to merge rows
+				var err error
+				mergedRow, resolved, err = valueMerger.TryMerge(ctx, val.Tuple(left.To), val.Tuple(right.To), val.Tuple(left.From))
+				if err != nil {
+					mergeErr = err
+					return tree.Diff{}, false
+				}
+			}
+			if !resolved {
 				s.DataConflicts++
 				conflictDiff := tree.ThreeWayDiff{
 					Op:    tree.DiffOpDivergentModifyConflict,
@@ -292,7 +336,8 @@ func computeProllyTreePatches(
 				}
 				err = conflicts.merge(ctx, conflictDiff, nil)
 			}
-			if hasStoredGeneratedColumns(finalSch) {
+			// A conflicted row keeps the left side's row, so there is no merged row to generate values for.
+			if resolved && mergedRow != nil && hasStoredGeneratedColumns(finalSch) {
 				defaults, err := resolveDefaults(ctx, tm.name.Name, finalSch, tm.rightSch)
 				if err != nil {
 					mergeErr = err
@@ -302,7 +347,7 @@ func computeProllyTreePatches(
 				tempTupleValue, err := remapTupleWithColumnDefaults(
 					ctx,
 					val.Tuple(left.Key),
-					m,
+					mergedRow,
 					finalSch.GetValueDescriptor(valueMerger.ns),
 					valueMerger.rightMapping,
 					tm,
@@ -315,13 +360,13 @@ func computeProllyTreePatches(
 					mergeErr = err
 					return tree.Diff{}, false
 				}
-				m = tempTupleValue
+				mergedRow = tempTupleValue
 			}
 
 			mergeDiff := left
-			mergeDiff.To = tree.Item(m)
-			return mergeDiff, b
-		})
+			mergeDiff.To = tree.Item(mergedRow)
+			return mergeDiff, resolved
+		}, rowPolicy != nil)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -338,14 +383,26 @@ func computeProllyTreePatches(
 			} else if err != nil {
 				return nil, nil, err
 			}
-
-			cnt, err := uniq.validateDiff(ctx, diff)
-			if err != nil {
+			if diff, err = cellChecker.Check(ctx, diff); err != nil {
 				return nil, nil, err
 			}
-			s.ConstraintViolations += cnt
+			// The validators and the primary and secondary indexes all take a merged row with its generated columns
+			// computed.
+			if diff.Op == tree.DiffOpDivergentModifyResolved {
+				if diff.Merged, err = pri.withGeneratedColumns(ctx, diff.Key, diff.Merged); err != nil {
+					return nil, nil, err
+				}
+			}
 
-			cnt, err = nullChk.validateDiff(ctx, diff)
+			if !mergeInfo.InvalidateSecondaryIndexes {
+				cnt, err := uniq.validateDiff(ctx, diff)
+				if err != nil {
+					return nil, nil, err
+				}
+				s.ConstraintViolations += cnt
+			}
+
+			cnt, err := nullChk.validateDiff(ctx, diff)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -491,7 +548,7 @@ func mergeProllyTableData(ctx *sql.Context, tm *TableMerger, finalSch schema.Sch
 			return err
 		}
 
-		serializer := message.NewProllyMapSerializer(mergedValDesc, ns.Pool())
+		serializer := message.NewProllyMapSerializer(mergedKeyDesc, mergedValDesc, ns.Pool())
 		mergedRoot, err = tree.ApplyPatches(errCtx, ns, lIdx.Node(), mergedKeyDesc, serializer, patchBuffer)
 		return err
 	})
@@ -541,7 +598,189 @@ func mergeProllyTableData(ctx *sql.Context, tm *TableMerger, finalSch schema.Sch
 	return finalTbl, s, nil
 }
 
-func threeWayDiffer(ctx context.Context, tm *TableMerger, valueMerger *valueMerger, diffInfo tree.ThreeWayDiffInfo) (*tree.ThreeWayDiffer[val.Tuple, *val.TupleDesc], error) {
+// virtualBaseConflicts returns the rows of this table that have conflicted cells in a virtual merge base.
+func (tm *TableMerger) virtualBaseConflicts() map[string]conflictedRow {
+	switch base := tm.ancestorSrc.(type) {
+	case virtualMergeBase:
+		return base.conflicted[tm.name]
+	case rekeyedMergeBase:
+		return base.conflicted[tm.name]
+	}
+	return nil
+}
+
+// VirtualBaseConflictChecker finds the conflicts a merge has in cells that conflicted between the merge bases of its
+// virtual merge base.
+type VirtualBaseConflictChecker struct {
+	rows    map[string]conflictedRow
+	ancRows prolly.Map
+	vm      *valueMerger
+}
+
+// NewVirtualBaseConflictChecker returns a checker for this table, whose ancestor rows are |ancRows|.
+func (tm *TableMerger) NewVirtualBaseConflictChecker(vm *valueMerger, ancRows prolly.Map) VirtualBaseConflictChecker {
+	return VirtualBaseConflictChecker{rows: tm.virtualBaseConflicts(), ancRows: ancRows, vm: vm}
+}
+
+// HasConflictedCells reports whether the table has any conflicted cells to check.
+func (c VirtualBaseConflictChecker) HasConflictedCells() bool {
+	return len(c.rows) > 0
+}
+
+// Check returns |diff|, or a conflict in its place when its two sides differ in a conflicted cell.
+func (c VirtualBaseConflictChecker) Check(ctx context.Context, diff tree.ThreeWayDiff) (tree.ThreeWayDiff, error) {
+	row, ok := c.rows[string(diff.Key)]
+	if !ok {
+		return diff, nil
+	}
+	return conflictOnConflictedCells(ctx, diff, row, c.ancRows, c.vm)
+}
+
+// conflictOnConflictedCells turns |diff| into a conflict when its two sides differ in a cell of |row| that conflicted
+// in the virtual merge base. Like git, which leaves conflict markers there, it treats those cells as changed on both
+// sides, so a change on one side does not win over the other.
+func conflictOnConflictedCells(ctx context.Context, diff tree.ThreeWayDiff, row conflictedRow, ancRows prolly.Map, vm *valueMerger) (tree.ThreeWayDiff, error) {
+	base, err := getRow(ctx, ancRows, diff.Key)
+	if err != nil {
+		return diff, err
+	}
+	var left, right val.Tuple
+	switch diff.Op {
+	case tree.DiffOpLeftAdd, tree.DiffOpLeftModify, tree.DiffOpLeftDelete:
+		left, right = diff.Left, base
+	case tree.DiffOpRightAdd, tree.DiffOpRightModify, tree.DiffOpRightDelete:
+		left, right = base, diff.Right
+	case tree.DiffOpDivergentModifyResolved, tree.DiffOpDivergentDeleteResolved:
+		left, right = diff.Left, diff.Right
+	default:
+		return diff, nil
+	}
+	differ, err := conflictedCellsDiffer(ctx, row, left, right, vm)
+	if err != nil || !differ {
+		return diff, err
+	}
+	op := tree.DiffOpDivergentModifyConflict
+	if left == nil || right == nil {
+		op = tree.DiffOpDivergentDeleteConflict
+	}
+	return tree.ThreeWayDiff{Op: op, Key: diff.Key, Base: base, Left: left, Right: right}, nil
+}
+
+// conflictedCellsDiffer reports whether |left| and |right| hold different values in a cell of |row|. A tuple that
+// holds the base row in place of an unchanged side has that side's bytes, so each is read with its side's schema.
+func conflictedCellsDiffer(ctx context.Context, row conflictedRow, left, right val.Tuple, vm *valueMerger) (bool, error) {
+	if left == nil || right == nil {
+		return left != nil || right != nil, nil
+	}
+	// A keyless row is its values, so its sides differ only in how many copies they hold.
+	if vm.keyless {
+		return !bytes.Equal(left, right), nil
+	}
+	differs := func(i int) (bool, error) {
+		equal, err := vm.cellsEqual(ctx, i, sideLeft, left, sideRight, right)
+		return !equal, err
+	}
+	if row.wholeRow {
+		for i := 0; i < vm.numCols; i++ {
+			if vm.resultSchema.GetNonPKCols().GetByStoredIndex(i).Generated != "" {
+				continue
+			}
+			if d, err := differs(i); err != nil || d {
+				return d, err
+			}
+		}
+		return false, nil
+	}
+	for _, tag := range row.tags {
+		i, ok := vm.resultSchema.GetNonPKCols().StoredIndexByTag(tag)
+		if !ok {
+			// The merge drops the column. It differs if only one side dropped it.
+			_, leftHas := vm.leftSchema.GetNonPKCols().StoredIndexByTag(tag)
+			_, rightHas := vm.rightSchema.GetNonPKCols().StoredIndexByTag(tag)
+			if leftHas != rightHas {
+				return true, nil
+			}
+			continue
+		}
+		if d, err := differs(i); err != nil || d {
+			return d, err
+		}
+	}
+	return false, nil
+}
+
+// mergeSide is the left, right or base side of a valueMerger's merge.
+type mergeSide int
+
+const (
+	sideLeft mergeSide = iota
+	sideRight
+	sideBase
+)
+
+// mergedCell returns column |i| of the merged schema from |row|, a row of |side|, converted to its type in the merged
+// schema. A column missing from |side|'s schema is NULL.
+func (m *valueMerger) mergedCell(ctx context.Context, side mergeSide, row val.Tuple, i int) (interface{}, error) {
+	vd, mapping := m.leftVD, m.leftMapping
+	switch side {
+	case sideRight:
+		vd, mapping = m.rightVD, m.rightMapping
+	case sideBase:
+		vd, mapping = m.baseVD, m.baseMapping
+	}
+	if mapping[i] == -1 {
+		return nil, nil
+	}
+	return convert(ctx, vd, m.mergedColumnType(i), mapping[i], row, m.ns)
+}
+
+// cellsEqual reports whether row |a| of |aSide| and row |b| of |bSide| hold the same value in column |i| of the merged
+// schema.
+func (m *valueMerger) cellsEqual(ctx context.Context, i int, aSide mergeSide, a val.Tuple, bSide mergeSide, b val.Tuple) (bool, error) {
+	av, err := m.mergedCell(ctx, aSide, a, i)
+	if err != nil {
+		return false, err
+	}
+	bv, err := m.mergedCell(ctx, bSide, b, i)
+	if err != nil {
+		return false, err
+	}
+	cmp, err := m.mergedColumnType(i).Compare(ctx, av, bv)
+	return cmp == 0, err
+}
+
+func (m *valueMerger) mergedColumnType(i int) sql.Type {
+	return m.resultSchema.GetNonPKCols().GetByStoredIndex(i).TypeInfo.ToSqlType()
+}
+
+// treeRowMergePolicy adapts the caller's policy to the storage layer's
+// callback, supplying the table, the merged value descriptor and the node
+// store. Returns nil when no policy is installed.
+func (tm *TableMerger) treeRowMergePolicy(mergedSch schema.Schema) tree.RowMergePolicy {
+	if tm.rowMergePolicy == nil {
+		return nil
+	}
+	policy, tblName, ns := tm.rowMergePolicy, tm.name, tm.ns
+	valDesc := mergedSch.GetValueDescriptor(ns)
+	return func(ctx *sql.Context, left, right, base val.Tuple) (val.Tuple, tree.RowMergeStatus, error) {
+		return policy(ctx, RowMergeInput{
+			Table:     tblName,
+			Base:      base,
+			Left:      left,
+			Right:     right,
+			ValueDesc: valDesc,
+			NodeStore: ns,
+		})
+	}
+}
+
+func threeWayDiffer(
+	ctx context.Context,
+	tm *TableMerger,
+	valueMerger *valueMerger,
+	diffInfo tree.ThreeWayDiffInfo,
+	rowPolicy tree.RowMergePolicy,
+) (*tree.ThreeWayDiffer[val.Tuple, *val.TupleDesc], error) {
 	lr, err := tm.leftTbl.GetRowData(ctx)
 	if err != nil {
 		return nil, err
@@ -575,6 +814,7 @@ func threeWayDiffer(ctx context.Context, tm *TableMerger, valueMerger *valueMerg
 		rightRows.Tuples(),
 		ancRows.Tuples(),
 		valueMerger.TryMerge,
+		rowPolicy,
 		valueMerger.keyless,
 		diffInfo,
 		leftRows.Tuples().Order,
@@ -796,9 +1036,14 @@ type uniqValidator struct {
 	indexes     []uniqIndex
 	valueMerger *valueMerger
 	tm          *TableMerger
+	// pri maps rows to the merged schema as they are written to the merged primary index, so that the unique indexes
+	// are checked against the rows the merge produces.
+	pri *primaryMerger
+	// leftRows are the rows of the left side of the merge, whose entries the unique indexes start with.
+	leftRows prolly.Map
 }
 
-func newUniqValidator(ctx *sql.Context, sch schema.Schema, tm *TableMerger, vm *valueMerger, edits *prolly.ArtifactsEditor) (uniqValidator, error) {
+func newUniqValidator(ctx *sql.Context, sch schema.Schema, tm *TableMerger, vm *valueMerger, pri *primaryMerger, edits *prolly.ArtifactsEditor) (uniqValidator, error) {
 	srcHash, err := tm.rightSrc.HashOf()
 	if err != nil {
 		return uniqValidator{}, err
@@ -810,6 +1055,7 @@ func newUniqValidator(ctx *sql.Context, sch schema.Schema, tm *TableMerger, vm *
 		edits:       edits,
 		valueMerger: vm,
 		tm:          tm,
+		pri:         pri,
 	}
 
 	rows, err := tm.leftTbl.GetRowData(ctx)
@@ -820,6 +1066,7 @@ func newUniqValidator(ctx *sql.Context, sch schema.Schema, tm *TableMerger, vm *
 	if err != nil {
 		return uniqValidator{}, err
 	}
+	uv.leftRows = clustered
 
 	indexes, err := tm.leftTbl.GetIndexSet(ctx)
 	if err != nil {
@@ -860,21 +1107,26 @@ func newUniqValidator(ctx *sql.Context, sch schema.Schema, tm *TableMerger, vm *
 // of violations recorded along with any error encountered is returned. Processing |diff| may resolve existing unique
 // constraint violations, in which case the violations returned may be a negative number.
 func (uv uniqValidator) validateDiff(ctx *sql.Context, diff tree.ThreeWayDiff) (violations int, err error) {
-	var value val.Tuple
+	// |value| is the row as the merge writes it, and |prevValue| is the row it replaces in the unique indexes, if any.
+	var value, prevValue val.Tuple
 	switch diff.Op {
 	case tree.DiffOpRightAdd, tree.DiffOpRightModify:
-		value = diff.Right
-		// Don't remap the value to the merged schema if the table is keyless or if the mapping is an identity mapping.
-		if !uv.valueMerger.keyless && !uv.valueMerger.rightMapping.IsIdentityMapping() {
-			modifiedValue := remapTuple(value, uv.tm.rightSch.GetValueDescriptor(uv.valueMerger.ns), uv.valueMerger.rightMapping)
-			value = val.NewTuple(uv.valueMerger.syncPool, modifiedValue...)
+		// The right side's row is mapped to the merged schema as the primary index merge maps it, so that columns the
+		// right side lacks take their defaults, which may decide whether the row is in a partial index.
+		value, err = uv.rightValue(ctx, diff.Key, diff.Right)
+		if err != nil {
+			return 0, err
+		}
+		if diff.Op == tree.DiffOpRightModify {
+			prevValue, err = uv.leftRow(ctx, diff.Key)
+			if err != nil {
+				return 0, err
+			}
 		}
 	case tree.DiffOpLeftAdd, tree.DiffOpLeftModify:
-		value = diff.Left
-		// Don't remap the value to the merged schema if the table is keyless or if the mapping is an identity mapping.
-		if !uv.valueMerger.keyless && !uv.valueMerger.leftMapping.IsIdentityMapping() {
-			modifiedValue := remapTuple(value, uv.tm.leftSch.GetValueDescriptor(uv.valueMerger.ns), uv.valueMerger.leftMapping)
-			value = val.NewTuple(uv.valueMerger.syncPool, modifiedValue...)
+		value, err = uv.leftValue(ctx, diff.Key, diff.Left)
+		if err != nil {
+			return 0, err
 		}
 	case tree.DiffOpRightDelete:
 		// If we see a row deletion event from the right side, we grab the original/base value so that we can update our
@@ -882,8 +1134,23 @@ func (uv uniqValidator) validateDiff(ctx *sql.Context, diff tree.ThreeWayDiff) (
 		value = diff.Base
 	case tree.DiffOpDivergentModifyResolved:
 		value = diff.Merged
+		prevValue, err = uv.leftRow(ctx, diff.Key)
+		if err != nil {
+			return 0, err
+		}
 	default:
 		return
+	}
+
+	// A modified row leaves its previous entries in the unique indexes, which no later row may collide with, e.g. when
+	// the row moves out of a partial index and another row then takes its place.
+	if prevValue != nil {
+		for _, idx := range uv.indexes {
+			err = idx.removeRow(ctx, diff.Key, prevValue)
+			if err != nil {
+				return 0, err
+			}
+		}
 	}
 
 	// For a row deletion... we need to remove any unique constraint violations that were previously recorded for
@@ -931,6 +1198,37 @@ func (uv uniqValidator) validateDiff(ctx *sql.Context, diff tree.ThreeWayDiff) (
 	}
 
 	return violations, err
+}
+
+// rightValue returns the right side's row |key|, |value| mapped to the merged schema. Rows that violate NOT NULL
+// constraints are mapped too, since the null validator reports them after the unique indexes are checked.
+func (uv uniqValidator) rightValue(ctx *sql.Context, key, value val.Tuple) (val.Tuple, error) {
+	if uv.valueMerger.keyless {
+		return value, nil
+	}
+	return uv.pri.rightValue(ctx, key, value, uv.tm.rightSch, true)
+}
+
+// leftValue returns the left side's row |key|, |value| mapped to the merged schema, as rightValue does.
+func (uv uniqValidator) leftValue(ctx *sql.Context, key, value val.Tuple) (val.Tuple, error) {
+	if uv.valueMerger.keyless {
+		return value, nil
+	}
+	return uv.pri.leftValue(ctx, key, value, uv.tm.leftSch, true)
+}
+
+// leftRow returns the left side's row for |key|, mapped to the merged schema, or nil if the left side has no such
+// row.
+func (uv uniqValidator) leftRow(ctx *sql.Context, key val.Tuple) (val.Tuple, error) {
+	var value val.Tuple
+	err := uv.leftRows.Get(ctx, key, func(_, v val.Tuple) error {
+		value = v
+		return nil
+	})
+	if err != nil || value == nil {
+		return nil, err
+	}
+	return uv.leftValue(ctx, key, value)
 }
 
 // deleteArtifact deletes all unique constraint violation artifacts for the row identified by |key| and returns whether
@@ -986,6 +1284,7 @@ func (uv uniqValidator) insertArtifact(ctx context.Context, key, value val.Tuple
 
 type uniqIndex struct {
 	def              schema.Index
+	sch              schema.Schema
 	secondary        *prolly.MutableMap
 	clustered        *prolly.MutableMap
 	prefixDesc       *val.TupleDesc
@@ -993,6 +1292,9 @@ type uniqIndex struct {
 	meta             UniqCVMeta
 	secondaryBld     index.SecondaryKeyBuilder
 	clusteredBld     index.ClusteredKeyBuilder
+	// predicate is the predicate of a partial index, resolved against |sch|. Rows that don't satisfy it are not in
+	// the index and can't collide with other rows.
+	predicate sql.Expression
 }
 
 func newUniqIndex(ctx *sql.Context, sch schema.Schema, tableName string, def schema.Index, clustered, secondary prolly.Map) (uniqIndex, error) {
@@ -1011,8 +1313,14 @@ func newUniqIndex(ctx *sql.Context, sch schema.Schema, tableName string, def sch
 
 	clusteredBld := index.NewClusteredKeyBuilder(def, sch, clustered.KeyDesc(), p, clustered.NodeStore())
 
+	predicate, err := expranalysis.ResolveIndexPredicate(ctx, tableName, sch, def)
+	if err != nil {
+		return uniqIndex{}, err
+	}
+
 	return uniqIndex{
 		def:              def,
+		sch:              sch,
 		secondary:        secondary.Mutate(),
 		clustered:        clustered.Mutate(),
 		clusteredKeyDesc: clustered.KeyDesc(),
@@ -1020,12 +1328,23 @@ func newUniqIndex(ctx *sql.Context, sch schema.Schema, tableName string, def sch
 		prefixDesc:       prefixDesc,
 		secondaryBld:     secondaryBld,
 		clusteredBld:     clusteredBld,
+		predicate:        predicate,
 	}, nil
 }
 
 type collisionFn func(key, value val.Tuple) error
 
+// matchesPredicate returns whether the row |key|, |value| belongs in this index.
+func (idx uniqIndex) matchesPredicate(ctx *sql.Context, key, value val.Tuple) (bool, error) {
+	return index.TupleMatchesPredicate(ctx, idx.predicate, key, value, idx.sch, idx.secondary.NodeStore())
+}
+
 func (idx uniqIndex) insertRow(ctx *sql.Context, key, value val.Tuple) error {
+	matches, err := idx.matchesPredicate(ctx, key, value)
+	if err != nil || !matches {
+		return err
+	}
+
 	secondaryIndexKey, err := idx.secondaryBld.SecondaryKeyFromRow(ctx, key, value)
 	if err != nil {
 		return err
@@ -1057,13 +1376,18 @@ func (idx uniqIndex) removeRow(ctx *sql.Context, key, value val.Tuple) error {
 // included in the unique constraint. For any matching row, the specified callback, |cb|, is invoked with the key
 // and value for the primary index, representing the conflicting row identified from the unique index.
 func (idx uniqIndex) findCollisions(ctx *sql.Context, key, value val.Tuple, cb collisionFn) error {
+	matches, err := idx.matchesPredicate(ctx, key, value)
+	if err != nil || !matches {
+		return err
+	}
+
 	indexKey, err := idx.secondaryBld.SecondaryKeyFromRow(ctx, key, value)
 	if err != nil {
 		return err
 	}
 
-	if idx.prefixDesc.HasNulls(indexKey) {
-		return nil // NULLs cannot cause unique violations
+	if !idx.def.NullsNotDistinct() && idx.prefixDesc.HasNulls(indexKey) {
+		return nil // NULLs cannot cause unique violations, unless the index treats them as equal
 	}
 
 	// This code uses the secondary index to iterate over all rows (key/value pairs) that have the same prefix.
@@ -1165,7 +1489,7 @@ func (nv nullValidator) validateDiff(ctx *sql.Context, diff tree.ThreeWayDiff) (
 	case tree.DiffOpRightAdd, tree.DiffOpRightModify:
 		var violations []string
 		for to, from := range nv.rightMap {
-			col := nv.final.GetNonPKCols().GetByIndex(to)
+			col := nv.final.GetNonPKCols().GetByStoredIndex(to)
 			if col.IsNullable() {
 				continue
 			}
@@ -1200,7 +1524,7 @@ func (nv nullValidator) validateDiff(ctx *sql.Context, diff tree.ThreeWayDiff) (
 	case tree.DiffOpLeftAdd, tree.DiffOpLeftModify:
 		var violations []string
 		for to, from := range nv.leftMap {
-			col := nv.final.GetNonPKCols().GetByIndex(to)
+			col := nv.final.GetNonPKCols().GetByStoredIndex(to)
 			if col.IsNullable() {
 				continue
 			}
@@ -1243,7 +1567,7 @@ func (nv nullValidator) validateDiff(ctx *sql.Context, diff tree.ThreeWayDiff) (
 	case tree.DiffOpDivergentModifyResolved:
 		var violations []string
 		for to, _ := range nv.leftMap {
-			col := nv.final.GetNonPKCols().GetByIndex(to)
+			col := nv.final.GetNonPKCols().GetByStoredIndex(to)
 			if !col.IsNullable() && diff.Merged.FieldIsNull(to) {
 				violations = append(violations, col.Name)
 			}
@@ -1280,7 +1604,9 @@ func (nv nullValidator) validateDiff(ctx *sql.Context, diff tree.ThreeWayDiff) (
 type conflictMerger struct {
 	ae           *prolly.ArtifactsEditor
 	rightRootish hash.Hash
-	meta         []byte
+	// baseAddr is the address of a base that only the conflicts keep reachable, or empty.
+	baseAddr hash.Hash
+	meta     []byte
 }
 
 func newConflictMerger(ctx context.Context, tm *TableMerger, ae *prolly.ArtifactsEditor) (*conflictMerger, error) {
@@ -1315,6 +1641,16 @@ func newConflictMerger(ctx context.Context, tm *TableMerger, ae *prolly.Artifact
 	m := prolly.ConflictMetadata{
 		BaseRootIsh: baseHash,
 	}
+	// A rekeyed merge base is a dangling commit, so the conflicts keep it reachable by its address.
+	var baseAddr hash.Hash
+	switch base := tm.ancestorSrc.(type) {
+	case virtualMergeBase:
+		m.MergeBases = base.mergeBases
+	case rekeyedMergeBase:
+		baseAddr = baseHash
+		m.RekeyedFrom = base.from
+		m.MergeBases = base.mergeBases
+	}
 	meta, err := json.Marshal(m)
 	if err != nil {
 		return nil, err
@@ -1323,6 +1659,7 @@ func newConflictMerger(ctx context.Context, tm *TableMerger, ae *prolly.Artifact
 	return &conflictMerger{
 		meta:         meta,
 		rightRootish: rightHash,
+		baseAddr:     baseAddr,
 		ae:           ae,
 	}, nil
 }
@@ -1334,7 +1671,7 @@ func (m *conflictMerger) merge(ctx context.Context, diff tree.ThreeWayDiff, _ sc
 	default:
 		return fmt.Errorf("invalid conflict type: %s", diff.Op)
 	}
-	return m.ae.Add(ctx, diff.Key, m.rightRootish, prolly.ArtifactTypeConflict, m.meta, nil)
+	return m.ae.AddConflict(ctx, diff.Key, m.rightRootish, m.meta, m.baseAddr)
 }
 
 func (m *conflictMerger) finalize(ctx context.Context) (durable.ArtifactIndex, error) {
@@ -1354,6 +1691,8 @@ type primaryMerger struct {
 	finalSch    schema.Schema
 	mergeInfo   MergeInfo
 	defaults    []sql.Expression
+	// rightDefaults are the default expressions for rows from the right side of the merge, resolved on first use.
+	rightDefaults *[]sql.Expression
 }
 
 func newPrimaryMerger(patchBuffer tree.PatchBuffer, tableMerger *TableMerger, valueMerger *valueMerger, finalSch schema.Schema, mergeInfo MergeInfo, defaults []sql.Expression) (*primaryMerger, error) {
@@ -1378,37 +1717,9 @@ func (m *primaryMerger) merge(ctx *sql.Context, diff tree.ThreeWayDiff, sourceSc
 			return fmt.Errorf("no source schema specified to map right-side changes to merged schema")
 		}
 
-		newTupleValue := diff.Right
-		if schema.IsKeyless(sourceSch) {
-			if m.valueMerger.rightMapping.IsIdentityMapping() == false {
-				return fmt.Errorf("cannot merge keyless tables with reordered columns")
-			}
-		} else {
-			// Remapping when there's no schema change is harmless, but slow.
-			if m.mergeInfo.RightNeedsRewrite {
-				defaults, err := resolveDefaults(ctx, m.tableMerger.name.Name, m.finalSch, m.tableMerger.rightSch)
-				if err != nil {
-					return err
-				}
-
-				tempTupleValue, err := remapTupleWithColumnDefaults(
-					ctx,
-					diff.Key,
-					diff.Right,
-					sourceSch.GetValueDescriptor(m.valueMerger.ns),
-					m.valueMerger.rightMapping,
-					m.tableMerger,
-					m.tableMerger.rightSch,
-					m.finalSch,
-					defaults,
-					m.valueMerger.syncPool,
-					true,
-				)
-				if err != nil {
-					return err
-				}
-				newTupleValue = tempTupleValue
-			}
+		newTupleValue, err := m.rightValue(ctx, diff.Key, diff.Right, sourceSch, false)
+		if err != nil {
+			return err
 		}
 		return m.patchBuffer.SendKV(ctx, tree.Item(diff.Key), tree.Item(newTupleValue))
 	case tree.DiffOpRightDelete:
@@ -1420,34 +1731,7 @@ func (m *primaryMerger) merge(ctx *sql.Context, diff tree.ThreeWayDiff, sourceSc
 		// the table will have an unexpected root hash.
 		return m.patchBuffer.SendKV(ctx, tree.Item(diff.Key), nil)
 	case tree.DiffOpDivergentModifyResolved:
-		// any generated columns need to be re-resolved because their computed values may have changed as a result of
-		// the merge
-		merged := diff.Merged
-		if hasStoredGeneratedColumns(m.finalSch) {
-			defaults, err := resolveDefaults(ctx, m.tableMerger.name.Name, m.finalSch, m.tableMerger.rightSch)
-			if err != nil {
-				return err
-			}
-
-			tempTupleValue, err := remapTupleWithColumnDefaults(
-				ctx,
-				diff.Key,
-				merged,
-				m.finalSch.GetValueDescriptor(m.valueMerger.ns),
-				m.valueMerger.rightMapping,
-				m.tableMerger,
-				m.tableMerger.rightSch,
-				m.finalSch,
-				defaults,
-				m.valueMerger.syncPool,
-				true)
-			if err != nil {
-				return err
-			}
-			merged = tempTupleValue
-		}
-
-		return m.patchBuffer.SendKV(ctx, tree.Item(diff.Key), tree.Item(merged))
+		return m.patchBuffer.SendKV(ctx, tree.Item(diff.Key), tree.Item(diff.Merged))
 	case tree.DiffOpLeftAdd, tree.DiffOpLeftModify, tree.DiffOpDivergentModifyConflict, tree.DiffOpDivergentDeleteConflict:
 		// Remapping when there's no schema change is harmless, but slow.
 		if !m.mergeInfo.LeftNeedsRewrite {
@@ -1458,23 +1742,105 @@ func (m *primaryMerger) merge(ctx *sql.Context, diff tree.ThreeWayDiff, sourceSc
 		if diff.Left == nil {
 			return m.patchBuffer.SendKV(ctx, tree.Item(diff.Key), nil)
 		}
-		newTupleValue := diff.Left
-		if schema.IsKeyless(sourceSch) {
-			if m.valueMerger.leftMapping.IsIdentityMapping() == false {
-				return fmt.Errorf("cannot merge keyless tables with reordered columns")
-			}
-		} else {
-			tempTupleValue, err := remapTupleWithColumnDefaults(ctx, diff.Key, newTupleValue, sourceSch.GetValueDescriptor(m.valueMerger.ns),
-				m.valueMerger.leftMapping, m.tableMerger, m.tableMerger.leftSch, m.finalSch, m.defaults, m.valueMerger.syncPool, false)
-			if err != nil {
-				return err
-			}
-			newTupleValue = tempTupleValue
+		newTupleValue, err := m.leftValue(ctx, diff.Key, diff.Left, sourceSch, false)
+		if err != nil {
+			return err
 		}
 		return m.patchBuffer.SendKV(ctx, tree.Item(diff.Key), tree.Item(newTupleValue))
 	default:
 		return fmt.Errorf("unexpected diffOp for editing primary index: %s", diff.Op)
 	}
+}
+
+// rightValue returns the row |value| from the right side of the merge, whose schema is |sourceSch|, as it is written
+// to the merged primary index: mapped to the merged schema, with defaults for the columns the right side lacks. If
+// |permissive| is true, the row may lack values for columns that aren't nullable, which the null validator reports.
+func (m *primaryMerger) rightValue(ctx *sql.Context, key, value val.Tuple, sourceSch schema.Schema, permissive bool) (val.Tuple, error) {
+	if schema.IsKeyless(sourceSch) {
+		if !m.valueMerger.rightMapping.IsIdentityMapping() {
+			return nil, fmt.Errorf("cannot merge keyless tables with reordered columns")
+		}
+		return value, nil
+	}
+
+	// Remapping when there's no schema change is harmless, but slow.
+	if !m.mergeInfo.RightNeedsRewrite {
+		return value, nil
+	}
+
+	if m.rightDefaults == nil {
+		defaults, err := resolveDefaults(ctx, m.tableMerger.name.Name, m.finalSch, m.tableMerger.rightSch)
+		if err != nil {
+			return nil, err
+		}
+		m.rightDefaults = &defaults
+	}
+
+	remap := remapTupleWithColumnDefaults
+	if permissive {
+		remap = remapTupleWithColumnDefaultsPermissive
+	}
+	return remap(
+		ctx,
+		key,
+		value,
+		sourceSch.GetValueDescriptor(m.valueMerger.ns),
+		m.valueMerger.rightMapping,
+		m.tableMerger,
+		m.tableMerger.rightSch,
+		m.finalSch,
+		*m.rightDefaults,
+		m.valueMerger.syncPool,
+		true,
+	)
+}
+
+// leftValue returns the row |value| from the left side of the merge, whose schema is |sourceSch|, as it is written to
+// the merged primary index: mapped to the merged schema, with defaults for the columns the left side lacks. If
+// |permissive| is true, the row may lack values for columns that aren't nullable, which the null validator reports.
+func (m *primaryMerger) leftValue(ctx *sql.Context, key, value val.Tuple, sourceSch schema.Schema, permissive bool) (val.Tuple, error) {
+	if schema.IsKeyless(sourceSch) {
+		if !m.valueMerger.leftMapping.IsIdentityMapping() {
+			return nil, fmt.Errorf("cannot merge keyless tables with reordered columns")
+		}
+		return value, nil
+	}
+
+	// Remapping when there's no schema change is harmless, but slow.
+	if !m.mergeInfo.LeftNeedsRewrite {
+		return value, nil
+	}
+
+	remap := remapTupleWithColumnDefaults
+	if permissive {
+		remap = remapTupleWithColumnDefaultsPermissive
+	}
+	return remap(ctx, key, value, sourceSch.GetValueDescriptor(m.valueMerger.ns),
+		m.valueMerger.leftMapping, m.tableMerger, m.tableMerger.leftSch, m.finalSch, m.defaults, m.valueMerger.syncPool, false)
+}
+
+// withGeneratedColumns returns |merged| with its stored generated columns computed again, because a merge may have
+// changed their sources.
+func (m *primaryMerger) withGeneratedColumns(ctx *sql.Context, key, merged val.Tuple) (val.Tuple, error) {
+	if !hasStoredGeneratedColumns(m.finalSch) {
+		return merged, nil
+	}
+	defaults, err := resolveDefaults(ctx, m.tableMerger.name.Name, m.finalSch, m.tableMerger.rightSch)
+	if err != nil {
+		return nil, err
+	}
+	return remapTupleWithColumnDefaults(
+		ctx,
+		key,
+		merged,
+		m.finalSch.GetValueDescriptor(m.valueMerger.ns),
+		m.valueMerger.rightMapping,
+		m.tableMerger,
+		m.tableMerger.rightSch,
+		m.finalSch,
+		defaults,
+		m.valueMerger.syncPool,
+		true)
 }
 
 func resolveDefaults(ctx *sql.Context, tableName string, mergedSchema schema.Schema, sourceSchema schema.Schema) ([]sql.Expression, error) {
@@ -1739,6 +2105,47 @@ func remapTupleWithColumnDefaults(
 	pool pool.BuffPool,
 	rightSide bool,
 ) (val.Tuple, error) {
+	tb, err := remapTupleWithColumnDefaultsToBuilder(ctx, keyTuple, valueTuple, valDesc, mapping, tm, rowSch, mergedSch, defaultExprs, rightSide)
+	if err != nil {
+		return nil, err
+	}
+	return tb.Build(ctx, pool)
+}
+
+// remapTupleWithColumnDefaultsPermissive is remapTupleWithColumnDefaults, but it doesn't require the columns of
+// |mergedSch| that aren't nullable to have values, so that it can map rows that violate NOT NULL constraints.
+func remapTupleWithColumnDefaultsPermissive(
+	ctx *sql.Context,
+	keyTuple, valueTuple val.Tuple,
+	valDesc *val.TupleDesc,
+	mapping val.OrdinalMapping,
+	tm *TableMerger,
+	rowSch schema.Schema,
+	mergedSch schema.Schema,
+	defaultExprs []sql.Expression,
+	pool pool.BuffPool,
+	rightSide bool,
+) (val.Tuple, error) {
+	tb, err := remapTupleWithColumnDefaultsToBuilder(ctx, keyTuple, valueTuple, valDesc, mapping, tm, rowSch, mergedSch, defaultExprs, rightSide)
+	if err != nil {
+		return nil, err
+	}
+	return tb.BuildPermissive(ctx, pool)
+}
+
+// remapTupleWithColumnDefaultsToBuilder returns a TupleBuilder with the fields of the tuple remapTupleWithColumnDefaults
+// returns.
+func remapTupleWithColumnDefaultsToBuilder(
+	ctx *sql.Context,
+	keyTuple, valueTuple val.Tuple,
+	valDesc *val.TupleDesc,
+	mapping val.OrdinalMapping,
+	tm *TableMerger,
+	rowSch schema.Schema,
+	mergedSch schema.Schema,
+	defaultExprs []sql.Expression,
+	rightSide bool,
+) (*val.TupleBuilder, error) {
 	tb := val.NewTupleBuilder(mergedSch.GetValueDescriptor(tm.ns), tm.ns)
 
 	var secondPass []int
@@ -1777,50 +2184,69 @@ func remapTupleWithColumnDefaults(
 		}
 	}
 
-	for _, to := range secondPass {
-		col := mergedSch.GetNonPKCols().GetByStoredIndex(to)
-		err := writeTupleExpression(ctx, keyTuple, valueTuple, defaultExprs[to], col, rowSch, tm, tb, to)
+	if len(secondPass) > 0 {
+		row, err := index.BuildRow(ctx, keyTuple, valueTuple, rowSch, tm.ns)
 		if err != nil {
 			return nil, err
 		}
+		for _, to := range secondPass {
+			col := mergedSch.GetNonPKCols().GetByStoredIndex(to)
+			value, err := evalColumnExpression(ctx, defaultExprs[to], col, row, rowSch, tm.name.Name)
+			if err != nil {
+				return nil, err
+			}
+			if err = tree.PutField(ctx, tm.ns, tb, to, value); err != nil {
+				return nil, err
+			}
+		}
 	}
 
-	return tb.Build(ctx, pool)
+	return tb, nil
 }
 
-// writeTupleExpression attempts to evaluate the expression string |exprString| against the row provided and write it
-// to the provided index in the tuple builder. This is necessary for column default values and generated columns.
-func writeTupleExpression(
-	ctx *sql.Context,
-	keyTuple val.Tuple,
-	valueTuple val.Tuple,
-	expr sql.Expression,
-	col schema.Column,
-	sch schema.Schema,
-	tm *TableMerger,
-	tb *val.TupleBuilder,
-	colIdx int,
-) error {
-	if !expr.Resolved() {
-		return ErrUnableToMergeColumnDefaultValue.New(expr.String(), tm.name)
+// ComputeStoredGeneratedColumns sets the stored generated columns of |row|, a row of table |tableName| with schema
+// |sch|, from its other columns, in order.
+func ComputeStoredGeneratedColumns(ctx *sql.Context, tableName string, sch schema.Schema, row sql.Row) error {
+	if !hasStoredGeneratedColumns(sch) {
+		return nil
 	}
-
-	row, err := index.BuildRow(ctx, keyTuple, valueTuple, sch, tm.ns)
+	exprs, err := resolveDefaults(ctx, tableName, sch, sch)
 	if err != nil {
 		return err
 	}
+	i := 0
+	for _, col := range sch.GetNonPKCols().GetColumns() {
+		if col.Virtual {
+			continue
+		}
+		if col.Generated != "" {
+			if _, err = evalColumnExpression(ctx, exprs[i], col, row, sch, tableName); err != nil {
+				return err
+			}
+		}
+		i++
+	}
+	return nil
+}
 
+// evalColumnExpression evaluates |expr|, the default or generated value of column |col|, against |row|, of schema
+// |sch|, and converts it to |col|'s type. It sets |col| in |row| to the value, so that a later generated column that
+// depends on |col| sees it.
+func evalColumnExpression(ctx *sql.Context, expr sql.Expression, col schema.Column, row sql.Row, sch schema.Schema, tableName string) (interface{}, error) {
+	if !expr.Resolved() {
+		return nil, ErrUnableToMergeColumnDefaultValue.New(expr.String(), tableName)
+	}
 	value, err := expr.Eval(ctx, row)
 	if err != nil {
-		return err
+		return nil, err
 	}
-
-	value, _, err = col.TypeInfo.ToSqlType().Convert(ctx, value)
-	if err != nil {
-		return err
+	if value, _, err = col.TypeInfo.ToSqlType().Convert(ctx, value); err != nil {
+		return nil, err
 	}
-
-	return tree.PutField(ctx, tm.ns, tb, colIdx, value)
+	if i := sch.GetAllCols().IndexOf(col.Name); i >= 0 && i < len(row) {
+		row[i] = value
+	}
+	return value, nil
 }
 
 // convertValueToNewType handles converting a value from a previous type into a new type. |value| is the value from
@@ -1833,9 +2259,9 @@ func writeTupleExpression(
 func convertValueToNewType(ctx *sql.Context, value interface{}, newTypeInfo typeinfo.TypeInfo, tm *TableMerger, from int, rightSide bool) (interface{}, error) {
 	var previousTypeInfo typeinfo.TypeInfo
 	if rightSide {
-		previousTypeInfo = tm.rightSch.GetNonPKCols().GetByIndex(from).TypeInfo
+		previousTypeInfo = tm.rightSch.GetNonPKCols().GetByStoredIndex(from).TypeInfo
 	} else {
-		previousTypeInfo = tm.leftSch.GetNonPKCols().GetByIndex(from).TypeInfo
+		previousTypeInfo = tm.leftSch.GetNonPKCols().GetByStoredIndex(from).TypeInfo
 	}
 
 	if newTypeInfo.Equals(previousTypeInfo) {
@@ -1894,6 +2320,9 @@ func mergeTableArtifacts(ctx context.Context, tm *TableMerger, mergeTbl *doltdb.
 	return mergeTbl.SetArtifacts(ctx, idx)
 }
 
+// DontMergeJSONVariable is the session variable that turns off merging concurrent edits to a JSON document.
+const DontMergeJSONVariable = "dolt_dont_merge_json"
+
 // valueMerger attempts to resolve three-ways diffs on the same
 // key but with conflicting values. A successful resolve produces
 // a three-way cell edit (tree.DiffOpDivergentModifyResolved).
@@ -1907,11 +2336,23 @@ type valueMerger struct {
 	baseToResultMapping                    val.OrdinalMapping
 	syncPool                               pool.BuffPool
 	keyless                                bool
+	alwaysMergeJSON                        bool
 	ns                                     tree.NodeStore
 	valueBuilder                           *val.TupleBuilder
+	// tableName is used to resolve the default expressions of columns added on both sides of the merge.
+	tableName string
+	// addedColumnBases caches the result of addedColumnBase for each stored column of the result schema.
+	addedColumnBases map[int]addedColumnBaseValue
 }
 
-func NewValueMerger(ctx context.Context, merged, leftSch, rightSch, baseSch schema.Schema, syncPool pool.BuffPool, ns tree.NodeStore) *valueMerger {
+// addedColumnBaseValue is the value that a column added on both sides of a merge has in every row that existed
+// before it was added. |ok| is false when there is no such value that the merge can rely on.
+type addedColumnBaseValue struct {
+	value interface{}
+	ok    bool
+}
+
+func NewValueMerger(ctx context.Context, merged, leftSch, rightSch, baseSch schema.Schema, syncPool pool.BuffPool, ns tree.NodeStore, tableName string) *valueMerger {
 	leftMapping, rightMapping, baseMapping := generateSchemaMappings(merged, leftSch, rightSch, baseSch)
 
 	baseToLeftMapping, baseToRightMapping, baseToResultMapping := generateSchemaMappings(baseSch, leftSch, rightSch, merged)
@@ -1936,7 +2377,74 @@ func NewValueMerger(ctx context.Context, merged, leftSch, rightSch, baseSch sche
 		keyless:             schema.IsKeyless(merged),
 		ns:                  ns,
 		valueBuilder:        val.NewTupleBuilder(resultVD, ns),
+		tableName:           tableName,
 	}
+}
+
+// addedColumnBase returns the value of result schema stored column |i| in rows that existed before the column was
+// added, when both sides added the column with the same definition. Both sides backfill such rows with the column's
+// default, which therefore serves as the base value of the column in a three-way merge. Returns false when the column
+// was not added identically on both sides, or when its default can't be relied on: a default that reads other columns
+// or isn't deterministic may have produced different values for each row and side, so it can't stand in for the base.
+func (m *valueMerger) addedColumnBase(ctx *sql.Context, i int) (interface{}, bool) {
+	if base, ok := m.addedColumnBases[i]; ok {
+		return base.value, base.ok
+	}
+
+	value, ok := m.resolveAddedColumnBase(ctx, i)
+	if m.addedColumnBases == nil {
+		m.addedColumnBases = make(map[int]addedColumnBaseValue)
+	}
+	m.addedColumnBases[i] = addedColumnBaseValue{
+		value: value,
+		ok:    ok,
+	}
+	return value, ok
+}
+
+// resolveAddedColumnBase computes the result of addedColumnBase.
+func (m *valueMerger) resolveAddedColumnBase(ctx *sql.Context, i int) (interface{}, bool) {
+	if m.tableName == "" || m.baseMapping[i] != -1 || m.leftMapping[i] == -1 || m.rightMapping[i] == -1 {
+		return nil, false
+	}
+
+	leftCol := m.leftSchema.GetNonPKCols().GetByStoredIndex(m.leftMapping[i])
+	rightCol := m.rightSchema.GetNonPKCols().GetByStoredIndex(m.rightMapping[i])
+	if !leftCol.Equals(rightCol) {
+		return nil, false
+	}
+
+	col := m.resultSchema.GetNonPKCols().GetByStoredIndex(i)
+	if col.Default == "" {
+		// Without a default, existing rows are backfilled with NULL
+		return nil, col.IsNullable()
+	}
+
+	expr, err := expranalysis.ResolveDefaultExpression(ctx, m.tableName, m.resultSchema, col)
+	if err != nil || !expr.Resolved() {
+		return nil, false
+	}
+
+	reliable := !transform.InspectExpr(ctx, expr, func(_ *sql.Context, e sql.Expression) bool {
+		if _, ok := e.(*expression.GetField); ok {
+			return true
+		}
+		nd, ok := e.(sql.NonDeterministicExpression)
+		return ok && nd.IsNonDeterministic()
+	})
+	if !reliable {
+		return nil, false
+	}
+
+	value, err := expr.Eval(ctx, nil)
+	if err != nil {
+		return nil, false
+	}
+	value, _, err = col.TypeInfo.ToSqlType().Convert(ctx, value)
+	if err != nil {
+		return nil, false
+	}
+	return value, true
 }
 
 // generateSchemaMappings returns three schema mappings: 1) mapping the |leftSch| to |mergedSch|,
@@ -1963,26 +2471,19 @@ func generateSchemaMappings(mergedSch, leftSch, rightSch, baseSch schema.Schema)
 	return leftMapping, rightMapping, baseMapping
 }
 
-// findNonPKColumnMappingByName returns the index of the column with the given name in the given schema, or -1 if it
-// doesn't exist.
-func findNonPKColumnMappingByName(sch schema.Schema, name string) int {
-	leftNonPKCols := sch.GetNonPKCols()
-	if leftNonPKCols.Contains(name) {
-		return leftNonPKCols.IndexOf(name)
-	} else {
-		return -1
-	}
-}
-
-// findNonPKColumnMappingByTagOrName returns the index of the column with the given tag in the given schema. If a
-// matching tag is not found, then this function falls back to looking for a matching column by name. If no
-// matching column is found, then this function returns -1.
+// findNonPKColumnMappingByTagOrName finds a stored non-primary-key column by tag,
+// falling back to a case-insensitive name match. It returns -1 if neither matches.
 func findNonPKColumnMappingByTagOrName(sch schema.Schema, col schema.Column) int {
-	if idx, ok := sch.GetNonPKCols().StoredIndexByTag(col.Tag); ok {
+	cols := sch.GetNonPKCols()
+	if idx, ok := cols.StoredIndexByTag(col.Tag); ok {
 		return idx
-	} else {
-		return findNonPKColumnMappingByName(sch, col.Name)
 	}
+	if sameName, ok := cols.GetByNameCaseInsensitive(col.Name); ok {
+		if idx, ok := cols.StoredIndexByTag(sameName.Tag); ok {
+			return idx
+		}
+	}
+	return -1
 }
 
 // TryMerge performs a cell-wise merge given left, right, and base cell value
@@ -2056,7 +2557,7 @@ func (m *valueMerger) processBaseColumn(ctx context.Context, i int, left, right,
 		// This is a conflict if the value on the right changed.
 		// But if the right side only changed its representation (from ALTER COLUMN) and still has the same value,
 		// then this can be resolved.
-		rightType := m.rightSchema.GetNonPKCols().GetByIndex(rightColIdx).TypeInfo.ToSqlType()
+		rightType := m.rightSchema.GetNonPKCols().GetByStoredIndex(rightColIdx).TypeInfo.ToSqlType()
 		baseVal, err := convert(ctx, m.baseVD, rightType, i, base, m.ns)
 		if err != nil {
 			return false, err
@@ -2081,7 +2582,7 @@ func (m *valueMerger) processBaseColumn(ctx context.Context, i int, left, right,
 		// This is a conflict if the value on the left changed.
 		// But if the left side only changed its representation (from ALTER COLUMN) and still has the same value,
 		// then this can be resolved.
-		leftType := m.rightSchema.GetNonPKCols().GetByIndex(leftColIdx).TypeInfo.ToSqlType()
+		leftType := m.leftSchema.GetNonPKCols().GetByStoredIndex(leftColIdx).TypeInfo.ToSqlType()
 		baseVal, err := convert(ctx, m.baseVD, leftType, i, base, m.ns)
 		if err != nil {
 			return false, err
@@ -2128,7 +2629,7 @@ func (m *valueMerger) processBaseColumn(ctx context.Context, i int, left, right,
 	if err != nil {
 		return false, err
 	}
-	sqlType := modifiedSchema.GetNonPKCols().GetByIndex(modifiedColIdx).TypeInfo.ToSqlType()
+	sqlType := modifiedSchema.GetNonPKCols().GetByStoredIndex(modifiedColIdx).TypeInfo.ToSqlType()
 
 	baseVal, err := convert(ctx, m.baseVD, sqlType, i, base, m.ns)
 	if err != nil {
@@ -2153,10 +2654,10 @@ func (m *valueMerger) processColumn(ctx *sql.Context, i int, left, right, base v
 	leftCol, leftColIdx, leftColExists := getColumn(&left, &m.leftMapping, i)
 	rightCol, rightColIdx, rightColExists := getColumn(&right, &m.rightMapping, i)
 	resultType := m.resultVD.Types[i]
-	resultColumn := m.resultSchema.GetNonPKCols().GetByIndex(i)
+	resultColumn := m.resultSchema.GetNonPKCols().GetByStoredIndex(i)
 	generatedColumn := resultColumn.Generated != ""
 
-	sqlType := m.resultSchema.GetNonPKCols().GetByIndex(i).TypeInfo.ToSqlType()
+	sqlType := resultColumn.TypeInfo.ToSqlType()
 
 	// We previously asserted that left and right are not nil.
 	// But base can be nil in the event of convergent inserts.
@@ -2204,6 +2705,28 @@ func (m *valueMerger) processColumn(ctx *sql.Context, i int, left, right, base v
 		// generated columns will be updated as part of the merge later on, so choose either value for now
 		if generatedColumn {
 			return leftVal, false, err
+		}
+
+		// If the row existed in the base, but both sides added this column with the same definition, then both sides
+		// backfilled the row with the column's default, which is effectively the column's base value. If only one side
+		// changed it since, then that side's value wins.
+		if base != nil {
+			if baseVal, ok := m.addedColumnBase(ctx, i); ok {
+				leftCmp, err := sqlType.Compare(ctx, leftVal, baseVal)
+				if err != nil {
+					return nil, false, err
+				}
+				rightCmp, err := sqlType.Compare(ctx, rightVal, baseVal)
+				if err != nil {
+					return nil, false, err
+				}
+				if leftCmp == 0 {
+					return rightVal, false, nil
+				}
+				if rightCmp == 0 {
+					return leftVal, false, nil
+				}
+			}
 		}
 
 		// conflicting inserts
@@ -2288,15 +2811,18 @@ func (m *valueMerger) processColumn(ctx *sql.Context, i int, left, right, base v
 		}
 		// concurrent modification
 		// if the result type is JSON, we can attempt to merge the JSON changes.
-		dontMergeJsonVar, err := ctx.Session.GetSessionVariable(ctx, "dolt_dont_merge_json")
-		if err != nil {
-			return nil, true, err
+		disallowJsonMerge := false
+		if !m.alwaysMergeJSON {
+			dontMergeJsonVar, err := ctx.Session.GetSessionVariable(ctx, DontMergeJSONVariable)
+			if err != nil {
+				return nil, true, err
+			}
+			disallowJsonMerge, err = sql.ConvertToBool(ctx, dontMergeJsonVar)
+			if err != nil {
+				return nil, true, err
+			}
 		}
-		disallowJsonMerge, err := sql.ConvertToBool(ctx, dontMergeJsonVar)
-		if err != nil {
-			return nil, true, err
-		}
-		if _, ok := sqlType.(types.JsonType); ok && !disallowJsonMerge {
+		if !disallowJsonMerge {
 			// if any of the values are NULL, this is an unresolvable conflict
 			if baseCol == nil || leftCol == nil || rightCol == nil {
 				return nil, true, nil
@@ -2304,7 +2830,9 @@ func (m *valueMerger) processColumn(ctx *sql.Context, i int, left, right, base v
 			if resultType.Enc == val.JsonAdaptiveEnc {
 				return m.mergeJSONAdaptive(ctx, baseCol, leftCol, rightCol)
 			}
-			return m.mergeJSONAddr(ctx, baseCol, leftCol, rightCol)
+			if resultType.Enc == val.JSONAddrEnc {
+				return m.mergeJSONAddr(ctx, baseCol, leftCol, rightCol)
+			}
 		}
 		// otherwise, this is a conflict.
 		return nil, true, nil

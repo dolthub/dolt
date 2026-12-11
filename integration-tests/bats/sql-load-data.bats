@@ -2,6 +2,9 @@
 load $BATS_TEST_DIRNAME/helper/common.bash
 load $BATS_TEST_DIRNAME/helper/query-server-common.bash
 
+# Go reports a missing file differently on Windows.
+file_not_found='no such file or directory|cannot find the file specified'
+
 setup() {
     setup_common
 }
@@ -39,14 +42,13 @@ SQL
 }
 
 @test "sql-load-data: load with unknown file throws error" {
-    skiponwindows
     run dolt sql << SQL
 CREATE TABLE test(pk int primary key, c1 int, c2 int, c3 int, c4 int, c5 int);
 LOAD DATA INFILE 'hello-ints.csv' INTO TABLE test CHARACTER SET UTF8MB4 FIELDS TERMINATED BY '||' ESCAPED BY '' LINES TERMINATED BY '\n' IGNORE 1 LINES;
 SQL
 
     [ "$status" -eq 1 ]
-    [[ "$output" =~  "no such file or directory" ]] || false
+    [[ "$output" =~ $file_not_found ]] || false
 }
 
 @test "sql-load-data: works with enclosed terms" {
@@ -391,7 +393,7 @@ fields terminated by ','
 lines terminated by '\n'
 SQL
     [ $status -ne 0 ]
-    [[ $output =~ "555555 out of range for tinyint" ]] || false
+    [[ $output =~ "Out of range value for column 'c5' at row 1" ]] || false
 }
 
 @test "sql-load-data: date types" {
@@ -416,7 +418,7 @@ SQL
     [[ $output =~ "0,2022-10-10 00:00:00,2022-10-10,00:00:00" ]] || false
 
     cat <<CSV > in.csv
-1,2022-10-10 00:00:00:00,2022-10-10,00:00:00
+1,thisisnotavaliddate,2022-10-10,00:00:00
 CSV
 
     run dolt sql <<SQL
@@ -425,7 +427,7 @@ fields terminated by ','
 lines terminated by '\n'
 SQL
     [ $status -ne 0 ]
-    [[ $output =~ "is not a valid value" ]] || false
+    [[ $output =~ "Incorrect datetime value" ]] || false
 }
 
 @test "sql-load-data: schema with not null constraints" {
@@ -573,35 +575,234 @@ SQL
     [ $status -eq 1 ]
     [[ $output =~ "LOCAL supported only in sql-server mode" ]] || false
 
-    start_sql_server 
+    start_sql_server
 
-    run dolt sql -q "
+    # --local-infile lets the client send the file, but the server's
+    # local_infile system variable is still 0, so the server refuses.
+    run dolt sql --local-infile -q "
 load data local infile 'in.csv' into table t
 fields terminated by ','
 lines terminated by '\n'
 "
     [ $status -ne 0 ]
-    [[ $output =~ "LOCAL supported only in sql-server mode" ]] || false
+    [[ $output =~ "local_infile needs to be set to 1" ]] || false
 
-    # This should work but does not because of dolt sql
-    # mysql -e works locally
-    run dolt sql -q "
+    run dolt sql --local-infile -q "
 set global local_infile=1;
 load data local infile 'in.csv' into table t
 fields terminated by ','
 lines terminated by '\n'
 "
-    [ $status -ne 0 ]
-    [[ $output =~ "LOCAL supported only in sql-server mode" ]] || false
+    [ $status -eq 0 ]
     
     stop_sql_server
 
-    skip "dolt sql does not work with local infile but a mysql client does"
-    
     run dolt sql -r csv -q "select * from t"
     [ $status -eq 0 ]
     [[ $output =~ "0,0,0" ]] || false
     [[ $output =~ "1,1,1" ]] || false
+}
+
+@test "sql-load-data: load data local requires --local-infile" {
+    printf '0,0,0\n' > in.csv
+    dolt sql -q "create table t (pk int primary key, c1 int, c2 int)"
+
+    run dolt sql --local-infile -q "load data local infile 'in.csv' into table t fields terminated by ','"
+    [ $status -eq 1 ]
+    [[ $output =~ "LOCAL supported only in sql-server mode" ]] || false
+
+    start_sql_server
+    dolt sql -q "set global local_infile=1"
+
+    # The client refuses even though the server allows it.
+    run dolt sql -q "load data local infile 'in.csv' into table t fields terminated by ','"
+    [ $status -ne 0 ]
+    [[ $output =~ "LOAD DATA LOCAL INFILE is disabled" ]] || false
+    [[ $output =~ "--local-infile" ]] || false
+
+    run dolt sql -r csv -q "select count(*) from t"
+    [ "${lines[1]}" = "0" ]
+}
+
+@test "sql-load-data: load data local reports missing, unreadable and empty files" {
+    dolt sql -q "create table t (pk int primary key, c1 int, c2 int)"
+    start_sql_server
+    dolt sql -q "set global local_infile=1"
+
+    run dolt sql --local-infile -q "load data local infile 'missing.csv' into table t fields terminated by ','"
+    [ $status -ne 0 ]
+    [[ $output =~ "missing.csv" ]] || false
+
+    # Root, and on Windows an administrator, can read files that deny it access. Go opens files for reading with
+    # backup semantics on Windows, so the runner's admin account reads through a deny ACL.
+    if [ "$(id -u)" -ne 0 ] && [ "$IS_WINDOWS" != true ]; then
+        printf '0,0,0\n' > unreadable.csv
+        deny_all_access unreadable.csv
+        run dolt sql --local-infile -q "load data local infile 'unreadable.csv' into table t fields terminated by ','"
+        [ $status -ne 0 ]
+        [[ $output =~ "unreadable.csv" ]] || false
+    fi
+
+    touch empty.csv
+    dolt sql --local-infile -q "load data local infile 'empty.csv' into table t fields terminated by ','"
+
+    run dolt sql -r csv -q "select count(*) from t"
+    [ "${lines[1]}" = "0" ]
+}
+
+# load_data_local_client runs dolt sql against the running server with an
+# explicit --host and --port, from an empty data dir so the client does not
+# contend with the server for the repo's lock.
+load_data_local_client() {
+    mkdir -p "$BATS_TMPDIR/load-data-local-client-$$"
+    dolt --data-dir "$BATS_TMPDIR/load-data-local-client-$$" --host 127.0.0.1 --port "$PORT" --no-tls -u root -p "" --use-db "$LOAD_DATA_LOCAL_DB" sql "$@"
+}
+
+@test "sql-load-data: load data local with explicit host and port resolves paths from the client" {
+    LOAD_DATA_LOCAL_DB=$(basename "$PWD")
+    dolt sql -q "create table t (pk int primary key, c1 int, c2 int)"
+    start_sql_server
+    dolt sql -q "set global local_infile=1"
+
+    # The client runs in a different directory than the server, and the file
+    # exists only there.
+    client_dir="$BATS_TMPDIR/load-data-local-cwd-$$"
+    # The SQL text needs the Windows form of the path, and Windows does not allow " in file names.
+    client_dir_in_sql="$client_dir"
+    quoted_file="it's \"quoted\".csv"
+    quoted_file_in_sql="it''s \"quoted\".csv"
+    if [ "$IS_WINDOWS" == true ]; then
+        client_dir_in_sql=$(cygpath -m "$client_dir")
+        quoted_file="it's quoted.csv"
+        quoted_file_in_sql="it''s quoted.csv"
+    fi
+    mkdir -p "$client_dir/sub dir"
+    printf '0,0,0\n' > "$client_dir/rel.csv"
+    printf '1,1,1\n' > "$client_dir/sub dir/$quoted_file"
+    printf '2,2,2\n' > "$client_dir/abs.csv"
+    repo_dir="$PWD"
+    cd "$client_dir"
+
+    run load_data_local_client -q "load data local infile 'rel.csv' into table t fields terminated by ','"
+    [ $status -ne 0 ]
+    [[ $output =~ "LOAD DATA LOCAL INFILE is disabled" ]] || false
+
+    load_data_local_client --local-infile -q "load data local infile 'rel.csv' into table t fields terminated by ','"
+    load_data_local_client --local-infile -q "load data local infile 'sub dir/$quoted_file_in_sql' into table t fields terminated by ','"
+    load_data_local_client --local-infile -q "load data local infile '$client_dir_in_sql/abs.csv' into table t fields terminated by ','"
+
+    cd "$repo_dir"
+    run dolt sql -r csv -q "select * from t order by pk"
+    [ $status -eq 0 ]
+    [ "${#lines[@]}" -eq 4 ]
+    [ "${lines[1]}" = "0,0,0" ]
+    [ "${lines[2]}" = "1,1,1" ]
+    [ "${lines[3]}" = "2,2,2" ]
+    rm -rf "$client_dir" "$BATS_TMPDIR/load-data-local-client-$$"
+}
+
+@test "sql-load-data: load data local matches load data options" {
+    cat <<CSV > opts.csv
+header line;
+pk|c1|c2;
+1|10|100;
+2|20|200;
+2|21|201;
+3|30|300;
+CSV
+    for tbl in loc srv; do
+        dolt sql -q "create table ${tbl}_ignore (pk int primary key, c1 int, c2 int)"
+        dolt sql -q "create table ${tbl}_replace (pk int primary key, c1 int, c2 int)"
+        dolt sql -q "create table ${tbl}_cols (pk int primary key, c1 int, c2 int, c3 int default 7)"
+    done
+    start_sql_server
+    dolt sql -q "set global local_infile=1"
+
+    for mode in local server; do
+        if [ $mode = local ]; then tbl=loc; kw="local"; flag="--local-infile"; else tbl=srv; kw=""; flag=""; fi
+        dolt sql $flag -q "load data $kw infile 'opts.csv' ignore into table ${tbl}_ignore fields terminated by '|' lines terminated by ';\n' ignore 2 lines"
+        dolt sql $flag -q "load data $kw infile 'opts.csv' replace into table ${tbl}_replace fields terminated by '|' lines terminated by ';\n' ignore 2 lines"
+        dolt sql $flag -q "load data $kw infile 'opts.csv' ignore into table ${tbl}_cols fields terminated by '|' lines terminated by ';\n' ignore 2 lines (pk, @a, c2) set c1 = @a * 2"
+    done
+    stop_sql_server
+
+    for suffix in ignore replace cols; do
+        run dolt sql -r csv -q "select * from loc_$suffix order by pk"
+        [ $status -eq 0 ]
+        loc_output="$output"
+        run dolt sql -r csv -q "select * from srv_$suffix order by pk"
+        [ $status -eq 0 ]
+        [ "$output" = "$loc_output" ]
+        [ "${#lines[@]}" -eq 4 ]
+    done
+
+    run dolt sql -r csv -q "select * from loc_ignore where pk = 2"
+    [ "${lines[1]}" = "2,20,200" ]
+    run dolt sql -r csv -q "select * from loc_replace where pk = 2"
+    [ "${lines[1]}" = "2,21,201" ]
+    run dolt sql -r csv -q "select * from loc_cols where pk = 3"
+    [ "${lines[1]}" = "3,60,300,7" ]
+}
+
+@test "sql-load-data: load data local from -q, stdin and --file" {
+    printf '1,1\n' > a.csv
+    printf '2,2\n' > b.csv
+    dolt sql -q "create table t (pk int primary key, c1 int)"
+    start_sql_server
+    dolt sql -q "set global local_infile=1"
+
+    cat <<SQL > two.sql
+load data local infile 'a.csv' into table t fields terminated by ',';
+load data local infile 'b.csv' into table t fields terminated by ',';
+SQL
+
+    run dolt sql < two.sql
+    [ $status -ne 0 ]
+    [[ $output =~ "LOAD DATA LOCAL INFILE is disabled" ]] || false
+    run dolt sql --file two.sql
+    [ $status -ne 0 ]
+    [[ $output =~ "LOAD DATA LOCAL INFILE is disabled" ]] || false
+    run dolt sql -q "$(cat two.sql)"
+    [ $status -ne 0 ]
+    [[ $output =~ "LOAD DATA LOCAL INFILE is disabled" ]] || false
+    run dolt sql -r csv -q "select count(*) from t"
+    [ "${lines[1]}" = "0" ]
+
+    # Each run loads both files; the table is cleared between runs.
+    dolt sql --local-infile < two.sql
+    run dolt sql -r csv -q "select * from t order by pk"
+    [ "${lines[1]}" = "1,1" ]
+    [ "${lines[2]}" = "2,2" ]
+    dolt sql -q "delete from t"
+
+    dolt sql --local-infile --file two.sql
+    run dolt sql -r csv -q "select * from t order by pk"
+    [ "${lines[1]}" = "1,1" ]
+    [ "${lines[2]}" = "2,2" ]
+    dolt sql -q "delete from t"
+
+    dolt sql --local-infile -q "$(cat two.sql)"
+    run dolt sql -r csv -q "select * from t order by pk"
+    [ "${lines[1]}" = "1,1" ]
+    [ "${lines[2]}" = "2,2" ]
+    [ "${#lines[@]}" -eq 3 ]
+}
+
+# bats test_tags=no_lambda
+@test "sql-load-data: load data local from the interactive shell" {
+    skiponwindows "Need to install expect and make this script work on windows."
+    printf '1,1\n' > a.csv
+    dolt sql -q "create table t (pk int primary key, c1 int)"
+    start_sql_server
+    dolt sql -q "set global local_infile=1"
+
+    run $BATS_TEST_DIRNAME/sql-load-data-local-shell.expect "LOAD DATA LOCAL INFILE is disabled"
+    [ $status -eq 0 ]
+    [[ $output =~ "rows=0" ]] || false
+
+    run $BATS_TEST_DIRNAME/sql-load-data-local-shell.expect "dolt-repo-.*> " --local-infile
+    [ $status -eq 0 ]
+    [[ $output =~ "rows=1" ]] || false
 }
 
 @test "sql-load-data: sql-server mode" {
@@ -620,7 +821,7 @@ CSV
     # File not found errors
     run dolt sql -q "load data infile 'foo.csv' into table t"
     [ $status -ne 0 ]
-    [[ $output =~ "no such file or directory" ]] || false
+    [[ "$output" =~ $file_not_found ]] || false
     
     dolt sql -q "
 load data infile 'in.csv' into table t                                    

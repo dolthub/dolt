@@ -27,21 +27,6 @@ import (
 	"github.com/dolthub/dolt/go/store/val"
 )
 
-// OpenStopRange defines a half-open Range of Tuples [start, stop).
-func OpenStopRange(ctx context.Context, start, stop val.Tuple, desc *val.TupleDesc) (Range, error) {
-	return openStopRange(ctx, start, stop, desc)
-}
-
-// GreaterOrEqualRange defines a Range of Tuples greater than or equal to |start|.
-func GreaterOrEqualRange(start val.Tuple, desc *val.TupleDesc) Range {
-	return greaterOrEqualRange(start, desc)
-}
-
-// LesserRange defines a Range of Tuples less than |stop|.
-func LesserRange(stop val.Tuple, desc *val.TupleDesc) Range {
-	return lesserRange(stop, desc)
-}
-
 // PrefixRange constructs a Range for Tuples with a prefix of |prefix|.
 func PrefixRange(ctx context.Context, prefix val.Tuple, desc *val.TupleDesc) (Range, error) {
 	return closedRange(ctx, prefix, prefix, desc)
@@ -76,8 +61,6 @@ type RangeField struct {
 	Lo, Hi Bound
 	// BoundsAreEqual is |true| when |Lo.Value| == |Hi.Value|
 	BoundsAreEqual bool
-	// TargetIsUnique is |true| when the associated index is unique
-	TargetIsUnique bool
 }
 
 type Bound struct {
@@ -154,6 +137,222 @@ func (r Range) belowStop(ctx context.Context, t val.Tuple) (bool, error) {
 		return cmp < 0 || bound.Inclusive, nil
 	}
 	return true, nil
+}
+
+// SortRangesByStart orders `ranges` by the physical position of their lower bounds, so that scanning them in
+// sequence returns tuples in map order. An unbound field starts before every bound one, and an inclusive bound
+// before an exclusive bound on the same value.
+func SortRangesByStart(ctx context.Context, ranges []Range) error {
+	var err error
+	sort.SliceStable(ranges, func(i, j int) bool {
+		cmp, cmpErr := compareRangeStarts(ctx, ranges[i], ranges[j])
+		if cmpErr != nil {
+			err = cmpErr
+		}
+		return cmp < 0
+	})
+	return err
+}
+
+// MergeIntersectingRanges replaces each group of ranges that share keys with one range spanning the group, so that
+// scanning the result visits each key at most once. A merged range can hold keys that none of its ranges held, so it
+// checks every key against its bounds, and callers must filter its keys by their original predicates.
+func MergeIntersectingRanges(ctx context.Context, ranges []Range) ([]Range, error) {
+	if len(ranges) < 2 {
+		return ranges, nil
+	}
+	sorted := append([]Range(nil), ranges...)
+	if err := SortRangesByStart(ctx, sorted); err != nil {
+		return nil, err
+	}
+	if allPointRanges(sorted) {
+		return dedupeSortedPointRanges(ctx, sorted)
+	}
+	// Only ranges that overlap on the first field can intersect, so the pairwise merge runs within each such group.
+	merged := make([]Range, 0, len(ranges))
+	groupStart := 0
+	groupHi := sorted[0].Fields[0].Hi
+	for i := 1; i <= len(sorted); i++ {
+		if i < len(sorted) {
+			overlaps, err := boundsOverlap(ctx, sorted[i].Desc, 0, sorted[i].Fields[0].Lo, groupHi)
+			if err != nil {
+				return nil, err
+			}
+			if overlaps {
+				groupHi, err = outerBound(ctx, sorted[i].Desc.Comparator(), 0, sorted[i].Desc.Types[0], groupHi, sorted[i].Fields[0].Hi, 1)
+				if err != nil {
+					return nil, err
+				}
+				continue
+			}
+		}
+		var err error
+		merged, err = mergeIntersectingGroup(ctx, merged, sorted[groupStart:i])
+		if err != nil {
+			return nil, err
+		}
+		if i < len(sorted) {
+			groupStart = i
+			groupHi = sorted[i].Fields[0].Hi
+		}
+	}
+	return merged, nil
+}
+
+func allPointRanges(ranges []Range) bool {
+	for _, r := range ranges {
+		for _, f := range r.Fields {
+			if !f.BoundsAreEqual || !f.Lo.Inclusive || !f.Hi.Inclusive {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// dedupeSortedPointRanges drops each point range equal to the one before it. Sorting puts equal points next to each
+// other, and point ranges only intersect when they are equal.
+func dedupeSortedPointRanges(ctx context.Context, sorted []Range) ([]Range, error) {
+	deduped := sorted[:1]
+	for _, r := range sorted[1:] {
+		cmp, err := compareRangeStarts(ctx, deduped[len(deduped)-1], r)
+		if err != nil {
+			return nil, err
+		}
+		if cmp != 0 {
+			deduped = append(deduped, r)
+		}
+	}
+	return deduped, nil
+}
+
+// mergeIntersectingGroup appends the merged ranges of |group| to |merged|.
+func mergeIntersectingGroup(ctx context.Context, merged []Range, group []Range) ([]Range, error) {
+	base := len(merged)
+	for _, r := range group {
+		for i := base; i < len(merged); {
+			intersects, err := rangesIntersect(ctx, merged[i], r)
+			if err != nil {
+				return nil, err
+			}
+			if !intersects {
+				i++
+				continue
+			}
+			r, err = spanRanges(ctx, merged[i], r)
+			if err != nil {
+				return nil, err
+			}
+			// |r| grew, so it is checked against every remaining range again.
+			merged = append(merged[:i], merged[i+1:]...)
+			i = base
+		}
+		merged = append(merged, r)
+	}
+	return merged, nil
+}
+
+func rangesIntersect(ctx context.Context, a, b Range) (bool, error) {
+	for i := range a.Fields {
+		aBelowB, err := boundsOverlap(ctx, a.Desc, i, a.Fields[i].Lo, b.Fields[i].Hi)
+		if err != nil || !aBelowB {
+			return false, err
+		}
+		bBelowA, err := boundsOverlap(ctx, a.Desc, i, b.Fields[i].Lo, a.Fields[i].Hi)
+		if err != nil || !bBelowA {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// boundsOverlap returns whether some value of field |i| is at or above |lo| and at or below |hi|.
+func boundsOverlap(ctx context.Context, desc *val.TupleDesc, i int, lo, hi Bound) (bool, error) {
+	if !lo.Binding || !hi.Binding {
+		return true, nil
+	}
+	cmp, err := desc.Comparator().CompareValues(ctx, i, lo.Value, hi.Value, desc.Types[i])
+	if err != nil {
+		return false, err
+	}
+	return cmp < 0 || (cmp == 0 && lo.Inclusive && hi.Inclusive), nil
+}
+
+// spanRanges returns the smallest range that holds every key of |a| and |b|.
+func spanRanges(ctx context.Context, a, b Range) (Range, error) {
+	order := a.Desc.Comparator()
+	fields := make([]RangeField, len(a.Fields))
+	for i := range a.Fields {
+		typ := a.Desc.Types[i]
+		var err error
+		fields[i].Lo, err = outerBound(ctx, order, i, typ, a.Fields[i].Lo, b.Fields[i].Lo, -1)
+		if err != nil {
+			return Range{}, err
+		}
+		fields[i].Hi, err = outerBound(ctx, order, i, typ, a.Fields[i].Hi, b.Fields[i].Hi, 1)
+		if err != nil {
+			return Range{}, err
+		}
+		if fields[i].Lo.Binding && fields[i].Hi.Binding {
+			cmp, err := order.CompareValues(ctx, i, fields[i].Lo.Value, fields[i].Hi.Value, typ)
+			if err != nil {
+				return Range{}, err
+			}
+			fields[i].BoundsAreEqual = cmp == 0
+		}
+	}
+	return Range{
+		Fields: fields,
+		Desc:   a.Desc,
+	}, nil
+}
+
+// outerBound returns whichever of |a| and |b| admits more values: the lower one when |direction| is -1, the higher
+// one when it is 1.
+func outerBound(ctx context.Context, order val.TupleComparator, i int, typ val.Type, a, b Bound, direction int) (Bound, error) {
+	if !a.Binding || !b.Binding {
+		return Bound{}, nil
+	}
+	cmp, err := order.CompareValues(ctx, i, a.Value, b.Value, typ)
+	if err != nil {
+		return Bound{}, err
+	}
+	switch {
+	case cmp*direction > 0:
+		return a, nil
+	case cmp*direction < 0:
+		return b, nil
+	default:
+		a.Inclusive = a.Inclusive || b.Inclusive
+		return a, nil
+	}
+}
+
+// compareRangeStarts compares the lower bounds of `a` and `b` field by field.
+func compareRangeStarts(ctx context.Context, a, b Range) (int, error) {
+	order := a.Desc.Comparator()
+	for i := range a.Fields {
+		lo, other := a.Fields[i].Lo, b.Fields[i].Lo
+		if !lo.Binding || !other.Binding {
+			if lo.Binding == other.Binding {
+				return 0, nil
+			} else if !lo.Binding {
+				return -1, nil
+			}
+			return 1, nil
+		}
+		cmp, err := order.CompareValues(ctx, i, lo.Value, other.Value, a.Desc.Types[i])
+		if err != nil || cmp != 0 {
+			return cmp, err
+		}
+		if lo.Inclusive != other.Inclusive {
+			if lo.Inclusive {
+				return -1, nil
+			}
+			return 1, nil
+		}
+	}
+	return 0, nil
 }
 
 // Matches returns true if all the filter predicates
@@ -242,12 +441,21 @@ func (r Range) KeyRangeLookup(ctx context.Context, pool pool.BuffPool, ns tree.N
 		// ex: range scan
 		return nil, false, nil
 	}
+	order := r.Desc.Comparator()
+	if order.Order(n).Descending {
+		// the incremented key precedes the start key
+		return nil, false, nil
+	}
 
-	for _, typ := range r.Desc.Types[n+1:] {
+	for i, typ := range r.Desc.Types[n+1:] {
 		if !typ.Nullable {
 			// this is checked separately because fulltext descriptors
 			// do not match field lengths sometimes
 			// todo: why?
+			return nil, false, nil
+		}
+		if order.Order(n + 1 + i).NullsLast {
+			// the start key's NULL fields follow every matching key
 			return nil, false, nil
 		}
 	}
@@ -360,7 +568,8 @@ func IncrementTuple(ctx context.Context, start val.Tuple, n int, desc *val.Tuple
 	default:
 		return nil, false, nil
 	}
-	stop, err := tb.Build(ctx, pool)
+	// A NULL prefix field is valid here. Build would reject it.
+	stop, err := tb.BuildPermissive(ctx, pool)
 	if err != nil {
 		return nil, false, err
 	}
