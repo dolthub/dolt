@@ -1096,3 +1096,76 @@ func (suite *DatabaseSuite) TestMetaOption() {
 	meta, err := GetCommitMeta(ctx, mustHead(ds))
 	suite.Equal("arv", meta.Author.Name)
 }
+
+func (suite *DatabaseSuite) TestDatasetsMapIterPrefix() {
+	ctx := context.Background()
+
+	// Empty database should yield nothing for any prefix.
+	dss, err := suite.db.Datasets(ctx)
+	suite.Require().NoError(err)
+	var emptyGot []string
+	err = dss.IterPrefix(ctx, "refs/heads/", func(id string, _ hash.Hash) (bool, error) {
+		emptyGot = append(emptyGot, id)
+		return false, nil
+	})
+	suite.Require().NoError(err)
+	suite.Empty(emptyGot)
+
+	ids := []string{
+		"refs/heads/a",
+		"refs/heads/b",
+		"refs/heads/c",
+		"refs/heads0/other",
+		"refs/remotes/origin/main",
+		"refs/tags/v1",
+		"workingSets/heads/a",
+	}
+	for _, id := range ids {
+		ds, err := suite.db.GetDataset(ctx, id)
+		suite.Require().NoError(err)
+		_, err = CommitValue(ctx, suite.db, ds, types.String(id))
+		suite.Require().NoError(err)
+	}
+
+	dss, err = suite.db.Datasets(ctx)
+	suite.Require().NoError(err)
+
+	collect := func(prefix string) []string {
+		var res []string
+		err := dss.IterPrefix(ctx, prefix, func(id string, _ hash.Hash) (bool, error) {
+			res = append(res, id)
+			return false, nil
+		})
+		suite.Require().NoError(err)
+		return res
+	}
+
+	suite.Equal([]string{"refs/heads/a", "refs/heads/b", "refs/heads/c"}, collect("refs/heads/"))
+	suite.Equal([]string{"refs/tags/v1"}, collect("refs/tags/"))
+	suite.Equal([]string{"refs/remotes/origin/main"}, collect("refs/remotes/"))
+	suite.Equal([]string{
+		"refs/heads/a",
+		"refs/heads/b",
+		"refs/heads/c",
+		"refs/heads0/other",
+		"refs/remotes/origin/main",
+		"refs/tags/v1",
+	}, collect("refs/"))
+	suite.Empty(collect("refs/workspaces/"))
+
+	// Early stop after 2 entries.
+	var firstTwo []string
+	err = dss.IterPrefix(ctx, "refs/heads/", func(id string, _ hash.Hash) (bool, error) {
+		firstTwo = append(firstTwo, id)
+		return len(firstTwo) >= 2, nil
+	})
+	suite.Require().NoError(err)
+	suite.Equal([]string{"refs/heads/a", "refs/heads/b"}, firstTwo)
+
+	// Callback error propagation.
+	sentinel := errors.New("stop iter")
+	err = dss.IterPrefix(ctx, "refs/heads/", func(_ string, _ hash.Hash) (bool, error) {
+		return false, sentinel
+	})
+	suite.ErrorIs(err, sentinel)
+}

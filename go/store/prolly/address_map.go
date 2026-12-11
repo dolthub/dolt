@@ -194,6 +194,62 @@ func (c AddressMap) IterKeyRangeBytes(ctx context.Context, start, stop []byte, c
 	return nil
 }
 
+// prefixUpperBound returns the exclusive upper bound for keys starting with
+// |prefix|, or nil if |prefix| is empty or consists solely of 0xff bytes.
+func prefixUpperBound(prefix []byte) []byte {
+	for i := len(prefix) - 1; i >= 0; i-- {
+		if prefix[i] < 0xff {
+			stop := make([]byte, i+1)
+			copy(stop, prefix[:i])
+			stop[i] = prefix[i] + 1
+			return stop
+		}
+	}
+
+	return nil
+}
+
+// IterPrefix calls |cb| with the name and address of every entry whose key
+// starts with |prefix|, in key order. Iteration stops early if |cb| returns
+// true or a non-nil error. The name is a string copy that the caller may retain.
+func (c AddressMap) IterPrefix(ctx context.Context, prefix string, cb func(name string, address hash.Hash) (bool, error)) error {
+	return c.IterPrefixBytes(ctx, []byte(prefix), func(name []byte, addr hash.Hash) (bool, error) {
+		return cb(string(name), addr)
+	})
+}
+
+// IterPrefixBytes is like IterPrefix but passes each name as raw bytes instead
+// of a string, avoiding a copy per entry.
+//
+// The name passed to |cb| is only valid for the duration of the call, so a
+// caller that needs to retain it must copy it first.
+func (c AddressMap) IterPrefixBytes(ctx context.Context, prefix []byte, cb func(name []byte, address hash.Hash) (bool, error)) error {
+	return c.IterKeyRangeBytes(ctx, prefix, prefixUpperBound(prefix), cb)
+}
+
+// DiffAddressMapsKeyRange invokes |cb| for each entry whose key is in [start, stop)
+// and differs between |from| and |to|, skipping identical subtrees in O(Δ log N).
+// An empty |start| starts from the beginning of the map; an empty |stop| continues
+// through the end of the map.
+func DiffAddressMapsKeyRange(ctx context.Context, from, to AddressMap, start, stop []byte, cb tree.DiffFn) error {
+	if from.HashOf() == to.HashOf() {
+		return nil
+	}
+
+	err := tree.DiffKeyRangeOrderedTrees(ctx, from.addresses, to.addresses, start, stop, cb)
+	if err == io.EOF {
+		return nil
+	}
+
+	return err
+}
+
+// DiffAddressMapsPrefix invokes |cb| for each entry whose key starts with |prefix|
+// and differs between |from| and |to|, skipping identical subtrees in O(Δ log N).
+func DiffAddressMapsPrefix(ctx context.Context, from, to AddressMap, prefix []byte, cb tree.DiffFn) error {
+	return DiffAddressMapsKeyRange(ctx, from, to, prefix, prefixUpperBound(prefix), cb)
+}
+
 func (c AddressMap) Editor() AddressMapEditor {
 	return AddressMapEditor{
 		addresses: c.addresses.Mutate(),
