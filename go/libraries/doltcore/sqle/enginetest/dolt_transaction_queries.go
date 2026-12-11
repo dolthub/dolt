@@ -2540,6 +2540,180 @@ var DoltConflictHandlingTests = []queries.TransactionTest{
 			},
 		},
 	},
+	{
+		Name: "concurrent JSON edits to a key that is a prefix-sibling of an object one side edits conflict",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk int primary key, j json)",
+			`INSERT INTO t VALUES (1, '{"a": {"q": 1}, "ab": 0}')`,
+			"CALL DOLT_COMMIT('-Am', 'initial table');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "/* client a */ set autocommit = off",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:    "/* client a */ start transaction",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client b */ set autocommit = off",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:    "/* client b */ start transaction",
+				Expected: []sql.Row{},
+			},
+			{
+				Query: "/* client a */ update t set j = JSON_SET(j, '$.ab', 1)",
+				Expected: []sql.Row{{types.OkResult{
+					RowsAffected: uint64(1),
+					Info: plan.UpdateInfo{
+						Matched: 1,
+						Updated: 1,
+					},
+				}}},
+			},
+			{
+				Query: "/* client b */ update t set j = JSON_SET(j, '$.ab', 2, '$.a.q', 2)",
+				Expected: []sql.Row{{types.OkResult{
+					RowsAffected: uint64(1),
+					Info: plan.UpdateInfo{
+						Matched: 1,
+						Updated: 1,
+					},
+				}}},
+			},
+			{
+				Query:    "/* client a */ commit",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:          "/* client b */ commit",
+				ExpectedErrStr: sql.ErrLockDeadlock.New(dsess.ErrRetryTransaction.Error()).Error(),
+			},
+			{
+				Query:    "/* client b */ select j from t",
+				Expected: []sql.Row{{`{"a": {"q": 1}, "ab": 1}`}},
+			},
+		},
+	},
+	{
+		Name: "concurrent JSON edits merge when the transaction removing two array elements commits second",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk int primary key, j json)",
+			`INSERT INTO t VALUES (1, '{"a": [1, 2, 3, 4], "x": 0}')`,
+			"CALL DOLT_COMMIT('-Am', 'initial table');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "/* client a */ set autocommit = off",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:    "/* client a */ start transaction",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client b */ set autocommit = off",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:    "/* client b */ start transaction",
+				Expected: []sql.Row{},
+			},
+			{
+				Query: "/* client a */ update t set j = JSON_SET(j, '$.x', 1)",
+				Expected: []sql.Row{{types.OkResult{
+					RowsAffected: uint64(1),
+					Info: plan.UpdateInfo{
+						Matched: 1,
+						Updated: 1,
+					},
+				}}},
+			},
+			{
+				Query: "/* client b */ update t set j = JSON_REMOVE(j, '$.a[3]', '$.a[2]')",
+				Expected: []sql.Row{{types.OkResult{
+					RowsAffected: uint64(1),
+					Info: plan.UpdateInfo{
+						Matched: 1,
+						Updated: 1,
+					},
+				}}},
+			},
+			{
+				Query:    "/* client a */ commit",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client b */ commit",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client b */ select j from t",
+				Expected: []sql.Row{{`{"a": [1, 2], "x": 1}`}},
+			},
+		},
+	},
+	{
+		Name: "concurrent JSON edits merge when the transaction removing two array elements commits first",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk int primary key, j json)",
+			`INSERT INTO t VALUES (1, '{"a": [1, 2, 3, 4], "x": 0}')`,
+			"CALL DOLT_COMMIT('-Am', 'initial table');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "/* client a */ set autocommit = off",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:    "/* client a */ start transaction",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client b */ set autocommit = off",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:    "/* client b */ start transaction",
+				Expected: []sql.Row{},
+			},
+			{
+				Query: "/* client a */ update t set j = JSON_REMOVE(j, '$.a[3]', '$.a[2]')",
+				Expected: []sql.Row{{types.OkResult{
+					RowsAffected: uint64(1),
+					Info: plan.UpdateInfo{
+						Matched: 1,
+						Updated: 1,
+					},
+				}}},
+			},
+			{
+				Query: "/* client b */ update t set j = JSON_SET(j, '$.x', 1)",
+				Expected: []sql.Row{{types.OkResult{
+					RowsAffected: uint64(1),
+					Info: plan.UpdateInfo{
+						Matched: 1,
+						Updated: 1,
+					},
+				}}},
+			},
+			{
+				Query:    "/* client a */ commit",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client b */ commit",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client b */ select j from t",
+				Expected: []sql.Row{{`{"a": [1, 2], "x": 1}`}},
+			},
+		},
+	},
 }
 
 var DoltStoredProcedureTransactionTests = []queries.TransactionTest{

@@ -30,6 +30,7 @@ type ThreeWayJsonDiffer struct {
 	leftCurrentDiff, rightCurrentDiff *tree.JsonDiff
 	leftIsDone, rightIsDone           bool
 	ns                                tree.NodeStore
+	lastConvergentKey                 []byte
 }
 
 type ThreeWayJsonDiff struct {
@@ -49,11 +50,16 @@ func (differ *ThreeWayJsonDiffer) Next(ctx context.Context) (ThreeWayJsonDiff, e
 		}
 
 		if differ.rightIsDone {
-			// We don't care if there are remaining left diffs because they don't affect the merge.
+			if differ.leftCurrentDiff != nil && differ.editsConvergedArray(differ.leftCurrentDiff.Key) {
+				return ThreeWayJsonDiff{Op: tree.DiffOpDivergentModifyConflict}, nil
+			}
 			return ThreeWayJsonDiff{}, io.EOF
 		}
 
 		if differ.leftIsDone {
+			if differ.editsConvergedArray(differ.rightCurrentDiff.Key) {
+				return ThreeWayJsonDiff{Op: tree.DiffOpDivergentModifyConflict}, nil
+			}
 			return differ.processRightSideOnlyDiff(), nil
 		}
 
@@ -63,7 +69,10 @@ func (differ *ThreeWayJsonDiffer) Next(ctx context.Context) (ThreeWayJsonDiff, e
 		leftKey := leftDiff.Key
 		rightKey := rightDiff.Key
 
-		cmp := bytes.Compare(leftKey, rightKey)
+		cmp, err := tree.CompareJsonDiffKeys(leftKey, rightKey)
+		if err != nil {
+			return ThreeWayJsonDiff{}, err
+		}
 		// If both sides modify the same array to different values, we currently consider that to be a conflict.
 		// This may be relaxed in the future.
 		if cmp != 0 && tree.JsonKeysModifySameArray(leftKey, rightKey) {
@@ -82,6 +91,9 @@ func (differ *ThreeWayJsonDiffer) Next(ctx context.Context) (ThreeWayJsonDiff, e
 				differ.leftCurrentDiff = nil
 				return result, nil
 			}
+			if differ.editsConvergedArray(rightKey) {
+				return ThreeWayJsonDiff{Op: tree.DiffOpDivergentModifyConflict}, nil
+			}
 			// key only changed on right
 			return differ.processRightSideOnlyDiff(), nil
 		} else if cmp < 0 {
@@ -94,7 +106,9 @@ func (differ *ThreeWayJsonDiffer) Next(ctx context.Context) (ThreeWayJsonDiff, e
 				differ.rightCurrentDiff = nil
 				return result, nil
 			}
-			// left side was modified. We don't need to do anything with this diff.
+			if differ.editsConvergedArray(leftKey) {
+				return ThreeWayJsonDiff{Op: tree.DiffOpDivergentModifyConflict}, nil
+			}
 			differ.leftCurrentDiff = nil
 			continue
 		} else {
@@ -192,7 +206,15 @@ func (differ *ThreeWayJsonDiffer) processRightSideOnlyDiff() ThreeWayJsonDiff {
 	}
 }
 
+// editsConvergedArray reports whether |key| is in an array that both sides have already edited the same way. A further
+// edit to that array by one side leaves the two arrays different, which conflicts like any other divergent array edit.
+func (differ *ThreeWayJsonDiffer) editsConvergedArray(key []byte) bool {
+	return differ.lastConvergentKey != nil && tree.JsonKeysModifySameArray(differ.lastConvergentKey, key)
+}
+
 func (differ *ThreeWayJsonDiffer) processMergedDiff(op tree.DiffOp, merged sql.JSONWrapper) ThreeWayJsonDiff {
+	// Keys from a JsonDiffer can share memory with later diffs' keys, so keep a copy.
+	differ.lastConvergentKey = bytes.Clone(differ.leftCurrentDiff.Key)
 	result := ThreeWayJsonDiff{
 		Op:     op,
 		Key:    differ.leftCurrentDiff.Key,

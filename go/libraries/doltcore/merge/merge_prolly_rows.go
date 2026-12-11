@@ -2958,13 +2958,44 @@ func MergeJSON(ctx context.Context, ns tree.NodeStore, baseJson, leftJson, right
 		merged = tree.NewIndexedJsonDocument(root, ns)
 	}
 
+	// Diffs name array elements by their index in the ancestor and arrive in ascending order, but removing an element
+	// shifts the ones after it. So consecutive right-side or convergent removals from the same array |pendingArray| are
+	// held in |pendingArrayRemovals| and applied from the highest index down, before the next diff of any other kind
+	// and at the end of the merge. Left-side removals are already in |merged|, which starts as the left document.
+	var pendingArrayRemovals [][]byte
+	var pendingArray []byte
+	applyPendingArrayRemovals := func() error {
+		for i := len(pendingArrayRemovals) - 1; i >= 0; i-- {
+			var err error
+			merged, _, err = merged.RemoveWithKey(ctx, pendingArrayRemovals[i])
+			if err != nil {
+				return err
+			}
+		}
+		pendingArrayRemovals = pendingArrayRemovals[:0]
+		pendingArray = nil
+		return nil
+	}
+
 	for {
 		threeWayDiff, err := threeWayDiffer.Next(ctx)
 		if err == io.EOF {
+			if err = applyPendingArrayRemovals(); err != nil {
+				return types.JSONDocument{}, true, err
+			}
 			return merged, false, nil
 		}
 		if err != nil {
 			return types.JSONDocument{}, true, err
+		}
+
+		isRemoval := threeWayDiff.Op == tree.DiffOpRightDelete || threeWayDiff.Op == tree.DiffOpConvergentDelete
+		parent, parentIsArray := tree.JsonKeyParent(threeWayDiff.Key)
+		// Any diff other than another removal from the same array ends the run.
+		if len(pendingArrayRemovals) > 0 && !(isRemoval && parentIsArray && bytes.Equal(parent, pendingArray)) {
+			if err = applyPendingArrayRemovals(); err != nil {
+				return types.JSONDocument{}, true, err
+			}
 		}
 
 		switch threeWayDiff.Op {
@@ -2974,6 +3005,12 @@ func MergeJSON(ctx context.Context, ns tree.NodeStore, baseJson, leftJson, right
 				return types.JSONDocument{}, true, err
 			}
 		case tree.DiffOpRightDelete, tree.DiffOpConvergentDelete:
+			if parentIsArray {
+				key := bytes.Clone(threeWayDiff.Key)
+				pendingArrayRemovals = append(pendingArrayRemovals, key)
+				pendingArray = key[:len(parent)]
+				continue
+			}
 			merged, _, err = merged.RemoveWithKey(ctx, threeWayDiff.Key)
 			if err != nil {
 				return types.JSONDocument{}, true, err

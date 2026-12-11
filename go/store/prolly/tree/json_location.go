@@ -16,10 +16,14 @@ package tree
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/dolthub/go-mysql-server/sql/types"
 
@@ -64,9 +68,53 @@ func (root jsonLocationKey) appendObjectKey(key []byte) jsonLocationKey {
 	return append(append(root, beginObjectKey), key...)
 }
 
+// appendObjectKeyString appends |key| in the form object keys take in indexed documents: escaped the way the document
+// writer escapes it, except for quotes.
 func (root jsonLocationKey) appendObjectKeyString(key string) jsonLocationKey {
-	return root.appendObjectKey([]byte(key))
+	root = append(root, beginObjectKey)
+	for i := 0; i < len(key); {
+		c := key[i]
+		if c >= utf8.RuneSelf {
+			r, size := utf8.DecodeRuneInString(key[i:])
+			switch {
+			case r == utf8.RuneError && size == 1:
+				root = utf8.AppendRune(root, utf8.RuneError)
+			case r == '\u2028' || r == '\u2029':
+				root = append(root, `\u202`...)
+				root = append(root, hexDigits[r&0xF])
+			default:
+				root = append(root, key[i:i+size]...)
+			}
+			i += size
+			continue
+		}
+		switch c {
+		case '\\':
+			root = append(root, `\\`...)
+		case '\b':
+			root = append(root, `\b`...)
+		case '\f':
+			root = append(root, `\f`...)
+		case '\n':
+			root = append(root, `\n`...)
+		case '\r':
+			root = append(root, `\r`...)
+		case '\t':
+			root = append(root, `\t`...)
+		default:
+			if c < ' ' {
+				root = append(root, `\u00`...)
+				root = append(root, hexDigits[c>>4], hexDigits[c&0xF])
+			} else {
+				root = append(root, c)
+			}
+		}
+		i++
+	}
+	return root
 }
+
+const hexDigits = "0123456789abcdef"
 
 // appendIndex creates a new key by adding a array index key to a root.
 // This is designed to potentially reuse memory, but is safe in
@@ -197,21 +245,23 @@ func jsonPathFromKey(pathKey []byte) (path jsonLocation) {
 		key:     bytes.Clone(pathKey),
 		offsets: []int{},
 	}
-	i := 1
-	for i < len(pathKey) {
-		if pathKey[i] == beginObjectKey {
-			ret.offsets = append(ret.offsets, i)
-			i += 1
-		} else if pathKey[i] == beginArrayKey {
-			ret.offsets = append(ret.offsets, i)
-			i += 1
-			i += varIntLength(pathKey[i])
-		} else {
-			i += 1
-		}
+	for i := 1; i < len(pathKey); i = jsonPathElementEnd(pathKey, i) {
+		ret.offsets = append(ret.offsets, i)
 	}
-	ret.offsets = append(ret.offsets, i)
+	ret.offsets = append(ret.offsets, len(pathKey))
 	return ret
+}
+
+// jsonPathElementEnd returns the offset just past the path element that starts at |key|[|start|].
+func jsonPathElementEnd(key []byte, start int) int {
+	if key[start] == beginArrayKey && start+1 < len(key) {
+		return min(start+1+varIntLength(key[start+1]), len(key))
+	}
+	i := start + 1
+	for i < len(key) && key[i] != beginObjectKey && key[i] != beginArrayKey {
+		i++
+	}
+	return i
 }
 
 // toMysqlJsonPath generates the string used by MySQL JSON functions to refer to this JSON path.
@@ -293,10 +343,184 @@ func unescapeKey(key []byte) []byte {
 	return bytes.Replace(key, []byte(`\"`), []byte(`"`), -1)
 }
 
+// compareJsonObjectKeys orders object keys, in the form they take in indexed documents, by the text they encode. The
+// document writer sorts keys by their text, so their escaped form can order differently: "a\n" precedes "a\"".
+func compareJsonObjectKeys(left, right []byte) int {
+	if bytes.IndexByte(left, '\\') < 0 && bytes.IndexByte(right, '\\') < 0 {
+		return bytes.Compare(left, right)
+	}
+	l, r := jsonKeyDecoder{src: left}, jsonKeyDecoder{src: right}
+	for {
+		lb, lok := l.next()
+		rb, rok := r.next()
+		if !lok || !rok {
+			return cmp.Compare(boolToInt(lok), boolToInt(rok))
+		}
+		if lb != rb {
+			return cmp.Compare(lb, rb)
+		}
+	}
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// jsonKeyDecoder yields the bytes of the text that an escaped object key encodes. A malformed escape yields its
+// backslash as is.
+type jsonKeyDecoder struct {
+	src     []byte
+	decoded [utf8.UTFMax]byte
+	runeIdx int
+	runeLen int
+}
+
+func (d *jsonKeyDecoder) next() (byte, bool) {
+	if d.runeIdx < d.runeLen {
+		d.runeIdx++
+		return d.decoded[d.runeIdx-1], true
+	}
+	if len(d.src) == 0 {
+		return 0, false
+	}
+	c := d.src[0]
+	if c != '\\' || len(d.src) < 2 {
+		d.src = d.src[1:]
+		return c, true
+	}
+	switch d.src[1] {
+	case '"', '\\', '/':
+		c = d.src[1]
+	case 'b':
+		c = '\b'
+	case 'f':
+		c = '\f'
+	case 'n':
+		c = '\n'
+	case 'r':
+		c = '\r'
+	case 't':
+		c = '\t'
+	case 'u':
+		r, n := decodeJsonUnicodeEscape(d.src)
+		if n == 0 {
+			d.src = d.src[1:]
+			return '\\', true
+		}
+		d.src = d.src[n:]
+		d.runeLen = utf8.EncodeRune(d.decoded[:], r)
+		d.runeIdx = 1
+		return d.decoded[0], true
+	default:
+		d.src = d.src[1:]
+		return '\\', true
+	}
+	d.src = d.src[2:]
+	return c, true
+}
+
+// decodeJsonUnicodeEscape decodes the \uXXXX escape, or surrogate pair of them, at the start of |src|. It returns the
+// number of bytes decoded, or 0 if the escape is malformed. A lone surrogate decodes to utf8.RuneError.
+func decodeJsonUnicodeEscape(src []byte) (rune, int) {
+	r, ok := parseJsonHex4(src)
+	if !ok {
+		return 0, 0
+	}
+	if utf16.IsSurrogate(r) {
+		if low, ok := parseJsonHex4(src[6:]); ok {
+			if pair := utf16.DecodeRune(r, low); pair != utf8.RuneError {
+				return pair, 12
+			}
+		}
+		return utf8.RuneError, 6
+	}
+	return r, 6
+}
+
+func parseJsonHex4(src []byte) (rune, bool) {
+	if len(src) < 6 || src[0] != '\\' || src[1] != 'u' {
+		return 0, false
+	}
+	var r rune
+	for _, c := range src[2:6] {
+		switch {
+		case '0' <= c && c <= '9':
+			c -= '0'
+		case 'a' <= c && c <= 'f':
+			c -= 'a' - 10
+		case 'A' <= c && c <= 'F':
+			c -= 'A' - 10
+		default:
+			return 0, false
+		}
+		r = r<<4 | rune(c)
+	}
+	return r, true
+}
+
 // IsJsonKeyPrefix computes whether one key encodes a json location that is a prefix of another.
 // Example: $.a is a prefix of $.a.b, but not $.aa
 func IsJsonKeyPrefix(path, prefix []byte) bool {
 	return bytes.HasPrefix(path, prefix) && (path[len(prefix)] == beginArrayKey || path[len(prefix)] == beginObjectKey)
+}
+
+// CompareJsonDiffKeys compares two keys produced by JsonDiffer (a leading type byte followed by a sequence of path elements)
+// in the order that JsonDiffer emits them: element by element, rather than byte by byte. A plain byte comparison
+// disagrees with the emission order when one object key is a prefix of another, because the 0xFF separator that follows
+// the shorter key sorts after any UTF-8 byte: "$.a.q" is emitted before "$.ab", but bytes.Compare orders it after.
+// IndexedJsonDiffer walks documents in the order given by compareJsonLocations, so the two orders must agree.
+func CompareJsonDiffKeys(left, right []byte) (int, error) {
+	if err := checkJsonDiffKey(left); err != nil {
+		return 0, err
+	}
+	if err := checkJsonDiffKey(right); err != nil {
+		return 0, err
+	}
+	l, r := 0, 0
+	for l < len(left) && r < len(right) {
+		lEnd, rEnd := jsonPathElementEnd(left, l), jsonPathElementEnd(right, r)
+		if c := compareJsonDiffKeyElements(left[l:lEnd], right[r:rEnd]); c != 0 {
+			return c, nil
+		}
+		l, r = lEnd, rEnd
+	}
+	return cmp.Compare(len(left)-l, len(right)-r), nil
+}
+
+func compareJsonDiffKeyElements(left, right []byte) int {
+	if left[0] == beginObjectKey && right[0] == beginObjectKey {
+		return compareJsonObjectKeys(left[1:], right[1:])
+	}
+	return bytes.Compare(left, right)
+}
+
+var invalidJsonDiffKeyError = errors.New("invalid JSON diff key")
+
+// checkJsonDiffKey returns an error unless |key| points to the start of a value, as every JsonDiffer key does.
+func checkJsonDiffKey(key []byte) error {
+	if len(key) == 0 {
+		return fmt.Errorf("%w: the key is empty", invalidJsonDiffKeyError)
+	}
+	if jsonPathType(key[0]) != startOfValue {
+		return fmt.Errorf("%w: %s does not point to the start of a value", invalidJsonDiffKeyError, MySqlJsonPathFromKey(key))
+	}
+	return nil
+}
+
+// JsonKeyParent returns a key describing the object or array that contains the value at |key|, and whether it is an
+// array. The document root has no parent, so for it the result is nil.
+func JsonKeyParent(key []byte) (parent []byte, parentIsArray bool) {
+	lastElementStart := 0
+	for i := 0; i < len(key); i = jsonPathElementEnd(key, i) {
+		lastElementStart = i
+	}
+	if lastElementStart == 0 {
+		return nil, false
+	}
+	return key[:lastElementStart], key[lastElementStart] == beginArrayKey
 }
 
 func JsonKeysModifySameArray(leftKey, rightKey []byte) bool {
@@ -487,7 +711,12 @@ func compareJsonLocations(left, right jsonLocation) (int, error) {
 	for i := 0; i < minLength; i++ {
 		leftPathElement := left.getPathElement(i)
 		rightPathElement := right.getPathElement(i)
-		c := bytes.Compare(leftPathElement.key, rightPathElement.key)
+		var c int
+		if leftPathElement.isArrayIndex || rightPathElement.isArrayIndex {
+			c = bytes.Compare(leftPathElement.key, rightPathElement.key)
+		} else {
+			c = compareJsonObjectKeys(leftPathElement.key, rightPathElement.key)
+		}
 		if c < 0 {
 			return -1, nil
 		}
