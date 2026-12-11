@@ -175,7 +175,7 @@ func (l *tableRowLocker) LockRow(ctx context.Context, key val.Tuple) (bool, erro
 
 	res, err := l.locks.Journal.Lock(ctx, l.locks.Txn, req)
 	if err != nil {
-		return false, dsess.RowLockWaitError(err, l.table)
+		return false, err
 	}
 
 	switch res {
@@ -184,6 +184,6 @@ func (l *tableRowLocker) LockRow(ctx context.Context, key val.Tuple) (bool, erro
 	case rowjournal.LockWouldBlock:
 		return false, nil
 	default:
-		return false, dsess.RowLockConflictError(res)
+		return false, dsess.ValidateLockResult(res, l.table)
 	}
 }

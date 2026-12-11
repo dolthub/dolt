@@ -31,6 +31,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/durable"
 	"github.com/dolthub/dolt/go/libraries/doltcore/merge"
+	"github.com/dolthub/dolt/go/libraries/doltcore/ref"
 	"github.com/dolthub/dolt/go/libraries/doltcore/rowjournal"
 	"github.com/dolthub/dolt/go/libraries/doltcore/table/editor"
 	"github.com/dolthub/dolt/go/store/datas"
@@ -68,11 +69,11 @@ type DoltTransaction struct {
 	savepoints         []savepoint
 	postgresSavepoints bool
 	tCharacteristic    sql.TransactionCharacteristic
-	// rowTxn is this transaction's registration in the engine's row journal, which gives it its transaction ID and
+	// journalTxn is this transaction's registration in the engine's row journal, which gives it its transaction ID and
 	// holds its row locks. Nil when the engine keeps no row journal.
-	rowTxn *rowjournal.Txn
-	// rowJournal is the journal |rowTxn| is registered in.
-	rowJournal *rowjournal.Journal
+	journalTxn *rowjournal.Txn
+	// journal is the row journal |journalTxn| is registered in.
+	journal *rowjournal.Journal
 	// rowLocking is whether this transaction locks the rows it changes and the rows it reads with a locking clause.
 	// It is fixed when the transaction starts.
 	rowLocking bool
@@ -88,37 +89,32 @@ type savepoint struct {
 	roots         map[doltdb.QualifiedDbKey]doltdb.RootValue
 	name          string
 	dirtyBranches map[doltdb.QualifiedDbKey]bool
-	// rowLevel is the savepoint's level in the row journal, or zero if the transaction isn't registered in one.
-	rowLevel uint32
-}
-
-// RowTxn returns this transaction's registration in the engine's row journal, or nil if it has none.
-func (tx *DoltTransaction) RowTxn() *rowjournal.Txn {
-	return tx.rowTxn
+	// journalLevel is the savepoint's level in the row journal, or zero if the transaction isn't registered in one.
+	journalLevel uint16
 }
 
 // ID returns the transaction's ID, which is higher than that of every transaction started before it on the same
 // engine. It returns zero for a transaction that has none.
 func (tx *DoltTransaction) ID() rowjournal.TxnID {
-	if tx.rowTxn == nil {
+	if tx.journalTxn == nil {
 		return 0
 	}
 
-	return tx.rowTxn.ID()
+	return tx.journalTxn.ID()
 }
 
-// commitRowTxn marks this transaction as committed in the row journal, releasing its row locks.
-func (tx *DoltTransaction) commitRowTxn(journal *rowjournal.Journal) {
-	if journal != nil && tx.rowTxn != nil {
-		journal.Commit(tx.rowTxn)
+// commit finishes a transaction in the row journal, releasing its row locks.
+func (tx *DoltTransaction) commit() {
+	if tx.journal != nil && tx.journalTxn != nil {
+		tx.journal.Commit(tx.journalTxn)
 	}
 }
 
-// abortRowTxn marks this transaction as aborted in the row journal, releasing its row locks. It does nothing if the
-// transaction already committed or aborted.
-func (tx *DoltTransaction) abortRowTxn(journal *rowjournal.Journal) {
-	if journal != nil && tx.rowTxn != nil {
-		journal.Abort(tx.rowTxn)
+// abort discards a transaction in the row journal, releasing its row locks. It does nothing if the transaction already
+// committed or aborted.
+func (tx *DoltTransaction) abort() {
+	if tx.journal != nil && tx.journalTxn != nil {
+		tx.journal.Abort(tx.journalTxn)
 	}
 }
 
@@ -127,17 +123,27 @@ func NewDoltTransaction(
 	dbs []SqlDatabase,
 	tCharacteristic sql.TransactionCharacteristic,
 ) (*DoltTransaction, error) {
-	return newDoltTransaction(ctx, dbs, tCharacteristic, func(*doltdb.DoltDB, error) bool { return false })
+	return newDoltTransaction(ctx, dbs, tCharacteristic, nil, 0, false, func(*doltdb.DoltDB, error) bool { return false })
 }
 
-// newDoltTransaction leaves out of the transaction any database whose root can't be read and for which
-// |skipOnError| returns true.
+// newDoltTransaction registers the transaction in |journal| (when non-nil) before reading database roots, and leaves
+// out of the transaction any database whose root can't be read and for which |skipOnError| returns true.
 func newDoltTransaction(
 	ctx *sql.Context,
 	dbs []SqlDatabase,
 	tCharacteristic sql.TransactionCharacteristic,
+	journal *rowjournal.Journal,
+	sessionID uint32,
+	rowLocking bool,
 	skipOnError func(ddb *doltdb.DoltDB, err error) bool,
 ) (*DoltTransaction, error) {
+	// The transaction is registered in the row journal before it reads the databases' roots, and transactions are
+	// marked committed there only after they write theirs. So this transaction's journal snapshot never counts as
+	// committed a transaction whose changes its roots lack.
+	var journalTxn *rowjournal.Txn
+	if journal != nil {
+		journalTxn = journal.Begin(sessionID)
+	}
 
 	startPoints := make(map[doltdb.DbKey]dbRoot)
 	for _, db := range dbs {
@@ -146,6 +152,11 @@ func newDoltTransaction(
 			if skipOnError(db.DbData().Ddb, err) {
 				continue
 			}
+
+			if journalTxn != nil {
+				journal.Abort(journalTxn)
+			}
+
 			return nil, err
 		}
 
@@ -161,6 +172,9 @@ func newDoltTransaction(
 		branches:        newBranchStates(),
 		dbStartPoints:   startPoints,
 		tCharacteristic: tCharacteristic,
+		journalTxn:      journalTxn,
+		journal:         journal,
+		rowLocking:      journalTxn != nil && rowLocking,
 	}, nil
 }
 
@@ -550,6 +564,19 @@ func (tx *DoltTransaction) commitHeads(
 			}
 		}
 
+		for i, commit := range commits {
+			if commit == nil || i >= len(states) {
+				continue
+			}
+
+			if newHash, err := commit.HashOf(); err == nil {
+				RecordRefUpdate(ctx, states[i].dbState.dbName, rowjournal.RefAdvance, ref.NewBranchRef(states[i].head), nil, hash.Hash{}, newHash)
+			}
+		}
+
+		// The working sets are written, so other transactions can now be told that this one committed.
+		tx.commit()
+
 		for _, state := range states {
 			doltdb.BranchActivityWriteEvent(ctx, state.dbState.dbName, state.head)
 		}
@@ -889,44 +916,36 @@ func (tx *DoltTransaction) validateWorkingSetForCommit(ctx *sql.Context, working
 func (tx *DoltTransaction) CreateSavepoint(name string, roots map[doltdb.QualifiedDbKey]doltdb.RootValue, dirtyBranches map[doltdb.QualifiedDbKey]bool) {
 	if !tx.postgresSavepoints {
 		if existing := tx.findSavepoint(name); existing >= 0 {
+			replacedLevel := tx.savepoints[existing].journalLevel
 			tx.savepoints = append(tx.savepoints[:existing], tx.savepoints[existing+1:]...)
+			tx.releaseJournalSavepoint(replacedLevel)
 		}
 	}
-	tx.savepoints = append(tx.savepoints, savepoint{name: name, roots: roots, dirtyBranches: dirtyBranches})
-}
 
-// createRowSavepoint opens a savepoint in the row journal for the savepoint most recently created.
-func (tx *DoltTransaction) createRowSavepoint(journal *rowjournal.Journal) {
-	if journal == nil || tx.rowTxn == nil || len(tx.savepoints) == 0 {
-		return
+	var journalLevel uint16
+	if tx.journal != nil && tx.journalTxn != nil {
+		if level, err := tx.journal.SavepointBegin(tx.journalTxn); err == nil {
+			journalLevel = level
+		}
 	}
 
-	level, err := journal.SavepointBegin(tx.rowTxn)
-	if err != nil {
-		return
-	}
-
-	tx.savepoints[len(tx.savepoints)-1].rowLevel = level
+	tx.savepoints = append(tx.savepoints, savepoint{
+		name:          name,
+		roots:         roots,
+		dirtyBranches: dirtyBranches,
+		journalLevel:  journalLevel,
+	})
 }
 
-// rollbackRowSavepoint releases the row locks taken since the savepoint given was created.
-func (tx *DoltTransaction) rollbackRowSavepoint(journal *rowjournal.Journal, point *savepoint) {
-	if journal == nil || tx.rowTxn == nil || point.rowLevel == 0 {
-		return
-	}
-
-	_ = journal.SavepointRollback(tx.rowTxn, point.rowLevel)
-}
-
-// releaseRowSavepoint closes the row journal's savepoint at |rowLevel| if no savepoint created after it remains. The
+// releaseJournalSavepoint closes the row journal's savepoint at |level| if no savepoint created after it remains. The
 // row locks taken since it was created are kept either way.
-func (tx *DoltTransaction) releaseRowSavepoint(journal *rowjournal.Journal, rowLevel uint32) {
-	if journal == nil || tx.rowTxn == nil || rowLevel == 0 {
+func (tx *DoltTransaction) releaseJournalSavepoint(level uint16) {
+	if tx.journal == nil || tx.journalTxn == nil || level == 0 {
 		return
 	}
 
 	for _, remaining := range tx.savepoints {
-		if remaining.rowLevel > rowLevel {
+		if remaining.journalLevel > level {
 			// Only without nested savepoints can one be released while a later one stays. The journal's levels
 			// nest, so this one stays open there. Rolling back to any remaining savepoint still does the right
 			// thing: it undoes everything at that savepoint's level and above.
@@ -934,7 +953,7 @@ func (tx *DoltTransaction) releaseRowSavepoint(journal *rowjournal.Journal, rowL
 		}
 	}
 
-	_ = journal.SavepointRelease(tx.rowTxn, rowLevel)
+	_ = tx.journal.SavepointRelease(tx.journalTxn, level)
 }
 
 // findSavepoint returns the index of the savepoint with the name given, or -1 if it doesn't exist
@@ -951,34 +970,37 @@ func (tx *DoltTransaction) findSavepoint(name string) int {
 // be found. All savepoints created after the one being rolled back to are no longer accessible.
 func (tx *DoltTransaction) RollbackToSavepoint(name string) *savepoint {
 	existing := tx.findSavepoint(name)
-	if existing >= 0 {
-		// Clear out any savepoints past this one
-		tx.savepoints = tx.savepoints[:existing+1]
-		return &tx.savepoints[existing]
+	if existing < 0 {
+		return nil
 	}
-	return nil
+
+	// Clear out any savepoints past this one
+	tx.savepoints = tx.savepoints[:existing+1]
+	point := &tx.savepoints[existing]
+	if tx.journal != nil && tx.journalTxn != nil && point.journalLevel != 0 {
+		_ = tx.journal.SavepointRollback(tx.journalTxn, point.journalLevel)
+	}
+
+	return point
 }
 
 // ClearSavepoint releases the named savepoint. In PostgreSQL mode it also
 // releases all savepoints created after it.
 func (tx *DoltTransaction) ClearSavepoint(name string) bool {
-	_, existed := tx.clearSavepoint(name)
-	return existed
-}
-
-// clearSavepoint is ClearSavepoint, and also returns the row journal level of the savepoint released.
-func (tx *DoltTransaction) clearSavepoint(name string) (uint32, bool) {
 	existing := tx.findSavepoint(name)
-	if existing >= 0 {
-		rowLevel := tx.savepoints[existing].rowLevel
-		if tx.postgresSavepoints {
-			tx.savepoints = tx.savepoints[:existing]
-		} else {
-			tx.savepoints = append(tx.savepoints[:existing], tx.savepoints[existing+1:]...)
-		}
-		return rowLevel, true
+	if existing < 0 {
+		return false
 	}
-	return 0, false
+
+	journalLevel := tx.savepoints[existing].journalLevel
+	if tx.postgresSavepoints {
+		tx.savepoints = tx.savepoints[:existing]
+	} else {
+		tx.savepoints = append(tx.savepoints[:existing], tx.savepoints[existing+1:]...)
+	}
+
+	tx.releaseJournalSavepoint(journalLevel)
+	return true
 }
 
 // WorkingSetMeta returns the metadata to use for a commit of this transaction.

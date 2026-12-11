@@ -17,10 +17,12 @@ package writer
 import (
 	"bytes"
 	"context"
+	"time"
 
 	"github.com/dolthub/go-mysql-server/sql"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
+	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/durable"
 	"github.com/dolthub/dolt/go/libraries/doltcore/ref"
 	"github.com/dolthub/dolt/go/libraries/doltcore/rowjournal"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
@@ -49,17 +51,7 @@ func (m prollyIndexWriter) rowLockKey(ctx context.Context, sqlRow sql.Row) (val.
 }
 
 func (m prollyIndexWriter) rowLockCompare() rowjournal.KeyCompare {
-	desc := m.keyBld.Desc
-	return func(left, right []byte) int {
-		cmp, err := desc.Compare(context.Background(), val.Tuple(left), val.Tuple(right))
-		if err != nil {
-			// Comparing can only fail for a key field stored out of line that can't be read. Ordering by bytes
-			// keeps such keys distinct from one another, which is the safe way to be wrong for locking.
-			return bytes.Compare(left, right)
-		}
-
-		return cmp
-	}
+	return tupleKeyCompare(m.keyBld.Desc)
 }
 
 func (m prollyIndexWriter) rowLockKeysAreContents() bool {
@@ -79,6 +71,20 @@ func (k prollyKeylessWriter) rowLockKeysAreContents() bool {
 	return true
 }
 
+// tupleKeyCompare returns a rowjournal.KeyCompare that orders encoded val.Tuples using |desc|.
+func tupleKeyCompare(desc *val.TupleDesc) rowjournal.KeyCompare {
+	return func(left, right []byte) int {
+		cmp, err := desc.Compare(context.Background(), val.Tuple(left), val.Tuple(right))
+		if err != nil {
+			// Comparing can only fail for a key field stored out of line that can't be read. Ordering by bytes
+			// keeps such keys distinct from one another, which is the safe way to be wrong for locking.
+			return bytes.Compare(left, right)
+		}
+
+		return cmp
+	}
+}
+
 // rowLockTarget is what a table writer needs to know to lock the rows of its table. It is worked out when first
 // needed and again whenever the write session's working set changes branch.
 type rowLockTarget struct {
@@ -91,66 +97,89 @@ type rowLockTarget struct {
 	valid     bool
 }
 
-// rowLocks returns the means to lock rows of this writer's table for the transaction of |ctx|, or false if the
+// getRowLockTarget returns the cached rowLockTarget for this writer's table on |workingSet|, computing it when first
+// needed or when the working set changes branch.
+func (w *prollyTableWriter) getRowLockTarget(ctx *sql.Context, database string, workingSet ref.WorkingSetRef) (*rowLockTarget, bool) {
+	if w.lockTarget.valid && w.lockTarget.workingSet == workingSet {
+		return &w.lockTarget, true
+	}
+
+	keyer, ok := w.primary.(rowLockKeyer)
+	if !ok {
+		return nil, false
+	}
+
+	keyFormat, err := w.tbl.GetSchemaHash(ctx)
+	if err != nil {
+		return nil, false
+	}
+
+	w.lockTarget = rowLockTarget{
+		workingSet: workingSet,
+		relation:   dsess.RowLockRelation(database, workingSet, w.tblName),
+		keyer:      keyer,
+		compare:    keyer.rowLockCompare(),
+		keyFormat:  keyFormat,
+		valid:      true,
+	}
+	return &w.lockTarget, true
+}
+
+// rowLocksAndTarget returns the row journal locks and table target for the transaction of |ctx|, or false if the
 // writer's changes need no row locks: because the transaction takes none, or because the changes go somewhere that
 // no other transaction can see, like a temporary table.
-func (w *prollyTableWriter) rowLocks(ctx *sql.Context) (dsess.RowLocks, bool) {
+func (w *prollyTableWriter) rowLocksAndTarget(ctx *sql.Context) (dsess.RowLocks, *rowLockTarget, bool) {
 	locks, ok := dsess.RowLocksForContext(ctx)
 	if !ok || w.writeSess.targetStaging {
-		return dsess.RowLocks{}, false
+		return dsess.RowLocks{}, nil, false
 	}
 
 	owner, ok := w.writeSess.owner.(dsess.RowLockingOwner)
 	if !ok {
-		return dsess.RowLocks{}, false
+		return dsess.RowLocks{}, nil, false
 	}
 
 	database, workingSet, ok := owner.RowLockBranch()
 	if !ok {
-		return dsess.RowLocks{}, false
+		return dsess.RowLocks{}, nil, false
 	}
 
-	if !w.lockTarget.valid || w.lockTarget.workingSet != workingSet {
-		keyer, ok := w.primary.(rowLockKeyer)
-		if !ok {
-			return dsess.RowLocks{}, false
-		}
-
-		keyFormat, err := w.tbl.GetSchemaHash(ctx)
-		if err != nil {
-			return dsess.RowLocks{}, false
-		}
-
-		w.lockTarget = rowLockTarget{
-			workingSet: workingSet,
-			relation:   dsess.RowLockRelation(database, workingSet, w.tblName),
-			keyer:      keyer,
-			compare:    keyer.rowLockCompare(),
-			keyFormat:  keyFormat,
-			valid:      true,
-		}
+	target, ok := w.getRowLockTarget(ctx, database, workingSet)
+	if !ok {
+		return dsess.RowLocks{}, nil, false
 	}
 
-	return locks, true
+	return locks, target, true
+}
+
+// statementLockTimeout returns the lock wait timeout for the current statement, caching the session variable lookup
+// for the duration of the statement.
+func (w *prollyTableWriter) statementLockTimeout(ctx *sql.Context) time.Duration {
+	if !w.lockTimeoutValid {
+		w.lockTimeout = dsess.RowLockWaitTimeout(ctx)
+		w.lockTimeoutValid = true
+	}
+
+	return w.lockTimeout
 }
 
 // lockRowForInsert takes the row lock that inserting |sqlRow| requires and records the insert in the row journal.
 func (w *prollyTableWriter) lockRowForInsert(ctx *sql.Context, sqlRow sql.Row) error {
-	locks, ok := w.rowLocks(ctx)
+	locks, target, ok := w.rowLocksAndTarget(ctx)
 	if !ok {
 		return nil
 	}
 
-	key, err := w.lockTarget.keyer.rowLockKey(ctx, sqlRow)
+	key, err := target.keyer.rowLockKey(ctx, sqlRow)
 	if err != nil {
 		return err
 	}
 
-	if w.lockTarget.keyer.rowLockKeysAreContents() {
-		return w.writeLockedRow(ctx, locks, contentsCountChange(key))
+	if target.keyer.rowLockKeysAreContents() {
+		return w.journalRowUpdate(ctx, locks, target, contentsCountChange(key))
 	}
 
-	return w.writeLockedRow(ctx, locks, rowjournal.WriteRequest{
+	return w.journalRowUpdate(ctx, locks, target, rowjournal.WriteRequest{
 		Target: rowjournal.RowTarget(key),
 		Op:     rowjournal.WriteInsert,
 	})
@@ -159,12 +188,12 @@ func (w *prollyTableWriter) lockRowForInsert(ctx *sql.Context, sqlRow sql.Row) e
 // lockRowForUpdate takes the row locks that updating |oldRow| to |newRow| requires and records the update in the row
 // journal.
 func (w *prollyTableWriter) lockRowForUpdate(ctx *sql.Context, oldRow, newRow sql.Row) error {
-	locks, ok := w.rowLocks(ctx)
+	locks, target, ok := w.rowLocksAndTarget(ctx)
 	if !ok {
 		return nil
 	}
 
-	keyer := w.lockTarget.keyer
+	keyer := target.keyer
 	oldKey, err := keyer.rowLockKey(ctx, oldRow)
 	if err != nil {
 		return err
@@ -177,7 +206,7 @@ func (w *prollyTableWriter) lockRowForUpdate(ctx *sql.Context, oldRow, newRow sq
 
 	if keyer.rowLockKeysAreContents() {
 		// One fewer row has the old contents and one more has the new.
-		err = w.writeLockedRow(ctx, locks, rowjournal.WriteRequest{
+		err = w.journalRowUpdate(ctx, locks, target, rowjournal.WriteRequest{
 			Target:      rowjournal.RowTarget(oldKey),
 			Op:          rowjournal.WriteUpdate,
 			KeysChanged: true,
@@ -187,25 +216,26 @@ func (w *prollyTableWriter) lockRowForUpdate(ctx *sql.Context, oldRow, newRow sq
 			return err
 		}
 
-		return w.writeLockedRow(ctx, locks, contentsCountChange(newKey))
+		return w.journalRowUpdate(ctx, locks, target, contentsCountChange(newKey))
 	}
 
 	if oldKey.Count() == 0 {
 		// There is no old row, which happens when a conflict is resolved for a row that one side didn't have.
-		return w.writeLockedRow(ctx, locks, rowjournal.WriteRequest{
+		return w.journalRowUpdate(ctx, locks, target, rowjournal.WriteRequest{
 			Target: rowjournal.RowTarget(newKey),
 			Op:     rowjournal.WriteInsert,
 		})
 	}
 
-	if w.lockTarget.compare(oldKey, newKey) == 0 {
-		return w.writeLockedRow(ctx, locks, rowjournal.WriteRequest{
-			Target: rowjournal.RowTarget(oldKey),
-			Op:     rowjournal.WriteUpdate,
+	if target.compare(oldKey, newKey) == 0 {
+		return w.journalRowUpdate(ctx, locks, target, rowjournal.WriteRequest{
+			Target:      rowjournal.RowTarget(oldKey),
+			Op:          rowjournal.WriteUpdate,
+			KeysChanged: w.UpdateChangesUniqueKey(oldRow, newRow),
 		})
 	}
 
-	err = w.writeLockedRow(ctx, locks, rowjournal.WriteRequest{
+	err = w.journalRowUpdate(ctx, locks, target, rowjournal.WriteRequest{
 		Target:      rowjournal.RowTarget(oldKey),
 		Op:          rowjournal.WriteUpdate,
 		KeysChanged: true,
@@ -215,9 +245,28 @@ func (w *prollyTableWriter) lockRowForUpdate(ctx *sql.Context, oldRow, newRow sq
 		return err
 	}
 
-	return w.writeLockedRow(ctx, locks, rowjournal.WriteRequest{
+	return w.journalRowUpdate(ctx, locks, target, rowjournal.WriteRequest{
 		Target: rowjournal.RowTarget(newKey),
 		Op:     rowjournal.WriteInsert,
+	})
+}
+
+// lockRowForUnchangedUpdate takes the row lock that matching |sqlRow| in an UPDATE that leaves its values unchanged
+// requires and records the update in the row journal. No key columns changed, so a LockNoKeyUpdate suffices.
+func (w *prollyTableWriter) lockRowForUnchangedUpdate(ctx *sql.Context, sqlRow sql.Row) error {
+	locks, target, ok := w.rowLocksAndTarget(ctx)
+	if !ok {
+		return nil
+	}
+
+	key, err := target.keyer.rowLockKey(ctx, sqlRow)
+	if err != nil {
+		return err
+	}
+
+	return w.journalRowUpdate(ctx, locks, target, rowjournal.WriteRequest{
+		Target: rowjournal.RowTarget(key),
+		Op:     rowjournal.WriteUpdate,
 	})
 }
 
@@ -235,37 +284,37 @@ func contentsCountChange(key val.Tuple) rowjournal.WriteRequest {
 
 // lockRowForDelete takes the row lock that deleting |sqlRow| requires and records the delete in the row journal.
 func (w *prollyTableWriter) lockRowForDelete(ctx *sql.Context, sqlRow sql.Row) error {
-	locks, ok := w.rowLocks(ctx)
+	locks, target, ok := w.rowLocksAndTarget(ctx)
 	if !ok {
 		return nil
 	}
 
-	key, err := w.lockTarget.keyer.rowLockKey(ctx, sqlRow)
+	key, err := target.keyer.rowLockKey(ctx, sqlRow)
 	if err != nil {
 		return err
 	}
 
-	return w.writeLockedRow(ctx, locks, rowjournal.WriteRequest{
+	return w.journalRowUpdate(ctx, locks, target, rowjournal.WriteRequest{
 		Target: rowjournal.RowTarget(key),
 		Op:     rowjournal.WriteDelete,
 	})
 }
 
-// writeLockedRow records a write to a row of this writer's table in the row journal, first waiting for the lock it
+// journalRowUpdate records a write to a row of this writer's table in the row journal, first waiting for the lock it
 // requires. It returns an error if the lock can't be had, or if a transaction that this one cannot see has committed
 // a change to the row.
-func (w *prollyTableWriter) writeLockedRow(ctx *sql.Context, locks dsess.RowLocks, req rowjournal.WriteRequest) error {
-	req.Relation = w.lockTarget.relation
-	req.Compare = w.lockTarget.compare
-	req.KeyFormat = w.lockTarget.keyFormat
-	req.Timeout = dsess.RowLockWaitTimeout(ctx)
+func (w *prollyTableWriter) journalRowUpdate(ctx *sql.Context, locks dsess.RowLocks, target *rowLockTarget, req rowjournal.WriteRequest) error {
+	req.Relation = target.relation
+	req.Compare = target.compare
+	req.KeyFormat = target.keyFormat
+	req.Timeout = w.statementLockTimeout(ctx)
 
 	res, err := locks.Journal.Write(ctx, locks.Txn, req)
 	if err != nil {
-		return dsess.RowLockWaitError(err, w.tblName.Name)
+		return err
 	}
 
-	return dsess.RowLockConflictError(res)
+	return dsess.ValidateLockResult(res, w.tblName.Name)
 }
 
 // RowLockKeys describes the keys that identify a table's rows in the row journal, which are the rows' keys in the
@@ -279,8 +328,8 @@ type RowLockKeys struct {
 }
 
 // NewRowLockKeys returns the RowLockKeys for |tbl|, which is the table named |tblName| in the database |dbName|.
-func NewRowLockKeys(ctx *sql.Context, tbl *doltdb.Table, tblName doltdb.TableName, dbName string) (*RowLockKeys, error) {
-	schState, err := writerSchema(ctx, tbl, tblName, dbName)
+func NewRowLockKeys(ctx *sql.Context, tbl *doltdb.Table, _ doltdb.TableName, _ string) (*RowLockKeys, error) {
+	sch, err := tbl.GetSchema(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -290,18 +339,26 @@ func NewRowLockKeys(ctx *sql.Context, tbl *doltdb.Table, tblName doltdb.TableNam
 		return nil, err
 	}
 
-	var keyer rowLockKeyer
-	if schema.IsKeyless(schState.DoltSchema) {
-		keyer, err = getPrimaryKeylessProllyWriter(ctx, tbl, schState)
+	var compare rowjournal.KeyCompare
+	if schema.IsKeyless(sch) {
+		compare = bytes.Compare
 	} else {
-		keyer, err = getPrimaryProllyWriter(ctx, tbl, schState)
-	}
-	if err != nil {
-		return nil, err
+		rowData, err := tbl.GetRowData(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		m, err := durable.ProllyMapFromIndex(rowData)
+		if err != nil {
+			return nil, err
+		}
+
+		keyDesc, _ := m.Descriptors()
+		compare = tupleKeyCompare(keyDesc)
 	}
 
 	return &RowLockKeys{
-		Compare:   keyer.rowLockCompare(),
+		Compare:   compare,
 		KeyFormat: keyFormat,
 	}, nil
 }

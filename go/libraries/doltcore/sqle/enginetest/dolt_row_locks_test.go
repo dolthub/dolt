@@ -134,7 +134,7 @@ func (r *rowLockRunner) waiting() int {
 func (r *rowLockRunner) heldLocks() []string {
 	held := []string{}
 	for _, lock := range r.journal.Locks() {
-		if lock.Granted && !lock.Target.WholeTable {
+		if lock.Granted && !lock.LockTarget.WholeTable {
 			held = append(held, lock.Relation.Table.Name+"/"+lock.Mode.String())
 		}
 	}
@@ -1075,6 +1075,20 @@ var rowLockSchemaScripts = []rowLockScript{
 			{client: "b", query: "update w set t = 'new' where a = 1 and b = 'x'", blocks: true},
 			{client: "a", query: "rollback"},
 			{client: "b", unblocks: true},
+		},
+	},
+	{
+		name: "updating a secondary unique key column takes an Update lock, not NoKeyUpdate",
+		setup: []string{
+			"drop table if exists u",
+			"create table u (pk int primary key, code int unique, v int)",
+			"insert into u values (1, 10, 100), (2, 20, 200)",
+		},
+		steps: []rowLockStep{
+			{client: "a", query: "begin"},
+			{client: "a", query: "update u set v = 101 where pk = 1", locks: []string{"u/NoKeyUpdate"}},
+			{client: "a", query: "update u set code = 21 where pk = 2", locks: []string{"u/NoKeyUpdate", "u/Update"}},
+			{client: "a", query: "rollback"},
 		},
 	},
 }

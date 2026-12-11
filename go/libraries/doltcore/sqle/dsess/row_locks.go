@@ -15,7 +15,6 @@
 package dsess
 
 import (
-	"errors"
 	"sort"
 	"strings"
 	"time"
@@ -38,11 +37,11 @@ type RowLocks struct {
 // takes none: because row-level locking is turned off, or because it isn't a transaction the row journal knows.
 func RowLocksForContext(ctx *sql.Context) (RowLocks, bool) {
 	tx, ok := ctx.GetTransaction().(*DoltTransaction)
-	if !ok || !tx.rowLocking || tx.rowTxn == nil {
+	if !ok || !tx.rowLocking || tx.journalTxn == nil {
 		return RowLocks{}, false
 	}
 
-	return RowLocks{Journal: tx.rowJournal, Txn: tx.rowTxn}, true
+	return RowLocks{Journal: tx.journal, Txn: tx.journalTxn}, true
 }
 
 // RowLockingOwner is implemented by a WorkingSetOwner whose rows other transactions can see, and so must be locked
@@ -83,7 +82,7 @@ func RowLockRelation(database string, workingSet ref.WorkingSetRef, table doltdb
 // whose snapshot predates it can't lock or change the table's rows afterwards.
 func (d *DoltSession) lockRewrittenTables(ctx *sql.Context, bs *branchState, newRoot doltdb.RootValue) error {
 	locks, ok := RowLocksForContext(ctx)
-	if !ok || d.restoringSavepoint {
+	if !ok {
 		return nil
 	}
 
@@ -102,27 +101,47 @@ func (d *DoltSession) lockRewrittenTables(ctx *sql.Context, bs *branchState, new
 		return err
 	}
 
-	for _, change := range changes {
-		relation := RowLockRelation(bs.dbState.dbName, workingSet, change.name)
-		res, err := locks.Journal.Write(ctx, locks.Txn, rowjournal.WriteRequest{
-			Relation: relation,
+	// Acquire every table lock before recording writes so that a timeout or conflict on a later table never leaves
+	// a phantom write record on an earlier table when the working set replacement is aborted.
+	timeout := RowLockWaitTimeout(ctx)
+	relations := make([]rowjournal.RelationKey, len(changes))
+	for i, change := range changes {
+		relations[i] = RowLockRelation(bs.dbState.dbName, workingSet, change.name)
+		res, err := locks.Journal.Lock(ctx, locks.Txn, rowjournal.LockRequest{
+			Relation: relations[i],
 			Target:   rowjournal.TableTarget(),
-			Op:       rowjournal.WriteUpdate,
 			// The change may have deleted rows or changed their keys, which calls for the strongest lock.
-			KeysChanged: true,
-			Timeout:     RowLockWaitTimeout(ctx),
+			Mode:    rowjournal.LockUpdate,
+			Timeout: timeout,
 		})
 		if err != nil {
-			return RowLockWaitError(err, change.name.Name)
+			return err
 		}
 
-		if err = RowLockConflictError(res); err != nil {
+		if err = ValidateLockResult(res, change.name.Name); err != nil {
+			return err
+		}
+	}
+
+	for i, change := range changes {
+		res, err := locks.Journal.Write(ctx, locks.Txn, rowjournal.WriteRequest{
+			Relation:    relations[i],
+			Target:      rowjournal.TableTarget(),
+			Op:          rowjournal.WriteUpdate,
+			KeysChanged: true,
+			Timeout:     timeout,
+		})
+		if err != nil {
+			return err
+		}
+
+		if err = ValidateLockResult(res, change.name.Name); err != nil {
 			return err
 		}
 
 		if change.schemaChanged {
 			locks.Journal.RecordSchemaChange(locks.Txn, rowjournal.SchemaChangeRecord{
-				Relation: relation,
+				Relation: relations[i],
 				Kind:     change.kind,
 			})
 		}
@@ -212,8 +231,9 @@ func RecordRefUpdate(ctx *sql.Context, database string, kind rowjournal.RefUpdat
 		return
 	}
 
+	baseDbName, _ := doltdb.SplitRevisionDbName(database)
 	rec := rowjournal.RefUpdateRecord{
-		Database: strings.ToLower(database),
+		Database: strings.ToLower(baseDbName),
 		Kind:     kind,
 		Ref:      updated.String(),
 		Branch:   rowLockBranch(updated),
@@ -227,7 +247,7 @@ func RecordRefUpdate(ctx *sql.Context, database string, kind rowjournal.RefUpdat
 
 	var txn *rowjournal.Txn
 	if tx, ok := ctx.GetTransaction().(*DoltTransaction); ok {
-		txn = tx.rowTxn
+		txn = tx.journalTxn
 	}
 
 	journal.RecordRefUpdate(txn, rec)
@@ -260,34 +280,29 @@ var RowLockWaitTimeout = func(ctx *sql.Context) time.Duration {
 	return time.Duration(seconds) * time.Second
 }
 
-// RowLockConflictError returns the error for a row lock or row write that was refused because a transaction that the
-// requester cannot see committed a change to the row. It returns nil for a result that isn't a refusal.
-func RowLockConflictError(res rowjournal.LockResult) error {
+// ValidateLockResult translates a non-granted row journal LockResult for the table named into the corresponding SQL
+// error. It returns nil for LockGranted and LockWouldBlock.
+func ValidateLockResult(res rowjournal.LockResult, table string) error {
 	switch res {
+	case rowjournal.LockGranted, rowjournal.LockWouldBlock:
+		return nil
 	case rowjournal.LockRowUpdated:
 		return sql.ErrLockDeadlock.New("could not serialize access due to concurrent update")
 	case rowjournal.LockRowDeleted:
 		return sql.ErrLockDeadlock.New("could not serialize access due to concurrent delete")
 	case rowjournal.LockKeyExists:
 		return sql.ErrLockDeadlock.New("could not serialize access due to concurrent insert of the same key")
+	case rowjournal.LockDeadlock:
+		return sql.ErrRowLockDeadlock.New()
+	case rowjournal.LockTimeout:
+		return sql.ErrRowLockWaitTimeout.New()
+	case rowjournal.LockNotAvailable:
+		return sql.ErrRowLockNotAvailable.New(table)
+	case rowjournal.LockRelationChanged:
+		return sql.ErrLockDeadlock.New("table definition changed while waiting for a row lock")
+	case rowjournal.LockTxnNotInProgress:
+		return rowjournal.ErrTxnNotInProgress
 	default:
 		return nil
-	}
-}
-
-// RowLockWaitError translates an error returned by the row journal for an abandoned request for a lock in the table
-// named into the SQL error to report. Other errors, such as a canceled context's, are returned as they are.
-func RowLockWaitError(err error, table string) error {
-	switch {
-	case errors.Is(err, rowjournal.ErrDeadlock):
-		return sql.ErrRowLockDeadlock.New()
-	case errors.Is(err, rowjournal.ErrLockTimeout):
-		return sql.ErrRowLockWaitTimeout.New()
-	case errors.Is(err, rowjournal.ErrLockNotAvailable):
-		return sql.ErrRowLockNotAvailable.New(table)
-	case errors.Is(err, rowjournal.ErrRelationChanged):
-		return sql.ErrLockDeadlock.New(err.Error())
-	default:
-		return err
 	}
 }

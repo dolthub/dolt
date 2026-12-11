@@ -96,9 +96,6 @@ type DoltSession struct {
 	// holds its own. Reset when a DoltTransaction becomes the session's transaction.
 	noTxBranches *branchStates
 
-	// restoringSavepoint is set while RollbackToSavepoint puts back the working roots a savepoint saved.
-	restoringSavepoint bool
-
 	writeSessProv WriteSessFunc
 
 	email                 string
@@ -610,26 +607,10 @@ func (d *DoltSession) StartTransaction(ctx *sql.Context, tCharacteristic sql.Tra
 		}
 	}
 
-	// The transaction is registered in the row journal before it reads the databases' roots, and transactions are
-	// marked committed there only after they write theirs. So this transaction's journal snapshot never counts as
-	// committed a transaction whose changes its roots lack.
-	journal := d.rowJournal()
-	var rowTxn *rowjournal.Txn
-	if journal != nil {
-		rowTxn = journal.Begin(d.Session.ID())
-	}
-
-	tx, err := newDoltTransaction(ctx, txDbs, tCharacteristic, d.droppedSinceSnapshot)
+	tx, err := newDoltTransaction(ctx, txDbs, tCharacteristic, d.rowJournal(), d.Session.ID(), rowLockingEnabled(ctx), d.droppedSinceSnapshot)
 	if err != nil {
-		if rowTxn != nil {
-			journal.Abort(rowTxn)
-		}
-
 		return nil, err
 	}
-	tx.rowTxn = rowTxn
-	tx.rowJournal = journal
-	tx.rowLocking = rowTxn != nil && rowLockingEnabled(ctx)
 	_, tx.postgresSavepoints = d.DoltgresSessObj.(DoltgresTransactionLifecycle)
 
 	// The engine sets the transaction after this call as well, but since we begin accessing data below, we need to set
@@ -695,7 +676,7 @@ func (d *DoltSession) SetTransaction(tx sql.Transaction) {
 		_ = prevTx.branches.checkNoOpenWriters()
 		// A transaction that committed was marked as such in the row journal before getting here. Any other way of
 		// ceasing to be the session's transaction abandons it, and this is the one place all of them pass through.
-		prevTx.abortRowTxn(d.rowJournal())
+		prevTx.abort()
 	}
 	if nextOk && nextTx != prevTx {
 		_ = d.noTxBranches.checkNoOpenWriters()
@@ -743,7 +724,7 @@ func (d *DoltSession) CommitTransaction(ctx *sql.Context, tx sql.Transaction) er
 		// deal with transactions (e.g. merge) need this state clear here, so that they get a new transaction
 		// on the next statement.
 		if dtx, ok := tx.(*DoltTransaction); ok {
-			dtx.commitRowTxn(d.rowJournal())
+			dtx.commit()
 		}
 
 		d.notifyDoltgresTransactionCommitted()
@@ -894,19 +875,6 @@ func (d *DoltSession) commitBranchStates(
 	if err != nil {
 		return nil, err
 	}
-
-	for i, commit := range commits {
-		if commit == nil || i >= len(states) {
-			continue
-		}
-
-		if newHash, err := commit.HashOf(); err == nil {
-			RecordRefUpdate(ctx, states[i].dbState.dbName, rowjournal.RefAdvance, ref.NewBranchRef(states[i].head), nil, hash.Hash{}, newHash)
-		}
-	}
-
-	// The working sets are written, so other transactions can now be told that this one committed.
-	dtx.commitRowTxn(d.rowJournal())
 
 	// The engine clears transactions for COMMIT, but other callers (including stored procedures) must clear them
 	// themselves so the next statement starts a new transaction. This drops |states|, so lookups until then load
@@ -1217,7 +1185,7 @@ func (d *DoltSession) newPendingCommit(ctx *sql.Context, dbName string, branchSt
 // Rollback rolls the given transaction back
 func (d *DoltSession) Rollback(ctx *sql.Context, tx sql.Transaction) error {
 	if dtx, ok := tx.(*DoltTransaction); ok {
-		dtx.abortRowTxn(d.rowJournal())
+		dtx.abort()
 	}
 
 	d.notifyDoltgresTransactionRolledBack()
@@ -1406,7 +1374,6 @@ func (d *DoltSession) CreateSavepoint(ctx *sql.Context, tx sql.Transaction, save
 	}
 
 	dtx.CreateSavepoint(savepointName, roots, dirtyBranches)
-	dtx.createRowSavepoint(d.rowJournal())
 	if lifecycle, ok := d.DoltgresSessObj.(DoltgresTransactionLifecycle); ok {
 		lifecycle.DoltgresSavepointCreated(savepointName)
 	}
@@ -1450,23 +1417,20 @@ func (d *DoltSession) RollbackToSavepoint(ctx *sql.Context, tx sql.Transaction, 
 	}
 	// Putting back a root this transaction had before changes no table that it hasn't already locked the changed
 	// rows of, so it takes no locks on the tables as a whole.
-	d.restoringSavepoint = true
-	defer func() { d.restoringSavepoint = false }()
 	for key, root := range restore {
 		dbName := key.String()
-		err := d.SetWorkingRoot(ctx, dbName, root)
-		if err != nil {
-			return err
-		}
 		branch, _, err := d.lookupDbState(ctx, dbName)
 		if err != nil {
 			return err
 		}
+
+		if err := d.setWorkingRootOf(ctx, branch, root, false); err != nil {
+			return err
+		}
+
 		branch.dirty = point.dirtyBranches[key]
 	}
 
-	// The working roots are back to what they were, so the rows changed since the savepoint can be unlocked.
-	dtx.rollbackRowSavepoint(d.rowJournal(), point)
 	if lifecycle, ok := d.DoltgresSessObj.(DoltgresTransactionLifecycle); ok {
 		lifecycle.DoltgresSavepointRolledBack(savepointName)
 	}
@@ -1482,12 +1446,10 @@ func (d *DoltSession) ReleaseSavepoint(ctx *sql.Context, tx sql.Transaction, sav
 		return fmt.Errorf("expected a DoltTransaction")
 	}
 
-	rowLevel, existed := dtx.clearSavepoint(savepointName)
-	if !existed {
+	if !dtx.ClearSavepoint(savepointName) {
 		return sql.ErrSavepointDoesNotExist.New(savepointName)
 	}
 
-	dtx.releaseRowSavepoint(d.rowJournal(), rowLevel)
 	if lifecycle, ok := d.DoltgresSessObj.(DoltgresTransactionLifecycle); ok {
 		lifecycle.DoltgresSavepointReleased(savepointName)
 	}
@@ -1618,10 +1580,10 @@ func (d *DoltSession) SetWorkingRoot(ctx *sql.Context, dbName string, newRoot do
 	if err != nil {
 		return err
 	}
-	return d.setWorkingRootOf(ctx, branchState, newRoot)
+	return d.setWorkingRootOf(ctx, branchState, newRoot, true)
 }
 
-func (d *DoltSession) setWorkingRootOf(ctx *sql.Context, branchState *branchState, newRoot doltdb.RootValue) error {
+func (d *DoltSession) setWorkingRootOf(ctx *sql.Context, branchState *branchState, newRoot doltdb.RootValue, lockRewritten bool) error {
 	existingWorkingSet, err := branchState.WorkingSet(ctx)
 	if err != nil {
 		return err
@@ -1636,7 +1598,7 @@ func (d *DoltSession) setWorkingRootOf(ctx *sql.Context, branchState *branchStat
 	if branchState.readOnly {
 		return fmt.Errorf("cannot set root on read-only session")
 	}
-	return d.setWorkingSetOf(ctx, branchState, existingWorkingSet.WithWorkingRoot(newRoot))
+	return d.setWorkingSetOf(ctx, branchState, existingWorkingSet.WithWorkingRoot(newRoot), lockRewritten)
 }
 
 // SetStagingRoot sets the staging root for the session's current database. This is useful when editing the staged
@@ -1664,7 +1626,7 @@ func (d *DoltSession) setStagingRootOf(ctx *sql.Context, branchState *branchStat
 	if branchState.readOnly {
 		return fmt.Errorf("cannot set root on read-only session")
 	}
-	return d.setWorkingSetOf(ctx, branchState, existingWorkingSet.WithStagedRoot(newRoot))
+	return d.setWorkingSetOf(ctx, branchState, existingWorkingSet.WithStagedRoot(newRoot), false)
 }
 
 // SetRoots sets new roots for the session for the database named. Typically, clients should only set the working root,
@@ -1726,10 +1688,13 @@ func (d *DoltSession) SetWorkingSet(ctx *sql.Context, dbName string, ws *doltdb.
 	if err != nil {
 		return err
 	}
-	return d.setWorkingSetOf(ctx, branchState, ws)
+	return d.setWorkingSetOf(ctx, branchState, ws, true)
 }
 
-func (d *DoltSession) setWorkingSetOf(ctx *sql.Context, branchState *branchState, ws *doltdb.WorkingSet) error {
+// setWorkingSetOf replaces |branchState|'s working set wholesale (used by DDL, table rewrites, and version control
+// operations; regular DML flushes through setFlushedWorkingSet instead). When |lockRewritten| is set, tables whose
+// working root changed are locked as a whole in the row journal before the working set is replaced.
+func (d *DoltSession) setWorkingSetOf(ctx *sql.Context, branchState *branchState, ws *doltdb.WorkingSet, lockRewritten bool) error {
 	cur, ok := branchState.workingSetRef()
 	if !ok {
 		return doltdb.ErrOperationNotSupportedInDetachedHead
@@ -1744,8 +1709,10 @@ func (d *DoltSession) setWorkingSetOf(ctx *sql.Context, branchState *branchState
 		dynassert.Assert(false, "%s", err.Error())
 		return err
 	}
-	if err := d.lockRewrittenTables(ctx, branchState, ws.WorkingRoot()); err != nil {
-		return err
+	if lockRewritten {
+		if err := d.lockRewrittenTables(ctx, branchState, ws.WorkingRoot()); err != nil {
+			return err
+		}
 	}
 
 	if err := branchState.replaceWorkingSet(ctx, ws); err != nil {
@@ -2449,7 +2416,7 @@ func (d *DoltSession) CommandEnd() {
 func (d *DoltSession) SessionEnd() {
 	// Nothing rolls back the transaction of a session that just goes away, so its row locks are released here.
 	if dtx, ok := d.Session.GetTransaction().(*DoltTransaction); ok {
-		dtx.abortRowTxn(d.rowJournal())
+		dtx.abort()
 	}
 
 	if d.gcSafepointController != nil {

@@ -441,9 +441,9 @@ func (ib *baseIndexImplBuilder) withRowLocker(locker RowLocker) *baseIndexImplBu
 	return &nb
 }
 
-// lockIndexRows returns |iter|, which iterates the storage of this builder's index, made to lock the row of each
+// newRowLockingIter returns |iter|, which iterates the storage of this builder's index, made to lock the row of each
 // entry it returns. It returns |iter| itself for a builder that doesn't lock rows.
-func (ib *baseIndexImplBuilder) lockIndexRows(iter prolly.MapIter, ns tree.NodeStore) prolly.MapIter {
+func (ib *baseIndexImplBuilder) newRowLockingIter(iter prolly.MapIter, ns tree.NodeStore) prolly.MapIter {
 	return NewRowLockingIndexIter(iter, ib.rowLocker, ib.idx, ns)
 }
 
@@ -491,15 +491,15 @@ func (ib *baseIndexImplBuilder) newPointLookup(ctx *sql.Context, rang prolly.Ran
 }
 
 func (ib *baseIndexImplBuilder) rangeIter(ctx *sql.Context, part sql.Partition) (prolly.MapIter, error) {
-	iter, err := ib.unlockedRangeIter(ctx, part)
+	iter, err := ib.newRangeIter(ctx, part)
 	if err != nil {
 		return nil, err
 	}
 
-	return ib.lockIndexRows(iter, ib.ns), nil
+	return ib.newRowLockingIter(iter, ib.ns), nil
 }
 
-func (ib *baseIndexImplBuilder) unlockedRangeIter(ctx *sql.Context, part sql.Partition) (prolly.MapIter, error) {
+func (ib *baseIndexImplBuilder) newRangeIter(ctx *sql.Context, part sql.Partition) (prolly.MapIter, error) {
 	switch p := part.(type) {
 	case pointPartition:
 		return ib.newPointLookup(ctx, p.r)
@@ -540,7 +540,7 @@ func (ib *baseIndexImplBuilder) proximityIter(ctx *sql.Context, part vectorParti
 		return nil, err
 	}
 
-	return ib.lockIndexRows(iter, ib.ns), nil
+	return ib.newRowLockingIter(iter, ib.ns), nil
 }
 
 // coveringIndexImplBuilder constructs row iters for covering lookups,
@@ -643,7 +643,7 @@ func (ib *coveringIndexImplBuilder) NewRangeMapIter(ctx context.Context, r proll
 		return nil, err
 	}
 
-	return ib.lockIndexRows(iter, ib.ns), nil
+	return ib.newRowLockingIter(iter, ib.ns), nil
 }
 
 // WithRowLocker implements IndexScanBuilder
@@ -780,7 +780,7 @@ func (ib *nonCoveringIndexImplBuilder) NewRangeMapIter(ctx context.Context, r pr
 	}
 
 	return &nonCoveringMapIter{
-		indexIter: ib.lockIndexRows(secIter, ib.pri.NodeStore()),
+		indexIter: ib.newRowLockingIter(secIter, ib.pri.NodeStore()),
 		primary:   ib.pri,
 		pkBld:     ib.pkBld,
 		pkMap:     ib.pkMap,
@@ -875,7 +875,7 @@ func (ib *keylessIndexImplBuilder) NewRangeMapIter(ctx context.Context, r prolly
 	indexMap := OrdinalMappingFromIndex(ib.idx)
 
 	keyBld := val.NewTupleBuilder(keyDesc, clustered.NodeStore())
-	indexIter = ib.lockIndexRows(indexIter, clustered.NodeStore())
+	indexIter = ib.newRowLockingIter(indexIter, clustered.NodeStore())
 
 	return &keylessLookupIter{pri: clustered, secIter: indexIter, pkMap: indexMap, pkBld: keyBld, prefixDesc: keyDesc}, nil
 }
@@ -915,7 +915,7 @@ func (ib *keylessIndexImplBuilder) NewPartitionRowIter(ctx *sql.Context, part sq
 		return nil, err
 	}
 
-	iter.indexIter = ib.lockIndexRows(iter.indexIter, primary.NodeStore())
+	iter.indexIter = ib.newRowLockingIter(iter.indexIter, primary.NodeStore())
 	return iter, nil
 }
 

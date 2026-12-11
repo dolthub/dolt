@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/dolthub/go-mysql-server/sql"
 
@@ -82,6 +83,9 @@ type prollyTableWriter struct {
 
 	// lockTarget caches how this writer's table is named, and its rows identified, for row locking.
 	lockTarget rowLockTarget
+	// lockTimeout caches dsess.RowLockWaitTimeout for the current statement so it isn't looked up per row.
+	lockTimeout      time.Duration
+	lockTimeoutValid bool
 
 	virtualExpressions []sql.Expression
 }
@@ -325,7 +329,7 @@ func (w *prollyTableWriter) Update(ctx *sql.Context, oldRow sql.Row, newRow sql.
 // row, and counts as a change to it, just as one that changes it does. Other transactions that want the row wait for
 // this one, and those whose snapshots predate this one's commit can't build on the row afterwards.
 func (w *prollyTableWriter) UpdateUnchanged(ctx *sql.Context, sqlRow sql.Row) error {
-	return w.lockRowForUpdate(ctx, sqlRow, sqlRow)
+	return w.lockRowForUnchangedUpdate(ctx, sqlRow)
 }
 
 // UniqueKeyChangeReporter is a writer that reports whether an update frees or takes a unique key.
@@ -370,11 +374,13 @@ func (w *prollyTableWriter) StatementBegin(ctx *sql.Context) {
 	// Table writers are reused in a session, which means we need to reset the error state resulting from previous
 	// errors on every new statement.
 	w.errEncountered = nil
+	w.lockTimeoutValid = false
 	return
 }
 
 // DiscardChanges implements TableWriter.
 func (w *prollyTableWriter) DiscardChanges(ctx *sql.Context, errorEncountered error) error {
+	w.lockTimeoutValid = false
 	if _, ignored := errorEncountered.(sql.IgnorableError); !ignored {
 		w.errEncountered = errorEncountered
 	}
@@ -390,6 +396,7 @@ func (w *prollyTableWriter) DiscardChanges(ctx *sql.Context, errorEncountered er
 
 // StatementComplete implements TableWriter.
 func (w *prollyTableWriter) StatementComplete(ctx *sql.Context) error {
+	w.lockTimeoutValid = false
 	if w.hasUncommittedEdits() {
 		w.newCheckpoint()
 		// When materialization is deferred, the edits of completed statements are pending until it happens
@@ -588,6 +595,7 @@ func (w *prollyTableWriter) Reset(ctx *sql.Context, tbl *doltdb.Table) error {
 	w.sqlSch = schState.PkSchema.Schema
 	w.primary = newPrimary
 	w.lockTarget = rowLockTarget{}
+	w.lockTimeoutValid = false
 	w.secondary = newSecondaries
 	w.aiCol = schState.AutoIncCol
 	w.virtualExpressions = schState.VirtualExpressions

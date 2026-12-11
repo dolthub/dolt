@@ -226,7 +226,7 @@ func (o *forkedWorkingSetOwner) SetFlushedWorkingSet(ctx *sql.Context, ws *doltd
 	if o.targetStaging {
 		err = o.sess.setStagingRootOf(ctx, o.bs, root)
 	} else {
-		err = o.sess.setWorkingRootOf(ctx, o.bs, root)
+		err = o.sess.setWorkingRootOf(ctx, o.bs, root, true)
 	}
 	if err != nil {
 		return err

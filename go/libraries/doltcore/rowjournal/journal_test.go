@@ -239,8 +239,9 @@ func TestBeginAssignsAscendingIDsAndSnapshots(t *testing.T) {
 	assert.Equal(t, TxnAborted, d.Status())
 	h.requireEmpty()
 
-	_, err := h.j.Lock(context.Background(), d, lockReq(testRel, "k", LockShare, WaitBlock))
-	assert.ErrorIs(t, err, ErrTxnNotInProgress)
+	res, err := h.j.Lock(context.Background(), d, lockReq(testRel, "k", LockShare, WaitBlock))
+	require.NoError(t, err)
+	assert.Equal(t, LockTxnNotInProgress, res)
 }
 
 func TestLockConflictMatrix(t *testing.T) {
@@ -254,8 +255,9 @@ func TestLockConflictMatrix(t *testing.T) {
 
 				if held.ConflictsWith(requested) {
 					assert.Equal(t, LockWouldBlock, h.tryLock(requester, "k", requested))
-					_, err := h.j.Lock(context.Background(), requester, lockReq(testRel, "k", requested, WaitError))
-					assert.ErrorIs(t, err, ErrLockNotAvailable)
+					res, err := h.j.Lock(context.Background(), requester, lockReq(testRel, "k", requested, WaitError))
+					require.NoError(t, err)
+					assert.Equal(t, LockNotAvailable, res)
 
 					done := h.lockBlocked(requester, "k", requested)
 					assert.Equal(t, []TxnID{holder.ID()}, h.j.BlockedBy(requester))
@@ -537,7 +539,7 @@ func TestSavepointRollbackRestoresWeakerLock(t *testing.T) {
 	require.Equal(t, LockGranted, h.lock(txn, "k", LockShare))
 	level, err := h.j.SavepointBegin(txn)
 	require.NoError(t, err)
-	require.Equal(t, uint32(1), level)
+	require.Equal(t, uint16(1), level)
 
 	require.Equal(t, LockGranted, h.lock(txn, "k", LockUpdate))
 	require.Equal(t, LockGranted, h.lock(txn, "k2", LockUpdate))
@@ -613,8 +615,9 @@ func TestDeadlockBetweenTwoTransactions(t *testing.T) {
 	// The request that would complete the cycle is refused at once. The one already waiting keeps waiting, and
 	// proceeds when the refused transaction gives up its locks.
 	aDone := h.lockBlocked(a, "y", LockUpdate)
-	_, err := h.j.Lock(context.Background(), b, lockReq(testRel, "x", LockUpdate, WaitBlock))
-	require.ErrorIs(t, err, ErrDeadlock)
+	res, err := h.j.Lock(context.Background(), b, lockReq(testRel, "x", LockUpdate, WaitBlock))
+	require.NoError(t, err)
+	require.Equal(t, LockDeadlock, res)
 	h.requireStillBlocked(aDone)
 
 	h.j.Abort(b)
@@ -634,11 +637,12 @@ func TestDeadlockAmongThreeTransactions(t *testing.T) {
 
 	// Each transaction waits for the next one's row.
 	results := make(chan int, len(txns))
-	errs := make([]error, len(txns))
+	outcomes := make([]outcome, len(txns))
 	for i, txn := range txns {
 		go func() {
-			_, errs[i] = h.j.Lock(context.Background(), txn, lockReq(testRel, keys[(i+1)%len(keys)], LockUpdate, WaitBlock))
-			if errs[i] != nil {
+			res, err := h.j.Lock(context.Background(), txn, lockReq(testRel, keys[(i+1)%len(keys)], LockUpdate, WaitBlock))
+			outcomes[i] = outcome{res: res, err: err}
+			if res != LockGranted || err != nil {
 				h.j.Abort(txn)
 			}
 
@@ -650,8 +654,9 @@ func TestDeadlockAmongThreeTransactions(t *testing.T) {
 	for range txns {
 		select {
 		case i := <-results:
-			if errs[i] != nil {
-				require.ErrorIs(t, errs[i], ErrDeadlock)
+			require.NoError(t, outcomes[i].err)
+			if outcomes[i].res != LockGranted {
+				require.Equal(t, LockDeadlock, outcomes[i].res)
 				victims++
 				continue
 			}
@@ -677,8 +682,9 @@ func TestLockTimeoutAndCancellation(t *testing.T) {
 
 	req := lockReq(testRel, "k", LockShare, WaitBlock)
 	req.Timeout = 20 * time.Millisecond
-	_, err := h.j.Lock(context.Background(), waiter, req)
-	assert.ErrorIs(t, err, ErrLockTimeout)
+	res, err := h.j.Lock(context.Background(), waiter, req)
+	require.NoError(t, err)
+	assert.Equal(t, LockTimeout, res)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := h.blocked(waiter, func() (LockResult, error) {
@@ -690,18 +696,18 @@ func TestLockTimeoutAndCancellation(t *testing.T) {
 	// A request whose own transaction ends while it waits gives up.
 	done = h.lockBlocked(waiter, "k", LockShare)
 	h.j.Abort(waiter)
-	assert.ErrorIs(t, h.await(done).err, ErrTxnNotInProgress)
+	assert.Equal(t, outcome{res: LockTxnNotInProgress}, h.await(done))
 
 	// None of the abandoned requests left anything behind.
 	locks := h.j.Locks()
 	require.Len(t, locks, 1)
 	assert.Equal(t, LockInfo{
-		Relation:  testRel,
-		Target:    RowTarget([]byte("k")),
-		Txn:       holder.ID(),
-		SessionID: 1,
-		Mode:      LockUpdate,
-		Granted:   true,
+		Relation:   testRel,
+		LockTarget: RowTarget([]byte("k")),
+		Txn:        holder.ID(),
+		SessionID:  1,
+		Mode:       LockUpdate,
+		Granted:    true,
 	}, locks[0])
 	assert.False(t, h.j.IsSessionBlocked(2))
 
@@ -910,7 +916,18 @@ func TestKeyFormatChange(t *testing.T) {
 	// The first request with keys of a new format moves everything known about rows to the table as a whole.
 	changer := h.j.Begin(5)
 	assert.Equal(t, LockGranted, lock(changer, "new-a", LockShare, newFormat))
-	assert.ErrorIs(t, h.await(blocked).err, ErrRelationChanged)
+	assert.Equal(t, outcome{res: LockRelationChanged}, h.await(blocked))
+
+	// A stale-snapshot transaction still using the old format is refused without clobbering the new format or
+	// disturbing active waiters on the new format.
+	newWaiter := h.j.Begin(6)
+	newBlocked := h.blocked(newWaiter, func() (LockResult, error) {
+		req := request("new-a", LockUpdate, newFormat)
+		req.WaitPolicy = WaitBlock
+		return h.j.Lock(context.Background(), newWaiter, req)
+	})
+	assert.Equal(t, LockRowUpdated, lock(old, "old-c", LockShare, oldFormat))
+	h.requireStillBlocked(newBlocked)
 
 	// The share lock that was on a row now covers every row.
 	assert.Equal(t, LockWouldBlock, lock(changer, "new-b", LockUpdate, newFormat))
@@ -926,6 +943,8 @@ func TestKeyFormatChange(t *testing.T) {
 	h.j.Abort(waiter)
 	h.j.Abort(old)
 	h.j.Commit(changer)
+	assert.Equal(t, outcome{res: LockGranted}, h.await(newBlocked))
+	h.j.Commit(newWaiter)
 	h.requireEmpty()
 }
 
@@ -971,8 +990,19 @@ func TestBranchDeleteAndRename(t *testing.T) {
 		Ref:      "refs/heads/renamed",
 		Branch:   renamed.Branch,
 	})
-	assert.ErrorIs(t, h.await(blocked).err, ErrRelationChanged)
+	assert.Equal(t, outcome{res: LockRelationChanged}, h.await(blocked))
 	assert.Equal(t, LockGranted, tryLock(waiter, renamed, "k"))
+
+	// Renaming a branch to its own name is a no-op and preserves its locks.
+	h.j.RecordRefUpdate(nil, RefUpdateRecord{
+		Database:  renamed.Database,
+		Kind:      RefRename,
+		Ref:       "refs/heads/renamed",
+		NewRef:    "refs/heads/renamed",
+		Branch:    renamed.Branch,
+		NewBranch: renamed.Branch,
+	})
+	assert.Equal(t, LockWouldBlock, tryLock(other, renamed, "k"))
 
 	// Other branches, and other kinds of ref update, are left alone.
 	h.j.RecordRefUpdate(nil, RefUpdateRecord{Database: testRel.Database, Kind: RefAdvance, Ref: "refs/heads/main", Branch: testRel.Branch})
@@ -993,7 +1023,7 @@ func TestRowLocksEscalateToTableLock(t *testing.T) {
 				continue
 			}
 
-			if lock.Target.WholeTable {
+			if lock.LockTarget.WholeTable {
 				tableLocks++
 			} else {
 				rowLocks++
@@ -1141,6 +1171,55 @@ func TestRowLocksEscalateToTableLock(t *testing.T) {
 		h.j.Commit(txn)
 		h.requireEmpty()
 	})
+
+	t.Run("escalation inside a savepoint is released when the savepoint rolls back", func(t *testing.T) {
+		h := newHarness(t)
+		h.j.SetEscalationThreshold(2)
+		observer := h.j.Begin(1)
+		txn := h.j.Begin(2)
+		level, err := h.j.SavepointBegin(txn)
+		require.NoError(t, err)
+
+		require.Equal(t, LockGranted, h.write(txn, "a", WriteUpdate))
+		require.Equal(t, LockGranted, h.write(txn, "b", WriteUpdate))
+		_, tableLocks := count(h)
+		require.Equal(t, 1, tableLocks)
+
+		require.NoError(t, h.j.SavepointRollback(txn, level))
+		rowLocks, tableLocks := count(h)
+		assert.Equal(t, 0, rowLocks)
+		assert.Equal(t, 0, tableLocks)
+		assert.Equal(t, 0, h.j.RetainedWrites())
+
+		h.j.Commit(txn)
+		assert.Equal(t, LockGranted, h.lock(observer, "a", LockUpdate))
+		h.j.Commit(observer)
+		h.requireEmpty()
+	})
+}
+
+func TestNonBlockingLockChecksActiveHolderBeforeConcurrentCommit(t *testing.T) {
+	h := newHarness(t)
+	reader := h.j.Begin(1)
+	writer := h.j.Begin(2)
+
+	require.Equal(t, LockGranted, h.write(writer, "k", WriteUpdate))
+	h.j.Commit(writer)
+
+	holder := h.j.Begin(3)
+	require.Equal(t, LockGranted, h.lock(holder, "k", LockUpdate))
+
+	assert.Equal(t, LockWouldBlock, h.tryLock(reader, "k", LockUpdate))
+	res, err := h.j.Lock(context.Background(), reader, lockReq(testRel, "k", LockUpdate, WaitError))
+	require.NoError(t, err)
+	assert.Equal(t, LockNotAvailable, res)
+
+	// Once the active holder releases the lock, the stale snapshot still sees the committed update.
+	h.j.Commit(holder)
+	assert.Equal(t, LockRowUpdated, h.tryLock(reader, "k", LockUpdate))
+
+	h.j.Abort(reader)
+	h.requireEmpty()
 }
 
 // recordingSink collects the records appended to a journal.
@@ -1259,11 +1338,11 @@ func TestConcurrentTransactions(t *testing.T) {
 						res, err = h.j.Lock(context.Background(), txn, lockReq(testRel, key, mode, WaitPolicy(rng.Intn(2))))
 					}
 
-					if err != nil {
-						if !assert.ErrorIs(t, err, ErrDeadlock) {
-							return
-						}
+					if !assert.NoError(t, err) {
+						return
+					}
 
+					if res == LockDeadlock {
 						deadlocks.Add(1)
 						break
 					}

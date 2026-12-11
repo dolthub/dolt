@@ -26,20 +26,20 @@ type TxnInfo struct {
 	StartTime time.Time
 	Snapshot  Snapshot
 	// Level is the transaction's current savepoint level.
-	Level uint32
+	Level uint16
 }
 
 // LockInfo describes a lock that is held, or a request for one that is waiting.
 type LockInfo struct {
-	Relation  RelationKey
-	Target    Target
-	Txn       TxnID
-	SessionID uint32
-	Mode      LockMode
+	Relation   RelationKey
+	LockTarget Target
+	Txn        TxnID
+	SessionID  uint32
+	Mode       LockMode
 	// Granted is true for a held lock and false for a waiting request.
 	Granted bool
 	// Level is the savepoint level at which a held lock was taken.
-	Level uint32
+	Level uint16
 	// BlockedBy is the transactions a waiting request is waiting for, in ascending order.
 	BlockedBy []TxnID
 }
@@ -135,24 +135,24 @@ func (j *Journal) appendLockInfos(infos []LockInfo, e *entry) []LockInfo {
 
 	for _, l := range e.lockers {
 		infos = append(infos, LockInfo{
-			Relation:  e.rel.key,
-			Target:    target,
-			Txn:       l.txn.id,
-			SessionID: l.txn.sessionID,
-			Mode:      l.mode,
-			Granted:   true,
-			Level:     l.level,
+			Relation:   e.rel.key,
+			LockTarget: target,
+			Txn:        l.txn.id,
+			SessionID:  l.txn.sessionID,
+			Mode:       l.mode,
+			Granted:    true,
+			Level:      l.level,
 		})
 	}
 
 	for _, w := range e.waiters {
 		infos = append(infos, LockInfo{
-			Relation:  e.rel.key,
-			Target:    target,
-			Txn:       w.txn.id,
-			SessionID: w.txn.sessionID,
-			Mode:      w.mode,
-			BlockedBy: sortedUnique(j.blockersOf(w)),
+			Relation:   e.rel.key,
+			LockTarget: target,
+			Txn:        w.txn.id,
+			SessionID:  w.txn.sessionID,
+			Mode:       w.mode,
+			BlockedBy:  sortedUnique(j.blockersOf(w)),
 		})
 	}
 

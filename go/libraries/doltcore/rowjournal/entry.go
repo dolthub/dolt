@@ -53,6 +53,8 @@ func newRelation(key RelationKey, compare KeyCompare, keyFormat hash.Hash) *rela
 		waiters:  make(map[*waiter]struct{}),
 	}
 	rel.table = &entry{rel: rel, isTable: true}
+	rel.table.lockers = rel.table.inlineLockers[:0]
+	rel.table.writes = rel.table.inlineWrites[:0]
 	rel.setKeyFormat(compare, keyFormat)
 	return rel
 }
@@ -79,7 +81,16 @@ func (rel *relation) entryFor(target Target, create bool) *entry {
 		return e
 	}
 
-	e = &entry{rel: rel, key: append([]byte(nil), target.Key...)}
+	e = &entry{rel: rel}
+	e.lockers = e.inlineLockers[:0]
+	e.writes = e.inlineWrites[:0]
+	if len(target.Key) <= len(e.inlineKey) {
+		e.key = e.inlineKey[:len(target.Key)]
+		copy(e.key, target.Key)
+	} else {
+		e.key = append([]byte(nil), target.Key...)
+	}
+
 	rel.rows.ReplaceOrInsert(e)
 	return e
 }
@@ -88,6 +99,9 @@ func (rel *relation) entryFor(target Target, create bool) *entry {
 func (rel *relation) isEmpty() bool {
 	return rel.rows.Len() == 0 && rel.table.isEmpty() && len(rel.waiters) == 0
 }
+
+// inlineKeySize is the maximum row key length stored inline inside an entry without a separate allocation.
+const inlineKeySize = 24
 
 // entry is the journal's state for one lock target: a row, or a table as a whole. An entry belongs to no transaction.
 // It exists for as long as anything refers to the target, and a target with no entry is unlocked and unchanged as far
@@ -107,20 +121,26 @@ type entry struct {
 	writes []write
 	// waiters is the lock requests waiting on the target, in arrival order.
 	waiters []*waiter
+
+	// Inline backing storage avoids separate heap allocations for the common case of a small key,
+	// a single locker, and a single write.
+	inlineKey     [inlineKeySize]byte
+	inlineLockers [1]locker
+	inlineWrites  [1]write
 }
 
 // locker is a lock held on an entry.
 type locker struct {
 	txn   *Txn
-	level uint32 // TODO: this can probably be a uint16, we don't need to support more than 65k savepoints
+	level uint16
 	mode  LockMode
 }
 
 // write is a change recorded on an entry.
 type write struct {
 	txn         *Txn
-	level       uint32
 	statement   uint32
+	level       uint16
 	op          WriteOp
 	keysChanged bool
 	successor   []byte

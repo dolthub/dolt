@@ -24,18 +24,8 @@ import (
 )
 
 var (
-	// ErrDeadlock is returned to a lock request that found itself waiting, directly or through other transactions,
-	// for its own transaction.
-	ErrDeadlock = errors.New("deadlock detected")
-	// ErrLockTimeout is returned to a lock request that waited longer than its timeout.
-	ErrLockTimeout = errors.New("lock wait timeout exceeded")
-	// ErrLockNotAvailable is returned to a lock request with the WaitError policy that could not be granted
-	// immediately.
-	ErrLockNotAvailable = errors.New("could not obtain lock on row")
-	// ErrRelationChanged is returned to a lock request for a row that was waiting when the format of its table's row
-	// keys changed.
-	ErrRelationChanged = errors.New("table definition changed while waiting for a row lock")
-	// ErrTxnNotInProgress is returned when a transaction that has committed or aborted is used.
+	// ErrTxnNotInProgress is returned when a savepoint operation is attempted on a transaction that has already
+	// committed or aborted.
 	ErrTxnNotInProgress = errors.New("transaction is not in progress")
 )
 
@@ -87,17 +77,21 @@ func (r WriteRequest) lockMode() LockMode {
 // wait policy. The lock is held until the transaction ends, or until the savepoint it was taken in is rolled back.
 //
 // A result of LockGranted means the lock is held and the target is unchanged since the transaction's snapshot. Any
-// other result means no lock was taken. An error is returned when the wait was abandoned: on a deadlock, a timeout,
-// a canceled context, or the WaitError policy.
+// other result means no lock was taken (including LockDeadlock, LockTimeout, LockNotAvailable, LockRelationChanged,
+// and LockTxnNotInProgress). A non-nil error is returned only when |ctx| is canceled.
 func (j *Journal) Lock(ctx context.Context, txn *Txn, req LockRequest) (LockResult, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 
 	if txn.status != TxnInProgress {
-		return 0, ErrTxnNotInProgress
+		return LockTxnNotInProgress, nil
 	}
 
-	rel := j.relationFor(req.Relation, req.Compare, req.KeyFormat, req.Target.WholeTable)
+	rel, res := j.relationFor(txn, req.Relation, req.Compare, req.KeyFormat, req.Mode, req.Target.WholeTable, false)
+	if res != LockGranted {
+		return res, nil
+	}
+
 	if res, ok := coveredByTableLock(txn, rel, req.Target, req.Mode, false); ok {
 		return res, nil
 	}
@@ -130,62 +124,86 @@ func coveredByTableLock(txn *Txn, rel *relation, target Target, mode LockMode, f
 // Write takes the lock that a change to a row requires, waiting for conflicting locks to be released, and then
 // records the change.
 //
-// A result of LockGranted means the write was recorded. LockRowUpdated and LockRowDeleted mean that a transaction
-// this one cannot see committed a change to the row, and LockKeyExists that one created the row this transaction is
-// trying to insert; in those cases nothing was recorded.
+// A result of LockGranted means the write was recorded. Any other result means nothing was recorded. A non-nil error
+// is returned only when |ctx| is canceled.
 func (j *Journal) Write(ctx context.Context, txn *Txn, req WriteRequest) (LockResult, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 
 	if txn.status != TxnInProgress {
-		return 0, ErrTxnNotInProgress
+		return LockTxnNotInProgress, nil
 	}
 
-	rel := j.relationFor(req.Relation, req.Compare, req.KeyFormat, req.Target.WholeTable)
-	if res, ok := coveredByTableLock(txn, rel, req.Target, req.lockMode(), req.Op == WriteInsert); ok {
+	mode := req.lockMode()
+	forInsert := req.Op == WriteInsert
+	rel, res := j.relationFor(txn, req.Relation, req.Compare, req.KeyFormat, mode, req.Target.WholeTable, forInsert)
+	if res != LockGranted {
+		return res, nil
+	}
+
+	if res, ok := coveredByTableLock(txn, rel, req.Target, mode, forInsert); ok {
 		// The write is one of those that the transaction's write to the table as a whole stands for.
-		if res == LockGranted && !hasTableWrite(txn, rel) {
-			j.append(RowWriteRecord{
-				Txn:         txn.id,
-				Level:       txn.level,
-				Relation:    req.Relation,
-				Target:      TableTarget(),
-				Statement:   req.Statement,
-				Op:          WriteUpdate,
-				KeysChanged: true,
-			}, hint{txn: txn, entry: rel.table})
+		if res == LockGranted && !hasTableWriteAtOrBelow(txn, rel, txn.level) {
+			if j.sink != nil {
+				j.sink.Append(RowWriteRecord{
+					Txn:         txn.id,
+					Level:       txn.level,
+					Relation:    req.Relation,
+					Target:      TableTarget(),
+					Statement:   req.Statement,
+					Op:          WriteUpdate,
+					KeysChanged: true,
+				})
+			}
+
+			j.addWrite(txn, rel.table, write{
+				txn:         txn,
+				level:       txn.level,
+				statement:   req.Statement,
+				op:          WriteUpdate,
+				keysChanged: true,
+			})
 		}
 
 		return res, nil
 	}
 
 	e := rel.entryFor(req.Target, true)
-	res, err := j.acquire(ctx, txn, e, req.lockMode(), WaitBlock, req.Timeout, req.Op == WriteInsert)
+	res, err := j.acquire(ctx, txn, e, mode, WaitBlock, req.Timeout, forInsert)
 	if err != nil || res != LockGranted {
 		return res, err
 	}
-
-	defer func() {
-		if !e.isTable {
-			j.escalateIfLarge(txn, rel)
-		}
-	}()
 
 	var successor []byte
 	if req.Successor != nil {
 		successor = append(successor, req.Successor...)
 	}
 
-	j.append(RowWriteRecord{
-		Txn:         txn.id,
-		Level:       txn.level,
-		Relation:    req.Relation,
-		Target:      e.target(),
-		Statement:   req.Statement,
-		Op:          req.Op,
-		KeysChanged: req.KeysChanged,
-		Successor:   successor,
-	}, hint{txn: txn, entry: e})
+	if j.sink != nil {
+		j.sink.Append(RowWriteRecord{
+			Txn:         txn.id,
+			Level:       txn.level,
+			Relation:    req.Relation,
+			Target:      e.target(),
+			Statement:   req.Statement,
+			Op:          req.Op,
+			KeysChanged: req.KeysChanged,
+			Successor:   successor,
+		})
+	}
+
+	j.addWrite(txn, e, write{
+		txn:         txn,
+		level:       txn.level,
+		statement:   req.Statement,
+		op:          req.Op,
+		keysChanged: req.KeysChanged,
+		successor:   successor,
+	})
+	if !e.isTable {
+		j.escalateIfLarge(txn, rel)
+	}
+
 	return LockGranted, nil
 }
 
@@ -213,6 +231,24 @@ func (j *Journal) acquire(
 	}
 
 	for {
+		seq := uint64(math.MaxUint64)
+		if w != nil {
+			seq = w.seq
+		}
+
+		// For non-blocking policies (SKIP LOCKED / NOWAIT), check whether an active transaction currently blocks
+		// this request before checking committed concurrent changes. A row actively locked by another transaction
+		// should be skipped (or report LockNotAvailable) rather than aborting the transaction with a serialization
+		// failure.
+		if policy != WaitBlock && !e.heldMode(txn).Covers(mode) && j.isBlocked(txn, e, mode, seq) {
+			done()
+			if policy == WaitSkip {
+				return LockWouldBlock, nil
+			}
+
+			return LockNotAvailable, nil
+		}
+
 		if res := concurrentChange(txn, e, mode, forInsert); res != LockGranted {
 			done()
 			return res, nil
@@ -223,30 +259,20 @@ func (j *Journal) acquire(
 			return LockGranted, nil
 		}
 
-		seq := uint64(math.MaxUint64)
-		if w != nil {
-			seq = w.seq
-		}
-
 		if !j.isBlocked(txn, e, mode, seq) {
-			j.append(RowLockRecord{
-				Txn:      txn.id,
-				Level:    txn.level,
-				Relation: e.rel.key,
-				Target:   e.target(),
-				Mode:     mode,
-			}, hint{txn: txn, entry: e})
+			if j.sink != nil {
+				j.sink.Append(RowLockRecord{
+					Txn:      txn.id,
+					Level:    txn.level,
+					Relation: e.rel.key,
+					Target:   e.target(),
+					Mode:     mode,
+				})
+			}
+
+			j.addLocker(e, locker{txn: txn, level: txn.level, mode: mode})
 			done()
 			return LockGranted, nil
-		}
-
-		switch policy {
-		case WaitSkip:
-			done()
-			return LockWouldBlock, nil
-		case WaitError:
-			done()
-			return 0, ErrLockNotAvailable
 		}
 
 		if w == nil {
@@ -268,10 +294,11 @@ func (j *Journal) acquire(
 		// repeated after the deadlock timeout in case a cycle was ever to form some other way.
 		if j.isDeadlocked(txn) {
 			done()
-			return 0, ErrDeadlock
+			return LockDeadlock, nil
 		}
 
-		var err error
+		var waitRes LockResult
+		var ctxErr error
 		checkDeadlock := false
 
 		j.mu.Unlock()
@@ -280,30 +307,35 @@ func (j *Journal) acquire(
 		case <-deadlockC:
 			checkDeadlock = true
 		case <-timeoutC:
-			err = ErrLockTimeout
+			waitRes = LockTimeout
 		case <-ctx.Done():
-			err = ctx.Err()
+			ctxErr = ctx.Err()
 		}
 		j.mu.Lock()
 
-		if err == nil && txn.status != TxnInProgress {
-			err = ErrTxnNotInProgress
+		if ctxErr != nil {
+			done()
+			return 0, ctxErr
 		}
 
-		if err == nil && e.removed {
-			err = ErrRelationChanged
+		if waitRes == LockGranted && txn.status != TxnInProgress {
+			waitRes = LockTxnNotInProgress
 		}
 
-		if err == nil && checkDeadlock {
+		if waitRes == LockGranted && e.removed {
+			waitRes = LockRelationChanged
+		}
+
+		if waitRes == LockGranted && checkDeadlock {
 			deadlockC = nil
 			if j.isDeadlocked(txn) {
-				err = ErrDeadlock
+				waitRes = LockDeadlock
 			}
 		}
 
-		if err != nil {
+		if waitRes != LockGranted {
 			done()
-			return 0, err
+			return waitRes, nil
 		}
 	}
 }
@@ -339,7 +371,7 @@ func concurrentChange(txn *Txn, e *entry, mode LockMode, forInsert bool) LockRes
 		res = LockRowUpdated
 	}
 
-	if forInsert {
+	if forInsert && !e.isTable {
 		switch res {
 		case LockRowDeleted:
 			// The key was free when the last concurrent transaction finished with it.
@@ -480,6 +512,10 @@ func (j *Journal) addWaiter(txn *Txn, e *entry, mode LockMode) *waiter {
 
 	e.waiters = append(e.waiters, w)
 	e.rel.waiters[w] = struct{}{}
+	if txn.waits == nil {
+		txn.waits = make(map[*waiter]struct{}, 1)
+	}
+
 	txn.waits[w] = struct{}{}
 	return w
 }

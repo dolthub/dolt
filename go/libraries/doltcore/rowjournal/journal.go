@@ -128,13 +128,26 @@ func (j *Journal) Begin(sessionID uint32) *Txn {
 		snapshot.OldestRunning = snapshot.Running[0]
 	}
 
-	j.append(TxnBeginRecord{
-		Txn:       id,
-		SessionID: sessionID,
-		StartTime: time.Now(),
-		Snapshot:  snapshot,
-	}, hint{})
-	return j.active[id]
+	startTime := time.Now()
+	if j.sink != nil {
+		j.sink.Append(TxnBeginRecord{
+			Txn:       id,
+			SessionID: sessionID,
+			StartTime: startTime,
+			Snapshot:  snapshot,
+		})
+	}
+
+	j.nextTxn = id + 1
+	txn := &Txn{
+		journal:   j,
+		id:        id,
+		sessionID: sessionID,
+		startTime: startTime,
+		snapshot:  snapshot,
+	}
+	j.active[id] = txn
+	return txn
 }
 
 // Commit marks the transaction as committed and releases its locks. Its writes stay in the journal until every
@@ -147,7 +160,11 @@ func (j *Journal) Commit(txn *Txn) {
 		return
 	}
 
-	j.append(TxnCommitRecord{Txn: txn.id}, hint{txn: txn})
+	if j.sink != nil {
+		j.sink.Append(TxnCommitRecord{Txn: txn.id})
+	}
+
+	j.endTxn(txn, TxnCommitted)
 	j.pruneIfPossible()
 }
 
@@ -161,13 +178,17 @@ func (j *Journal) Abort(txn *Txn) {
 		return
 	}
 
-	j.append(TxnAbortRecord{Txn: txn.id}, hint{txn: txn})
+	if j.sink != nil {
+		j.sink.Append(TxnAbortRecord{Txn: txn.id})
+	}
+
+	j.endTxn(txn, TxnAborted)
 	j.pruneIfPossible()
 }
 
 // SavepointBegin opens a savepoint in the transaction and returns its level. Locks and writes made from now on belong
 // to that level until the savepoint is released or rolled back.
-func (j *Journal) SavepointBegin(txn *Txn) (uint32, error) {
+func (j *Journal) SavepointBegin(txn *Txn) (uint16, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 
@@ -175,14 +196,22 @@ func (j *Journal) SavepointBegin(txn *Txn) (uint32, error) {
 		return 0, ErrTxnNotInProgress
 	}
 
+	if txn.level == math.MaxUint16 {
+		return 0, fmt.Errorf("rowjournal: transaction %d exceeded maximum savepoint depth", txn.id)
+	}
+
 	level := txn.level + 1
-	j.append(SavepointBeginRecord{Txn: txn.id, Level: level}, hint{txn: txn})
+	if j.sink != nil {
+		j.sink.Append(SavepointBeginRecord{Txn: txn.id, Level: level})
+	}
+
+	txn.level = level
 	return level, nil
 }
 
 // SavepointRelease closes the savepoint at |level| and every savepoint opened after it. The locks and writes they
 // made are kept, and now belong to the level below.
-func (j *Journal) SavepointRelease(txn *Txn, level uint32) error {
+func (j *Journal) SavepointRelease(txn *Txn, level uint16) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 
@@ -190,14 +219,18 @@ func (j *Journal) SavepointRelease(txn *Txn, level uint32) error {
 		return err
 	}
 
-	j.append(SavepointReleaseRecord{Txn: txn.id, Level: level}, hint{txn: txn})
+	if j.sink != nil {
+		j.sink.Append(SavepointReleaseRecord{Txn: txn.id, Level: level})
+	}
+
+	j.releaseLevel(txn, level)
 	return nil
 }
 
 // SavepointRollback discards the writes and releases the locks made since the savepoint at |level| was opened. A lock
 // that was strengthened since then goes back to the mode it had. The savepoint itself stays open, and savepoints
 // opened after it are closed.
-func (j *Journal) SavepointRollback(txn *Txn, level uint32) error {
+func (j *Journal) SavepointRollback(txn *Txn, level uint16) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 
@@ -205,11 +238,16 @@ func (j *Journal) SavepointRollback(txn *Txn, level uint32) error {
 		return err
 	}
 
-	j.append(SavepointRollbackRecord{Txn: txn.id, Level: level}, hint{txn: txn})
+	if j.sink != nil {
+		j.sink.Append(SavepointRollbackRecord{Txn: txn.id, Level: level})
+	}
+
+	j.undoLevel(txn, level)
+	txn.level = level
 	return nil
 }
 
-func checkSavepoint(txn *Txn, level uint32) error {
+func checkSavepoint(txn *Txn, level uint16) error {
 	if txn.status != TxnInProgress {
 		return ErrTxnNotInProgress
 	}
@@ -231,7 +269,7 @@ func (j *Journal) RecordRefUpdate(txn *Txn, rec RefUpdateRecord) {
 		rec.Txn = txn.id
 	}
 
-	j.append(rec, hint{txn: txn})
+	j.append(rec, memo{txn: txn})
 }
 
 // RecordSchemaChange appends a record of a DDL statement's change to a table. |txn| may be nil for a change made
@@ -244,13 +282,12 @@ func (j *Journal) RecordSchemaChange(txn *Txn, rec SchemaChangeRecord) {
 		rec.Txn = txn.id
 	}
 
-	j.append(rec, hint{txn: txn})
+	j.append(rec, memo{txn: txn})
 }
 
-// hint carries what the caller of append has already looked up, to save apply from looking it up again by
-// identifier. A zero hint is always valid.
-// TODO: call this a memo instead
-type hint struct {
+// memo carries what the caller of append has already looked up, to save apply from looking it up again by
+// identifier. A zero memo is always valid.
+type memo struct {
 	txn   *Txn
 	entry *entry
 	// compare orders the keys of the relation that the record is about.
@@ -258,13 +295,13 @@ type hint struct {
 }
 
 // append adds a record to the journal: it hands the record to the sink and applies it to the in-memory state. Every
-// change to the journal's durable state goes through here. Requires j.mu.
-func (j *Journal) append(rec Record, h hint) {
+// change to the journal's durable state goes through here or an equivalent typed fast path. Requires j.mu.
+func (j *Journal) append(rec Record, m memo) {
 	if j.sink != nil {
 		j.sink.Append(rec)
 	}
 
-	txn := h.txn
+	txn := m.txn
 	if txn == nil && rec.TxnID() != 0 {
 		txn = j.active[rec.TxnID()]
 	}
@@ -278,8 +315,6 @@ func (j *Journal) append(rec Record, h hint) {
 			sessionID: r.SessionID,
 			startTime: r.StartTime,
 			snapshot:  r.Snapshot,
-			touched:   make(map[*entry]struct{}),
-			waits:     make(map[*waiter]struct{}),
 		}
 	case TxnCommitRecord:
 		j.endTxn(txn, TxnCommitted)
@@ -293,19 +328,19 @@ func (j *Journal) append(rec Record, h hint) {
 		j.undoLevel(txn, r.Level)
 		txn.level = r.Level
 	case RowLockRecord:
-		e := h.entry
+		e := m.entry
 		if e == nil {
 			e = j.relations[r.Relation].entryFor(r.Target, true)
 		}
 
 		j.addLocker(e, locker{txn: txn, level: r.Level, mode: r.Mode})
 	case RowWriteRecord:
-		e := h.entry
+		e := m.entry
 		if e == nil {
 			e = j.relations[r.Relation].entryFor(r.Target, true)
 		}
 
-		e.writes = append(e.writes, write{
+		j.addWrite(txn, e, write{
 			txn:         txn,
 			level:       r.Level,
 			statement:   r.Statement,
@@ -314,12 +349,10 @@ func (j *Journal) append(rec Record, h hint) {
 			successor:   r.Successor,
 			value:       r.Value,
 		})
-		txn.touched[e] = struct{}{}
-		txn.wrote = true
 	case EscalateRecord:
 		j.escalate(txn, j.relations[r.Relation], r.Mode)
 	case KeyFormatChangeRecord:
-		j.changeKeyFormat(j.relations[r.Relation], h.compare, r.KeyFormat)
+		j.changeKeyFormat(j.relations[r.Relation], m.compare, r.KeyFormat)
 	case RefUpdateRecord:
 		switch {
 		case r.Branch == "":
@@ -339,8 +372,9 @@ func (j *Journal) append(rec Record, h hint) {
 
 // relationFor returns the relation for |key|, creating it if it does not exist, with rows identified by keys of the
 // format given. A request that is for the table as a whole, as |wholeTable| says, carries no keys, and leaves the
-// format of an existing relation's keys alone. Requires j.mu.
-func (j *Journal) relationFor(key RelationKey, compare KeyCompare, keyFormat hash.Hash, wholeTable bool) *relation {
+// format of an existing relation's keys alone. If the relation's key format differs and a concurrent commit already
+// changed the table, the request is refused without disturbing the relation's current entries or waiters. Requires j.mu.
+func (j *Journal) relationFor(txn *Txn, key RelationKey, compare KeyCompare, keyFormat hash.Hash, mode LockMode, wholeTable, forInsert bool) (*relation, LockResult) {
 	rel, ok := j.relations[key]
 	if !ok {
 		if compare == nil {
@@ -349,30 +383,57 @@ func (j *Journal) relationFor(key RelationKey, compare KeyCompare, keyFormat has
 
 		rel = newRelation(key, compare, keyFormat)
 		j.relations[key] = rel
-		return rel
+		return rel, LockGranted
 	}
 
-	if rel.keyFormat != keyFormat && !wholeTable {
-		j.append(KeyFormatChangeRecord{Relation: key, KeyFormat: keyFormat}, hint{compare: compare})
+	if wholeTable || rel.keyFormat == keyFormat {
+		return rel, LockGranted
 	}
 
-	return rel
+	// If a concurrent transaction already changed the table (for instance via DDL), this transaction's snapshot
+	// predates the new key format and cannot lock or write rows of the table anyway. Reject it without clobbering
+	// the live relation's key format or aborting current waiters.
+	if res := concurrentChange(txn, rel.table, mode, forInsert); res != LockGranted {
+		return nil, res
+	}
+
+	// If the relation was created by a whole-table lock with no row entries yet, adopt the key format directly.
+	if rel.keyFormat.IsEmpty() && rel.rows.Len() == 0 {
+		if compare == nil {
+			compare = bytes.Compare
+		}
+
+		rel.setKeyFormat(compare, keyFormat)
+		return rel, LockGranted
+	}
+
+	j.append(KeyFormatChangeRecord{Relation: key, KeyFormat: keyFormat}, memo{compare: compare})
+	return rel, LockGranted
 }
 
 // changeKeyFormat turns every lock and write on a row of the relation into one on its table as a whole, and leaves
 // the relation with an empty index of rows whose keys have the format given. Requires j.mu.
 func (j *Journal) changeKeyFormat(rel *relation, compare KeyCompare, keyFormat hash.Hash) {
+	type txnLevel struct {
+		txn   *Txn
+		level uint16
+	}
+	mergedLockers := make(map[txnLevel]LockMode)
 	rel.rows.Ascend(func(e *entry) bool {
 		for _, l := range e.lockers {
-			rel.table.lockers = append(rel.table.lockers, l)
-			l.txn.touched[rel.table] = struct{}{}
+			k := txnLevel{txn: l.txn, level: l.level}
+			if l.mode > mergedLockers[k] {
+				mergedLockers[k] = l.mode
+			}
 		}
 
 		for _, w := range e.writes {
 			rel.table.writes = append(rel.table.writes, w)
-			w.txn.touched[rel.table] = struct{}{}
+			w.txn.touch(rel.table)
 		}
 
+		clear(e.lockers)
+		clear(e.writes)
 		e.lockers = nil
 		e.writes = nil
 		e.removed = true
@@ -382,14 +443,23 @@ func (j *Journal) changeKeyFormat(rel *relation, compare KeyCompare, keyFormat h
 		return true
 	})
 
+	for k, mode := range mergedLockers {
+		rel.table.lockers = append(rel.table.lockers, locker{txn: k.txn, level: k.level, mode: mode})
+		k.txn.touch(rel.table)
+	}
+
 	clear(rel.rowLocks)
+	if compare == nil {
+		compare = bytes.Compare
+	}
+
 	rel.setKeyFormat(compare, keyFormat)
 }
 
 // addLocker records a lock on an entry. Requires j.mu.
 func (j *Journal) addLocker(e *entry, l locker) {
 	e.lockers = append(e.lockers, l)
-	l.txn.touched[e] = struct{}{}
+	l.txn.touch(e)
 	if e.isTable {
 		return
 	}
@@ -403,9 +473,16 @@ func (j *Journal) addLocker(e *entry, l locker) {
 	counts[l.mode]++
 }
 
+// addWrite records a write on an entry. Requires j.mu.
+func (j *Journal) addWrite(txn *Txn, e *entry, w write) {
+	e.writes = append(e.writes, w)
+	txn.touch(e)
+	txn.wrote = true
+}
+
 // removeLockers releases the locks that |txn| took on |e| at |minLevel| or deeper, and returns whether there were
 // any. Requires j.mu.
-func (j *Journal) removeLockers(e *entry, txn *Txn, minLevel uint32) bool {
+func (j *Journal) removeLockers(e *entry, txn *Txn, minLevel uint16) bool {
 	kept := e.lockers[:0]
 	removed := false
 	for _, l := range e.lockers {
@@ -432,7 +509,7 @@ func (j *Journal) removeLockers(e *entry, txn *Txn, minLevel uint32) bool {
 }
 
 // removeWrites discards the writes that |txn| made to |e| at |minLevel| or deeper. Requires j.mu.
-func (j *Journal) removeWrites(e *entry, txn *Txn, minLevel uint32) {
+func (j *Journal) removeWrites(e *entry, txn *Txn, minLevel uint16) {
 	kept := e.writes[:0]
 	for _, w := range e.writes {
 		if w.txn != txn || w.level < minLevel {
@@ -464,9 +541,16 @@ func (j *Journal) removeIfEmpty(e *entry) {
 
 // release drops the locks, and when |dropWrites| is set the writes, that |txn| made at |minLevel| or deeper, and
 // wakes every request that may have been waiting for them. Requires j.mu.
-func (j *Journal) release(txn *Txn, minLevel uint32, dropWrites bool) {
-	// For each relation touched, whether a lock on the table as a whole was released.
-	relations := make(map[*relation]bool)
+func (j *Journal) release(txn *Txn, minLevel uint16, dropWrites bool) {
+	if len(txn.touched) == 0 {
+		return
+	}
+
+	// Avoid allocating a relations map for the common case where a transaction touches only one relation.
+	var singleRel *relation
+	var singleTableUnlocked bool
+	var relations map[*relation]bool
+
 	for e := range txn.touched {
 		if e.removed {
 			continue
@@ -478,19 +562,25 @@ func (j *Journal) release(txn *Txn, minLevel uint32, dropWrites bool) {
 		}
 
 		e.signalWaiters()
-		relations[e.rel] = relations[e.rel] || (e.isTable && unlocked)
+		tableUnlocked := e.isTable && unlocked
+		if relations != nil {
+			relations[e.rel] = relations[e.rel] || tableUnlocked
+		} else if singleRel == nil || singleRel == e.rel {
+			singleRel = e.rel
+			singleTableUnlocked = singleTableUnlocked || tableUnlocked
+		} else {
+			relations = make(map[*relation]bool, 4)
+			relations[singleRel] = singleTableUnlocked
+			relations[e.rel] = tableUnlocked
+		}
 	}
 
-	for rel, tableUnlocked := range relations {
-		if !tableUnlocked {
-			// Requests for the table as a whole wait for every row lock in the relation.
-			rel.table.signalWaiters()
-			continue
+	if relations != nil {
+		for rel, tableUnlocked := range relations {
+			signalRelationWaiters(rel, tableUnlocked)
 		}
-
-		for w := range rel.waiters {
-			w.signal()
-		}
+	} else if singleRel != nil {
+		signalRelationWaiters(singleRel, singleTableUnlocked)
 	}
 
 	for e := range txn.touched {
@@ -498,6 +588,18 @@ func (j *Journal) release(txn *Txn, minLevel uint32, dropWrites bool) {
 		if e.removed || (e.isTable && e.isEmpty()) {
 			delete(txn.touched, e)
 		}
+	}
+}
+
+func signalRelationWaiters(rel *relation, tableUnlocked bool) {
+	if !tableUnlocked {
+		// Requests for the table as a whole wait for every row lock in the relation.
+		rel.table.signalWaiters()
+		return
+	}
+
+	for w := range rel.waiters {
+		w.signal()
 	}
 }
 
@@ -520,12 +622,12 @@ func (j *Journal) endTxn(txn *Txn, status TxnStatus) {
 }
 
 // undoLevel discards what |txn| did at |level| or deeper. Requires j.mu.
-func (j *Journal) undoLevel(txn *Txn, level uint32) {
+func (j *Journal) undoLevel(txn *Txn, level uint16) {
 	j.release(txn, level, true)
 }
 
 // releaseLevel moves what |txn| did at |level| or deeper to the level below. Requires j.mu.
-func (j *Journal) releaseLevel(txn *Txn, level uint32) {
+func (j *Journal) releaseLevel(txn *Txn, level uint16) {
 	for e := range txn.touched {
 		for i := range e.lockers {
 			if e.lockers[i].txn == txn && e.lockers[i].level >= level {
@@ -570,38 +672,58 @@ func (j *Journal) escalateIfLarge(txn *Txn, rel *relation) {
 		return
 	}
 
-	j.append(EscalateRecord{Txn: txn.id, Relation: rel.key, Mode: strongest}, hint{txn: txn})
+	j.append(EscalateRecord{Txn: txn.id, Relation: rel.key, Mode: strongest}, memo{txn: txn})
 }
 
 // escalate replaces the locks and writes of |txn| on rows of |rel| with a lock, and a write if there were any, on the
 // table as a whole. Requires j.mu.
 func (j *Journal) escalate(txn *Txn, rel *relation, mode LockMode) {
-	// The table's lock belongs to the transaction itself, not to a savepoint: which of the rows it stands for a
-	// rollback to a savepoint would have released is no longer known. It replaces any weaker lock on the table that
-	// an earlier escalation left. It is added before the row locks are removed, so that the relation is never without
-	// anything to keep it in the journal.
-	kept := rel.table.lockers[:0]
-	for _, l := range rel.table.lockers {
-		if l.txn != txn || l.level != 0 || l.mode > mode {
-			kept = append(kept, l)
-		}
-	}
-
-	clear(rel.table.lockers[len(kept):])
-	rel.table.lockers = append(kept, locker{txn: txn, mode: mode})
-	txn.touched[rel.table] = struct{}{}
-
+	// Determine the shallowest savepoint level among the row locks and row writes being replaced so that if all of
+	// them belong to an active savepoint, rolling back that savepoint releases the escalated table lock and write.
+	minLockLevel := uint16(math.MaxUint16)
+	minWriteLevel := uint16(math.MaxUint16)
 	wrote := false
 	for e := range txn.touched {
 		if e.rel != rel || e.isTable || e.removed {
 			continue
 		}
 
+		for _, l := range e.lockers {
+			if l.txn == txn && l.level < minLockLevel {
+				minLockLevel = l.level
+			}
+		}
+
 		for _, w := range e.writes {
 			if w.txn == txn {
 				wrote = true
-				break
+				if w.level < minWriteLevel {
+					minWriteLevel = w.level
+				}
 			}
+		}
+	}
+
+	if minLockLevel == math.MaxUint16 {
+		minLockLevel = 0
+	}
+
+	// Add the table lock before removing row locks so that the relation is never without anything to keep it in the
+	// journal. Replace any weaker lock at the same level left by an earlier escalation.
+	kept := rel.table.lockers[:0]
+	for _, l := range rel.table.lockers {
+		if l.txn != txn || l.level != minLockLevel || l.mode > mode {
+			kept = append(kept, l)
+		}
+	}
+
+	clear(rel.table.lockers[len(kept):])
+	rel.table.lockers = append(kept, locker{txn: txn, level: minLockLevel, mode: mode})
+	txn.touch(rel.table)
+
+	for e := range txn.touched {
+		if e.rel != rel || e.isTable || e.removed {
+			continue
 		}
 
 		j.removeLockers(e, txn, 0)
@@ -613,22 +735,27 @@ func (j *Journal) escalate(txn *Txn, rel *relation, mode LockMode) {
 		delete(txn.touched, e)
 	}
 
-	if wrote && !hasTableWrite(txn, rel) {
-		j.addTableWrite(txn, rel)
+	if wrote && !hasTableWriteAtOrBelow(txn, rel, minWriteLevel) {
+		j.addTableWrite(txn, rel, minWriteLevel)
 	}
 }
 
 // addTableWrite records that |txn| changed rows of |rel| without saying which. Requires j.mu.
-func (j *Journal) addTableWrite(txn *Txn, rel *relation) {
-	rel.table.writes = append(rel.table.writes, write{txn: txn, op: WriteUpdate, keysChanged: true})
-	txn.touched[rel.table] = struct{}{}
+func (j *Journal) addTableWrite(txn *Txn, rel *relation, level uint16) {
+	rel.table.writes = append(rel.table.writes, write{txn: txn, level: level, op: WriteUpdate, keysChanged: true})
+	txn.touch(rel.table)
 	txn.wrote = true
 }
 
 // hasTableWrite returns whether |txn| has recorded a change to rows of |rel| without saying which. Requires j.mu.
 func hasTableWrite(txn *Txn, rel *relation) bool {
+	return hasTableWriteAtOrBelow(txn, rel, math.MaxUint16)
+}
+
+// hasTableWriteAtOrBelow returns whether |txn| has a table write on |rel| at |maxLevel| or shallower. Requires j.mu.
+func hasTableWriteAtOrBelow(txn *Txn, rel *relation, maxLevel uint16) bool {
 	for _, w := range rel.table.writes {
-		if w.txn == txn {
+		if w.txn == txn && w.level <= maxLevel {
 			return true
 		}
 	}
@@ -645,6 +772,8 @@ func (j *Journal) dropBranch(database, branch string) {
 		}
 
 		drop := func(e *entry) bool {
+			clear(e.lockers)
+			clear(e.writes)
 			e.lockers = nil
 			e.writes = nil
 			e.removed = true
@@ -660,13 +789,22 @@ func (j *Journal) dropBranch(database, branch string) {
 // renameBranch moves everything the journal holds for the tables of a branch to the branch's new name, replacing
 // whatever it held under that name. Requires j.mu.
 func (j *Journal) renameBranch(database, branch, newBranch string) {
+	if branch == newBranch {
+		return
+	}
+
 	j.dropBranch(database, newBranch)
+	var moved []*relation
 	for key, rel := range j.relations {
 		if key.Database != database || key.Branch != branch {
 			continue
 		}
 
 		delete(j.relations, key)
+		moved = append(moved, rel)
+	}
+
+	for _, rel := range moved {
 		rel.key.Branch = newBranch
 		j.relations[rel.key] = rel
 	}
@@ -694,7 +832,11 @@ func (j *Journal) pruneIfPossible() {
 
 	horizon := j.horizon()
 	if j.retired[0].id < horizon {
-		j.append(PruneRecord{Horizon: horizon}, hint{})
+		if j.sink != nil {
+			j.sink.Append(PruneRecord{Horizon: horizon})
+		}
+
+		j.prune(horizon)
 	}
 }
 

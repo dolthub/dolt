@@ -88,7 +88,7 @@ type Txn struct {
 
 	status TxnStatus
 	// level is the current savepoint level. Level 0 is the transaction itself, and each open savepoint adds one.
-	level uint32
+	level uint16
 	// touched is the set of entries that hold, or once held, a locker or a write of this transaction.
 	touched map[*entry]struct{}
 	// waits is the set of lock requests of this transaction that are currently waiting.
@@ -131,6 +131,15 @@ func (t *Txn) sees(other *Txn) bool {
 	}
 
 	return other.status == TxnCommitted && t.snapshot.Includes(other.id)
+}
+
+// touch records that this transaction holds, or once held, a lock or write on |e|. Requires journal.mu.
+func (t *Txn) touch(e *entry) {
+	if t.touched == nil {
+		t.touched = make(map[*entry]struct{}, 4)
+	}
+
+	t.touched[e] = struct{}{}
 }
 
 // isConcurrentCommit returns whether |other| is a different transaction that has committed, but whose effects this

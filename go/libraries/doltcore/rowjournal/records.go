@@ -122,25 +122,25 @@ type TxnAbortRecord struct {
 // SavepointBeginRecord opens a savepoint. Level is the new savepoint level of the transaction.
 type SavepointBeginRecord struct {
 	Txn   TxnID
-	Level uint32
+	Level uint16
 }
 
 // SavepointReleaseRecord folds everything done at Level or deeper into the level below.
 type SavepointReleaseRecord struct {
 	Txn   TxnID
-	Level uint32
+	Level uint16
 }
 
 // SavepointRollbackRecord discards the writes and releases the locks taken at Level or deeper.
 type SavepointRollbackRecord struct {
 	Txn   TxnID
-	Level uint32
+	Level uint16
 }
 
 // RowLockRecord grants a lock.
 type RowLockRecord struct {
 	Txn      TxnID
-	Level    uint32
+	Level    uint16
 	Relation RelationKey
 	Target   Target
 	Mode     LockMode
@@ -149,7 +149,7 @@ type RowLockRecord struct {
 // RowWriteRecord records a change to a row, or with a table target, to an unspecified set of rows in a table.
 type RowWriteRecord struct {
 	Txn      TxnID
-	Level    uint32
+	Level    uint16
 	Relation RelationKey
 	Target   Target
 	// Statement numbers the statement that made the write within its transaction.

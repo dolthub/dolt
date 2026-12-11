@@ -82,7 +82,7 @@ const (
 	WaitBlock WaitPolicy = iota
 	// WaitSkip returns LockWouldBlock instead of waiting.
 	WaitSkip
-	// WaitError returns ErrLockNotAvailable instead of waiting.
+	// WaitError returns LockNotAvailable instead of waiting.
 	WaitError
 )
 
@@ -105,6 +105,18 @@ const (
 	// LockKeyExists means a transaction that is not visible to the requester's snapshot committed a row with the key
 	// that the requester is trying to insert. Nothing was recorded.
 	LockKeyExists
+	// LockDeadlock means the request found itself waiting, directly or through other transactions, for its own
+	// transaction.
+	LockDeadlock
+	// LockTimeout means the request waited longer than its timeout.
+	LockTimeout
+	// LockNotAvailable means the request used WaitError and could not be granted immediately.
+	LockNotAvailable
+	// LockRelationChanged means the format of the table's row keys changed, or its branch was dropped, while the
+	// request was waiting for a lock.
+	LockRelationChanged
+	// LockTxnNotInProgress means the transaction had already committed or aborted.
+	LockTxnNotInProgress
 )
 
 // String implements fmt.Stringer.
@@ -120,6 +132,16 @@ func (r LockResult) String() string {
 		return "WouldBlock"
 	case LockKeyExists:
 		return "KeyExists"
+	case LockDeadlock:
+		return "Deadlock"
+	case LockTimeout:
+		return "Timeout"
+	case LockNotAvailable:
+		return "NotAvailable"
+	case LockRelationChanged:
+		return "RelationChanged"
+	case LockTxnNotInProgress:
+		return "TxnNotInProgress"
 	default:
 		return "Unknown"
 	}

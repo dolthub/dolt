@@ -134,34 +134,34 @@ func TestRowJournalTransactionLifecycle(t *testing.T) {
 	})
 
 	t.Run("savepoints are levels of the registered transaction", func(t *testing.T) {
-		level := func() uint32 {
+		level := func() uint16 {
 			active := journal.ActiveTxns()
 			require.Len(t, active, 1)
 			return active[0].Level
 		}
 
 		a.run("begin")
-		assert.Equal(t, uint32(0), level())
+		assert.Equal(t, uint16(0), level())
 		a.run("savepoint s1")
-		assert.Equal(t, uint32(1), level())
+		assert.Equal(t, uint16(1), level())
 		a.run("savepoint s2")
-		assert.Equal(t, uint32(2), level())
+		assert.Equal(t, uint16(2), level())
 		a.run("rollback to savepoint s1")
-		assert.Equal(t, uint32(1), level())
+		assert.Equal(t, uint16(1), level())
 		a.run("savepoint s2")
-		assert.Equal(t, uint32(2), level())
+		assert.Equal(t, uint16(2), level())
 		a.run("release savepoint s2")
-		assert.Equal(t, uint32(1), level())
+		assert.Equal(t, uint16(1), level())
 		a.run("release savepoint s1")
-		assert.Equal(t, uint32(0), level())
+		assert.Equal(t, uint16(0), level())
 
 		// Without nested savepoints, releasing one that has a later savepoint leaves the later one usable.
 		a.run("savepoint s3")
 		a.run("savepoint s4")
 		a.run("release savepoint s3")
-		assert.Equal(t, uint32(2), level())
+		assert.Equal(t, uint16(2), level())
 		a.run("rollback to savepoint s4")
-		assert.Equal(t, uint32(2), level())
+		assert.Equal(t, uint16(2), level())
 		a.run("rollback")
 		assert.Empty(t, activeTxnIDs(journal))
 	})
@@ -242,6 +242,7 @@ func TestRowJournalVersionControlRecords(t *testing.T) {
 					require.False(t, rec.NewHash.IsEmpty())
 				}
 
+				require.NotContains(t, rec.Database, "/")
 				descriptions = append(descriptions, description)
 			}
 		}
@@ -256,5 +257,10 @@ func TestRowJournalVersionControlRecords(t *testing.T) {
 	assert.Equal(t, []string{"create refs/heads/b1"}, described("call dolt_branch('b1')"))
 	assert.Equal(t, []string{"rename refs/heads/b1 refs/heads/b2"}, described("call dolt_branch('-m', 'b1', 'b2')"))
 	assert.Equal(t, []string{"delete refs/heads/b2"}, described("call dolt_branch('-D', 'b2')"))
+	assert.Equal(t, []string{"create refs/heads/b3"}, described("call dolt_branch('b3')"))
+	client.run("use `mydb/main`")
+	assert.Equal(t, []string{"rename refs/heads/b3 refs/heads/b4"}, described("call dolt_branch('-m', 'b3', 'b4')"))
+	assert.Equal(t, []string{"delete refs/heads/b4"}, described("call dolt_branch('-D', 'b4')"))
+	client.run("use mydb")
 	assert.Equal(t, []string{"drop heads/main vc"}, described("drop table vc"))
 }
