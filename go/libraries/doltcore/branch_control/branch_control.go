@@ -41,6 +41,8 @@ var (
 	ErrUpdatingToRow         = errors.NewKind("`%s`@`%s` cannot update the row [%q, %q, %q, %q] to the new branch expression [%q, %q]")
 	ErrDeletingRow           = errors.NewKind("`%s`@`%s` cannot delete the row [%q, %q, %q, %q]")
 	ErrMissingController     = errors.NewKind("a context has a non-nil session but is missing its branch controller")
+	ErrNoSuchBranch          = errors.NewKind("database `%s` has no branch `%s`; an entry for exactly one branch requires the branch to exist")
+	ErrNoSuchDatabase        = errors.NewKind("there is no database `%s`; an entry for exactly one database requires the database to exist")
 )
 
 // Context represents the interface that must be inherited from the context.
@@ -401,12 +403,11 @@ func AddBranchAdmin(ctx context.Context, database string, branch string) error {
 	return SaveData(ctx)
 }
 
-// RemoveBranchAdmins removes the admin entries scoped to exactly |database| and |branch|, such as the ones that
-// AddBranchAdmin adds for the creator of a branch. Entries for other databases or branches, including patterns that
-// match this branch, and entries with other permissions are kept, since they may be granted before a branch is
-// created. Callers remove these entries when no branch has the name, so that they do not carry over to a later branch
-// with the same name.
-func RemoveBranchAdmins(ctx context.Context, database string, branch string) error {
+// RemoveBranchEntries removes the entries for exactly the database |database| and the branch |branch|, such as the
+// one that AddBranchAdmin adds for the creator of a branch. Entries for other databases or branches, including
+// patterns that match this branch, are kept. Callers remove these entries when no branch has the name, as an entry
+// for exactly one branch must not outlive it, or it would apply to a later branch with the same name.
+func RemoveBranchEntries(ctx context.Context, database string, branch string) error {
 	branchAwareSession := GetBranchAwareSession(ctx)
 	if branchAwareSession == nil {
 		return nil
@@ -416,12 +417,32 @@ func RemoveBranchAdmins(ctx context.Context, database string, branch string) err
 		return nil
 	}
 	controller.Access.RWMutex.Lock()
-	removed := controller.Access.deleteBranchAdminRows(getDatabaseNameOnly(database), branch)
+	removed := controller.Access.deleteBranchRows(getDatabaseNameOnly(database), branch)
 	controller.Access.RWMutex.Unlock()
 	if !removed {
 		return nil
 	}
 	return SaveData(ctx)
+}
+
+// RemoveDatabaseEntries removes the entries for exactly the database |database|, whatever their branch, such as when
+// the database is dropped. Entries for database patterns that match |database| are kept. An entry for exactly one
+// database must not outlive it, or it would apply to a later database with the same name.
+//
+// Returns whether any entries were removed. The caller saves the change with SaveData, which it may do later, as
+// saving can wait for replication.
+func RemoveDatabaseEntries(ctx context.Context, database string) bool {
+	branchAwareSession := GetBranchAwareSession(ctx)
+	if branchAwareSession == nil {
+		return false
+	}
+	controller := branchAwareSession.GetController()
+	if controller == nil {
+		return false
+	}
+	controller.Access.RWMutex.Lock()
+	defer controller.Access.RWMutex.Unlock()
+	return controller.Access.deleteDatabaseRows(getDatabaseNameOnly(database))
 }
 
 // GetBranchAwareSession returns the session contained within the context. If the context does NOT contain a session,

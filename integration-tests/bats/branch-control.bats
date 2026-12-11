@@ -56,18 +56,18 @@ setup_test_user() {
 
 @test "branch-control: modify dolt_branch_control from dolt sql then make sure changes are reflected" {
     setup_test_user
-    dolt sql -q "insert into dolt_branch_control values ('test-db','test-branch', 'test', '%', 'write')"
+    dolt sql -q "insert into dolt_branch_control values ('test-db%','test-branch%', 'test', '%', 'write')"
 
     run dolt sql -r csv -q "select * from dolt_branch_control"
     [ $status -eq 0 ]
     [ ${lines[0]} = "database,branch,user,host,permissions" ]
-    [ ${lines[1]} = "test-db,test-branch,test,%,write" ]
+    [ ${lines[1]} = "test-db%,test-branch%,test,%,write" ]
 
     start_sql_server
     run dolt sql --result-format csv -q "select * from dolt_branch_control"
     [ $status -eq 0 ]
     [ ${lines[0]} = "database,branch,user,host,permissions" ]
-    [ ${lines[1]} = "test-db,test-branch,test,%,write" ]
+    [ ${lines[1]} = "test-db%,test-branch%,test,%,write" ]
 }
 
 @test "branch-control: default user root works as expected" {
@@ -93,8 +93,8 @@ setup_test_user() {
 @test "branch-control: test basic branch write permissions" {
     setup_test_user
 
-    dolt sql -q "insert into dolt_branch_control values ('dolt-repo-$$', 'test-branch', 'test', '%', 'write')"
     dolt branch test-branch
+    dolt sql -q "insert into dolt_branch_control values ('dolt-repo-$$', 'test-branch', 'test', '%', 'write')"
     
     start_sql_server
 
@@ -192,8 +192,7 @@ setup_test_user() {
     dolt sql -q "create user test2 identified by ''"
     dolt sql -q "grant all on *.* to test2"
 
-    dolt sql -q "insert into dolt_branch_control values ('dolt-repo-$$', 'test-
-branch', 'test', '%', 'admin')"
+    dolt sql -q "insert into dolt_branch_control values ('dolt-repo-$$', 'test-branch%', 'test', '%', 'admin')"
     dolt sql -q "insert into dolt_branch_namespace_control values ('dolt-repo-$$', 'test-%', 'test2', '%')"
 
     start_sql_server
@@ -287,9 +286,9 @@ branch', 'test', '%', 'admin')"
   dolt sql -q "grant all on *.* to admin"
   dolt sql -q "insert into dolt_branch_control values ('%', '%', 'admin', '%', 'admin')"
 
+  dolt branch test-branch
   dolt sql -q "insert into dolt_branch_control values ('dolt-repo-$$', 'test-branch', 'test', '%', 'read')"
   dolt sql -q "insert into dolt_branch_control values ('dolt-repo-$$', '%', 'test', '%', 'write')"
-  dolt branch test-branch
 
   start_sql_server
 
@@ -307,28 +306,28 @@ branch', 'test', '%', 'admin')"
 @test "branch-control: repeat deletion does not cause a nil panic" {
   dolt sql <<SQL
 DELETE FROM dolt_branch_control;
-INSERT INTO dolt_branch_control VALUES ("dolt","s1","ab","%","admin");
-INSERT INTO dolt_branch_control VALUES ("dolt","s2","ab","%","admin");
+INSERT INTO dolt_branch_control VALUES ("dolt%","s1%","ab","%","admin");
+INSERT INTO dolt_branch_control VALUES ("dolt%","s2%","ab","%","admin");
 INSERT INTO dolt_branch_control VALUES ("%","%","%","%","write");
 DELETE FROM dolt_branch_control;
-INSERT INTO dolt_branch_control VALUES ("dolt","s1","ab","%","admin");
-INSERT INTO dolt_branch_control VALUES ("dolt","s2","ab","%","admin");
+INSERT INTO dolt_branch_control VALUES ("dolt%","s1%","ab","%","admin");
+INSERT INTO dolt_branch_control VALUES ("dolt%","s2%","ab","%","admin");
 INSERT INTO dolt_branch_control VALUES ("%","%","%","%","write");
 DELETE FROM dolt_branch_control;
-INSERT INTO dolt_branch_control VALUES ("dolt","s1","ab","%","admin");
-INSERT INTO dolt_branch_control VALUES ("dolt","s2","ab","%","admin");
+INSERT INTO dolt_branch_control VALUES ("dolt%","s1%","ab","%","admin");
+INSERT INTO dolt_branch_control VALUES ("dolt%","s2%","ab","%","admin");
 INSERT INTO dolt_branch_control VALUES ("%","%","%","%","write");
 DELETE FROM dolt_branch_control;
-INSERT INTO dolt_branch_control VALUES ("dolt","s1","ab","%","admin");
-INSERT INTO dolt_branch_control VALUES ("dolt","s2","ab","%","admin");
+INSERT INTO dolt_branch_control VALUES ("dolt%","s1%","ab","%","admin");
+INSERT INTO dolt_branch_control VALUES ("dolt%","s2%","ab","%","admin");
 INSERT INTO dolt_branch_control VALUES ("%","%","%","%","write");
 SQL
   run dolt sql -q "SELECT * FROM dolt_branch_control ORDER BY 1,2,3" -r=csv
   [ $status -eq 0 ]
   [ ${lines[0]} = "database,branch,user,host,permissions" ]
   [ ${lines[1]} = "%,%,%,%,write" ]
-  [ ${lines[2]} = "dolt,s1,ab,%,admin" ]
-  [ ${lines[3]} = "dolt,s2,ab,%,admin" ]
+  [ ${lines[2]} = "dolt%,s1%,ab,%,admin" ]
+  [ ${lines[3]} = "dolt%,s2%,ab,%,admin" ]
 
   # Related to the above issue, multiple deletions would report matches even when they should have all been deleted
   run dolt sql -q "DELETE FROM dolt_branch_control;"
@@ -424,4 +423,34 @@ SQL
   run dolt -u ttask -p t sql -q "USE t/task_feature;CALL DOLT_ADD('-A');"
   [ $status -eq 0 ]
   [[ ! $output =~ "cannot create" ]] || false
+}
+
+@test "branch-control: dropping a cloned database removes its entries" {
+    remote="$BATS_TMPDIR/bc-remote-$$"
+    src="$BATS_TMPDIR/bc-src-$$"
+    mkdir -p "$src"
+    cd "$src"
+    dolt init
+    dolt remote add origin "file://$remote"
+    dolt push origin main
+    cd -
+
+    # An entry for exactly one database requires the database to exist
+    run dolt sql -q "insert into dolt_branch_control values ('cloned', '%', 'reader', '%', 'read')"
+    [ $status -ne 0 ]
+    [[ $output =~ "there is no database" ]] || false
+
+    dolt sql -q "call dolt_clone('file://$remote', 'cloned')"
+    dolt sql -q "insert into dolt_branch_control values ('cloned', 'main', 'olduser', '%', 'admin')"
+    dolt sql -q "insert into dolt_branch_control values ('cloned', '%', 'reader', '%', 'read')"
+    dolt sql -q "drop database cloned"
+
+    run dolt sql -r csv -q "select * from dolt_branch_control where \`database\` = 'cloned'"
+    [ $status -eq 0 ]
+    [ "${#lines[@]}" -eq 1 ]
+
+    dolt sql -q "call dolt_clone('file://$remote', 'cloned')"
+    dolt sql -q "insert into dolt_branch_control values ('cloned', '%', 'reader', '%', 'read')"
+
+    rm -rf "$remote" "$src"
 }
