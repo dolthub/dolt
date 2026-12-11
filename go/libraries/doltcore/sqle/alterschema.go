@@ -325,41 +325,73 @@ func modifyPkOrdinals(oldSch, newSch schema.Schema) ([]int, error) {
 // is no longer in `newSch` (due to a dropped column) use another index over the columns, creating one on the declaring
 // side when a suitable one does not exist. Also returns `true` when any foreign key was changed.
 func rebindForeignKeyIndexes(tableName doltdb.TableName, newSch schema.Schema, fkc *doltdb.ForeignKeyCollection) (*doltdb.ForeignKeyCollection, bool, error) {
-	changed := false
-	rebuilt := fkc.Builder()
-	for _, fk := range fkc.AllKeys() {
+	declared, referenced := fkc.KeysForTable(tableName)
+	var rebuilt *doltdb.ForeignKeyCollectionBuilder
+	rebindKey := func(fk doltdb.ForeignKey) error {
 		rebound := fk
 		if fk.TableName.EqualFold(tableName) && fk.TableIndex != "" && !newSch.Indexes().Contains(fk.TableIndex) {
 			idx, ok, err := indexForForeignKeyColumns(newSch, fk.TableColumns)
 			if err != nil {
-				return nil, false, err
+				return err
 			}
+
 			if !ok {
 				if idx, err = newSch.Indexes().AddIndexByColTags(fk.Name, fk.TableColumns, nil, schema.IndexProperties{}); err != nil {
-					return nil, false, err
+					return err
 				}
 			}
+
 			rebound.TableIndex = idx.Name()
 		}
+
 		if fk.ReferencedTableName.EqualFold(tableName) && fk.ReferencedTableIndex != "" && !newSch.Indexes().Contains(fk.ReferencedTableIndex) {
 			idx, ok, err := indexForForeignKeyColumns(newSch, fk.ReferencedTableColumns)
 			if err != nil {
-				return nil, false, err
+				return err
 			}
+
 			if !ok {
-				return nil, false, sql.ErrCantDropIndex.New(fk.ReferencedTableIndex, fk.Name)
+				return sql.ErrCantDropIndex.New(fk.ReferencedTableIndex, fk.Name)
 			}
+
 			rebound.ReferencedTableIndex = idx.Name()
 		}
+
 		if rebound.TableIndex != fk.TableIndex || rebound.ReferencedTableIndex != fk.ReferencedTableIndex {
+			if rebuilt == nil {
+				rebuilt = fkc.Builder()
+			}
+
 			rebuilt.RemoveKeys(fk)
 			if err := rebuilt.AddKeys(rebound); err != nil {
-				return nil, false, err
+				return err
 			}
-			changed = true
+		}
+
+		return nil
+	}
+
+	for _, fk := range declared {
+		if err := rebindKey(fk); err != nil {
+			return nil, false, err
 		}
 	}
-	return rebuilt.Build(), changed, nil
+
+	for _, fk := range referenced {
+		if fk.TableName.EqualFold(tableName) {
+			continue
+		}
+
+		if err := rebindKey(fk); err != nil {
+			return nil, false, err
+		}
+	}
+
+	if rebuilt == nil {
+		return fkc, false, nil
+	}
+
+	return rebuilt.Build(), true, nil
 }
 
 // indexForForeignKeyColumns returns an index of `sch` whose leading columns are the columns with the given tags.

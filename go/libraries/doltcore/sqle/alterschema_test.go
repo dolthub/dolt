@@ -805,3 +805,58 @@ func TestModifyColumn(t *testing.T) {
 		})
 	}
 }
+
+func TestRebindForeignKeyIndexes(t *testing.T) {
+	sch, err := schema.SchemaFromCols(schema.NewColCollection(
+		schema.NewColumn("id", 1, types.IntKind, true, schema.NotNullConstraint{}),
+		schema.NewColumn("ref", 2, types.IntKind, false),
+	))
+	require.NoError(t, err)
+	_, err = sch.Indexes().AddIndexByColTags("idx_keep", []uint64{2}, nil, schema.IndexProperties{})
+	require.NoError(t, err)
+
+	selfFk := doltdb.ForeignKey{
+		Name:                   "fk_self",
+		TableName:              doltdb.TableName{Name: "node"},
+		TableIndex:             "idx_dropped",
+		TableColumns:           []uint64{2},
+		ReferencedTableName:    doltdb.TableName{Name: "node"},
+		ReferencedTableIndex:   "idx_dropped",
+		ReferencedTableColumns: []uint64{2},
+	}
+	unrelatedFk := doltdb.ForeignKey{
+		Name:                   "fk_other",
+		TableName:              doltdb.TableName{Name: "other_child"},
+		TableIndex:             "idx_other",
+		TableColumns:           []uint64{10},
+		ReferencedTableName:    doltdb.TableName{Name: "other_parent"},
+		ReferencedTableIndex:   "idx_other_p",
+		ReferencedTableColumns: []uint64{20},
+	}
+
+	fkc, err := doltdb.NewForeignKeyCollection(selfFk, unrelatedFk)
+	require.NoError(t, err)
+
+	// Unrelated table with no FKs returns the original pointer and changed=false.
+	same, changed, err := rebindForeignKeyIndexes(doltdb.TableName{Name: "no_fks"}, sch, fkc)
+	require.NoError(t, err)
+	assert.False(t, changed)
+	assert.Same(t, fkc, same)
+
+	// Self-referential FK whose backing index was dropped rebinds both child and parent sides to idx_keep.
+	rebound, changed, err := rebindForeignKeyIndexes(doltdb.TableName{Name: "node"}, sch, fkc)
+	require.NoError(t, err)
+	assert.True(t, changed)
+	assert.NotSame(t, fkc, rebound)
+
+	updatedSelf, ok := rebound.GetByNameCaseInsensitive("fk_self", doltdb.TableName{Name: "node"})
+	require.True(t, ok)
+	assert.Equal(t, "idx_keep", updatedSelf.TableIndex)
+	assert.Equal(t, "idx_keep", updatedSelf.ReferencedTableIndex)
+
+	// Re-running now that indexes exist is a no-op returning the same pointer.
+	sameAgain, changed, err := rebindForeignKeyIndexes(doltdb.TableName{Name: "node"}, sch, rebound)
+	require.NoError(t, err)
+	assert.False(t, changed)
+	assert.Same(t, rebound, sameAgain)
+}

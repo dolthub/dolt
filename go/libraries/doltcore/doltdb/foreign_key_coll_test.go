@@ -17,12 +17,17 @@ package doltdb
 import (
 	"context"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
+	"github.com/dolthub/dolt/go/libraries/utils/filesys"
+	"github.com/dolthub/dolt/go/store/hash"
 	"github.com/dolthub/dolt/go/store/types"
 )
 
@@ -380,4 +385,392 @@ func TestForeignKeyCollectionReplaceColumnTags(t *testing.T) {
 	newUnresolved, ok := updated.GetByNameCaseInsensitive("fk_unresolved", TableName{Name: "node"})
 	assert.True(t, ok)
 	assert.Equal(t, unresolved, newUnresolved)
+}
+
+func TestForeignKeyCollectionIndexedLookupsAndMutations(t *testing.T) {
+	fk1 := ForeignKey{
+		Name:                   "fk_z",
+		TableName:              TableName{Name: "child1"},
+		TableIndex:             "idx_c1",
+		TableColumns:           []uint64{10, 11},
+		ReferencedTableName:    TableName{Name: "parent"},
+		ReferencedTableIndex:   "idx_p",
+		ReferencedTableColumns: []uint64{20, 21},
+		OnUpdate:               ForeignKeyReferentialAction_NoAction,
+		OnDelete:               ForeignKeyReferentialAction_NoAction,
+	}
+	fk2 := ForeignKey{
+		Name:                   "fk_a",
+		TableName:              TableName{Name: "child2"},
+		TableIndex:             "idx_c2",
+		TableColumns:           []uint64{30, 11},
+		ReferencedTableName:    TableName{Name: "parent"},
+		ReferencedTableIndex:   "idx_p",
+		ReferencedTableColumns: []uint64{20, 22},
+		OnUpdate:               ForeignKeyReferentialAction_Cascade,
+		OnDelete:               ForeignKeyReferentialAction_Restrict,
+	}
+	unresolved := ForeignKey{
+		Name:                "fk_unres",
+		TableName:           TableName{Name: "child3"},
+		ReferencedTableName: TableName{Name: "missing_parent"},
+		UnresolvedFKDetails: UnresolvedFKDetails{
+			TableColumns:           []string{"c"},
+			ReferencedTableColumns: []string{"p"},
+		},
+	}
+
+	fkc, err := NewForeignKeyCollection(fk1, fk2, unresolved)
+	require.NoError(t, err)
+
+	assert.Equal(t, 3, fkc.Count())
+	assert.True(t, fkc.HasUnresolved())
+	assert.Equal(t, []ForeignKey{unresolved}, fkc.UnresolvedKeys())
+
+	// GetByTags finds exact matches and rejects mismatches / empty inputs.
+	got, ok := fkc.GetByTags([]uint64{10, 11}, []uint64{20, 21})
+	assert.True(t, ok)
+	assert.Equal(t, fk1, got)
+
+	_, ok = fkc.GetByTags([]uint64{10, 11}, []uint64{20, 22})
+	assert.False(t, ok)
+
+	_, ok = fkc.GetByTags(nil, []uint64{20, 21})
+	assert.False(t, ok)
+
+	// ColumnHasFkRelationship indexes non-leading child and parent tags and breaks ties by Name ascending.
+	got, ok = fkc.ColumnHasFkRelationship(10)
+	assert.True(t, ok)
+	assert.Equal(t, fk1, got)
+
+	got, ok = fkc.ColumnHasFkRelationship(11)
+	assert.True(t, ok)
+	assert.Equal(t, fk2, got)
+
+	got, ok = fkc.ColumnHasFkRelationship(20)
+	assert.True(t, ok)
+	assert.Equal(t, fk2, got)
+
+	got, ok = fkc.ColumnHasFkRelationship(21)
+	assert.True(t, ok)
+	assert.Equal(t, fk1, got)
+
+	got, ok = fkc.ColumnHasFkRelationship(22)
+	assert.True(t, ok)
+	assert.Equal(t, fk2, got)
+
+	_, ok = fkc.ColumnHasFkRelationship(999)
+	assert.False(t, ok)
+
+	// RemoveTables returns the exact same pointer when no dropped tables participate in FKs.
+	same, err := fkc.RemoveTables(context.Background(), TableName{Name: "unrelated"})
+	require.NoError(t, err)
+	assert.Same(t, fkc, same)
+
+	// RemoveTables rejects dropping a referenced parent without its child.
+	_, err = fkc.RemoveTables(context.Background(), TableName{Name: "parent"})
+	require.Error(t, err)
+
+	// RemoveKeys returns the same pointer on empty slice, and updates Count / HasUnresolved accurately.
+	assert.Same(t, fkc, fkc.RemoveKeys())
+
+	afterRemove := fkc.RemoveKeys(unresolved)
+	assert.Equal(t, 2, afterRemove.Count())
+	assert.False(t, afterRemove.HasUnresolved())
+	assert.Empty(t, afterRemove.UnresolvedKeys())
+
+	// Multi-table same-name keys (Doltgres schema case): removing one keeps the other findable via empty schema.
+	s1 := ForeignKey{
+		Name:                   "dup_fk",
+		TableName:              TableName{Name: "t1", Schema: "s"},
+		TableColumns:           []uint64{101},
+		ReferencedTableName:    TableName{Name: "p", Schema: "s"},
+		ReferencedTableColumns: []uint64{201},
+	}
+	s2 := ForeignKey{
+		Name:                   "DUP_FK",
+		TableName:              TableName{Name: "t2", Schema: "s"},
+		TableColumns:           []uint64{102},
+		ReferencedTableName:    TableName{Name: "p", Schema: "s"},
+		ReferencedTableColumns: []uint64{201},
+	}
+	s3 := ForeignKey{
+		Name:                   "dup_fk",
+		TableName:              TableName{Name: "t3", Schema: "s"},
+		TableColumns:           []uint64{101},
+		ReferencedTableName:    TableName{Name: "p", Schema: "s"},
+		ReferencedTableColumns: []uint64{201},
+	}
+
+	multi, err := NewForeignKeyCollection(s1, s2, s3)
+	require.NoError(t, err)
+	assert.Equal(t, 3, multi.Count())
+
+	// RemoveKeys uses EqualDefs, which matches s1 and s3 (same name/cols/actions) but not s2 (different case Name / col).
+	multiAfter := multi.RemoveKeys(s1)
+	assert.Equal(t, 1, multiAfter.Count())
+	got, ok = multiAfter.GetByNameCaseInsensitive("dup_fk", TableName{Name: "any"})
+	assert.True(t, ok)
+	assert.Equal(t, s2, got)
+
+	multiEmpty, removed := multiAfter.RemoveKeyByName("dup_fk", s2.TableName)
+	assert.True(t, removed)
+	assert.Equal(t, 0, multiEmpty.Count())
+	_, ok = multiEmpty.GetByNameCaseInsensitive("dup_fk", TableName{Name: "any"})
+	assert.False(t, ok)
+}
+
+func TestForeignKeyCollectionConcurrentReads(t *testing.T) {
+	fkc, err := NewForeignKeyCollection()
+	require.NoError(t, err)
+
+	for i := 0; i < 64; i++ {
+		fk := ForeignKey{
+			Name:                   fmt.Sprintf("fk_%03d", i),
+			TableName:              TableName{Name: fmt.Sprintf("child_%02d", i%16)},
+			TableIndex:             fmt.Sprintf("idx_c_%03d", i),
+			TableColumns:           []uint64{uint64(1000 + i)},
+			ReferencedTableName:    TableName{Name: fmt.Sprintf("parent_%02d", i%8)},
+			ReferencedTableIndex:   fmt.Sprintf("idx_p_%03d", i),
+			ReferencedTableColumns: []uint64{uint64(2000 + (i % 8))},
+		}
+		fkc, err = fkc.AddKeys(fk)
+		require.NoError(t, err)
+	}
+
+	// Deserialize fresh so indexes start nil and are lazily built under concurrency.
+	loaded, err := deserializeFlatbufferForeignKeys(serializeFlatbufferForeignKeys(fkc))
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 64; i++ {
+				assert.Equal(t, 64, loaded.Count())
+				assert.False(t, loaded.HasUnresolved())
+
+				declared, referenced := loaded.KeysForTable(TableName{Name: fmt.Sprintf("child_%02d", i%16)})
+				assert.NotEmpty(t, declared)
+				_ = referenced
+
+				_, ok := loaded.GetByNameCaseInsensitive(fmt.Sprintf("FK_%03d", i), TableName{Name: "ignored"})
+				assert.True(t, ok)
+
+				_, ok = loaded.GetByTags([]uint64{uint64(1000 + i)}, []uint64{uint64(2000 + (i % 8))})
+				assert.True(t, ok)
+
+				_, ok = loaded.ColumnHasFkRelationship(uint64(1000 + i))
+				assert.True(t, ok)
+
+				_, ok = loaded.ColumnHasFkRelationship(uint64(2000 + (i % 8)))
+				assert.True(t, ok)
+			}
+		}(g)
+	}
+
+	wg.Wait()
+}
+
+type countingVRW struct {
+	types.ValueReadWriter
+	reads  atomic.Int64
+	writes atomic.Int64
+}
+
+func (c *countingVRW) MustReadValue(ctx context.Context, h hash.Hash) (types.Value, error) {
+	c.reads.Add(1)
+	return c.ValueReadWriter.MustReadValue(ctx, h)
+}
+
+func (c *countingVRW) WriteValue(ctx context.Context, v types.Value) (types.Ref, error) {
+	c.writes.Add(1)
+	return c.ValueReadWriter.WriteValue(ctx, v)
+}
+
+type countingTableResolver struct {
+	TableResolver
+	calls atomic.Int64
+}
+
+func (c *countingTableResolver) ResolveTable(ctx *sql.Context, root RootValue, tblName TableName) (*Table, bool, error) {
+	c.calls.Add(1)
+	return c.TableResolver.ResolveTable(ctx, root, tblName)
+}
+
+func TestRootValueForeignKeyCachingAndValidation(t *testing.T) {
+	ctx := context.Background()
+	ddb, err := LoadDoltDB(ctx, types.Format_DOLT, InMemDoltDB, filesys.LocalFS)
+	require.NoError(t, err)
+	defer ddb.Close()
+
+	baseVRW := ddb.ValueReadWriter()
+	ns := ddb.NodeStore()
+
+	parentSch, err := schema.SchemaFromCols(schema.NewColCollection(
+		schema.NewColumn("id", 10, types.IntKind, true, schema.NotNullConstraint{}),
+	))
+	require.NoError(t, err)
+
+	childSch, err := schema.SchemaFromCols(schema.NewColCollection(
+		schema.NewColumn("id", 20, types.IntKind, true, schema.NotNullConstraint{}),
+		schema.NewColumn("pid", 21, types.IntKind, false),
+	))
+	require.NoError(t, err)
+	_, err = childSch.Indexes().AddIndexByColTags("pid_idx", []uint64{21}, nil, schema.IndexProperties{})
+	require.NoError(t, err)
+
+	unrelatedSch, err := schema.SchemaFromCols(schema.NewColCollection(
+		schema.NewColumn("id", 30, types.IntKind, true, schema.NotNullConstraint{}),
+	))
+	require.NoError(t, err)
+
+	parentTbl, err := NewEmptyTable(ctx, baseVRW, ns, parentSch)
+	require.NoError(t, err)
+	childTbl, err := NewEmptyTable(ctx, baseVRW, ns, childSch)
+	require.NoError(t, err)
+	unrelatedTbl, err := NewEmptyTable(ctx, baseVRW, ns, unrelatedSch)
+	require.NoError(t, err)
+
+	root, err := EmptyRootValue(ctx, baseVRW, ns)
+	require.NoError(t, err)
+	root, err = root.PutTable(ctx, TableName{Name: "parent"}, parentTbl)
+	require.NoError(t, err)
+	root, err = root.PutTable(ctx, TableName{Name: "child"}, childTbl)
+	require.NoError(t, err)
+	root, err = root.PutTable(ctx, TableName{Name: "unrelated"}, unrelatedTbl)
+	require.NoError(t, err)
+
+	fk := ForeignKey{
+		Name:                   "fk_child_parent_cache_test",
+		TableName:              TableName{Name: "child"},
+		TableIndex:             "pid_idx",
+		TableColumns:           []uint64{21},
+		ReferencedTableName:    TableName{Name: "parent"},
+		ReferencedTableIndex:   "",
+		ReferencedTableColumns: []uint64{10},
+	}
+	fkc, err := NewForeignKeyCollection(fk)
+	require.NoError(t, err)
+
+	root, err = root.PutForeignKeyCollection(ctx, fkc)
+	require.NoError(t, err)
+
+	fkAddr, err := root.GetForeignKeyCollectionHash(ctx)
+	require.NoError(t, err)
+	require.False(t, fkAddr.IsEmpty())
+
+	// 1. PutTable preserves cached fkc across withStorage without re-reading the FK chunk.
+	cvrw := &countingVRW{ValueReadWriter: baseVRW}
+	rootWithCounting, err := NewRootValue(ctx, cvrw, ns, root.NomsValue())
+	require.NoError(t, err)
+
+	// First load hits fkCollectionCache (populated by PutForeignKeyCollection) -> 0 reads.
+	loaded1, err := rootWithCounting.GetForeignKeyCollection(ctx)
+	require.NoError(t, err)
+	assert.Same(t, fkc, loaded1)
+	assert.Equal(t, int64(0), cvrw.reads.Load())
+
+	// Evict from global cache, reload fresh root -> 1 read, then PutTable -> 0 additional reads.
+	fkCollectionCache.Remove(fkAddr)
+	freshRoot, err := NewRootValue(ctx, cvrw, ns, root.NomsValue())
+	require.NoError(t, err)
+
+	loaded2, err := freshRoot.GetForeignKeyCollection(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), cvrw.reads.Load())
+	assert.Equal(t, 1, loaded2.Count())
+
+	afterPut, err := freshRoot.PutTable(ctx, TableName{Name: "unrelated"}, unrelatedTbl)
+	require.NoError(t, err)
+
+	loadedAfterPut, err := afterPut.GetForeignKeyCollection(ctx)
+	require.NoError(t, err)
+	assert.Same(t, loaded2, loadedAfterPut)
+	assert.Equal(t, int64(1), cvrw.reads.Load())
+
+	// Concurrent PutTable and GetForeignKeyCollection on a shared root must be race-free.
+	fkCollectionCache.Remove(fkAddr)
+	sharedRoot, err := NewRootValue(ctx, baseVRW, ns, root.NomsValue())
+	require.NoError(t, err)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, gErr := sharedRoot.GetForeignKeyCollection(ctx)
+			assert.NoError(t, gErr)
+		}()
+		go func() {
+			defer wg.Done()
+			_, pErr := sharedRoot.PutTable(ctx, TableName{Name: "unrelated"}, unrelatedTbl)
+			assert.NoError(t, pErr)
+		}()
+	}
+	wg.Wait()
+
+	// 2. RemoveTables on an FK-less table must not re-serialize the FK chunk.
+	writesBefore := cvrw.writes.Load()
+	afterDropUnrelated, err := afterPut.RemoveTables(ctx, false, false, TableName{Name: "unrelated"})
+	require.NoError(t, err)
+
+	addrAfterDrop, err := afterDropUnrelated.GetForeignKeyCollectionHash(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, fkAddr, addrAfterDrop)
+
+	fkcAfterDrop, err := afterDropUnrelated.GetForeignKeyCollection(ctx)
+	require.NoError(t, err)
+	assert.Same(t, loaded2, fkcAfterDrop)
+	assert.Equal(t, writesBefore, cvrw.writes.Load())
+
+	// RemoveTables on child removes the FK and updates the FK hash to empty.
+	afterDropChild, err := afterDropUnrelated.RemoveTables(ctx, false, false, TableName{Name: "child"})
+	require.NoError(t, err)
+	addrAfterChild, err := afterDropChild.GetForeignKeyCollectionHash(ctx)
+	require.NoError(t, err)
+	assert.True(t, addrAfterChild.IsEmpty())
+
+	// RemoveTables with allowDroppingFKReferenced=true on parent unresolves the FK.
+	afterDropParent, err := afterDropUnrelated.RemoveTables(ctx, false, true, TableName{Name: "parent"})
+	require.NoError(t, err)
+	fkcAfterParent, err := afterDropParent.GetForeignKeyCollection(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, fkcAfterParent.Count())
+	assert.True(t, fkcAfterParent.HasUnresolved())
+
+	// 3. ValidateForeignKeysOnSchemas skips PutForeignKeyCollection when unchanged,
+	//    and removes orphan FKs when the declaring table is missing.
+	sqlCtx := sql.NewEmptyContext()
+	validatedRoot, err := ValidateForeignKeysOnSchemas(sqlCtx, SimpleTableResolver{}, afterPut)
+	require.NoError(t, err)
+	assert.Same(t, afterPut, validatedRoot)
+
+	orphanRoot, err := afterPut.RemoveTables(ctx, true, false, TableName{Name: "child"})
+	require.NoError(t, err)
+	cleanedRoot, err := ValidateForeignKeysOnSchemas(sqlCtx, SimpleTableResolver{}, orphanRoot)
+	require.NoError(t, err)
+	assert.NotSame(t, orphanRoot, cleanedRoot)
+	cleanedFkc, err := cleanedRoot.GetForeignKeyCollection(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 0, cleanedFkc.Count())
+
+	// 4. ValidateForeignKeysOnSchemasForTables skips resolving tables when no FK-participating table changed.
+	resolver := &countingTableResolver{TableResolver: SimpleTableResolver{}}
+	validatedFast, err := ValidateForeignKeysOnSchemasForTables(sqlCtx, resolver, afterPut, []TableName{{Name: "unrelated"}})
+	require.NoError(t, err)
+	assert.Same(t, afterPut, validatedFast)
+	assert.Equal(t, int64(0), resolver.calls.Load())
+
+	// ValidateForeignKeysOnSchemasForTables validates when an FK-participating table changed.
+	validatedParent, err := ValidateForeignKeysOnSchemasForTables(sqlCtx, resolver, afterPut, []TableName{{Name: "parent"}})
+	require.NoError(t, err)
+	assert.Same(t, afterPut, validatedParent)
+	assert.Equal(t, int64(2), resolver.calls.Load())
+
+	// ValidateForeignKeysOnSchemasForTables still catches unresolved FKs even with no changed tables.
+	resolver.calls.Store(0)
+	_, err = ValidateForeignKeysOnSchemasForTables(sqlCtx, resolver, afterDropParent, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "requires the referenced table")
 }
