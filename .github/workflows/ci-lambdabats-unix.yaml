@@ -1,6 +1,12 @@
 name: Test Bats Unix
 
 on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Commit to test, for release validation.'
+        required: true
+        type: string
   pull_request:
     branches: [ main ]
     paths:
@@ -45,6 +51,8 @@ jobs:
           role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
           role-duration-seconds: 10800 # 3 hours D:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
         if: env.use_credentials == 'true'
       - name: Setup Go 1.x
         uses: actions/setup-go@v5

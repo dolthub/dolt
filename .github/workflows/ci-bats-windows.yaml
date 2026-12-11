@@ -1,6 +1,12 @@
 name: Test Bats Windows
 
 on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Commit to test, for release validation.'
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       email:
@@ -19,7 +25,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.client_payload.ref }}
+          ref: ${{ inputs.ref || github.event.client_payload.ref }}
       # Deals every bats file, largest by test count first, to the shard with the fewest tests so far.
       - name: Split bats files into shards
         id: shards
@@ -78,7 +84,7 @@ jobs:
           role-duration-seconds: 10800
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.client_payload.ref }}
+          ref: ${{ inputs.ref || github.event.client_payload.ref }}
       - name: Set up Go toolchain
         id: toolchain
         uses: ./.github/actions/setup-go-toolchain
@@ -131,7 +137,8 @@ jobs:
     name: Report Bats Windows Failure via Email
     needs: test
     runs-on: ubuntu-22.04
-    if: always() && (needs.test.result == 'failure')
+    # Release validation reports through the release run instead.
+    if: always() && (needs.test.result == 'failure') && inputs.ref == ''
     steps:
       - uses: actions/checkout@v6
       - name: Configure AWS Credentials

@@ -1,0 +1,112 @@
+name: Release Validation
+
+# Runs every test suite that gates merges today, on every OS, plus the Windows and macOS bats suites, against one
+# commit. cd-release runs it on the commit being released and stops if anything fails.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Commit to validate.'
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Commit or branch to validate.'
+        required: true
+        default: 'main'
+
+jobs:
+  check-repo:
+    uses: ./.github/workflows/ci-check-repo.yaml
+    with:
+      ref: ${{ inputs.ref }}
+    secrets: inherit
+  go-tests:
+    uses: ./.github/workflows/ci-go-tests.yaml
+    with:
+      ref: ${{ inputs.ref }}
+    secrets: inherit
+  go-race-tests:
+    uses: ./.github/workflows/ci-go-race-tests.yaml
+    with:
+      ref: ${{ inputs.ref }}
+    secrets: inherit
+  binlog-tests:
+    uses: ./.github/workflows/ci-binlog-tests.yaml
+    with:
+      ref: ${{ inputs.ref }}
+    secrets: inherit
+  bats-unix:
+    uses: ./.github/workflows/ci-bats-unix.yaml
+    with:
+      ref: ${{ inputs.ref }}
+    secrets: inherit
+  bats-unix-remote:
+    uses: ./.github/workflows/ci-bats-unix-remote.yaml
+    with:
+      ref: ${{ inputs.ref }}
+    secrets: inherit
+  lambdabats-unix:
+    uses: ./.github/workflows/ci-lambdabats-unix.yaml
+    with:
+      ref: ${{ inputs.ref }}
+    secrets: inherit
+  bats-macos:
+    uses: ./.github/workflows/ci-bats-macos.yaml
+    with:
+      ref: ${{ inputs.ref }}
+    secrets: inherit
+  bats-windows:
+    uses: ./.github/workflows/ci-bats-windows.yaml
+    with:
+      ref: ${{ inputs.ref }}
+    secrets: inherit
+  sql-server-integration-tests:
+    uses: ./.github/workflows/ci-sql-server-integration-tests.yaml
+    with:
+      ref: ${{ inputs.ref }}
+    secrets: inherit
+  compatibility-tests:
+    uses: ./.github/workflows/ci-compatibility-tests.yaml
+    with:
+      ref: ${{ inputs.ref }}
+    secrets: inherit
+  mysql-client-tests:
+    uses: ./.github/workflows/ci-mysql-client-tests.yaml
+    with:
+      ref: ${{ inputs.ref }}
+    secrets: inherit
+  orm-tests:
+    uses: ./.github/workflows/ci-orm-tests.yaml
+    with:
+      ref: ${{ inputs.ref }}
+    secrets: inherit
+  data-dump-loading-tests:
+    uses: ./.github/workflows/ci-data-dump-loading-tests.yaml
+    with:
+      ref: ${{ inputs.ref }}
+    secrets: inherit
+  multi-branch-concurrency:
+    uses: ./.github/workflows/ci-multi-branch-concurrency.yaml
+    with:
+      ref: ${{ inputs.ref }}
+    secrets: inherit
+  benchmark-runner-tests:
+    uses: ./.github/workflows/ci-benchmark-runner-tests.yaml
+    with:
+      ref: ${{ inputs.ref }}
+    secrets: inherit
+  release-build:
+    name: Build release binaries
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+      # The same cross-compile the release runs for every platform it ships, without the PGO profile.
+      - name: Build binaries for every release platform
+        working-directory: ./go
+        run: |
+          go_version=$(awk '$1 == "go" { print $2 }' go.mod)
+          docker run --rm -v "$(pwd)":/src -e GO_BUILD_FLAGS= golang:"$go_version"-trixie /src/utils/publishrelease/buildindocker.sh

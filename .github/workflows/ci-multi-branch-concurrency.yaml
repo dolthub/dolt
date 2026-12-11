@@ -1,6 +1,12 @@
 name: Multi-branch transaction concurrency
 
 on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Commit to test, for release validation.'
+        required: true
+        type: string
   pull_request:
     branches: [ main ]
     paths:
@@ -19,6 +25,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
       - name: Set up Go toolchain
         uses: ./.github/actions/setup-go-toolchain
       - name: Build dolt

@@ -1,6 +1,12 @@
 name: Test Bats Unix Remote
 
 on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Commit to test, for release validation.'
+        required: true
+        type: string
   pull_request:
     branches: [ main ]
     paths:
@@ -29,6 +35,8 @@ jobs:
         with:
           timezone: ${{ vars.CI_TIMEZONE || 'America/Los_Angeles' }}
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
         if: env.use_credentials != 'true'
       - name: Set up Go toolchain
         if: env.use_credentials != 'true'

@@ -1,6 +1,12 @@
 name: Race tests
 
 on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Commit to test, for release validation.'
+        required: true
+        type: string
   push:
     branches: [ main ]
     paths:
@@ -20,6 +26,8 @@ jobs:
         os: [ ubuntu-22.04 ]
     steps:
     - uses: actions/checkout@v6
+      with:
+        ref: ${{ inputs.ref }}
     - name: Set up Go toolchain
       uses: ./.github/actions/setup-go-toolchain
     - name: Test engine
