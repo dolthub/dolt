@@ -34,36 +34,67 @@ var errUnblameableTable = errors.New("unable to generate blame view for table wi
 const (
 	// todo: force /*+ JOIN_ORDER(sd,ld) */ for testing consistency
 	viewExpressionTemplate = `
-				WITH sorted_diffs_by_pk
+				WITH diff_counts
+				         AS (SELECT
+				                 %s,  -- allDiffPks
+				                 d.to_commit,
+				                 d.to_commit_date,
+				                 d.from_commit,
+				                 d.from_commit_date,
+				                 d.diff_type,
+				                 dl.committer,
+				                 dl.email,
+				                 dl.message,
+				                 dl.commit_order,
+				                 dl.parents,
+				                 COUNT(*) OVER (
+				                     PARTITION BY
+				                         %s,  -- diffPksPartitionByExpression
+				                         d.to_commit
+				                 ) AS parent_diff_count
+				             FROM
+				                 %s AS d -- diffTableName
+				             JOIN
+				                 dolt_log AS dl ON dl.commit_hash = d.to_commit
+				             WHERE
+				                 d.to_commit <> 'WORKING'
+				            ),
+				     sorted_diffs_by_pk
 				         AS (SELECT
 				                 %s,  -- allToPks
 				                 to_commit,
 				                 to_commit_date,
-								 diff_type,
+				                 diff_type,
+				                 committer,
+				                 email,
+				                 message,
 				                 ROW_NUMBER() OVER (
 				                     PARTITION BY 
 											%s  -- pksPartitionByExpression
 				                     ORDER BY 
-											coalesce(to_commit_date, from_commit_date) DESC
+											coalesce(to_commit_date, from_commit_date) DESC,
+											commit_order DESC
 									) row_num
 				             FROM
-				                 %s -- diffTableName
+				                 diff_counts
+				             WHERE
+				                 parents IS NULL
+				                 OR parents NOT LIKE '%%, %%'
+				                 OR from_commit = ''
+				                 OR parent_diff_count >= (LENGTH(parents) - LENGTH(REPLACE(parents, ', ', ''))) / 2 + 1
 				            )
 				SELECT
 				    %s  -- pksSelectExpression
 				    sd.to_commit as commit,
 				    sd.to_commit_date as commit_date,
-				    dl.committer,
-				    dl.email,
-				    dl.message
+				    sd.committer,
+				    sd.email,
+				    sd.message
 				FROM
 				    sorted_diffs_by_pk as sd
-				LEFT JOIN
-				    dolt_log as dl ON dl.commit_hash = sd.to_commit
 				WHERE
 				    sd.row_num = 1
 				    and sd.diff_type <> 'removed'
-						and sd.to_commit <> 'WORKING'
 				ORDER BY 
 					%s  -- pksOrderByExpression;
 `
@@ -101,6 +132,8 @@ func createDoltBlameViewExpression(ctx *sql.Context, tableName string, pks []sch
 		return "", errUnblameableTable
 	}
 
+	allDiffPks := ""
+	diffPksPartitionByExpression := ""
 	allToPks := ""
 	pksPartitionByExpression := ""
 	pksOrderByExpression := ""
@@ -109,6 +142,8 @@ func createDoltBlameViewExpression(ctx *sql.Context, tableName string, pks []sch
 	formatter := overrides.SchemaFormatterFromContext(ctx)
 	for i, pk := range pks {
 		if i > 0 {
+			allDiffPks += ", "
+			diffPksPartitionByExpression += ", "
 			allToPks += ", "
 			pksPartitionByExpression += ", "
 			pksOrderByExpression += ", "
@@ -117,12 +152,20 @@ func createDoltBlameViewExpression(ctx *sql.Context, tableName string, pks []sch
 		toPk := sqlfmt.QuoteIdentifier(ctx, "to_"+pk.Name)
 		fromPk := sqlfmt.QuoteIdentifier(ctx, "from_"+pk.Name)
 
+		allDiffPks += fmt.Sprintf("d.%s, d.%s", toPk, fromPk)
+		diffPksPartitionByExpression += fmt.Sprintf("coalesce(d.%s, d.%s)", toPk, fromPk)
 		allToPks += toPk
 		pksPartitionByExpression += fmt.Sprintf("coalesce(%s, %s)", toPk, fromPk)
 		pksOrderByExpression += fmt.Sprintf("sd.%s ASC ", toPk)
 		pksSelectExpression += fmt.Sprintf("sd.%s AS %s, ", toPk, formatter.QuoteIdentifier(pk.Name))
 	}
 
-	return fmt.Sprintf(viewExpressionTemplate, allToPks, pksPartitionByExpression,
-		formatter.QuoteIdentifier(doltdb.DoltDiffTablePrefix+tableName), pksSelectExpression, pksOrderByExpression), nil
+	return fmt.Sprintf(viewExpressionTemplate,
+		allDiffPks,
+		diffPksPartitionByExpression,
+		formatter.QuoteIdentifier(doltdb.DoltDiffTablePrefix+tableName),
+		allToPks,
+		pksPartitionByExpression,
+		pksSelectExpression,
+		pksOrderByExpression), nil
 }

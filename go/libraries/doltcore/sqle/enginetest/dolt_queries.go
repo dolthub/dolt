@@ -1313,6 +1313,72 @@ var DoltScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "blame: merge commit does not steal attribution from main or merged branch",
+		SetUpScript: []string{
+			"CREATE TABLE t(k INT PRIMARY KEY, x INT);",
+			"CREATE TABLE u(k INT PRIMARY KEY);",
+			"INSERT INTO t VALUES (1, 0), (2, 0);",
+			"CALL dolt_commit('-Am', 'base');",
+			"CALL dolt_branch('b');",
+			"INSERT INTO u VALUES (1);",
+			"CALL dolt_commit('-am', 'main writes u');",
+			"UPDATE t SET x = 2 WHERE k = 2;",
+			"CALL dolt_commit('-am', 'main sets 2');",
+			"CALL dolt_checkout('b');",
+			"INSERT INTO u VALUES (2);",
+			"CALL dolt_commit('-am', 'b writes u');",
+			"CALL dolt_checkout('main');",
+			"CALL dolt_merge('b', '-m', 'merge b');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: "SELECT k, message FROM dolt_blame_t;",
+				Expected: []sql.Row{
+					{1, "base"},
+					{2, "main sets 2"},
+				},
+			},
+			{
+				Query: "SELECT k, message FROM dolt_blame_t AS OF 'HEAD^';",
+				Expected: []sql.Row{
+					{1, "base"},
+					{2, "main sets 2"},
+				},
+			},
+		},
+	},
+	{
+		Name: "blame: merge commit attributes branch rows to branch commit and combined edits to merge",
+		SetUpScript: []string{
+			"CREATE TABLE t(k INT PRIMARY KEY, x INT, y INT);",
+			"INSERT INTO t VALUES (1, 0, 0), (2, 0, 0), (3, 0, 0), (4, 0, 0);",
+			"CALL dolt_commit('-Am', 'base');",
+			"CALL dolt_branch('b');",
+			"UPDATE t SET x = 1 WHERE k = 1;",
+			"UPDATE t SET x = 3 WHERE k = 3;",
+			"CALL dolt_commit('-am', 'main updates 1 and 3');",
+			"CALL dolt_checkout('b');",
+			"UPDATE t SET x = 2 WHERE k = 2;",
+			"UPDATE t SET y = 3 WHERE k = 3;",
+			"DELETE FROM t WHERE k = 4;",
+			"INSERT INTO t VALUES (5, 5, 5);",
+			"CALL dolt_commit('-am', 'b updates 2 and 3, deletes 4, inserts 5');",
+			"CALL dolt_checkout('main');",
+			"CALL dolt_merge('b', '-m', 'merge b');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: "SELECT k, message FROM dolt_blame_t;",
+				Expected: []sql.Row{
+					{1, "main updates 1 and 3"},
+					{2, "b updates 2 and 3, deletes 4, inserts 5"},
+					{3, "merge b"},
+					{5, "b updates 2 and 3, deletes 4, inserts 5"},
+				},
+			},
+		},
+	},
+	{
 		Name: "dolt_docs panic",
 		SetUpScript: []string{
 			"INSERT INTO dolt_docs VALUES ('name','content1');",
