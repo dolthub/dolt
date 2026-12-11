@@ -17,8 +17,10 @@ package val
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -42,6 +44,27 @@ func init() {
 // not-null, fixed-width tuple values. See |makeFixedAccess|.
 var disableFixedAccess = false
 
+type fastCmpKind uint8
+
+const (
+	fastCmpNone fastCmpKind = iota
+	fastCmpInt8
+	fastCmpUint8
+	fastCmpInt16
+	fastCmpUint16
+	fastCmpInt32
+	fastCmpUint32
+	fastCmpInt64
+	fastCmpUint64
+	fastCmpFloat32
+	fastCmpFloat64
+	fastCmpHash128
+	fastCmpAddr
+	fastCmpCell
+	fastCmpString
+	fastCmpDecimal
+)
+
 // TupleDesc describes a Tuple set.
 // Data structures that contain Tuples and algorithms that process Tuples
 // use a TupleDesc's types to interpret the fields of a Tuple.
@@ -50,6 +73,7 @@ type TupleDesc struct {
 	Handlers []TupleTypeHandler
 	cmp      TupleComparator
 	fast     FixedAccess
+	fastCmp  fastCmpKind
 }
 
 // TupleTypeHandler is used to specifically handle types that use extended encoding. Such types are declared by GMS, and
@@ -100,7 +124,7 @@ func NewTupleDescriptorWithArgs(args TupleDescriptorArgs, types ...Type) (td *Tu
 	if args.Comparator == nil {
 		args.Comparator = &DefaultTupleComparator{}
 	}
-	if len(args.ColumnOrders) > 0 {
+	if hasNonDefaultOrder(args.ColumnOrders) {
 		args.Comparator = &OrderedTupleComparator{innerCmp: args.Comparator, orders: args.ColumnOrders}
 	}
 	args.Comparator = (&ExtendedTupleComparator{
@@ -111,11 +135,13 @@ func NewTupleDescriptorWithArgs(args TupleDescriptorArgs, types ...Type) (td *Tu
 		args.Comparator = args.Comparator.WithValueStore(args.ValueStore)
 	}
 
+	fast := makeFixedAccess(types)
 	td = &TupleDesc{
 		Types:    types,
 		Handlers: args.Handlers,
 		cmp:      args.Comparator,
-		fast:     makeFixedAccess(types),
+		fast:     fast,
+		fastCmp:  makeFastCmp(types, args.Comparator, fast),
 	}
 	return
 }
@@ -200,9 +226,139 @@ func (td *TupleDesc) GetField(i int, tup Tuple) []byte {
 	return tup.GetField(i)
 }
 
+func makeFastCmp(types []Type, cmp TupleComparator, fast FixedAccess) fastCmpKind {
+	if len(types) != 1 {
+		return fastCmpNone
+	}
+	if _, ok := cmp.(*DefaultTupleComparator); !ok {
+		return fastCmpNone
+	}
+	if len(fast) == 1 {
+		switch types[0].Enc {
+		case Int8Enc:
+			return fastCmpInt8
+		case Uint8Enc:
+			return fastCmpUint8
+		case Int16Enc:
+			return fastCmpInt16
+		case Uint16Enc, EnumEnc:
+			return fastCmpUint16
+		case Int32Enc:
+			return fastCmpInt32
+		case Uint32Enc, DateEnc:
+			return fastCmpUint32
+		case Int64Enc, DatetimeEnc, TimeEnc:
+			return fastCmpInt64
+		case Uint64Enc, Bit64Enc, SetEnc:
+			return fastCmpUint64
+		case Float32Enc:
+			return fastCmpFloat32
+		case Float64Enc:
+			return fastCmpFloat64
+		case Hash128Enc:
+			return fastCmpHash128
+		case GeomAddrEnc, BytesAddrEnc, CommitAddrEnc, JSONAddrEnc, StringAddrEnc:
+			return fastCmpAddr
+		case CellEnc:
+			return fastCmpCell
+		}
+		return fastCmpNone
+	}
+	switch types[0].Enc {
+	case StringEnc, ByteStringEnc:
+		return fastCmpString
+	case DecimalEnc:
+		return fastCmpDecimal
+	}
+	return fastCmpNone
+}
+
 // Compare compares |left| and |right|.
 func (td *TupleDesc) Compare(ctx context.Context, left, right Tuple) (cmp int, err error) {
-	return td.cmp.Compare(ctx, left, right, td)
+	switch td.fastCmp {
+	case fastCmpNone:
+		return td.cmp.Compare(ctx, left, right, td)
+	case fastCmpInt64:
+		l := int64(binary.LittleEndian.Uint64(left))
+		r := int64(binary.LittleEndian.Uint64(right))
+		if l < r {
+			return -1, nil
+		} else if l > r {
+			return 1, nil
+		}
+		return 0, nil
+	case fastCmpUint64:
+		l := binary.LittleEndian.Uint64(left)
+		r := binary.LittleEndian.Uint64(right)
+		if l < r {
+			return -1, nil
+		} else if l > r {
+			return 1, nil
+		}
+		return 0, nil
+	case fastCmpInt32:
+		l := int32(binary.LittleEndian.Uint32(left))
+		r := int32(binary.LittleEndian.Uint32(right))
+		if l < r {
+			return -1, nil
+		} else if l > r {
+			return 1, nil
+		}
+		return 0, nil
+	case fastCmpUint32:
+		l := binary.LittleEndian.Uint32(left)
+		r := binary.LittleEndian.Uint32(right)
+		if l < r {
+			return -1, nil
+		} else if l > r {
+			return 1, nil
+		}
+		return 0, nil
+	case fastCmpString:
+		lf := firstField(left)
+		rf := firstField(right)
+		if lf == nil || rf == nil {
+			if lf == nil && rf == nil {
+				return 0, nil
+			} else if lf == nil {
+				return -1, nil
+			}
+			return 1, nil
+		}
+		return bytes.Compare(lf[:len(lf)-1], rf[:len(rf)-1]), nil
+	case fastCmpDecimal:
+		lf := firstField(left)
+		rf := firstField(right)
+		if lf == nil || rf == nil {
+			if lf == nil && rf == nil {
+				return 0, nil
+			} else if lf == nil {
+				return -1, nil
+			}
+			return 1, nil
+		}
+		return compareDecimalBytes(lf, rf), nil
+	case fastCmpHash128:
+		return bytes.Compare(left[:hash128Size], right[:hash128Size]), nil
+	case fastCmpAddr:
+		return bytes.Compare(left[:hash.ByteLen], right[:hash.ByteLen]), nil
+	case fastCmpCell:
+		return bytes.Compare(left[:cellSize], right[:cellSize]), nil
+	case fastCmpInt16:
+		return compareInt16(int16(binary.LittleEndian.Uint16(left)), int16(binary.LittleEndian.Uint16(right))), nil
+	case fastCmpUint16:
+		return compareUint16(binary.LittleEndian.Uint16(left), binary.LittleEndian.Uint16(right)), nil
+	case fastCmpInt8:
+		return compareInt8(int8(left[0]), int8(right[0])), nil
+	case fastCmpUint8:
+		return compareUint8(left[0], right[0]), nil
+	case fastCmpFloat64:
+		return compareFloat64(math.Float64frombits(binary.LittleEndian.Uint64(left)), math.Float64frombits(binary.LittleEndian.Uint64(right))), nil
+	case fastCmpFloat32:
+		return compareFloat32(math.Float32frombits(binary.LittleEndian.Uint32(left)), math.Float32frombits(binary.LittleEndian.Uint32(right))), nil
+	default:
+		return td.cmp.Compare(ctx, left, right, td)
+	}
 }
 
 // CompareField compares |value| with the ith field of |tup|.
@@ -262,7 +418,7 @@ func (td *TupleDesc) WithoutFixedAccess() *TupleDesc {
 // GetBool reads a bool from the ith field of the Tuple.
 // If the ith field is NULL, |ok| is set to false.
 func (td *TupleDesc) GetBool(i int, tup Tuple) (v bool, ok bool) {
-	td.ExpectEncoding(i, Int8Enc)
+	td.expectEncoding(i, Int8Enc)
 	b := td.GetField(i, tup)
 	if b != nil {
 		v, ok = readBool(b), true
@@ -273,7 +429,7 @@ func (td *TupleDesc) GetBool(i int, tup Tuple) (v bool, ok bool) {
 // GetInt8 reads an int8 from the ith field of the Tuple.
 // If the ith field is NULL, |ok| is set to false.
 func (td *TupleDesc) GetInt8(i int, tup Tuple) (v int8, ok bool) {
-	td.ExpectEncoding(i, Int8Enc)
+	td.expectEncoding(i, Int8Enc)
 	b := td.GetField(i, tup)
 	if b != nil {
 		v, ok = readInt8(b), true
@@ -284,7 +440,7 @@ func (td *TupleDesc) GetInt8(i int, tup Tuple) (v int8, ok bool) {
 // GetUint8 reads a uint8 from the ith field of the Tuple.
 // If the ith field is NULL, |ok| is set to false.
 func (td *TupleDesc) GetUint8(i int, tup Tuple) (v uint8, ok bool) {
-	td.ExpectEncoding(i, Uint8Enc)
+	td.expectEncoding(i, Uint8Enc)
 	b := td.GetField(i, tup)
 	if b != nil {
 		v, ok = readUint8(b), true
@@ -295,7 +451,7 @@ func (td *TupleDesc) GetUint8(i int, tup Tuple) (v uint8, ok bool) {
 // GetInt16 reads an int16 from the ith field of the Tuple.
 // If the ith field is NULL, |ok| is set to false.
 func (td *TupleDesc) GetInt16(i int, tup Tuple) (v int16, ok bool) {
-	td.ExpectEncoding(i, Int16Enc)
+	td.expectEncoding(i, Int16Enc)
 	b := td.GetField(i, tup)
 	if b != nil {
 		v, ok = readInt16(b), true
@@ -306,7 +462,7 @@ func (td *TupleDesc) GetInt16(i int, tup Tuple) (v int16, ok bool) {
 // GetUint16 reads a uint16 from the ith field of the Tuple.
 // If the ith field is NULL, |ok| is set to false.
 func (td *TupleDesc) GetUint16(i int, tup Tuple) (v uint16, ok bool) {
-	td.ExpectEncoding(i, Uint16Enc)
+	td.expectEncoding(i, Uint16Enc)
 	b := td.GetField(i, tup)
 	if b != nil {
 		v, ok = ReadUint16(b), true
@@ -317,7 +473,7 @@ func (td *TupleDesc) GetUint16(i int, tup Tuple) (v uint16, ok bool) {
 // GetInt32 reads an int32 from the ith field of the Tuple.
 // If the ith field is NULL, |ok| is set to false.
 func (td *TupleDesc) GetInt32(i int, tup Tuple) (v int32, ok bool) {
-	td.ExpectEncoding(i, Int32Enc)
+	td.expectEncoding(i, Int32Enc)
 	b := td.GetField(i, tup)
 	if b != nil {
 		v, ok = readInt32(b), true
@@ -328,7 +484,7 @@ func (td *TupleDesc) GetInt32(i int, tup Tuple) (v int32, ok bool) {
 // GetUint32 reads a uint32 from the ith field of the Tuple.
 // If the ith field is NULL, |ok| is set to false.
 func (td *TupleDesc) GetUint32(i int, tup Tuple) (v uint32, ok bool) {
-	td.ExpectEncoding(i, Uint32Enc)
+	td.expectEncoding(i, Uint32Enc)
 	b := td.GetField(i, tup)
 	if b != nil {
 		v, ok = ReadUint32(b), true
@@ -339,7 +495,7 @@ func (td *TupleDesc) GetUint32(i int, tup Tuple) (v uint32, ok bool) {
 // GetInt64 reads an int64 from the ith field of the Tuple.
 // If the ith field is NULL, |ok| is set to false.
 func (td *TupleDesc) GetInt64(i int, tup Tuple) (v int64, ok bool) {
-	td.ExpectEncoding(i, Int64Enc)
+	td.expectEncoding(i, Int64Enc)
 	b := td.GetField(i, tup)
 	if b != nil {
 		v, ok = readInt64(b), true
@@ -350,7 +506,7 @@ func (td *TupleDesc) GetInt64(i int, tup Tuple) (v int64, ok bool) {
 // GetUint64 reads a uint64 from the ith field of the Tuple.
 // If the ith field is NULL, |ok| is set to false.
 func (td *TupleDesc) GetUint64(i int, tup Tuple) (v uint64, ok bool) {
-	td.ExpectEncoding(i, Uint64Enc)
+	td.expectEncoding(i, Uint64Enc)
 	b := td.GetField(i, tup)
 	if b != nil {
 		v, ok = readUint64(b), true
@@ -361,7 +517,7 @@ func (td *TupleDesc) GetUint64(i int, tup Tuple) (v uint64, ok bool) {
 // GetFloat32 reads a float32 from the ith field of the Tuple.
 // If the ith field is NULL, |ok| is set to false.
 func (td *TupleDesc) GetFloat32(i int, tup Tuple) (v float32, ok bool) {
-	td.ExpectEncoding(i, Float32Enc)
+	td.expectEncoding(i, Float32Enc)
 	b := td.GetField(i, tup)
 	if b != nil {
 		v, ok = readFloat32(b), true
@@ -372,7 +528,7 @@ func (td *TupleDesc) GetFloat32(i int, tup Tuple) (v float32, ok bool) {
 // GetFloat64 reads a float64 from the ith field of the Tuple.
 // If the ith field is NULL, |ok| is set to false.
 func (td *TupleDesc) GetFloat64(i int, tup Tuple) (v float64, ok bool) {
-	td.ExpectEncoding(i, Float64Enc)
+	td.expectEncoding(i, Float64Enc)
 	b := td.GetField(i, tup)
 	if b != nil {
 		v, ok = readFloat64(b), true
@@ -383,7 +539,7 @@ func (td *TupleDesc) GetFloat64(i int, tup Tuple) (v float64, ok bool) {
 // GetBit reads a uint64 from the ith field of the Tuple.
 // If the ith field is NULL, |ok| is set to false.
 func (td *TupleDesc) GetBit(i int, tup Tuple) (v uint64, ok bool) {
-	td.ExpectEncoding(i, Bit64Enc)
+	td.expectEncoding(i, Bit64Enc)
 	b := td.GetField(i, tup)
 	if b != nil {
 		v, ok = readBit64(b), true
@@ -394,7 +550,7 @@ func (td *TupleDesc) GetBit(i int, tup Tuple) (v uint64, ok bool) {
 // GetDecimal reads a float64 from the ith field of the Tuple.
 // If the ith field is NULL, |ok| is set to false.
 func (td *TupleDesc) GetDecimal(i int, tup Tuple) (v *apd.Decimal, ok bool) {
-	td.ExpectEncoding(i, DecimalEnc)
+	td.expectEncoding(i, DecimalEnc)
 	b := td.GetField(i, tup)
 	if b != nil {
 		v, ok = readDecimal(b), true
@@ -405,7 +561,7 @@ func (td *TupleDesc) GetDecimal(i int, tup Tuple) (v *apd.Decimal, ok bool) {
 // GetYear reads an int16 from the ith field of the Tuple.
 // If the ith field is NULL, |ok| is set to false.
 func (td *TupleDesc) GetYear(i int, tup Tuple) (v int16, ok bool) {
-	td.ExpectEncoding(i, YearEnc)
+	td.expectEncoding(i, YearEnc)
 	b := td.GetField(i, tup)
 	if b != nil {
 		v, ok = readYear(b), true
@@ -416,7 +572,7 @@ func (td *TupleDesc) GetYear(i int, tup Tuple) (v int16, ok bool) {
 // GetDate reads a time.Time from the ith field of the Tuple.
 // If the ith field is NULL, |ok| is set to false.
 func (td *TupleDesc) GetDate(i int, tup Tuple) (v time.Time, ok bool) {
-	td.ExpectEncoding(i, DateEnc)
+	td.expectEncoding(i, DateEnc)
 	b := td.GetField(i, tup)
 	if b != nil {
 		v, ok = readDate(b), true
@@ -427,7 +583,7 @@ func (td *TupleDesc) GetDate(i int, tup Tuple) (v time.Time, ok bool) {
 // GetSqlTime reads an int64 encoded Time value, representing a duration as a number of microseconds,
 // from the ith field of the Tuple. If the ith field is NULL, |ok| is set to false.
 func (td *TupleDesc) GetSqlTime(i int, tup Tuple) (v int64, ok bool) {
-	td.ExpectEncoding(i, TimeEnc)
+	td.expectEncoding(i, TimeEnc)
 	b := td.GetField(i, tup)
 	if b != nil {
 		v, ok = readInt64(b), true
@@ -438,7 +594,7 @@ func (td *TupleDesc) GetSqlTime(i int, tup Tuple) (v int64, ok bool) {
 // GetDatetime reads a time.Time from the ith field of the Tuple.
 // If the ith field is NULL, |ok| is set to false.
 func (td *TupleDesc) GetDatetime(i int, tup Tuple) (v time.Time, ok bool) {
-	td.ExpectEncoding(i, DatetimeEnc)
+	td.expectEncoding(i, DatetimeEnc)
 	b := td.GetField(i, tup)
 	if b != nil {
 		v, ok = readDatetime(b), true
@@ -449,7 +605,7 @@ func (td *TupleDesc) GetDatetime(i int, tup Tuple) (v time.Time, ok bool) {
 // GetEnum reads a uin16 from the ith field of the Tuple.
 // If the ith field is NULL, |ok| is set to false.
 func (td *TupleDesc) GetEnum(i int, tup Tuple) (v uint16, ok bool) {
-	td.ExpectEncoding(i, EnumEnc)
+	td.expectEncoding(i, EnumEnc)
 	b := td.GetField(i, tup)
 	if b != nil {
 		v, ok = readEnum(b), true
@@ -460,7 +616,7 @@ func (td *TupleDesc) GetEnum(i int, tup Tuple) (v uint16, ok bool) {
 // GetSet reads a uint64 from the ith field of the Tuple.
 // If the ith field is NULL, |ok| is set to false.
 func (td *TupleDesc) GetSet(i int, tup Tuple) (v uint64, ok bool) {
-	td.ExpectEncoding(i, SetEnc)
+	td.expectEncoding(i, SetEnc)
 	b := td.GetField(i, tup)
 	if b != nil {
 		v, ok = readSet(b), true
@@ -471,7 +627,7 @@ func (td *TupleDesc) GetSet(i int, tup Tuple) (v uint64, ok bool) {
 // GetString reads a string from the ith field of the Tuple.
 // If the ith field is NULL, |ok| is set to false.
 func (td *TupleDesc) GetString(i int, tup Tuple) (v string, ok bool) {
-	td.ExpectEncoding(i, StringEnc)
+	td.expectEncoding(i, StringEnc)
 	b := td.GetField(i, tup)
 	if b != nil {
 		v = readString(b)
@@ -483,7 +639,7 @@ func (td *TupleDesc) GetString(i int, tup Tuple) (v string, ok bool) {
 // GetBytes reads a []byte from the ith field of the Tuple.
 // If the ith field is NULL, |ok| is set to false.
 func (td *TupleDesc) GetBytes(i int, tup Tuple) (v []byte, ok bool) {
-	td.ExpectEncoding(i, ByteStringEnc)
+	td.expectEncoding(i, ByteStringEnc)
 	b := td.GetField(i, tup)
 	if b != nil {
 		v = readByteString(b)
@@ -495,7 +651,7 @@ func (td *TupleDesc) GetBytes(i int, tup Tuple) (v []byte, ok bool) {
 // GetJSON reads a []byte from the ith field of the Tuple.
 // If the ith field is NULL, |ok| is set to false.
 func (td *TupleDesc) GetJSON(i int, tup Tuple) (v []byte, ok bool) {
-	td.ExpectEncoding(i, JSONEnc)
+	td.expectEncoding(i, JSONEnc)
 	b := td.GetField(i, tup)
 	if b != nil {
 		v = readByteString(b)
@@ -525,7 +681,7 @@ func (td *TupleDesc) GetGeometryAddr(i int, tup Tuple) (hash.Hash, bool) {
 
 // GetGeomAdaptiveValue returns either a Geometry value or a GeometryStorage depending on whether it is stored inlined.
 func (td *TupleDesc) GetGeomAdaptiveValue(ctx context.Context, i int, vs ValueStore, tup Tuple) (any, bool, error) {
-	td.ExpectEncoding(i, GeomAdaptiveEnc)
+	td.expectEncoding(i, GeomAdaptiveEnc)
 	return getGeomAdaptiveValue(ctx, vs, td.GetField(i, tup))
 }
 
@@ -544,7 +700,7 @@ func getGeomAdaptiveValue(ctx context.Context, vs ValueStore, val []byte) (any, 
 }
 
 func (td *TupleDesc) GetHash128(i int, tup Tuple) (v []byte, ok bool) {
-	td.ExpectEncoding(i, Hash128Enc)
+	td.expectEncoding(i, Hash128Enc)
 	b := td.GetField(i, tup)
 	if b != nil {
 		v = b
@@ -555,42 +711,42 @@ func (td *TupleDesc) GetHash128(i int, tup Tuple) (v []byte, ok bool) {
 
 // GetExtended reads a byte slice from the ith field of the Tuple.
 func (td *TupleDesc) GetExtended(i int, tup Tuple) ([]byte, bool) {
-	td.ExpectEncoding(i, ExtendedEnc)
+	td.expectEncoding(i, ExtendedEnc)
 	v := td.GetField(i, tup)
 	return v, v != nil
 }
 
 // GetExtendedAddr reads a hash from the ith field of the Tuple.
 func (td *TupleDesc) GetExtendedAddr(i int, tup Tuple) (hash.Hash, bool) {
-	td.ExpectEncoding(i, ExtendedAddrEnc)
+	td.expectEncoding(i, ExtendedAddrEnc)
 	return td.GetAddr(i, tup)
 }
 
 // GetExtended reads a byte slice from the ith field of the Tuple.
 func (td *TupleDesc) GetExtendedAdaptiveValue(i int, tup Tuple) ([]byte, bool) {
-	td.ExpectEncoding(i, ExtendedAdaptiveEnc)
+	td.expectEncoding(i, ExtendedAdaptiveEnc)
 	v := td.GetField(i, tup)
 	return v, v != nil
 }
 
 func (td *TupleDesc) GetJSONAddr(i int, tup Tuple) (hash.Hash, bool) {
-	td.ExpectEncoding(i, JSONAddrEnc)
+	td.expectEncoding(i, JSONAddrEnc)
 	return td.GetAddr(i, tup)
 }
 
 func (td *TupleDesc) GetStringAddr(i int, tup Tuple) (hash.Hash, bool) {
-	td.ExpectEncoding(i, StringAddrEnc)
+	td.expectEncoding(i, StringAddrEnc)
 	return td.GetAddr(i, tup)
 }
 
 func (td *TupleDesc) GetBytesAddr(i int, tup Tuple) (hash.Hash, bool) {
-	td.ExpectEncoding(i, BytesAddrEnc)
+	td.expectEncoding(i, BytesAddrEnc)
 	return td.GetAddr(i, tup)
 }
 
 // GetBytesAdaptiveValue returns either a []byte or a BytesWrapper, but Go doesn't allow us to use a single type for that.
 func (td *TupleDesc) GetBytesAdaptiveValue(ctx context.Context, i int, vs ValueStore, tup Tuple) (interface{}, bool, error) {
-	td.ExpectEncoding(i, BytesAdaptiveEnc)
+	td.expectEncoding(i, BytesAdaptiveEnc)
 	return GetBytesAdaptiveValue(ctx, vs, td.GetField(i, tup))
 }
 
@@ -609,7 +765,7 @@ func GetBytesAdaptiveValue(ctx context.Context, vs ValueStore, val []byte) (inte
 
 // GetStringAdaptiveValue returns either a string or a StringWrapper, but Go doesn't allow us to use a single type for that.
 func (td *TupleDesc) GetStringAdaptiveValue(ctx context.Context, i int, vs ValueStore, tup Tuple) (interface{}, bool, error) {
-	td.ExpectEncoding(i, StringAdaptiveEnc)
+	td.expectEncoding(i, StringAdaptiveEnc)
 	adaptiveValue := AdaptiveValue(td.GetField(i, tup))
 	if len(adaptiveValue) == 0 {
 		return nil, false, nil
@@ -625,7 +781,7 @@ func (td *TupleDesc) GetStringAdaptiveValue(ctx context.Context, i int, vs Value
 // GetJsonAdaptiveValue reads a JSON value from an adaptive-encoded field, returning a *JsonAdaptiveStorage
 // that defers byte loading and JSON deserialization until the value is actually needed.
 func (td *TupleDesc) GetJsonAdaptiveValue(ctx context.Context, i int, vs ValueStore, tup Tuple) (any, bool, error) {
-	td.ExpectEncoding(i, JsonAdaptiveEnc)
+	td.expectEncoding(i, JsonAdaptiveEnc)
 	return GetJsonAdaptiveValue(ctx, vs, td.GetField(i, tup))
 }
 
@@ -644,7 +800,7 @@ func GetJsonAdaptiveValue(ctx context.Context, vs ValueStore, field []byte) (any
 }
 
 func (td *TupleDesc) GetCommitAddr(i int, tup Tuple) (v hash.Hash, ok bool) {
-	td.ExpectEncoding(i, CommitAddrEnc)
+	td.expectEncoding(i, CommitAddrEnc)
 	return td.GetAddr(i, tup)
 }
 
@@ -654,6 +810,12 @@ func (td *TupleDesc) GetAddr(i int, tup Tuple) (hash.Hash, bool) {
 		return hash.Hash{}, false
 	}
 	return hash.New(b), true
+}
+
+func (td *TupleDesc) expectEncoding(i int, enc Encoding) {
+	if td.Types[i].Enc != enc {
+		panic("incorrect value encoding")
+	}
 }
 
 func (td *TupleDesc) ExpectEncoding(i int, encodings ...Encoding) {
@@ -666,7 +828,7 @@ func (td *TupleDesc) ExpectEncoding(i int, encodings ...Encoding) {
 }
 
 func (td *TupleDesc) GetCell(i int, tup Tuple) (v Cell, ok bool) {
-	td.ExpectEncoding(i, CellEnc)
+	td.expectEncoding(i, CellEnc)
 	b := td.GetField(i, tup)
 	if b != nil {
 		v = readCell(b)

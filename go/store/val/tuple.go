@@ -15,8 +15,8 @@
 package val
 
 import (
+	"encoding/binary"
 	"math"
-	"unsafe"
 
 	"github.com/dolthub/dolt/go/store/hash"
 	"github.com/dolthub/dolt/go/store/pool"
@@ -160,24 +160,22 @@ func (tup Tuple) GetField(i int) []byte {
 
 	sz := len(tup)
 	split := sz - 2*cnt
-	start, stop := uint16(0), uint16(split)
-	if i < cnt-1 {
-		pos := split + i*2
-		if pos >= sz || pos+1 >= sz {
-			panic("tuple field out of range")
+	var start, stop uint16
+	if i == 0 {
+		if cnt == 1 {
+			stop = uint16(split)
+		} else {
+			stop = binary.LittleEndian.Uint16(tup[split : split+2])
 		}
-		p0 := *(*byte)(unsafe.Pointer(uintptr(unsafe.Pointer(unsafe.SliceData(tup))) + uintptr(pos)))
-		p1 := *(*byte)(unsafe.Pointer(uintptr(unsafe.Pointer(unsafe.SliceData(tup))) + uintptr(pos+1)))
-		stop = uint16(p0) | uint16(p1)<<8
-	}
-	if i > 0 {
+	} else if i == cnt-1 {
 		pos := split + (i-1)*2
-		if pos >= sz || pos+1 >= sz {
-			panic("tuple field out of range")
-		}
-		p0 := *(*byte)(unsafe.Pointer(uintptr(unsafe.Pointer(unsafe.SliceData(tup))) + uintptr(pos)))
-		p1 := *(*byte)(unsafe.Pointer(uintptr(unsafe.Pointer(unsafe.SliceData(tup))) + uintptr(pos+1)))
-		start = uint16(p0) | uint16(p1)<<8
+		start = binary.LittleEndian.Uint16(tup[pos : pos+2])
+		stop = uint16(split)
+	} else {
+		pos := split + (i-1)*2
+		v := binary.LittleEndian.Uint32(tup[pos : pos+4])
+		start = uint16(v)
+		stop = uint16(v >> 16)
 	}
 
 	if start == stop {
@@ -185,6 +183,30 @@ func (tup Tuple) GetField(i int) []byte {
 	}
 
 	return tup[start:stop]
+}
+
+// firstField returns field 0 of |tup| (or nil if NULL/empty) without the
+// general-index branching of GetField.
+func firstField(tup Tuple) []byte {
+	sz := len(tup)
+	if sz < 2 {
+		panic("malformed tuple")
+	}
+	cnt := binary.LittleEndian.Uint16(tup[sz-2:])
+	if cnt == 0 {
+		return nil
+	}
+	var stop uint16
+	if cnt == 1 {
+		stop = uint16(sz - 2)
+	} else {
+		pos := sz - 2*int(cnt)
+		stop = binary.LittleEndian.Uint16(tup[pos : pos+2])
+	}
+	if stop == 0 {
+		return nil
+	}
+	return tup[:stop]
 }
 
 func (tup Tuple) FieldIsNull(i int) bool {
@@ -195,10 +217,7 @@ func (tup Tuple) Count() int {
 	if len(tup) < 2 {
 		panic("malformed tuple")
 	}
-	b0 := *(*byte)(unsafe.Pointer(uintptr(unsafe.Pointer(unsafe.SliceData(tup))) + uintptr(len(tup)-2)))
-	b1 := *(*byte)(unsafe.Pointer(uintptr(unsafe.Pointer(unsafe.SliceData(tup))) + uintptr(len(tup)-1)))
-	sz := uint16(b0) | uint16(b1)<<8
-	return int(sz)
+	return int(binary.LittleEndian.Uint16(tup[len(tup)-2:]))
 }
 
 func isNull(val []byte) bool {

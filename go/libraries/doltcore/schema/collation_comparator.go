@@ -84,13 +84,20 @@ func (c CollationTupleComparator) Validated(types []val.Type) val.TupleComparato
 	if len(c.Collations) > len(types) {
 		panic("too many collations compared to type encoding")
 	}
+	hasString := false
 	i := 0
 	for ; i < len(c.Collations); i++ {
-		if isCollatedStringEnc(types[i].Enc) && c.Collations[i] == sql.Collation_Unspecified {
-			c.Collations[i] = sql.Collation_Default
+		if isCollatedStringEnc(types[i].Enc) {
+			hasString = true
+			if c.Collations[i] == sql.Collation_Unspecified {
+				c.Collations[i] = sql.Collation_Default
+			}
 		}
 	}
 	if len(c.Collations) == len(types) {
+		if !hasString {
+			return (&val.DefaultTupleComparator{}).WithValueStore(c.vs)
+		}
 		return c
 	}
 	newCollations := make([]sql.CollationID, len(types))
@@ -99,11 +106,10 @@ func (c CollationTupleComparator) Validated(types []val.Type) val.TupleComparato
 		if isCollatedStringEnc(types[i].Enc) {
 			panic("string type encoding is missing its collation")
 		}
-		if isCollatedStringEnc(types[i].Enc) {
-			newCollations[i] = sql.Collation_Default
-		} else {
-			newCollations[i] = sql.Collation_Unspecified
-		}
+		newCollations[i] = sql.Collation_Unspecified
+	}
+	if !hasString {
+		return (&val.DefaultTupleComparator{}).WithValueStore(c.vs)
 	}
 	return CollationTupleComparator{Collations: newCollations, vs: c.vs}
 }
@@ -140,6 +146,6 @@ func collationCompare(ctx context.Context, typ val.Type, collation sql.Collation
 	case val.StringAdaptiveEnc:
 		return vs.CompareAdaptiveCollatedStrings(ctx, left, right, collation)
 	default:
-		return (&val.DefaultTupleComparator{}).WithValueStore(vs).CompareValues(ctx, 0, left, right, typ)
+		return val.CompareValues(ctx, typ, left, right, vs)
 	}
 }

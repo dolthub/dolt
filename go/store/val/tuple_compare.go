@@ -15,8 +15,8 @@
 package val
 
 import (
-	"bytes"
 	"context"
+	"encoding/binary"
 
 	"github.com/dolthub/go-mysql-server/sql"
 )
@@ -69,9 +69,47 @@ func (d *DefaultTupleComparator) Compare(ctx context.Context, left, right Tuple,
 		start = stop
 	}
 
+	if off >= len(desc.Types) {
+		return 0, nil
+	}
+
+	lCnt := left.Count()
+	rCnt := right.Count()
+	lSplit := len(left) - 2*lCnt
+	rSplit := len(right) - 2*rCnt
+	lStart := uint16(start)
+	rStart := uint16(start)
+
 	for i, typ := range desc.Types[off:] {
 		j := i + off
-		cmp, err = compare(ctx, typ, left.GetField(j), right.GetField(j), d.vs)
+		var lf, rf []byte
+		if j < lCnt {
+			var lStop uint16
+			if j < lCnt-1 {
+				pos := lSplit + j*2
+				lStop = binary.LittleEndian.Uint16(left[pos : pos+2])
+			} else {
+				lStop = uint16(lSplit)
+			}
+			if lStart != lStop {
+				lf = left[lStart:lStop]
+			}
+			lStart = lStop
+		}
+		if j < rCnt {
+			var rStop uint16
+			if j < rCnt-1 {
+				pos := rSplit + j*2
+				rStop = binary.LittleEndian.Uint16(right[pos : pos+2])
+			} else {
+				rStop = uint16(rSplit)
+			}
+			if rStart != rStop {
+				rf = right[rStart:rStop]
+			}
+			rStart = rStop
+		}
+		cmp, err = compare(ctx, typ, lf, rf, d.vs)
 		if err != nil {
 			return 0, err
 		}
@@ -79,7 +117,7 @@ func (d *DefaultTupleComparator) Compare(ctx context.Context, left, right Tuple,
 			return cmp, nil
 		}
 	}
-	return
+	return 0, nil
 }
 
 // CompareValues implements TupleComparator
@@ -112,10 +150,15 @@ func (d *DefaultTupleComparator) Order(i int) sql.IndexColumnOrder {
 	return sql.IndexColumnOrder{}
 }
 
+// CompareValues compares two encoded field values |left| and |right| using the default ordering for |typ|.
+func CompareValues(ctx context.Context, typ Type, left, right []byte, vs ValueStore) (int, error) {
+	return compare(ctx, typ, left, right, vs)
+}
+
 func compare(ctx context.Context, typ Type, left, right []byte, vs ValueStore) (int, error) {
 	// order NULLs first
 	if left == nil || right == nil {
-		if bytes.Equal(left, right) {
+		if left == nil && right == nil {
 			return 0, nil
 		} else if left == nil {
 			return -1, nil
@@ -148,37 +191,29 @@ func compare(ctx context.Context, typ Type, left, right []byte, vs ValueStore) (
 	case Bit64Enc:
 		return compareBit64(readBit64(left), readBit64(right)), nil
 	case DecimalEnc:
-		return compareDecimal(readDecimal(left), readDecimal(right)), nil
+		return compareDecimalBytes(left, right), nil
 	case YearEnc:
 		return compareYear(readYear(left), readYear(right)), nil
 	case DateEnc:
-		return compareDate(readDate(left), readDate(right)), nil
+		return compareDateBytes(left, right), nil
 	case TimeEnc:
 		return compareTime(readTime(left), readTime(right)), nil
 	case DatetimeEnc:
-		return compareDatetime(readDatetime(left), readDatetime(right)), nil
+		return compareDatetimeBytes(left, right), nil
 	case EnumEnc:
 		return compareEnum(readEnum(left), readEnum(right)), nil
 	case SetEnc:
 		return compareSet(readSet(left), readSet(right)), nil
 	case StringEnc:
-		return compareString(readString(left), readString(right)), nil
+		return compareStringBytes(left, right), nil
 	case ByteStringEnc:
-		return compareByteString(readByteString(left), readByteString(right)), nil
+		return compareStringBytes(left, right), nil
 	case Hash128Enc:
 		return compareHash128(readHash128(left), readHash128(right)), nil
-	case GeomAddrEnc:
-		return compareAddr(readAddr(left), readAddr(right)), nil
-	case BytesAddrEnc:
-		return compareAddr(readAddr(left), readAddr(right)), nil
-	case CommitAddrEnc:
-		return compareAddr(readAddr(left), readAddr(right)), nil
-	case JSONAddrEnc:
-		return compareAddr(readAddr(left), readAddr(right)), nil
-	case StringAddrEnc:
-		return compareAddr(readAddr(left), readAddr(right)), nil
+	case GeomAddrEnc, BytesAddrEnc, CommitAddrEnc, JSONAddrEnc, StringAddrEnc:
+		return compareAddrBytes(left, right), nil
 	case CellEnc:
-		return compareCell(readCell(left), readCell(right)), nil
+		return compareCellBytes(left, right), nil
 	case BytesAdaptiveEnc, StringAdaptiveEnc, GeomAdaptiveEnc, JsonAdaptiveEnc:
 		return vs.CompareAdaptive(ctx, left, right, typ.Enc)
 	default:
