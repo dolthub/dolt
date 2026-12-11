@@ -692,4 +692,118 @@ var DoltCommitVerificationScripts = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		Name: "commit verification without -a rejects failing staged state even when working set passes",
+		SetUpScript: []string{
+			"CREATE TABLE t (id INT PRIMARY KEY)",
+			"INSERT INTO t VALUES (1), (2)",
+			"INSERT INTO dolt_tests VALUES ('cnt', 'g', 'SELECT count(*) FROM t', 'expected_single_value', '==', '2')",
+			"CALL dolt_commit('-Am', 'base')",
+			"SET GLOBAL dolt_commit_verification_groups = '*'",
+			"INSERT INTO t VALUES (3)",
+			"CALL dolt_add('t')",
+			"DELETE FROM t WHERE id = 3",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "CALL dolt_commit('-m', 'three rows')",
+				ExpectedErrStr: "commit verification failed: cnt (Assertion failed: expected_single_value equal to 2, got 3)",
+			},
+			{
+				// HEAD still has 2 rows (the failing commit was not recorded)
+				Query:    "SELECT COUNT(*) FROM t AS OF 'HEAD'",
+				Expected: []sql.Row{{int64(2)}},
+			},
+			{
+				// Working set was restored and still has 2 rows
+				Query:    "SELECT COUNT(*) FROM t",
+				Expected: []sql.Row{{int64(2)}},
+			},
+			{
+				// Staged root is still staged
+				Query:    "SELECT staged FROM dolt_status WHERE table_name = 't' AND staged = 1",
+				Expected: []sql.Row{{uint64(1)}},
+			},
+			{ // Test harness bleeds GLOBAL variable changes across tests, so reset after each test.
+				Query:            "SET GLOBAL dolt_commit_verification_groups = ''",
+				SkipResultsCheck: true,
+			},
+		},
+	},
+	{
+		Name: "commit verification without -a allows passing staged state even when working set fails",
+		SetUpScript: []string{
+			"CREATE TABLE t (id INT PRIMARY KEY)",
+			"CREATE TABLE u (id INT PRIMARY KEY)",
+			"INSERT INTO t VALUES (1), (2)",
+			"INSERT INTO dolt_tests VALUES ('cnt', 'g', 'SELECT count(*) FROM t', 'expected_single_value', '==', '2')",
+			"CALL dolt_commit('-Am', 'base')",
+			"SET GLOBAL dolt_commit_verification_groups = '*'",
+			"INSERT INTO u VALUES (1)",
+			"CALL dolt_add('u')",
+			"INSERT INTO t VALUES (3)",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL dolt_commit('-m', 'add u')",
+				Expected: []sql.Row{{commitHash}},
+			},
+			{
+				// HEAD has 2 rows in t and 1 row in u
+				Query:    "SELECT COUNT(*) FROM t AS OF 'HEAD'",
+				Expected: []sql.Row{{int64(2)}},
+			},
+			{
+				Query:    "SELECT COUNT(*) FROM u AS OF 'HEAD'",
+				Expected: []sql.Row{{int64(1)}},
+			},
+			{
+				// Unstaged change to t is preserved in working set
+				Query:    "SELECT COUNT(*) FROM t",
+				Expected: []sql.Row{{int64(3)}},
+			},
+			{
+				// With -a, the failing change in t is staged and verification rejects it
+				Query:          "CALL dolt_commit('-am', 'three rows')",
+				ExpectedErrStr: "commit verification failed: cnt (Assertion failed: expected_single_value equal to 2, got 3)",
+			},
+			{ // Test harness bleeds GLOBAL variable changes across tests, so reset after each test.
+				Query:            "SET GLOBAL dolt_commit_verification_groups = ''",
+				SkipResultsCheck: true,
+			},
+		},
+	},
+	{
+		Name: "commit verification without -a reads dolt_tests from staged root",
+		SetUpScript: []string{
+			"CREATE TABLE t (id INT PRIMARY KEY)",
+			"INSERT INTO t VALUES (1), (2)",
+			"INSERT INTO dolt_tests VALUES ('cnt', 'g', 'SELECT count(*) FROM t', 'expected_single_value', '==', '2')",
+			"CALL dolt_commit('-Am', 'base')",
+			"SET GLOBAL dolt_commit_verification_groups = '*'",
+			"INSERT INTO t VALUES (3)",
+			"CALL dolt_add('t')",
+			"UPDATE dolt_tests SET assertion_value = '3' WHERE test_name = 'cnt'",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				// dolt_tests update is unstaged, so staged dolt_tests (expecting 2) fails against staged t (3 rows)
+				Query:          "CALL dolt_commit('-m', 'unstaged test update')",
+				ExpectedErrStr: "commit verification failed: cnt (Assertion failed: expected_single_value equal to 2, got 3)",
+			},
+			{
+				Query:            "CALL dolt_add('dolt_tests')",
+				SkipResultsCheck: true,
+			},
+			{
+				// Once dolt_tests update is staged, commit succeeds
+				Query:    "CALL dolt_commit('-m', 'staged test update')",
+				Expected: []sql.Row{{commitHash}},
+			},
+			{ // Test harness bleeds GLOBAL variable changes across tests, so reset after each test.
+				Query:            "SET GLOBAL dolt_commit_verification_groups = ''",
+				SkipResultsCheck: true,
+			},
+		},
+	},
 }

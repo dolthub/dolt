@@ -1097,7 +1097,7 @@ func (d *DoltSession) NewPendingCommit(
 
 // newPendingCommit returns a new |doltdb.PendingCommit| for the database and head named by |branchState|
 // See NewPendingCommit
-func (d *DoltSession) newPendingCommit(ctx *sql.Context, dbName string, branchState *branchState, roots doltdb.Roots, props actions.CommitStagedProps) (*doltdb.PendingCommit, error) {
+func (d *DoltSession) newPendingCommit(ctx *sql.Context, dbName string, branchState *branchState, roots doltdb.Roots, props actions.CommitStagedProps) (pendingCommit *doltdb.PendingCommit, err error) {
 	headCommit := branchState.headCommit
 
 	ws, err := branchState.WorkingSet(ctx)
@@ -1151,12 +1151,40 @@ func (d *DoltSession) newPendingCommit(ctx *sql.Context, dbName string, branchSt
 	if err != nil {
 		return nil, err
 	}
-	pendingCommit, err := actions.GetCommitStaged(ctx, tableResolver, roots, ws, mergeParentCommits, amendedCommit, branchState.dbData.Ddb, props)
+
+	// Commit verification executes dolt_test_run through the session, which reads
+	// the session's working root. Temporarily point the working root at roots.Staged
+	// so verification evaluates the exact state being committed.
+	if !props.SkipVerification && len(actions.GetCommitRunTestGroups(ctx)) > 0 {
+		if !rootsEqual(ws.WorkingRoot(), roots.Staged) {
+			origWs := ws
+			origDirty := branchState.dirty
+			if err := d.setWorkingRootOf(ctx, branchState, roots.Staged); err != nil {
+				return nil, err
+			}
+			defer func() {
+				restoreErr := d.setWorkingSetOf(ctx, branchState, origWs)
+				branchState.dirty = origDirty
+				if err == nil && restoreErr != nil {
+					pendingCommit = nil
+					err = restoreErr
+				}
+			}()
+		}
+		origDb := ctx.GetCurrentDatabase()
+		if dbName != "" && !strings.EqualFold(origDb, dbName) {
+			ctx.SetCurrentDatabase(dbName)
+			defer ctx.SetCurrentDatabase(origDb)
+		}
+	}
+
+	pendingCommit, err = actions.GetCommitStaged(ctx, tableResolver, roots, ws, mergeParentCommits, amendedCommit, branchState.dbData.Ddb, props)
 	if err != nil {
 		// Special case for nothing staged, which is not an error
 		if _, ok := err.(actions.NothingStaged); !ok {
 			return nil, err
 		}
+		err = nil
 	}
 
 	return pendingCommit, nil
