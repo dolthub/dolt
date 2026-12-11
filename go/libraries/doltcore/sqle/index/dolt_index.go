@@ -756,9 +756,14 @@ func (di *doltIndex) Count(ctx *sql.Context) (uint64, error) {
 }
 
 // MaxSampleLimit implements [sql.OrdinalIndex].
-func (di *doltIndex) MaxSampleLimit(_ *sql.Context, totalRows uint64) int64 {
+func (di *doltIndex) MaxSampleLimit(ctx *sql.Context, totalRows uint64) int64 {
 	if di.tableSch != nil && schema.IsKeyless(di.tableSch) {
 		return 0
+	}
+	if di.table != nil {
+		if s, err := di.getDurableState(ctx, di.table); err == nil && s != nil && s.pending != nil {
+			return 0
+		}
 	}
 	return max(1, int64(totalRows/prollyRowsPerLeafChunk))
 }

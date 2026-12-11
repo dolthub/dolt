@@ -22,6 +22,7 @@ import (
 	"github.com/dolthub/go-mysql-server/enginetest"
 	"github.com/dolthub/go-mysql-server/enginetest/queries"
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/go-mysql-server/sql/types"
 )
 
 func TestDoltRandomSample(t *testing.T) {
@@ -100,6 +101,31 @@ func TestDoltRandomSample(t *testing.T) {
 				{
 					Query:    "SELECT COUNT(*) FROM (SELECT id FROM kl ORDER BY RAND() LIMIT 1) s",
 					Expected: []sql.Row{{int64(1)}},
+				},
+			},
+		},
+		{
+			Name: "uncommitted transaction edits fall back to topn",
+			SetUpScript: []string{
+				"CREATE TABLE tx_t (id INT PRIMARY KEY, val VARCHAR(32))",
+				"INSERT INTO tx_t VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+			},
+			Assertions: []queries.ScriptTestAssertion{
+				{
+					Query:    "BEGIN",
+					Expected: []sql.Row{},
+				},
+				{
+					Query:    "INSERT INTO tx_t VALUES (4, 'd'), (5, 'e')",
+					Expected: []sql.Row{{types.NewOkResult(2)}},
+				},
+				{
+					Query:    "SELECT COUNT(DISTINCT id), COUNT(*) FROM (SELECT id FROM tx_t ORDER BY RAND() LIMIT 5) s",
+					Expected: []sql.Row{{int64(5), int64(5)}},
+				},
+				{
+					Query:    "COMMIT",
+					Expected: []sql.Row{},
 				},
 			},
 		},
