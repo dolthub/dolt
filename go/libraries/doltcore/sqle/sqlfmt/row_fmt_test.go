@@ -18,7 +18,6 @@ import (
 	"testing"
 
 	"github.com/dolthub/go-mysql-server/sql"
-	gmstypes "github.com/dolthub/go-mysql-server/sql/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -141,46 +140,6 @@ func TestSqlRowAsTupleString(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.Equal(t, test.expected, tuple)
-		})
-	}
-}
-
-func TestSqlRowAsInsertStmtBit(t *testing.T) {
-	// See https://github.com/dolthub/dolt/issues/10132
-	bitCol := func(name string, tag uint64, width uint8) schema.Column {
-		ti, err := typeinfo.FromSqlType(gmstypes.MustCreateBitType(width))
-		require.NoError(t, err)
-		return schema.Column{Name: name, Tag: tag, Kind: types.UintKind, TypeInfo: ti}
-	}
-	sch := dtestutils.CreateSchema(
-		schema.Column{Name: "id", Tag: 0, Kind: types.IntKind, IsPartOfPK: true, TypeInfo: typeinfo.Int32Type},
-		bitCol("b3", 1, 3),
-		bitCol("b9", 2, 9),
-		bitCol("b64", 3, 64),
-	)
-
-	tests := []struct {
-		name     string
-		row      sql.Row
-		expected string
-	}{
-		{
-			name:     "zero and null",
-			row:      sql.Row{int32(0), uint64(0), uint64(0), nil},
-			expected: "INSERT INTO `t` (`id`,`b3`,`b9`,`b64`) VALUES (0,0x00,0x0000,NULL);",
-		},
-		{
-			name:     "single and multi-byte values",
-			row:      sql.Row{int32(1), uint64(2), uint64(511), uint64(18446744073709551615)},
-			expected: "INSERT INTO `t` (`id`,`b3`,`b9`,`b64`) VALUES (1,0x02,0x01ff,0xffffffffffffffff);",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			stmt, err := sqlfmt.SqlRowAsInsertStmt(sql.NewEmptyContext(), tt.row, "t", sch)
-			require.NoError(t, err)
-			assert.Equal(t, tt.expected, stmt)
 		})
 	}
 }

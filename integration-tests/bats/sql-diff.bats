@@ -1007,15 +1007,19 @@ SQL
 
 @test "sql-diff: output reconciles BIT(n) columns" {
     # See https://github.com/dolthub/dolt/issues/10132
-    dolt sql -q "CREATE TABLE t (id INT PRIMARY KEY, some_bitval BIT(3))"
-    dolt commit -Am "empty table with BIT column"
+    dolt sql -q "CREATE TABLE t (id INT PRIMARY KEY, b3 BIT(3), b9 BIT(9), b64 BIT(64))"
+    dolt commit -Am "empty table with BIT columns"
 
     dolt checkout -b newbranch
-    dolt sql -q "INSERT INTO t VALUES (0, b'000'), (1, b'010')"
+    dolt sql -q "INSERT INTO t VALUES (0, b'000', b'0', NULL), (1, b'010', b'111111111', 18446744073709551615)"
     dolt commit -am "insert BIT rows"
 
+    run dolt diff -r sql main newbranch
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "INSERT INTO \`t\` (\`id\`,\`b3\`,\`b9\`,\`b64\`) VALUES (0,0x00,0x0000,NULL);" ]] || false
+    [[ "$output" =~ "INSERT INTO \`t\` (\`id\`,\`b3\`,\`b9\`,\`b64\`) VALUES (1,0x02,0x01ff,0xffffffffffffffff);" ]] || false
+
     dolt diff -r sql main newbranch > query
-    [ -s query ]
     dolt checkout main
     dolt sql < query
     dolt commit -am "reconciled with newbranch"
