@@ -18,14 +18,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 
 	"github.com/dolthub/go-mysql-server/sql"
 	goerrors "gopkg.in/src-d/go-errors.v1"
 
+	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/libraries/doltcore/table/editor"
+	"github.com/dolthub/dolt/go/libraries/utils/set"
 	"github.com/dolthub/dolt/go/store/hash"
+	"github.com/dolthub/dolt/go/store/prolly/tree"
 )
 
 var ErrFastForward = errors.New("fast forward")
@@ -216,14 +220,13 @@ func MergeRoots(
 		// only our side changed, keep our side
 	}
 
-	// Make sure to pass in ourRoot as the first RootValue so that ourRoot's table names will be merged first.
+	// Make sure ourRoot's table names will be merged first.
 	// This helps to avoid non-deterministic error result for table rename cases. Renaming a table creates two changes:
 	// 1. dropping the old name table
 	// 2. adding the new name table
 	// Dropping the old name table will trigger delete/modify conflict, which is the preferred error case over
 	// same column tag used error returned from creating the new name table.
-	tblNames, err := doltdb.UnionTableNames(ctx, ourRoot, theirRoot)
-
+	tblNames, err := mergeCandidateTables(ctx, ourRoot, theirRoot, ancRoot, ancestor, mergeOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -240,10 +243,7 @@ func MergeRoots(
 	// The foreign key checks diff the merged root against the ancestor, so they need its rekeyed tables too.
 	ancRoot = merger.anc
 
-	destSchemaNames, err := getDatabaseSchemaNames(ctx, ourRoot)
-	if err != nil {
-		return nil, err
-	}
+	var destSchemaNames *set.StrSet
 
 	// visitedTables holds all tables that were added, removed, or modified (basically not "unmodified")
 	visitedTables := make(map[string]struct{})
@@ -276,32 +276,48 @@ func MergeRoots(
 		} else if err != nil {
 			return nil, err
 		}
+
 		// If this table was visited during the merge, then we'll add it to the set
 		if stats.Operation != TableUnmodified {
 			visitedTables[tblName.Name] = struct{}{}
 		}
+
 		if doltdb.IsFullTextTable(tblName.Name) && (stats.Operation == TableModified || stats.Operation == TableRemoved) {
 			// We handle removal and modification later in the rebuilding process, so we'll skip those.
 			// We do not handle adding new tables, so we allow that to proceed.
 			continue
 		}
+
 		if mergedTable.conflict.Count() > 0 {
 			schConflicts = append(schConflicts, mergedTable.conflict)
 		}
 
 		if mergedTable.table != nil {
 			tblToStats[tblName] = stats
+			if stats.Operation == TableUnmodified && !stats.HasArtifacts() {
+				continue
+			}
 
 			// edge case: if we're merging a table with a schema name to a root that doesn't have that schema,
 			// we implicitly create that schema on the destination root in addition to updating the list of schemas
-			if tblName.Schema != "" && !destSchemaNames.Contains(tblName.Schema) {
-				mergedRoot, err = mergedRoot.CreateDatabaseSchema(ctx, schema.DatabaseSchema{
-					Name: tblName.Schema,
-				})
-				if err != nil {
-					return nil, err
+			if tblName.Schema != "" {
+				if destSchemaNames == nil {
+					destSchemaNames, err = getDatabaseSchemaNames(ctx, mergedRoot)
+					if err != nil {
+						return nil, err
+					}
 				}
-				destSchemaNames.Add(tblName.Schema)
+
+				if !destSchemaNames.Contains(tblName.Schema) {
+					mergedRoot, err = mergedRoot.CreateDatabaseSchema(ctx, schema.DatabaseSchema{
+						Name: tblName.Schema,
+					})
+					if err != nil {
+						return nil, err
+					}
+
+					destSchemaNames.Add(tblName.Schema)
+				}
 			}
 
 			mergedRoot, err = mergedRoot.PutTable(ctx, tblName, mergedTable.table)
@@ -310,9 +326,11 @@ func MergeRoots(
 				return nil, fmt.Errorf("cannot merge, column %s on table %s has duplicate tag as table %s. This was likely because one of the tables is a rename of the other",
 					errTagPreviouslyUsed.NewColName, errTagPreviouslyUsed.NewTableName, errTagPreviouslyUsed.OldTableName)
 			}
+
 			if err != nil {
 				return nil, err
 			}
+
 			continue
 		} else if mergedTable.rootObj != nil {
 			tblToStats[tblName] = stats
@@ -354,17 +372,25 @@ func MergeRoots(
 		return nil, err
 	}
 
-	mergedFKColl, conflicts, err := ForeignKeysMerge(ctx, tableResolver, mergedRoot, ourRoot, theirRoot, ancRoot)
+	mergedFKColl, fkChanged, conflicts, err := foreignKeysMerge(ctx, tableResolver, mergedRoot, ourRoot, theirRoot, ancRoot)
 	if err != nil {
 		return nil, err
 	}
+
 	if len(conflicts) > 0 {
 		return nil, fmt.Errorf("foreign key conflicts")
 	}
 
-	mergedRoot, err = mergedRoot.PutForeignKeyCollection(ctx, mergedFKColl)
-	if err != nil {
-		return nil, err
+	if fkChanged {
+		mergedRoot, err = mergedRoot.PutForeignKeyCollection(ctx, mergedFKColl)
+		if err != nil {
+			return nil, err
+		}
+
+		err = recordChangedForeignKeyStats(ctx, ourRoot, mergedFKColl, tblToStats)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	h, err := merger.rightSrc.HashOf()
@@ -380,12 +406,12 @@ func MergeRoots(
 		}
 	}
 
-	mergedRoot, _, err = AddForeignKeyViolations(ctx, tableResolver, mergedRoot, ancRoot, tableSet, h)
+	mergedRoot, violatedTables, err := AddForeignKeyViolations(ctx, tableResolver, mergedRoot, ancRoot, tableSet, h)
 	if err != nil {
 		return nil, err
 	}
 
-	err = getConstraintViolationStats(ctx, mergedRoot, tblToStats)
+	err = getConstraintViolationStats(ctx, mergedRoot, tblToStats, violatedTables)
 	if err != nil {
 		return nil, err
 	}
@@ -399,21 +425,236 @@ func MergeRoots(
 	}, nil
 }
 
-// populates tblToStats with violation statistics
-func getConstraintViolationStats(ctx context.Context, root doltdb.RootValue, tblToStats map[doltdb.TableName]*MergeStats) error {
+// mergeCandidateTables returns the ordered list of tables (and root objects) that MergeRoots must inspect.
+// When neither ReverifyAllConstraints nor RowMergePolicy is set, only tables whose address differs between
+// |ancRoot| and |theirRoot| (plus any tables with virtual merge base conflicts and any root objects) can
+// affect the merged root, avoiding O(T) table enumeration in favor of O(Δ log T) AddressMap diffing.
+// Tables present in |ourRoot| are always ordered before tables present only in |theirRoot|.
+func mergeCandidateTables(
+	ctx context.Context,
+	ourRoot, theirRoot, ancRoot doltdb.RootValue,
+	ancestor doltdb.Rootish,
+	mergeOpts MergeOpts,
+) ([]doltdb.TableName, error) {
+	if mergeOpts.ReverifyAllConstraints || mergeOpts.RowMergePolicy != nil {
+		return doltdb.UnionTableNames(ctx, ourRoot, theirRoot)
+	}
+
+	ancAM, err := ancRoot.TableAddressMap(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	theirAM, err := theirRoot.TableAddressMap(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	ourAM, err := ourRoot.TableAddressMap(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	seen := make(map[doltdb.TableName]struct{})
+	var inOurs []doltdb.TableName
+	var onlyInTheirs []doltdb.TableName
+
+	for d, err := range diff.DiffAddressMaps(ctx, ancAM, theirAM) {
+		if err != nil {
+			return nil, err
+		}
+
+		name, ok := doltdb.DecodeTableNameFromSerialization(d.Key)
+		if !ok {
+			continue
+		}
+
+		ourHash, err := ourAM.Get(ctx, d.Key)
+		if err != nil {
+			return nil, err
+		}
+
+		existsInOurs := !ourHash.IsEmpty()
+		if d.Type == tree.RemovedDiff && !existsInOurs {
+			continue
+		}
+
+		seen[name] = struct{}{}
+		if existsInOurs {
+			inOurs = append(inOurs, name)
+		} else {
+			onlyInTheirs = append(onlyInTheirs, name)
+		}
+	}
+
+	var virtualConflicted conflictedCells
+	switch a := ancestor.(type) {
+	case virtualMergeBase:
+		virtualConflicted = a.conflicted
+	case rekeyedMergeBase:
+		virtualConflicted = a.conflicted
+	}
+
+	if len(virtualConflicted) > 0 {
+		var extra []doltdb.TableName
+		for name, rows := range virtualConflicted {
+			if len(rows) == 0 {
+				continue
+			}
+
+			if _, ok := seen[name]; ok {
+				continue
+			}
+
+			extra = append(extra, name)
+		}
+
+		sort.Slice(extra, func(i, j int) bool {
+			return extra[i].Less(extra[j])
+		})
+
+		for _, name := range extra {
+			existsInOurs, err := ourRoot.HasTable(ctx, name)
+			if err != nil {
+				return nil, err
+			}
+
+			if existsInOurs {
+				seen[name] = struct{}{}
+				inOurs = append(inOurs, name)
+				continue
+			}
+
+			existsInTheirs, err := theirRoot.HasTable(ctx, name)
+			if err != nil {
+				return nil, err
+			}
+
+			if existsInTheirs {
+				seen[name] = struct{}{}
+				onlyInTheirs = append(onlyInTheirs, name)
+			}
+		}
+	}
+
+	err = ourRoot.IterRootObjects(ctx, func(name doltdb.TableName, _ doltdb.RootObject) (bool, error) {
+		if _, ok := seen[name]; !ok {
+			seen[name] = struct{}{}
+			inOurs = append(inOurs, name)
+		}
+		return false, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	err = theirRoot.IterRootObjects(ctx, func(name doltdb.TableName, _ doltdb.RootObject) (bool, error) {
+		if _, ok := seen[name]; !ok {
+			seen[name] = struct{}{}
+			onlyInTheirs = append(onlyInTheirs, name)
+		}
+		return false, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return append(inOurs, onlyInTheirs...), nil
+}
+
+// recordChangedForeignKeyStats marks any table whose declared foreign keys changed between |ourRoot|
+// and |mergedFKColl| as TableModified in |tblToStats|, so callers such as cherry-pick and revert
+// stage foreign-key-only changes even when the table's own chunk hash did not change.
+func recordChangedForeignKeyStats(
+	ctx context.Context,
+	ourRoot doltdb.RootValue,
+	mergedFKColl *doltdb.ForeignKeyCollection,
+	tblToStats map[doltdb.TableName]*MergeStats,
+) error {
+	ourFKColl, err := ourRoot.GetForeignKeyCollection(ctx)
+	if err != nil {
+		return err
+	}
+
+	checked := make(map[doltdb.TableName]struct{})
+	checkFKs := func(coll *doltdb.ForeignKeyCollection) {
+		if coll == nil {
+			return
+		}
+
+		for _, fk := range coll.AllKeys() {
+			folded := fk.TableName.FoldCase()
+			if _, ok := checked[folded]; ok {
+				continue
+			}
+
+			checked[folded] = struct{}{}
+			ourDeclared, _ := ourFKColl.KeysForTable(fk.TableName)
+			mergedDeclared, _ := mergedFKColl.KeysForTable(fk.TableName)
+			if foreignKeySlicesDeepEqual(ourDeclared, mergedDeclared) {
+				continue
+			}
+
+			if existing, ok := tblToStats[fk.TableName]; !ok || existing.Operation == TableUnmodified {
+				tblToStats[fk.TableName] = &MergeStats{Operation: TableModified}
+			}
+		}
+	}
+
+	checkFKs(ourFKColl)
+	checkFKs(mergedFKColl)
+	return nil
+}
+
+func foreignKeySlicesDeepEqual(a, b []doltdb.ForeignKey) bool {
+	if len(a) != len(b) {
+		return false
+	}
+
+	for i := range a {
+		if !a[i].DeepEquals(b[i]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// populates tblToStats with violation statistics for tables that were modified/added during the merge
+// or had foreign key violations added by AddForeignKeyViolations.
+func getConstraintViolationStats(ctx context.Context, root doltdb.RootValue, tblToStats map[doltdb.TableName]*MergeStats, violatedTables *doltdb.TableNameSet) error {
+	if violatedTables != nil {
+		for _, tblName := range violatedTables.AsSlice() {
+			if _, ok := tblToStats[tblName]; !ok {
+				tblToStats[tblName] = &MergeStats{Operation: TableUnmodified}
+			}
+		}
+	}
+
 	for tblName, stats := range tblToStats {
+		if stats.Operation == TableRemoved {
+			continue
+		}
+
+		if stats.Operation == TableUnmodified && (violatedTables == nil || !violatedTables.Contains(tblName)) {
+			continue
+		}
+
 		tbl, ok, err := root.GetTable(ctx, tblName)
 		if err != nil {
 			return err
 		}
+
 		if ok {
 			n, err := tbl.NumConstraintViolations(ctx)
 			if err != nil {
 				return err
 			}
+
 			stats.ConstraintViolations = int(n)
 		}
 	}
+
 	return nil
 }
 
@@ -425,60 +666,101 @@ type ArtifactStatus struct {
 
 // MergeWouldStompChanges returns list of table names that are stomped and the diffs map between head and working set.
 func MergeWouldStompChanges(ctx context.Context, roots doltdb.Roots, mergeCommit *doltdb.Commit) ([]doltdb.TableName, map[doltdb.TableName]hash.Hash, error) {
+	headRootHash, err := roots.Head.HashOf()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	workingRootHash, err := roots.Working.HashOf()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if headRootHash == workingRootHash {
+		return []doltdb.TableName{}, map[doltdb.TableName]hash.Hash{}, nil
+	}
+
+	headWorkingDiffs := make(map[doltdb.TableName]hash.Hash)
+	headDirtyHashes := make(map[doltdb.TableName]hash.Hash)
+
+	for d, err := range diff.DiffTableAddresses(ctx, roots.Head, roots.Working) {
+		if err != nil {
+			return nil, nil, err
+		}
+
+		headWorkingDiffs[d.Name] = d.To
+		headDirtyHashes[d.Name] = d.From
+	}
+
+	// Include any Doltgres root objects that differ between Head and Working.
+	headRootObjs := make(map[doltdb.TableName]hash.Hash)
+	err = roots.Head.IterRootObjects(ctx, func(name doltdb.TableName, obj doltdb.RootObject) (bool, error) {
+		h, err := obj.HashOf(ctx)
+		if err != nil {
+			return true, err
+		}
+
+		headRootObjs[name] = h
+		return false, nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	workingRootObjs := make(map[doltdb.TableName]hash.Hash)
+	err = roots.Working.IterRootObjects(ctx, func(name doltdb.TableName, obj doltdb.RootObject) (bool, error) {
+		h, err := obj.HashOf(ctx)
+		if err != nil {
+			return true, err
+		}
+
+		workingRootObjs[name] = h
+		return false, nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	for name, hh := range headRootObjs {
+		if wh, ok := workingRootObjs[name]; ok {
+			if wh != hh {
+				headWorkingDiffs[name] = wh
+				headDirtyHashes[name] = hh
+			}
+		} else {
+			headWorkingDiffs[name] = hash.Hash{}
+			headDirtyHashes[name] = hh
+		}
+	}
+
+	for name, wh := range workingRootObjs {
+		if _, ok := headRootObjs[name]; !ok {
+			headWorkingDiffs[name] = wh
+			headDirtyHashes[name] = hash.Hash{}
+		}
+	}
+
+	if len(headWorkingDiffs) == 0 {
+		return []doltdb.TableName{}, headWorkingDiffs, nil
+	}
+
 	mergeRoot, err := mergeCommit.GetRootValue(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	headTableHashes, err := doltdb.MapTableHashes(ctx, roots.Head)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	workingTableHashes, err := doltdb.MapTableHashes(ctx, roots.Working)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	mergeTableHashes, err := doltdb.MapTableHashes(ctx, mergeRoot)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	headWorkingDiffs := diffTableHashes(headTableHashes, workingTableHashes)
-	mergedHeadDiffs := diffTableHashes(headTableHashes, mergeTableHashes)
-
 	stompedTables := make([]doltdb.TableName, 0, len(headWorkingDiffs))
 	for tName := range headWorkingDiffs {
-		if _, ok := mergedHeadDiffs[tName]; ok {
+		mergeHash, _, err := mergeRoot.GetTableHash(ctx, tName)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		if mergeHash != headDirtyHashes[tName] {
 			// even if the working changes match the merge changes, don't allow (matches git behavior).
 			stompedTables = append(stompedTables, tName)
 		}
 	}
 
 	return stompedTables, headWorkingDiffs, nil
-}
-
-func diffTableHashes(headTableHashes, otherTableHashes map[doltdb.TableName]hash.Hash) map[doltdb.TableName]hash.Hash {
-	diffs := make(map[doltdb.TableName]hash.Hash)
-	for tName, hh := range headTableHashes {
-		if h, ok := otherTableHashes[tName]; ok {
-			if h != hh {
-				// modification
-				diffs[tName] = h
-			}
-		} else {
-			// deletion
-			diffs[tName] = hash.Hash{}
-		}
-	}
-
-	for tName, h := range otherTableHashes {
-		if _, ok := headTableHashes[tName]; !ok {
-			// addition
-			diffs[tName] = h
-		}
-	}
-
-	return diffs
 }
