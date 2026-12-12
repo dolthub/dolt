@@ -427,7 +427,8 @@ func (tx *DoltTransaction) commitHeads(
 				}
 			}
 
-			if err := tx.validateWorkingSetForCommit(ctx, existing, ws, ff); err != nil {
+			force := change.commit != nil && change.commit.Force
+			if err := tx.validateWorkingSetForCommit(ctx, existing, ws, ff, force); err != nil {
 				return nil, nil, err
 			}
 
@@ -650,13 +651,14 @@ const (
 // inside the transaction, or a result of a transaction merge) that transaction
 // will be rolled back.
 // TODO: should this validate staged as well?
-func (tx *DoltTransaction) validateWorkingSetForCommit(ctx *sql.Context, existing, workingSet *doltdb.WorkingSet, isFf ffMerge) error {
+func (tx *DoltTransaction) validateWorkingSetForCommit(ctx *sql.Context, existing, workingSet *doltdb.WorkingSet, isFf ffMerge, force bool) error {
 	forceTransactionCommit, err := ctx.GetSessionVariable(ctx, ForceTransactionCommit)
 	if err != nil {
 		return err
 	}
 
-	if isFf && forceTransactionCommit.(int8) == 1 {
+	forceCommit := force || forceTransactionCommit.(int8) == 1
+	if isFf == isFfMerge && forceCommit {
 		return nil
 	}
 
@@ -697,8 +699,8 @@ func (tx *DoltTransaction) validateWorkingSetForCommit(ctx *sql.Context, existin
 		}
 
 		// If there were conflicts before merge with the persisted working set, whether we allow it to be committed is a
-		// session setting
-		if !(allowCommitConflicts.(int8) == 1 || forceTransactionCommit.(int8) == 1) {
+		// session setting or per-commit --force flag.
+		if !(allowCommitConflicts.(int8) == 1 || forceCommit) {
 			rollbackErr := tx.rollback(ctx)
 			if rollbackErr != nil {
 				return rollbackErr
@@ -727,7 +729,7 @@ func (tx *DoltTransaction) validateWorkingSetForCommit(ctx *sql.Context, existin
 
 		// TODO: We need to add more granularity in terms of what types of constraint violations can be committed. For example,
 		// in the case of foreign_key_checks=0 you should be able to commit foreign key violations.
-		if forceTransactionCommit.(int8) != 1 {
+		if !forceCommit {
 			var messageBuilder strings.Builder
 			for tableIndex, tableName := range tablesWithViolations {
 				table, _, err := workingRoot.GetTable(ctx, tableName)

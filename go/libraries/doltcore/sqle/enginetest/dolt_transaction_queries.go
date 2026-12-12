@@ -4880,6 +4880,18 @@ var MultiDbTransactionTests = []queries.ScriptTest{
 			},
 			{
 				Query:    "select * from `db1/b1`.t1 as of 'HEAD'",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "select count(*) from `db1/b1`.dolt_log where message = 'Transaction commit'",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "commit",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "select * from `db1/b1`.t1 as of 'HEAD'",
 				Expected: []sql.Row{{1}},
 			},
 			{
@@ -4889,10 +4901,6 @@ var MultiDbTransactionTests = []queries.ScriptTest{
 			{
 				Query:          "call dolt_commit('-am', 'still no changes')",
 				ExpectedErrStr: "nothing to commit",
-			},
-			{
-				Query:    "commit",
-				Expected: []sql.Row{},
 			},
 			{
 				Query:    "select count(*) from `db1/b1`.dolt_log where message = 'Transaction commit'",
@@ -5153,6 +5161,598 @@ var MultiDbTransactionTests = []queries.ScriptTest{
 			{
 				Query:          "commit",
 				ExpectedErrStr: "Cannot atomically commit changes to more than one database",
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/12533
+		Name: "dolt_commit commits target branch head and persists other dirty working sets",
+		SetUpScript: []string{
+			"create table t (id int primary key, v varchar(20));",
+			"insert into t values (1, 'a');",
+			"call dolt_commit('-Am', 'c1');",
+			"call dolt_branch('b2');",
+			"call dolt_checkout('b2');",
+			"insert into t values (9, 'pre');",
+			"call dolt_add('.');",
+			"insert into t values (10, 'unstaged');",
+			"call dolt_checkout('main');",
+			"start transaction;",
+			"insert into t values (3, 'main-txn');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				// --branch commits b2's pre-staged changes to HEAD and persists main's dirty working set atomically.
+				Query:    "call dolt_commit('--branch', 'b2', '-m', 'commit b2 via --branch');",
+				Expected: []sql.Row{{doltCommit}},
+			},
+			{
+				Query:    "select id from `mydb/b2`.t as of 'HEAD' order by id;",
+				Expected: []sql.Row{{1}, {9}},
+			},
+			{
+				Query:    "select id from `mydb/b2`.t order by id;",
+				Expected: []sql.Row{{1}, {9}, {10}},
+			},
+			{
+				Query:    "select message from `mydb/b2`.dolt_log limit 1;",
+				Expected: []sql.Row{{"commit b2 via --branch"}},
+			},
+			{
+				Query:    "select id from t as of 'HEAD' order by id;",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "select id from t order by id;",
+				Expected: []sql.Row{{1}, {3}},
+			},
+			{
+				// Write on main, checkout b2 (which has unstaged row 10), and dolt_commit -am on b2.
+				Query:    "start transaction;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "insert into t values (4, 'main-txn-2');",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "call dolt_checkout('b2');",
+				Expected: []sql.Row{{0, "Switched to branch 'b2'"}},
+			},
+			{
+				Query:    "call dolt_commit('-am', 'commit b2 checked out');",
+				Expected: []sql.Row{{doltCommit}},
+			},
+			{
+				Query:    "select id from `mydb/b2`.t as of 'HEAD' order by id;",
+				Expected: []sql.Row{{1}, {9}, {10}},
+			},
+			{
+				Query:    "select id from `mydb/main`.t as of 'HEAD' order by id;",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "select id from `mydb/main`.t order by id;",
+				Expected: []sql.Row{{1}, {3}, {4}},
+			},
+			{
+				// Both main and b2 are dirty in the same transaction: dolt_commit on checked out b2 commits b2's
+				// HEAD and persists main's working set.
+				Query:    "start transaction;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "insert into `mydb/main`.t values (5, 'main-txn-3');",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "insert into t values (11, 'b2-txn');",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "call dolt_commit('-am', 'commit b2 both dirty');",
+				Expected: []sql.Row{{doltCommit}},
+			},
+			{
+				Query:    "select id from `mydb/b2`.t as of 'HEAD' order by id;",
+				Expected: []sql.Row{{1}, {9}, {10}, {11}},
+			},
+			{
+				Query:    "select id from `mydb/main`.t as of 'HEAD' order by id;",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "select id from `mydb/main`.t order by id;",
+				Expected: []sql.Row{{1}, {3}, {4}, {5}},
+			},
+			{
+				// --allow-empty on clean b2 while main is dirty commits b2's empty commit and persists main's working set.
+				Query:    "start transaction;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "insert into `mydb/main`.t values (6, 'main-txn-4');",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "call dolt_commit('--allow-empty', '-m', 'empty b2');",
+				Expected: []sql.Row{{doltCommit}},
+			},
+			{
+				Query:    "select message from `mydb/b2`.dolt_log limit 1;",
+				Expected: []sql.Row{{"empty b2"}},
+			},
+			{
+				Query:    "select id from `mydb/main`.t as of 'HEAD' order by id;",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "select id from `mydb/main`.t order by id;",
+				Expected: []sql.Row{{1}, {3}, {4}, {5}, {6}},
+			},
+			{
+				// --amend on clean b2 while main is dirty amends b2 and persists main's working set.
+				Query:    "start transaction;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "insert into `mydb/main`.t values (7, 'main-txn-5');",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "call dolt_commit('--amend', '-m', 'amended b2');",
+				Expected: []sql.Row{{doltCommit}},
+			},
+			{
+				Query:    "select message from `mydb/b2`.dolt_log limit 1;",
+				Expected: []sql.Row{{"amended b2"}},
+			},
+			{
+				Query:    "select id from `mydb/main`.t as of 'HEAD' order by id;",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "select id from `mydb/main`.t order by id;",
+				Expected: []sql.Row{{1}, {3}, {4}, {5}, {6}, {7}},
+			},
+			{
+				// --skip-empty on clean b2 while main is dirty persists main's working set without creating a commit.
+				Query:    "start transaction;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "insert into `mydb/main`.t values (8, 'main-txn-6');",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "call dolt_commit('--skip-empty', '-m', 'skip b2');",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "select message from `mydb/b2`.dolt_log limit 1;",
+				Expected: []sql.Row{{"amended b2"}},
+			},
+			{
+				Query:    "select id from `mydb/main`.t as of 'HEAD' order by id;",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "select id from `mydb/main`.t order by id;",
+				Expected: []sql.Row{{1}, {3}, {4}, {5}, {6}, {7}, {8}},
+			},
+			{
+				// --branch targets main while b2 is dirty: commits main's HEAD and persists b2's working set.
+				Query:    "start transaction;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "insert into t values (12, 'b2-txn-2');",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "call dolt_commit('--branch', 'main', '-am', 'commit main via --branch');",
+				Expected: []sql.Row{{doltCommit}},
+			},
+			{
+				Query:    "select id from `mydb/main`.t as of 'HEAD' order by id;",
+				Expected: []sql.Row{{1}, {3}, {4}, {5}, {6}, {7}, {8}},
+			},
+			{
+				Query:    "select id from `mydb/b2`.t as of 'HEAD' order by id;",
+				Expected: []sql.Row{{1}, {9}, {10}, {11}},
+			},
+			{
+				Query:    "select id from `mydb/b2`.t order by id;",
+				Expected: []sql.Row{{1}, {9}, {10}, {11}, {12}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/12533
+		Name: "dolt_commit refuses when another database holds transaction writes",
+		SetUpScript: []string{
+			"create table t (id int primary key, v varchar(20));",
+			"insert into t values (1, 'a');",
+			"call dolt_commit('-Am', 'c1');",
+			"insert into t values (9, 'pre');",
+			"call dolt_add('.');",
+			"create database db2;",
+			"create table db2.t (id int primary key, v varchar(20));",
+			"use db2;",
+			"call dolt_commit('-Am', 'c1');",
+			"use mydb;",
+			"start transaction;",
+			"insert into db2.t values (3, 'other-txn');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "call dolt_commit('-m', 'commit mydb');",
+				ExpectedErrStr: "Cannot atomically commit changes to more than one database",
+			},
+			{
+				Query:          "call dolt_commit('--allow-empty', '-m', 'empty mydb');",
+				ExpectedErrStr: "Cannot atomically commit changes to more than one database",
+			},
+			{
+				Query:    "commit;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "select id from db2.t order by id;",
+				Expected: []sql.Row{{3}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/12533
+		Name: "dolt_commit --branch succeeds when only target branch holds transaction writes",
+		SetUpScript: []string{
+			"create table t (id int primary key, v varchar(20));",
+			"insert into t values (1, 'a');",
+			"call dolt_commit('-Am', 'c1');",
+			"call dolt_branch('b2');",
+			"start transaction;",
+			"insert into `mydb/b2`.t values (3, 'target-txn');",
+			"call dolt_commit('--branch', 'b2', '-am', 'commit b2');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select id from `mydb/b2`.t as of 'HEAD' order by id;",
+				Expected: []sql.Row{{1}, {3}},
+			},
+			{
+				Query:    "select message from `mydb/b2`.dolt_log limit 1;",
+				Expected: []sql.Row{{"commit b2"}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/12533
+		Name: "dolt_commit on clean target branch leaves transaction open on error and commits working set with --skip-empty",
+		SetUpScript: []string{
+			"create table t (id int primary key, v varchar(20));",
+			"insert into t values (1, 'a');",
+			"call dolt_commit('-Am', 'c1');",
+			"call dolt_branch('b2');",
+			"start transaction;",
+			"insert into t values (3, 'main-txn');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "call dolt_commit('--branch', 'b2', '-m', 'commit b2');",
+				ExpectedErrStr: "nothing to commit",
+			},
+			{
+				Query:    "call dolt_checkout('b2');",
+				Expected: []sql.Row{{0, "Switched to branch 'b2'"}},
+			},
+			{
+				Query:          "call dolt_commit('-m', 'commit b2');",
+				ExpectedErrStr: "nothing to commit",
+			},
+			{
+				Query:          "call dolt_commit('-am', 'commit b2');",
+				ExpectedErrStr: "nothing to commit",
+			},
+			{
+				// Rejected dolt_commit calls must leave the transaction open and uncommitted.
+				Query:    "rollback;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "call dolt_checkout('main');",
+				Expected: []sql.Row{{0, "Switched to branch 'main'"}},
+			},
+			{
+				Query:    "select id from t order by id;",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "start transaction;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "insert into t values (4, 'main-txn-2');",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "call dolt_commit('--branch', 'b2', '--skip-empty', '-m', 'skip b2');",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "select id from t as of 'HEAD' order by id;",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "select id from t order by id;",
+				Expected: []sql.Row{{1}, {4}},
+			},
+			{
+				Query:    "select count(*) from `mydb/b2`.dolt_log where message = 'skip b2';",
+				Expected: []sql.Row{{0}},
+			},
+		},
+	},
+	{
+		Name: "dolt_commit --force does not set dolt_force_transaction_commit session variable",
+		SetUpScript: []string{
+			"create table t (id int primary key, v varchar(20));",
+			"insert into t values (1, 'a');",
+			"call dolt_commit('-Am', 'c1');",
+			"call dolt_branch('b2');",
+			"call dolt_branch('b3');",
+			"update t set v = 'main' where id = 1;",
+			"call dolt_commit('-am', 'main update');",
+			"call dolt_checkout('b3');",
+			"update t set v = 'b3' where id = 1;",
+			"call dolt_commit('-am', 'b3 update');",
+			"call dolt_checkout('b2');",
+			"update t set v = 'b2' where id = 1;",
+			"call dolt_commit('-am', 'b2 update');",
+			"set autocommit = 0;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select @@dolt_force_transaction_commit;",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "call dolt_merge('main');",
+				Expected: []sql.Row{{"", 0, 1, "conflicts found"}},
+			},
+			{
+				Query:    "call dolt_commit('-am', 'force commit with conflicts', '--force');",
+				Expected: []sql.Row{{doltCommit}},
+			},
+			{
+				Query:    "select @@dolt_force_transaction_commit;",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				// Introducing a new conflict in a subsequent transaction must still fail on commit
+				// because dolt_force_transaction_commit was not left enabled on the session.
+				Query:    "call dolt_checkout('b3');",
+				Expected: []sql.Row{{0, "Switched to branch 'b3'"}},
+			},
+			{
+				Query:    "call dolt_merge('main');",
+				Expected: []sql.Row{{"", 0, 1, "conflicts found"}},
+			},
+			{
+				Query:          "commit;",
+				ExpectedErrStr: "Merge conflict detected, transaction rolled back. Merge conflicts must be resolved using the dolt_conflicts and dolt_schema_conflicts tables before committing a transaction. To commit transactions with merge conflicts, set @@dolt_allow_commit_conflicts = 1",
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/12533
+		Name: "dolt_commit with dolt_multi_branch_commit persists other dirty working sets alongside target commit",
+		SetUpScript: []string{
+			"create table t (id int primary key, v varchar(20));",
+			"insert into t values (1, 'a');",
+			"call dolt_commit('-Am', 'c1');",
+			"call dolt_branch('b2');",
+			"call dolt_checkout('b2');",
+			"insert into t values (9, 'pre-staged');",
+			"call dolt_add('.');",
+			"call dolt_checkout('main');",
+			"set @@dolt_multi_branch_commit = 1;",
+			"start transaction;",
+			"insert into t values (3, 'main-txn');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				// --branch targets only b2 for the Dolt commit and persists main's dirty working set atomically.
+				Query:    "call dolt_commit('--branch', 'b2', '-m', 'commit b2 via --branch');",
+				Expected: []sql.Row{{doltCommit}},
+			},
+			{
+				Query:    "select id from `mydb/b2`.t as of 'HEAD' order by id;",
+				Expected: []sql.Row{{1}, {9}},
+			},
+			{
+				Query:    "select message from `mydb/b2`.dolt_log limit 1;",
+				Expected: []sql.Row{{"commit b2 via --branch"}},
+			},
+			{
+				Query:    "select id from t as of 'HEAD' order by id;",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "select id from t order by id;",
+				Expected: []sql.Row{{1}, {3}},
+			},
+			{
+				// Checked-out branch b2 with pre-existing staged changes while main holds unstaged writes.
+				Query:            "call dolt_checkout('b2');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "insert into t values (11, 'b2-staged');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "call dolt_add('.');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "call dolt_checkout('main');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "start transaction;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:            "insert into t values (4, 'main-txn-2');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "call dolt_checkout('b2');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "call dolt_commit('-m', 'commit b2 checked out');",
+				Expected: []sql.Row{{doltCommit}},
+			},
+			{
+				Query:    "select id from `mydb/b2`.t as of 'HEAD' order by id;",
+				Expected: []sql.Row{{1}, {9}, {11}},
+			},
+			{
+				Query:    "select message from `mydb/b2`.dolt_log limit 1;",
+				Expected: []sql.Row{{"commit b2 checked out"}},
+			},
+			{
+				Query:    "select id from `mydb/main`.t as of 'HEAD' order by id;",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "select id from `mydb/main`.t order by id;",
+				Expected: []sql.Row{{1}, {3}, {4}},
+			},
+			{
+				// -am commits both b2 (pre-existing unstaged) and main (in-transaction unstaged).
+				Query:            "insert into t values (12, 'b2-unstaged');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "call dolt_checkout('main');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "start transaction;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:            "insert into t values (5, 'main-txn-3');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "call dolt_checkout('b2');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "call dolt_commit('-am', 'commit both');",
+				Expected: []sql.Row{{doltCommit}, {doltCommit}},
+			},
+			{
+				Query:    "select id from `mydb/b2`.t as of 'HEAD' order by id;",
+				Expected: []sql.Row{{1}, {9}, {11}, {12}},
+			},
+			{
+				Query:    "select id from `mydb/main`.t as of 'HEAD' order by id;",
+				Expected: []sql.Row{{1}, {3}, {4}, {5}},
+			},
+			{
+				// --branch --allow-empty commits only b2 and persists main's working set.
+				Query:            "call dolt_checkout('main');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "start transaction;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:            "insert into t values (6, 'main-txn-4');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "call dolt_commit('--branch', 'b2', '--allow-empty', '-m', 'empty b2');",
+				Expected: []sql.Row{{doltCommit}},
+			},
+			{
+				Query:    "select message from `mydb/b2`.dolt_log limit 1;",
+				Expected: []sql.Row{{"empty b2"}},
+			},
+			{
+				Query:    "select id from `mydb/main`.t as of 'HEAD' order by id;",
+				Expected: []sql.Row{{1}, {3}, {4}, {5}},
+			},
+			{
+				Query:    "select id from `mydb/main`.t order by id;",
+				Expected: []sql.Row{{1}, {3}, {4}, {5}, {6}},
+			},
+			{
+				// --branch --skip-empty on clean b2 persists main's dirty working set without creating a commit.
+				Query:    "start transaction;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:            "insert into t values (7, 'main-txn-5');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "call dolt_commit('--branch', 'b2', '--skip-empty', '-m', 'skip b2');",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "select message from `mydb/b2`.dolt_log limit 1;",
+				Expected: []sql.Row{{"empty b2"}},
+			},
+			{
+				Query:    "select id from `mydb/main`.t as of 'HEAD' order by id;",
+				Expected: []sql.Row{{1}, {3}, {4}, {5}},
+			},
+			{
+				Query:    "select id from `mydb/main`.t order by id;",
+				Expected: []sql.Row{{1}, {3}, {4}, {5}, {6}, {7}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/12533
+		Name: "dolt_commit with dolt_multi_branch_commit still rejects dirty changes in another database",
+		SetUpScript: []string{
+			"create table t (id int primary key, v varchar(20));",
+			"insert into t values (1, 'a');",
+			"call dolt_commit('-Am', 'c1');",
+			"call dolt_branch('b2');",
+			"create database db2;",
+			"create table db2.t (id int primary key, v varchar(20));",
+			"use db2;",
+			"call dolt_commit('-Am', 'c1');",
+			"use mydb;",
+			"set @@dolt_multi_branch_commit = 1;",
+			"start transaction;",
+			"insert into db2.t values (3, 'other-txn');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "call dolt_commit('--branch', 'b2', '--allow-empty', '-m', 'fail');",
+				ExpectedErrStr: "Cannot atomically commit changes to more than one database",
+			},
+			{
+				Query:          "call dolt_commit('--allow-empty', '-m', 'fail');",
+				ExpectedErrStr: "Cannot atomically commit changes to more than one database",
+			},
+			{
+				Query:    "commit;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "select id from db2.t order by id;",
+				Expected: []sql.Row{{3}},
 			},
 		},
 	},

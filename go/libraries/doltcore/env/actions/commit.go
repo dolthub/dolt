@@ -191,7 +191,13 @@ func GetCommitStaged(
 		return nil, err
 	}
 
-	return db.NewPendingCommit(ctx, roots, mergeParents, amendedCommit, commitMeta)
+	pending, err := db.NewPendingCommit(ctx, roots, mergeParents, amendedCommit, commitMeta)
+	if err != nil {
+		return nil, err
+	}
+
+	pending.Force = props.Force
+	return pending, nil
 }
 
 // runCommitVerification runs the commit verification tests for the given test groups.
