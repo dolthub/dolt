@@ -28,10 +28,10 @@ import (
 	"github.com/dolthub/dolt/go/store/val"
 )
 
-var ErrPrimaryKeySetChanged = errors.New("primary key set changed")
-
 type DiffStatProgress struct {
 	Adds, Removes, Changes, CellChanges, NewRowSize, OldRowSize, NewCellSize, OldCellSize uint64
+	// Unmatched reports why a primary key change left rows unmatched.
+	Unmatched UnmatchedFlags
 }
 
 type prollyReporter func(ctx context.Context, vMapping val.OrdinalMapping, fromD, toD *val.TupleDesc, change tree.Diff, ch chan<- DiffStatProgress) error
@@ -49,29 +49,22 @@ func Stat(ctx context.Context, ch chan DiffStatProgress, from, to durable.Index,
 	}
 	ch <- DiffStatProgress{OldRowSize: fc, NewRowSize: tc}
 
-	fk, tk := schema.IsKeyless(fromSch), schema.IsKeyless(toSch)
-	var keyless bool
-	if fk && tk {
-		keyless = true
-	} else if fk != tk {
+	if schema.IsKeyless(fromSch) != schema.IsKeyless(toSch) {
 		return fmt.Errorf("cannot perform a diff between keyless and keyed schema")
 	}
 
-	return diffProllyTrees(ctx, ch, keyless, from, to, fromSch, toSch)
+	return statIndexes(ctx, ch, from, to, fromSch, toSch)
 }
 
 // StatForTableDelta pushes diff stat progress messages for the table delta given to the channel given
 func StatForTableDelta(ctx context.Context, ch chan DiffStatProgress, td TableDelta) error {
 	// Check for root objects first, as they're handled differently
 	if td.FromRootObject != nil && td.ToRootObject != nil {
-		ch <- DiffStatProgress{Changes: 1}
-		return nil
+		return sendProgress(ctx, ch, DiffStatProgress{Changes: 1})
 	} else if td.FromRootObject == nil && td.ToRootObject != nil {
-		ch <- DiffStatProgress{Adds: 1}
-		return nil
+		return sendProgress(ctx, ch, DiffStatProgress{Adds: 1})
 	} else if td.FromRootObject != nil && td.ToRootObject == nil {
-		ch <- DiffStatProgress{Removes: 1}
-		return nil
+		return sendProgress(ctx, ch, DiffStatProgress{Removes: 1})
 	}
 
 	fromSch, toSch, err := td.GetSchemas(ctx)
@@ -79,24 +72,45 @@ func StatForTableDelta(ctx context.Context, ch chan DiffStatProgress, td TableDe
 		return errhand.BuildDError("cannot retrieve schema for table %s", td.ToName).AddCause(err).Build()
 	}
 
-	if schema.ComparePrimaryKeys(fromSch, toSch) == schema.PrimaryKeysDiffer {
-		return fmt.Errorf("failed to compute diff stat for table %s: %w", td.CurName(), ErrPrimaryKeySetChanged)
-	}
-
-	keyless, err := td.IsKeyless(ctx)
-	if err != nil {
-		return err
-	}
-
 	fromRows, toRows, err := td.GetRowData(ctx)
 	if err != nil {
 		return err
 	}
 
-	return diffProllyTrees(ctx, ch, keyless, fromRows, toRows, fromSch, toSch)
+	if fromRows != nil && toRows != nil {
+		origFromSch, origToSch := fromSch, toSch
+		var fromUnmatched, toUnmatched durable.Index
+		var unmatched UnmatchedFlags
+		fromRows, toRows, fromUnmatched, toUnmatched, fromSch, toSch, unmatched, err = rekeyPrimaryIndexes(ctx, fromRows, toRows, fromSch, toSch)
+		if err != nil {
+			return fmt.Errorf("failed to compute diff stat for table %s: %w", td.CurName(), err)
+		}
+		if unmatched != UnmatchedNone {
+			if err := sendProgress(ctx, ch, DiffStatProgress{Unmatched: unmatched}); err != nil {
+				return err
+			}
+		}
+		if fromUnmatched != nil {
+			if err := statIndexes(ctx, ch, fromUnmatched, nil, origFromSch, schema.EmptySchema); err != nil {
+				return err
+			}
+		}
+		if toUnmatched != nil {
+			if err := statIndexes(ctx, ch, nil, toUnmatched, schema.EmptySchema, origToSch); err != nil {
+				return err
+			}
+		}
+	}
+
+	if fromRows == nil && toRows == nil {
+		return nil
+	}
+	return statIndexes(ctx, ch, fromRows, toRows, fromSch, toSch)
 }
 
-func diffProllyTrees(ctx context.Context, ch chan DiffStatProgress, keyless bool, from, to durable.Index, fromSch, toSch schema.Schema) error {
+// statIndexes streams diff stat progress for |from| and |to| on |ch|. Either
+// index may be nil to report one side as pure additions or removals.
+func statIndexes(ctx context.Context, ch chan DiffStatProgress, from, to durable.Index, fromSch, toSch schema.Schema) error {
 	_, vMapping, err := schema.MapSchemaBasedOnTagAndName(fromSch, toSch)
 	if err != nil {
 		return err
@@ -119,35 +133,11 @@ func diffProllyTrees(ctx context.Context, ch chan DiffStatProgress, keyless bool
 	_, fVD := f.Descriptors()
 	_, tVD := t.Descriptors()
 
-	var rpr prollyReporter
-	if keyless {
+	rpr := reportPkChanges
+	if isKeyless(from, to, fromSch, toSch) {
 		rpr = reportKeylessChanges
-	} else {
-		var fc uint64
-		if from != nil {
-			fc, err = from.Count()
-			if err != nil {
-				return err
-			}
-		}
-
-		cfc := uint64(len(fromSch.GetAllCols().GetColumns())) * fc
-		var tc uint64
-		if to != nil {
-			tc, err = to.Count()
-			if err != nil {
-				return err
-			}
-		}
-
-		ctc := uint64(len(toSch.GetAllCols().GetColumns())) * tc
-		rpr = reportPkChanges
-		ch <- DiffStatProgress{
-			OldRowSize:  fc,
-			NewRowSize:  tc,
-			OldCellSize: cfc,
-			NewCellSize: ctc,
-		}
+	} else if err := sendSizes(ctx, ch, from, to, fromSch, toSch); err != nil {
+		return err
 	}
 
 	// TODO: Use `vMapping` to determine whether columns have been added or removed. If so, then all rows should
@@ -160,6 +150,53 @@ func diffProllyTrees(ctx context.Context, ch chan DiffStatProgress, keyless bool
 		return err
 	}
 	return nil
+}
+
+// isKeyless reports whether the populated side(s) of |from| and |to| use
+// keyless row storage.
+func isKeyless(from, to durable.Index, fromSch, toSch schema.Schema) bool {
+	if from == nil {
+		return schema.IsKeyless(toSch)
+	}
+	if to == nil {
+		return schema.IsKeyless(fromSch)
+	}
+	return schema.IsKeyless(fromSch) && schema.IsKeyless(toSch)
+}
+
+// sendSizes sends the initial row and cell size fields for keyed indexes
+// |from| and |to| on |ch|.
+func sendSizes(ctx context.Context, ch chan<- DiffStatProgress, from, to durable.Index, fromSch, toSch schema.Schema) error {
+	var fc, tc uint64
+	var err error
+	if from != nil {
+		fc, err = from.Count()
+		if err != nil {
+			return err
+		}
+	}
+	if to != nil {
+		tc, err = to.Count()
+		if err != nil {
+			return err
+		}
+	}
+	return sendProgress(ctx, ch, DiffStatProgress{
+		OldRowSize:  fc,
+		NewRowSize:  tc,
+		OldCellSize: uint64(len(fromSch.GetAllCols().GetColumns())) * fc,
+		NewCellSize: uint64(len(toSch.GetAllCols().GetColumns())) * tc,
+	})
+}
+
+// sendProgress writes |stat| to |ch| unless |ctx| is canceled first.
+func sendProgress(ctx context.Context, ch chan<- DiffStatProgress, stat DiffStatProgress) error {
+	select {
+	case ch <- stat:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func reportPkChanges(ctx context.Context, vMapping val.OrdinalMapping, fromD, toD *val.TupleDesc, change tree.Diff, ch chan<- DiffStatProgress) error {
@@ -179,12 +216,7 @@ func reportPkChanges(ctx context.Context, vMapping val.OrdinalMapping, fromD, to
 	default:
 		return errors.New("unknown change type")
 	}
-	select {
-	case ch <- stat:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return sendProgress(ctx, ch, stat)
 }
 
 func reportKeylessChanges(ctx context.Context, vMapping val.OrdinalMapping, fromD, toD *val.TupleDesc, change tree.Diff, ch chan<- DiffStatProgress) error {
@@ -208,12 +240,7 @@ func reportKeylessChanges(ctx context.Context, vMapping val.OrdinalMapping, from
 	default:
 		return errors.New("unknown change type")
 	}
-	select {
-	case ch <- stat:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return sendProgress(ctx, ch, stat)
 }
 
 // prollyCountCellDiff counts the number of changes columns between two tuples
