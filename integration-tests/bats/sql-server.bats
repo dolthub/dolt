@@ -2410,3 +2410,20 @@ CALL DOLT_COMMIT('-Am', 'update');"
     journal_writer_buff_size_kb=$(( 5 * 1024 ))
     [ "$growth_rate" -lt "$journal_writer_buff_size_kb" ]
 }
+
+# bats test_tags=no_lambda
+@test "sql-server: mysql client renders BIT columns as hex" {
+    skiponwindows "Missing dependencies"
+
+    # See https://github.com/dolthub/dolt/issues/10132
+    cd repo1
+    dolt sql -q "create table test_bit (id int primary key, b BIT(3), b64 BIT(64));"
+    dolt sql -q "insert into test_bit values (1, b'000', b'0'), (2, b'010', 18446744073709551615), (3, b'111', NULL);"
+    dolt commit -Am "create bit table"
+
+    cd ..
+    start_sql_server repo1
+
+    run expect $BATS_TEST_DIRNAME/sql-server-mysql-bit.expect $PORT repo1
+    [ "$status" -eq 0 ]
+}

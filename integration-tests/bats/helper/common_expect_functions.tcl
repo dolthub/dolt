@@ -105,3 +105,11 @@ proc expect_with_defaults_after {output_marker expected_prompt action} {
         eof     { _fail "<<EOF while expecting prompt>>" }
     }
 }
+
+# Waits for the spawned process to exit, failing on timeout.
+proc expect_eof_with_defaults {} {
+    expect {
+        eof     {}
+        timeout { _fail "<<Timeout waiting for EOF>>" }
+    }
+}
