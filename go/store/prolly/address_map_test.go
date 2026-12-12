@@ -17,8 +17,11 @@ package prolly
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"math/rand"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -57,6 +60,191 @@ func TestAddressMap(t *testing.T) {
 			assert.NoError(t, err)
 			assert.Equal(t, p.addr(), act)
 		}
+	})
+}
+
+func TestAddressMapKeyLength(t *testing.T) {
+	ctx := context.Background()
+	ns := tree.NewTestNodeStore()
+	addr, err := ns.Write(ctx, tree.NewEmptyTestNode())
+	require.NoError(t, err)
+
+	t.Run("keys over the limit are refused", func(t *testing.T) {
+		empty, err := NewEmptyAddressMap(ns)
+		require.NoError(t, err)
+		editor := empty.Editor()
+		for _, n := range []int{MaxAddressMapKeyLength + 1, 32 * 1024, 64*1024 + 10, 64*1024 + 11} {
+			name := strings.Repeat("n", n)
+			assert.ErrorIs(t, editor.Add(ctx, name, addr), ErrAddressMapKeyTooLong)
+			assert.ErrorIs(t, editor.Update(ctx, name, addr), ErrAddressMapKeyTooLong)
+		}
+		am, err := editor.Flush(ctx)
+		require.NoError(t, err)
+		cnt, err := am.Count()
+		require.NoError(t, err)
+		assert.Equal(t, 0, cnt)
+	})
+
+	t.Run("many keys at the limit round trip", func(t *testing.T) {
+		empty, err := NewEmptyAddressMap(ns)
+		require.NoError(t, err)
+		editor := empty.Editor()
+		names := make([]string, 64)
+		for i := range names {
+			prefix := fmt.Sprintf("%03d", i)
+			names[i] = prefix + strings.Repeat("n", MaxAddressMapKeyLength-len(prefix))
+			require.NoError(t, editor.Add(ctx, names[i], addr))
+		}
+		am, err := editor.Flush(ctx)
+		require.NoError(t, err)
+		assert.Greater(t, am.Height(), 1)
+		for _, name := range names {
+			act, err := am.Get(ctx, name)
+			require.NoError(t, err)
+			assert.Equal(t, addr, act)
+		}
+	})
+}
+
+func TestAddressMapIterKeyRange(t *testing.T) {
+	ctx := context.Background()
+	ns := tree.NewTestNodeStore()
+	addr, err := ns.Write(ctx, tree.NewEmptyTestNode())
+	require.NoError(t, err)
+
+	t.Run("empty map", func(t *testing.T) {
+		am, err := NewEmptyAddressMap(ns)
+		require.NoError(t, err)
+
+		var got []string
+		err = am.IterKeyRange(ctx, "", "", func(name string, _ hash.Hash) (bool, error) {
+			got = append(got, name)
+			return false, nil
+		})
+		require.NoError(t, err)
+		assert.Empty(t, got)
+
+		err = am.IterKeyRange(ctx, "a", "z", func(name string, _ hash.Hash) (bool, error) {
+			got = append(got, name)
+			return false, nil
+		})
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+
+	t.Run("bounds, early stop, and errors", func(t *testing.T) {
+		empty, err := NewEmptyAddressMap(ns)
+		require.NoError(t, err)
+
+		keys := []string{
+			"\x00r\x00t1",
+			"\x00r1\x00events",
+			"\x00r1\x00state",
+			"\x00r10\x00events",
+			"\x00r10\x00state",
+			"\x00r100\x00events",
+			"\x00\xff\x00tbl",
+			"bare_a",
+			"bare_b",
+			"bare_c",
+		}
+		editor := empty.Editor()
+		for _, k := range keys {
+			require.NoError(t, editor.Add(ctx, k, addr))
+		}
+
+		am, err := editor.Flush(ctx)
+		require.NoError(t, err)
+
+		collect := func(start, stop string) []string {
+			var res []string
+			err := am.IterKeyRange(ctx, start, stop, func(name string, h hash.Hash) (bool, error) {
+				require.Equal(t, addr, h)
+				res = append(res, name)
+				return false, nil
+			})
+			require.NoError(t, err)
+			return res
+		}
+
+		assert.Equal(t, keys, collect("", ""))
+		assert.Equal(t, []string{"\x00r1\x00events", "\x00r1\x00state"}, collect("\x00r1\x00", "\x00r1\x01"))
+		assert.Equal(t, []string{"\x00r10\x00events", "\x00r10\x00state"}, collect("\x00r10\x00", "\x00r10\x01"))
+		assert.Equal(t, []string{"\x00\xff\x00tbl"}, collect("\x00\xff\x00", "\x00\xff\x01"))
+		assert.Equal(t, []string{"bare_a", "bare_b", "bare_c"}, collect("\x01", ""))
+		assert.Equal(t, []string{"\x00r\x00t1", "\x00r1\x00events"}, collect("", "\x00r1\x00state"))
+		assert.Empty(t, collect("\x00r2\x00", "\x00r2\x01"))
+		assert.Empty(t, collect("bare_c", "bare_a"))
+		assert.Empty(t, collect("bare_b", "bare_b"))
+
+		// Early stop must not visit subsequent entries.
+		var stopped []string
+		err = am.IterKeyRange(ctx, "\x01", "", func(name string, _ hash.Hash) (bool, error) {
+			stopped = append(stopped, name)
+			return true, nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"bare_a"}, stopped)
+
+		// Callback errors stop iteration and propagate.
+		sentinel := errors.New("boom")
+		var visited int
+		err = am.IterKeyRange(ctx, "", "", func(_ string, _ hash.Hash) (bool, error) {
+			visited++
+			if visited == 2 {
+				return false, sentinel
+			}
+
+			return false, nil
+		})
+		assert.ErrorIs(t, err, sentinel)
+		assert.Equal(t, 2, visited)
+	})
+
+	t.Run("multi-level tree range scan", func(t *testing.T) {
+		empty, err := NewEmptyAddressMap(ns)
+		require.NoError(t, err)
+
+		editor := empty.Editor()
+		for i := 0; i < 1500; i++ {
+			s := fmt.Sprintf("r%d", i)
+			require.NoError(t, editor.Add(ctx, "\x00"+s+"\x00events", addr))
+			require.NoError(t, editor.Add(ctx, "\x00"+s+"\x00state", addr))
+		}
+
+		require.NoError(t, editor.Add(ctx, "bare_tbl", addr))
+
+		am, err := editor.Flush(ctx)
+		require.NoError(t, err)
+		require.Greater(t, am.Height(), 1)
+
+		for _, s := range []string{"r0", "r1", "r10", "r100", "r999", "r1499"} {
+			var got []string
+			err = am.IterKeyRangeBytes(ctx, []byte("\x00"+s+"\x00"), []byte("\x00"+s+"\x01"), func(name []byte, h hash.Hash) (bool, error) {
+				require.Equal(t, addr, h)
+				got = append(got, string(name))
+				return false, nil
+			})
+			require.NoError(t, err)
+			assert.Equal(t, []string{"\x00" + s + "\x00events", "\x00" + s + "\x00state"}, got)
+		}
+
+		var bare []string
+		err = am.IterKeyRangeBytes(ctx, []byte{1}, nil, func(name []byte, _ hash.Hash) (bool, error) {
+			bare = append(bare, string(name))
+			return false, nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"bare_tbl"}, bare)
+
+		// Start greater than every key in a multi-level tree with an open stop must yield empty.
+		var pastEnd []string
+		err = am.IterKeyRangeBytes(ctx, []byte("zzz_after_all"), nil, func(name []byte, _ hash.Hash) (bool, error) {
+			pastEnd = append(pastEnd, string(name))
+			return false, nil
+		})
+		require.NoError(t, err)
+		assert.Empty(t, pastEnd)
 	})
 }
 

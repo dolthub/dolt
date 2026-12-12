@@ -74,15 +74,14 @@ type SequenceTracker[
 	relationSource doltdb.RelationSource[RelationType]
 }
 
-// currentLockMode returns the effective @@innodb_autoinc_lock_mode stored in global server vars
+// currentLockMode reads @@innodb_autoinc_lock_mode from the owning SQL context.
+// Contexts without an engine use the interleaved default.
 func currentLockMode(ctx context.Context) LockMode {
-	vars := sql.SystemVariables // Plain contexts use the default registry.
-	if sqlCtx, ok := ctx.(*sql.Context); ok {
-		vars = sqlCtx.SystemVariables()
-	}
-	_, i, _ := vars.GetGlobal("innodb_autoinc_lock_mode")
-	if mode, ok := i.(int64); ok {
-		return LockMode(mode)
+	if sqlCtx, ok := ctx.(*sql.Context); ok && sqlCtx.EngineVariables() != nil {
+		_, i, _ := sqlCtx.SystemVariables().GetGlobal("innodb_autoinc_lock_mode")
+		if mode, ok := i.(int64); ok {
+			return LockMode(mode)
+		}
 	}
 	return LockMode_Interleaved
 }
@@ -336,18 +335,62 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) deepSet(ctx *sql.C
 		return relation, nil
 	}
 
-	// Now that we have established the current max for this table, reset the global max accordingly
-	maxAutoInc := newAutoIncVal
-	doltdbs := db.DoltDatabases()
+	maxAutoInc, err := a.stateAcrossOtherBranches(ctx, relationName, ws, newAutoIncVal, db.DoltDatabases()...)
+	if err != nil {
+		return newRelation, err
+	}
+
+	if a.validateBounds(ctx, relationName, maxAutoInc, false) {
+		a.sequences.Store(relationName, maxAutoInc)
+	}
+	return relation, nil
+}
+
+// InitSequenceForRewrite starts a newly added sequence from the other branches and the given initial state.
+// The current branch may still have a counter from an auto-increment column it no longer has.
+// TODO: Account for IDs allocated by uncommitted transactions on other branches when adding a sequence.
+func (a *SequenceTracker[RelationType, StateType, ValueType]) InitSequenceForRewrite(
+	ctx *sql.Context,
+	relationName doltdb.TableName,
+	db *doltdb.DoltDB,
+	ws ref.WorkingSetRef,
+	initial StateType,
+) error {
+	if err := a.awaitInit(ctx); err != nil {
+		return err
+	}
+	relationName = relationName.ToLower()
+	release, err := a.mm.Lock(ctx, relationName)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	state, err := a.stateAcrossOtherBranches(ctx, relationName, ws, initial, db)
+	if err != nil {
+		return err
+	}
+	a.sequences.Store(relationName, state)
+	return nil
+}
+
+// stateAcrossOtherBranches merges the local and remote branch states, excluding the working set being updated.
+func (a *SequenceTracker[RelationType, StateType, ValueType]) stateAcrossOtherBranches(
+	ctx *sql.Context,
+	relationName doltdb.TableName,
+	ws ref.WorkingSetRef,
+	state StateType,
+	doltdbs ...*doltdb.DoltDB,
+) (StateType, error) {
 	for _, db := range doltdbs {
 		branches, err := db.GetBranches(ctx)
 		if err != nil {
-			return newRelation, err
+			return state, err
 		}
 
 		remotes, err := db.GetRemoteRefs(ctx)
 		if err != nil {
-			return newRelation, err
+			return state, err
 		}
 
 		rootRefs := make([]ref.DoltRef, 0, len(branches)+len(remotes))
@@ -360,7 +403,7 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) deepSet(ctx *sql.C
 			case ref.BranchRefType:
 				wsRef, err := ref.WorkingSetRefForHead(b)
 				if err != nil {
-					return newRelation, err
+					return state, err
 				}
 
 				if wsRef == ws {
@@ -373,30 +416,30 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) deepSet(ctx *sql.C
 					// use the branch head if there isn't a working set for it
 					cm, err := db.ResolveCommitRef(ctx, b)
 					if err != nil {
-						return newRelation, err
+						return state, err
 					}
 					rootish = cm
 				} else if err != nil {
-					return newRelation, err
+					return state, err
 				} else {
 					rootish = ws
 				}
 			case ref.RemoteRefType:
 				cm, err := db.ResolveCommitRef(ctx, b)
 				if err != nil {
-					return newRelation, err
+					return state, err
 				}
 				rootish = cm
 			}
 
 			root, err := rootish.ResolveRootValue(ctx)
 			if err != nil {
-				return newRelation, err
+				return state, err
 			}
 
 			table, _, ok, err := a.relationSource.GetRelation(ctx, root, relationName)
 			if err != nil {
-				return newRelation, err
+				return state, err
 			}
 			if !ok {
 				continue
@@ -404,7 +447,7 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) deepSet(ctx *sql.C
 
 			hasAutoIncrement, err := table.HasSequenceState(ctx)
 			if err != nil {
-				return newRelation, err
+				return state, err
 			}
 
 			if !hasAutoIncrement {
@@ -413,17 +456,14 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) deepSet(ctx *sql.C
 
 			seq, err := table.GetSequenceState(ctx)
 			if err != nil {
-				return newRelation, err
+				return state, err
 			}
 
-			maxAutoInc = maxAutoInc.Merge(seq)
+			state = state.Merge(seq)
 		}
 	}
 
-	if a.validateBounds(ctx, relationName, maxAutoInc, false) {
-		a.sequences.Store(relationName, maxAutoInc)
-	}
-	return relation, nil
+	return state, nil
 }
 
 // AddNewRelation initializes a new table with an auto increment column to the tracker, as necessary
@@ -660,12 +700,13 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) validateBounds(ctx
 		return true // fail-open for infrastructure errors
 	}
 
-	ws, err := sess.WorkingSet(ctx, a.dbName)
-	if err != nil {
+	// Only the table's schema is read, so pending edits aren't materialized. Set runs while they're being materialized.
+	state, ok, err := sess.LookupDbState(ctx, a.dbName)
+	if err != nil || !ok {
 		return true
 	}
 
-	table, _, ok, err := a.relationSource.GetRelation(ctx, ws.WorkingRoot(), relationName)
+	table, _, ok, err := a.relationSource.GetRelation(ctx, state.UnmaterializedWorkingRoot(), relationName)
 	if err != nil || !ok {
 		return true
 	}

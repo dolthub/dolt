@@ -112,46 +112,46 @@ func GetCommitStaged(
 		}
 	}
 
-	stagedTables, notStaged, err := diff.GetStagedUnstagedTableDeltas(ctx, roots)
-	if err != nil {
-		return nil, err
-	}
-
-	var stagedTblNames []doltdb.TableName
-	for _, td := range stagedTables {
-		n := td.ToName
-		if td.IsDrop() {
-			n = td.FromName
+	if !allowEmpty || props.SkipEmpty {
+		stagedTables, err := diff.GetTableDeltas(ctx, roots.Head, roots.Staged)
+		if err != nil {
+			return nil, err
 		}
-		stagedTblNames = append(stagedTblNames, n)
-	}
 
-	stagedSchemas, _, err := diff.GetStagedUnstagedDatabaseSchemaDeltas(ctx, roots)
-	if err != nil {
-		return nil, err
-	}
+		isEmpty := len(stagedTables) == 0
+		if isEmpty {
+			stagedSchemas, err := diff.GetDatabaseSchemaDeltas(ctx, roots.Head, roots.Staged)
+			if err != nil {
+				return nil, err
+			}
 
-	isEmpty := len(stagedTables) == 0 && len(stagedSchemas) == 0
+			isEmpty = len(stagedSchemas) == 0
+		}
 
-	if isEmpty && props.SkipEmpty {
-		return nil, nil
-	}
-	if isEmpty && !allowEmpty {
-		return nil, NothingStaged{notStaged}
+		if isEmpty && props.SkipEmpty {
+			return nil, nil
+		}
+
+		if isEmpty && !allowEmpty {
+			notStaged, err := diff.GetTableDeltas(ctx, roots.Staged, roots.Working)
+			if err != nil {
+				return nil, err
+			}
+
+			return nil, NothingStaged{notStaged}
+		}
 	}
 
 	if !props.Force {
-		inConflict, err := doltdb.TablesWithDataConflicts(ctx, roots.Working)
+		inConflict, violatesConstraints, err := diff.TablesWithIntroducedConflictsAndViolations(ctx, roots.Head, roots.Working)
 		if err != nil {
 			return nil, err
 		}
+
 		if len(inConflict) > 0 {
 			return nil, NewTblInConflictError(inConflict)
 		}
-		violatesConstraints, err := doltdb.TablesWithConstraintViolations(ctx, roots.Working)
-		if err != nil {
-			return nil, err
-		}
+
 		if len(violatesConstraints) > 0 {
 			return nil, NewTblHasConstraintViolations(violatesConstraints)
 		}
@@ -209,7 +209,11 @@ func runCommitVerification(ctx *sql.Context, testGroups []string) error {
 	}
 
 	provider := session.GenericProvider()
-	engine := gms.New(analyzer.NewDefault(provider), &gms.Config{EngineVariables: ctx.EngineVariables()})
+	vars := ctx.EngineVariables()
+	if vars == nil {
+		return fmt.Errorf("commit verification requires an engine variable owner")
+	}
+	engine := gms.New(analyzer.NewDefault(provider), &gms.Config{EngineVariables: vars})
 	defer engine.Close()
 
 	return runTestsUsingDtablefunctions(ctx, engine, testGroups)

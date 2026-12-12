@@ -20,6 +20,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"text/template"
@@ -374,6 +375,7 @@ func MakeServer(t *testing.T, dc driver.DoltCmdable, s *driver.Server, resources
 	for i := range args {
 		args[i] = resources.ApplyTemplate(s.Args[i])
 	}
+	args = withPrivateUnixSocket(t, args)
 	opts := []driver.SqlServerOpt{
 		driver.WithArgs(args...),
 		driver.WithEnvs(append([]string{
@@ -541,12 +543,31 @@ func (test Test) Run(t *testing.T) {
 				for i := range tmplArgs {
 					tmplArgs[i] = ports.ApplyTemplate((*args)[i])
 				}
+				tmplArgs = withPrivateUnixSocket(t, tmplArgs)
 				args = &tmplArgs
 			}
 			err := server.Restart(args, c.RestartServer.Envs)
 			require.NoError(t, err)
 		}
 	}
+}
+
+// withPrivateUnixSocket gives a server started from command line arguments its own unix socket. Otherwise every
+// server listening on localhost uses /tmp/mysql.sock, and servers started concurrently race to create it, which can
+// fail server startup. Servers started with --config are left alone.
+func withPrivateUnixSocket(t *testing.T, args []string) []string {
+	for _, arg := range args {
+		if arg == "--config" || arg == "--socket" || strings.HasPrefix(arg, "--config=") || strings.HasPrefix(arg, "--socket=") {
+			return args
+		}
+	}
+	// Not t.TempDir(): its long paths can exceed the 104 byte limit on unix socket paths on macOS.
+	dir, err := os.MkdirTemp("", "dsock")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		os.RemoveAll(dir)
+	})
+	return append(args, "--socket", filepath.Join(dir, "mysql.sock"))
 }
 
 func RunTestsFile(t *testing.T, path string) {

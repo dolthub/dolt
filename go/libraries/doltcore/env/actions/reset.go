@@ -63,7 +63,7 @@ func resetHardTables[C doltdb.Context](ctx C, dbData env.DbData[C], cSpecStr str
 		}
 	}
 
-	newWorking, err := MoveUntrackedTables(ctx, roots.Working, roots.Staged, roots.Head)
+	newWorking, _, err := MoveUntrackedTables(ctx, roots.Working, roots.Staged, roots.Head)
 	if err != nil {
 		return nil, doltdb.Roots{}, err
 	}
@@ -71,19 +71,19 @@ func resetHardTables[C doltdb.Context](ctx C, dbData env.DbData[C], cSpecStr str
 }
 
 // MoveUntrackedTables copies tables present in |sourceWorking| but absent from |sourceStaged|
-// onto |target|, returning the resulting root. Tables that name-collide with one already in
-// |target| are skipped so the target version wins. Tables whose column tags collide with one
-// in |target| are dropped silently.
+// onto |target|, returning the resulting root and the untracked tables it did not move. Tables
+// that name-collide with one already in |target| are not moved so the target version wins.
+// Tables whose column tags collide with one in |target| are not moved either.
 // TODO(elianddb): retag colliding columns instead of dropping the table.
-func MoveUntrackedTables(ctx context.Context, sourceWorking, sourceStaged, target doltdb.RootValue) (doltdb.RootValue, error) {
+func MoveUntrackedTables(ctx context.Context, sourceWorking, sourceStaged, target doltdb.RootValue) (doltdb.RootValue, []doltdb.TableName, error) {
 	untracked, err := doltdb.GetAllSchemas(ctx, sourceWorking)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	staged, err := doltdb.GetAllSchemas(ctx, sourceStaged)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for name := range staged {
 		delete(untracked, name)
@@ -91,7 +91,7 @@ func MoveUntrackedTables(ctx context.Context, sourceWorking, sourceStaged, targe
 
 	targetSchemas, err := doltdb.GetAllSchemas(ctx, target)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	targetTags := make(map[uint64]struct{})
 	for _, sch := range targetSchemas {
@@ -100,10 +100,12 @@ func MoveUntrackedTables(ctx context.Context, sourceWorking, sourceStaged, targe
 		}
 	}
 
+	var notMoved []doltdb.TableName
 	for name, sch := range untracked {
 		for _, col := range sch.GetAllCols().GetColumns() {
 			if _, ok := targetTags[col.Tag]; ok {
 				delete(untracked, name)
+				notMoved = append(notMoved, name)
 				break
 			}
 		}
@@ -112,22 +114,23 @@ func MoveUntrackedTables(ctx context.Context, sourceWorking, sourceStaged, targe
 	for name := range untracked {
 		// Skip when target has a table of the same name so the target version wins.
 		if _, exists := targetSchemas[name]; exists {
+			notMoved = append(notMoved, name)
 			continue
 		}
 		tbl, exists, err := sourceWorking.GetTable(ctx, name)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if !exists {
-			return nil, fmt.Errorf("untracked table %s does not exist in working set", name)
+			return nil, nil, fmt.Errorf("untracked table %s does not exist in working set", name)
 		}
 		target, err = target.PutTable(ctx, name, tbl)
 		if err != nil {
-			return nil, fmt.Errorf("failed to write table back to database: %s", err)
+			return nil, nil, fmt.Errorf("failed to write table back to database: %s", err)
 		}
 	}
 
-	return target, nil
+	return target, notMoved, nil
 }
 
 func GetAllTableNames(ctx context.Context, root doltdb.RootValue) []doltdb.TableName {

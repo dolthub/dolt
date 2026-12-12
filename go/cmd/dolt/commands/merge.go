@@ -186,7 +186,7 @@ func (cmd MergeCmd) Exec(ctx context.Context, commandStr string, args []string, 
 
 		fastFwd := getFastforward(mergeResultRow, dprocedures.MergeProcFFIndex)
 
-		if apr.Contains(cli.NoCommitFlag) {
+		if apr.ContainsAny(cli.NoCommitFlag, cli.SquashParam) {
 			return printMergeStats(fastFwd, apr, queryist.Queryist, queryist.Context, usage, headHash, mergeHash, "HEAD", "STAGED")
 		}
 		return printMergeStats(fastFwd, apr, queryist.Queryist, queryist.Context, usage, headHash, mergeHash, "HEAD^1", "HEAD")
@@ -205,6 +205,10 @@ func validateDoltMergeArgs(apr *argparser.ArgParseResults, usage cli.UsagePrinte
 	}
 	if apr.ContainsAll(cli.FFOnlyParam, cli.SquashParam) {
 		return HandleVErrAndExitCode(errhand.BuildDError(ErrConflictingFlags, cli.FFOnlyParam, cli.SquashParam).Build(), usage)
+	}
+	if apr.ContainsAll(cli.SquashParam, cli.CommitFlag) {
+		verr := errhand.BuildDError(ErrConflictingFlags, cli.SquashParam, cli.CommitFlag).Build()
+		return HandleVErrAndExitCode(verr, usage)
 	}
 
 	// This command may create a commit, so we need user identity
@@ -366,7 +370,7 @@ func printMergeStats(fastForward bool,
 		cli.Println("Squash commit -- not updating HEAD")
 	}
 
-	if apr.Contains(cli.NoCommitFlag) {
+	if apr.Contains(cli.NoCommitFlag) || (apr.Contains(cli.SquashParam) && !fastForward) {
 		cli.Println("Automatic merge went well; stopped before committing as requested")
 	}
 
@@ -396,7 +400,8 @@ func printMergeStats(fastForward bool,
 		}
 	}
 
-	if !apr.Contains(cli.NoCommitFlag) && !apr.Contains(cli.NoFFParam) && !fastForward && noConflicts {
+	if !apr.ContainsAny(cli.NoCommitFlag, cli.SquashParam, cli.NoFFParam) &&
+		!fastForward && noConflicts {
 		commit, err := getCommitInfo(sqlCtx, queryist, "HEAD")
 		if err != nil {
 			cli.Println("merge finished, but failed to get commit info")

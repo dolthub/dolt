@@ -16,6 +16,7 @@ package dsess
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/dolthub/go-mysql-server/sql"
 
@@ -39,67 +40,99 @@ func CheckAccessForDb(ctx context.Context, db SqlDatabase, flags branch_control.
 		return branch_control.ErrMissingController.New()
 	}
 
+	if db.RevisionType() != RevisionTypeBranch {
+		// not a branch db, no check necessary
+		return nil
+	}
+
+	dbName, branch := db.AliasedName(), db.Revision()
+	rebasedBranch, err := branch_control.RebasedBranch(branchAwareSession, dbName, branch)
+	if err != nil {
+		return err
+	}
+
 	controller.Access.RWMutex.RLock()
 	defer controller.Access.RWMutex.RUnlock()
 
 	user := branchAwareSession.GetUser()
 	host := branchAwareSession.GetHost()
 
-	if db.RevisionType() != RevisionTypeBranch {
-		// not a branch db, no check necessary
-		return nil
-	}
-
-	dbName, branch := doltdb.SplitRevisionDbName(db.RevisionQualifiedName())
-
-	// Get the permissions for the branch, user, and host combination
-	_, perms := controller.Access.Match(dbName, branch, user, host)
-	// If either the flags match or the user is an admin for this branch, then we allow access
-	if (perms&flags == flags) || (perms&branch_control.Permissions_Admin == branch_control.Permissions_Admin) {
-		return nil
-	}
-	return branch_control.ErrIncorrectPermissions.New(user, host, branch)
-}
-
-// CheckAccessOrMergeActive returns nil when the caller has Permissions_Write
-// on the current branch, or has Permissions_Merge AND the working set has an
-// active merge AND the working root contains data conflicts. Otherwise it
-// returns the access-denied error from the more specific check.
-//
-// Used by procedures (e.g., DOLT_CONFLICTS_RESOLVE) that should be reachable
-// by merge-permission callers only when there is actually a merge with data
-// conflicts to resolve. Mirrors the rule used by conflicts-table writes.
-func CheckAccessOrMergeActive(ctx *sql.Context) error {
-	if err := branch_control.CheckAccess(ctx, branch_control.Permissions_Write); err == nil {
-		return nil
-	}
-	if err := branch_control.CheckAccess(ctx, branch_control.Permissions_Merge); err != nil {
-		return err
-	}
-	dbName := ctx.GetCurrentDatabase()
-	ws, err := DSessFromSess(ctx.Session).WorkingSet(ctx, dbName)
-	if err != nil {
-		return err
-	}
-	if !ws.MergeActive() {
-		return mergePermDenied(ctx)
-	}
-	hasConflicts, err := doltdb.HasConflicts(ctx, ws.WorkingRoot())
-	if err != nil {
-		return err
-	}
-	if !hasConflicts {
-		return mergePermDenied(ctx)
+	for _, b := range []string{branch, rebasedBranch} {
+		if b == "" {
+			continue
+		}
+		// Get the permissions for the branch, user, and host combination
+		_, perms := controller.Access.MatchNames(dbName, b, user, host)
+		// If either the flags match or the user is an admin for this branch, then we allow access
+		if (perms&flags != flags) && (perms&branch_control.Permissions_Admin != branch_control.Permissions_Admin) {
+			return branch_control.ErrIncorrectPermissions.New(user, host, b)
+		}
 	}
 	return nil
 }
 
-func mergePermDenied(ctx *sql.Context) error {
-	bas := branch_control.GetBranchAwareSession(ctx)
-	var user, host, branch string
-	if bas != nil {
-		user, host = bas.GetUser(), bas.GetHost()
-		branch, _ = bas.GetBranch()
+// WritePrivilegeChecker reports whether the current user holds a SQL privilege that permits writing to |database|.
+// Integrators supply one per session; it should return true when their privilege system is disabled.
+type WritePrivilegeChecker interface {
+	HasWritePrivilege(ctx *sql.Context, database string) bool
+}
+
+// CheckWriteAccess returns nil when the caller may write to the current branch's working set: it needs
+// Permissions_Write on the branch and, per CheckWritePrivilege, a SQL write privilege on the current database.
+func CheckWriteAccess(ctx *sql.Context) error {
+	if err := branch_control.CheckAccess(ctx, branch_control.Permissions_Write); err != nil {
+		return err
 	}
-	return branch_control.ErrIncorrectPermissions.New(user, host, branch)
+	return CheckWritePrivilege(ctx)
+}
+
+// CheckWritePrivilege returns nil when the session's WritePrivilegeChecker allows the current user to write to the
+// current base database. See checkWritePrivilegeForDb.
+func CheckWritePrivilege(ctx *sql.Context) error {
+	dbName, _ := doltdb.SplitRevisionDbName(ctx.GetCurrentDatabase())
+	return checkWritePrivilegeForDb(ctx, dbName)
+}
+
+// checkWritePrivilegeForDb returns nil when the session's WritePrivilegeChecker allows the current user to write to
+// the base database |dbName|. It passes when the session is not a DoltSession, has no checker, or the
+// dolt_procedures_require_write_privilege system variable is off.
+func checkWritePrivilegeForDb(ctx *sql.Context, dbName string) error {
+	sess, ok := ctx.Session.(*DoltSession)
+	if !ok || sess.writePrivilegeChecker == nil {
+		return nil
+	}
+	if _, val, ok := ctx.SystemVariables().GetGlobal(DoltProceduresRequireWritePrivilege); ok {
+		if enabled, ok := val.(int8); ok && enabled == 0 {
+			return nil
+		}
+	}
+	if sess.writePrivilegeChecker.HasWritePrivilege(ctx, dbName) {
+		return nil
+	}
+	client := ctx.Session.Client()
+	return sql.ErrPrivilegeCheckFailed.New(fmt.Sprintf("'%s'@'%s'", client.User, client.Address))
+}
+
+// CheckMergeAccess is CheckMergeAccessForBranch for the current branch.
+func CheckMergeAccess(ctx *sql.Context) error {
+	if err := branch_control.CheckAccess(ctx, branch_control.Permissions_Merge); err != nil {
+		return err
+	}
+	if branch_control.CheckAccess(ctx, branch_control.Permissions_Write) != nil {
+		return nil
+	}
+	return CheckWritePrivilege(ctx)
+}
+
+// CheckMergeAccessForBranch returns nil when the caller may merge into or commit on |branch| of |database|: it needs
+// Permissions_Merge on the branch and, unless branch_control grants it only merge there, a SQL write privilege.
+func CheckMergeAccessForBranch(ctx *sql.Context, database, branch string) error {
+	if err := branch_control.CheckAccessForBranch(ctx, database, branch, branch_control.Permissions_Merge); err != nil {
+		return err
+	}
+	if branch_control.CheckAccessForBranch(ctx, database, branch, branch_control.Permissions_Write) != nil {
+		return nil
+	}
+	dbName, _ := doltdb.SplitRevisionDbName(database)
+	return checkWritePrivilegeForDb(ctx, dbName)
 }

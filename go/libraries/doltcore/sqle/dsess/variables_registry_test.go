@@ -78,10 +78,11 @@ func TestPersistedDefinitionsSkipUnknownKeys(t *testing.T) {
 func TestDoltSessionRetainsBaseSessionVariables(t *testing.T) {
 	vars := variables.NewEngineVariables()
 	base := sql.NewBaseSessionWithVariables(vars)
-	session, err := NewDoltSession(base, emptyDatabaseProvider(), config.NewMapConfig(nil), nil, nil, nil, nil, nil)
+	session, err := NewDoltSession(base, emptyDatabaseProvider(), config.NewMapConfig(nil), nil, nil, nil, nil, nil, nil)
 	require.NoError(t, err)
 	require.Same(t, vars, session.EngineVariables())
 
-	// DefaultSession keeps an unbound base session on the global registries.
-	require.Nil(t, DefaultSession(emptyDatabaseProvider(), nil).EngineVariables())
+	a := DefaultSession(emptyDatabaseProvider(), nil)
+	b := DefaultSession(emptyDatabaseProvider(), nil)
+	require.NotSame(t, a.EngineVariables(), b.EngineVariables())
 }

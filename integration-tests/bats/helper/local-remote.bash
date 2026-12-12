@@ -139,6 +139,7 @@ SKIP_SERVER_TESTS=$(cat <<-EOM
 ~import-no-header-psv.bats~
 ~admin-conjoin.bats~
 ~admin-archive-inspect.bats~
+~admin-set-ref.bats~
 ~nonlocal.bats~
 ~branch-activity.bats~
 ~mutual-tls-auth.bats~

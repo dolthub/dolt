@@ -222,7 +222,7 @@ func (t *Table) getProllyConflictSchemas(ctx context.Context, tblName TableName)
 		return nil, nil, nil, err
 	}
 
-	baseRoot, err := LoadConflictBaseRoot(ctx, t.ValueReadWriter(), t.NodeStore(), art.Metadata)
+	baseRoot, err := LoadConflictBaseRoot(ctx, t.ValueReadWriter(), t.NodeStore(), art.Metadata, art.TheirRootIsh)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -257,7 +257,6 @@ func (t *Table) getProllyConflictSchemas(ctx context.Context, tblName TableName)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-
 	return baseSch, ourSch, theirSch, nil
 }
 
