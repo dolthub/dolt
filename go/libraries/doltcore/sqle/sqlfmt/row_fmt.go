@@ -357,8 +357,11 @@ func SqlRowAsUpdateStmt(ctx *sql.Context, r sql.Row, tableName string, tableSch 
 	return b.String(), nil
 }
 
-// interfaceValueAsSqlString formats |value| as a SQL literal according to |ti|
-// using |ctx| for statement generation.
+// interfaceValueAsSqlString formats |value| as a SQL literal for |ti| using
+// |ctx| so generated statements can be replayed against a database.
+//
+// BIT values are encoded directly via [sqlutil.BitValueBytes] and
+// hexEncodeBytes to avoid control bytes that would corrupt SQL statements.
 func interfaceValueAsSqlString(ctx *sql.Context, ti typeinfo.TypeInfo, value interface{}) (string, error) {
 	if value == nil {
 		return "NULL", nil

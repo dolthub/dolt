@@ -217,8 +217,9 @@ func (cmd SqlCmd) Exec(ctx context.Context, commandStr string, args []string, dE
 		}
 	}
 
-	// Determine binary-as-hex behavior from flags, defaulting to hex on a terminal
-	// for tabular and vertical output while keeping data export formats explicit.
+	// Enable hexadecimal display by default on terminals for tabular and vertical
+	// output so raw bytes do not corrupt the display. Machine-readable formats and
+	// non-terminal runs require the explicit flag.
 	binaryAsHex := apr.Contains(binaryAsHexFlag)
 	skipBinaryAsHex := apr.Contains(skipBinaryAsHexFlag)
 	if binaryAsHex && skipBinaryAsHex {

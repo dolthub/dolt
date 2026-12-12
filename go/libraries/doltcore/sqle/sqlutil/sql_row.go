@@ -29,17 +29,19 @@ import (
 // BinaryAsHexDisplayValue is a wrapper for binary values that should be displayed as hex strings.
 type BinaryAsHexDisplayValue string
 
-// NewBinaryAsHexDisplayValue formats |b| as an uppercase hexadecimal literal
-// such as 0x1F.
+// NewBinaryAsHexDisplayValue formats |b| as an uppercase hexadecimal
+// BinaryAsHexDisplayValue literal such as 0x1F so downstream writers emit it
+// verbatim instead of raw bytes.
 func NewBinaryAsHexDisplayValue(b []byte) BinaryAsHexDisplayValue {
 	return BinaryAsHexDisplayValue(fmt.Sprintf("0x%X", b))
 }
 
-// BitValueBytes returns |val| as the raw bytes encoding the declared width of
-// |bitType| using |ctx|.
+// BitValueBytes returns |val| as big-endian bytes sized to the declared bit
+// width of |bitType| using |ctx|.
 //
-// Wire-protocol results arrive as a string of raw bytes, while evaluated column
-// values arrive as a numeric value that |bitType| encodes to the same width.
+// It normalizes the two runtime representations of BIT values: wire-protocol
+// results arrive as a string of server-padded bytes, while evaluated values
+// arrive as integers that |bitType| encodes to the same byte width.
 func BitValueBytes(ctx *sql.Context, bitType sql.Type, val interface{}) ([]byte, error) {
 	if s, ok := val.(string); ok {
 		return []byte(s), nil
@@ -103,8 +105,8 @@ func DatabaseTypeNameToSqlType(databaseTypeName string) sql.Type {
 	case "varbinary":
 		return gmstypes.MustCreateBinary(sqltypes.VarBinary, 255)
 	case "bit":
-		// The SQL driver does not report declared bit widths, so use the maximum
-		// width and size display output from the value bytes.
+		// The SQL driver omits declared bit widths, so use the maximum width and
+		// rely on BitValueBytes to preserve the server-padded byte length.
 		return gmstypes.MustCreateBitType(gmstypes.BitTypeMaxBits)
 	default:
 		// Default to LongText for all other types (as was done before)

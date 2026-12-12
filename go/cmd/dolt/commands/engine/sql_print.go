@@ -209,25 +209,32 @@ func printResultSetSummary(numRows int, numWarnings uint16, warningsList string,
 	return nil
 }
 
-// hexColumn pairs a column's row offset with its schema definition so
-// binaryHexIterator inspects only binary and BIT columns on each row.
+// hexColumn caches the row position and column definition of a column that
+// requires hexadecimal formatting so iteration skips all other columns.
 type hexColumn struct {
+	// col is the column schema whose type governs byte extraction.
 	col *sql.Column
+	// idx is the zero-based offset of the column within each row.
 	idx int
 }
 
-// binaryHexIterator wraps a [sql.RowIter] and formats binary and BIT column
-// values as uppercase hexadecimal literals.
+// binaryHexIterator wraps a [sql.RowIter] to replace binary and BIT values with
+// [sqlutil.BinaryAsHexDisplayValue] literals. Wrapping values before downstream
+// result writers run prevents raw bytes from corrupting output.
 type binaryHexIterator struct {
+	// inner supplies the underlying result rows.
 	inner sql.RowIter
-	cols  []hexColumn
+	// cols lists the binary and BIT columns in inner's schema.
+	cols []hexColumn
 }
 
 var _ sql.RowIter = (*binaryHexIterator)(nil)
 
-// newBinaryHexIterator returns a [sql.RowIter] that formats binary and BIT
-// columns in |schema| as hexadecimal literals. If |schema| has no such columns,
-// it returns |inner| unchanged.
+// newBinaryHexIterator wraps |inner| in a binaryHexIterator for the binary and
+// BIT columns in |schema|.
+//
+// If |schema| contains no such columns, it returns |inner| directly to avoid
+// per-row iterator overhead.
 func newBinaryHexIterator(inner sql.RowIter, schema sql.Schema) sql.RowIter {
 	var cols []hexColumn
 	for i, col := range schema {
@@ -245,8 +252,8 @@ func newBinaryHexIterator(inner sql.RowIter, schema sql.Schema) sql.RowIter {
 	}
 }
 
-// Next returns the next row from the underlying iterator with binary and BIT
-// column values formatted as hexadecimal literals using |ctx|.
+// Next implements [sql.RowIter], replacing each non-nil column in cols via
+// [sqlutil.NewBinaryAsHexDisplayValue] and [sqlutil.BitValueBytes] using |ctx|.
 func (iter *binaryHexIterator) Next(ctx *sql.Context) (sql.Row, error) {
 	rowData, err := iter.inner.Next(ctx)
 	if err != nil {
