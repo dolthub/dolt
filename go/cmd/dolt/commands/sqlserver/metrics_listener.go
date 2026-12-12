@@ -61,6 +61,7 @@ type metricsListener struct {
 	diskUsage prometheus.Gauge
 	memUsage  prometheus.Gauge
 
+	// mountPoint is set by the polling goroutine before its first poll.
 	mountPoint string
 
 	// used in updating cluster metrics
@@ -70,34 +71,29 @@ type metricsListener struct {
 	clusterSeenDbs map[string]struct{}
 }
 
-func newMetricsListener(labels prometheus.Labels, versionStr, storagePath string, clusterStatus clusterdb.ClusterStatusProvider, metricsExposed bool) (*metricsListener, error) {
+// longestMountPointPrefix returns the longest partition mount point that is a
+// prefix of storagePath, or "" if there is none.
+func longestMountPointPrefix(storagePath string, partitions []disk.PartitionStat) string {
 	mountPoint := ""
-
-	if storagePath != "" {
-		// Use all=true to include virtual filesystems like overlay in Docker containers.
-		partitions, err := disk.Partitions(true)
-
-		if err != nil {
-			logrus.Info(fmt.Sprintf("Error getting disk partitions: %v", err))
-		} else {
-			bestMatchLen := 0
-			for _, partition := range partitions {
-				mp := partition.Mountpoint
-				if mp == "" {
-					continue
-				}
-				if strings.HasPrefix(storagePath, mp) && len(mp) > bestMatchLen {
-					mountPoint = mp
-					bestMatchLen = len(mp)
-				}
-			}
-
-			if mountPoint == "" {
-				logrus.Info(fmt.Sprintf("Could not find mount point for storage path '%s'", storagePath))
-			}
+	for _, partition := range partitions {
+		mp := partition.Mountpoint
+		if mp == "" {
+			continue
+		}
+		if strings.HasPrefix(storagePath, mp) && len(mp) > len(mountPoint) {
+			mountPoint = mp
 		}
 	}
+	return mountPoint
+}
 
+// newMetricsListener creates the listener and registers its metrics. When
+// metricsExposed is true it also starts a goroutine that polls system and
+// replication metrics. The mount point of storagePath, which only the
+// disk-usage gauge needs, is found in that goroutine, so a slow filesystem
+// query never delays server startup
+// (https://github.com/dolthub/dolt/issues/12920).
+func newMetricsListener(labels prometheus.Labels, versionStr, storagePath string, clusterStatus clusterdb.ClusterStatusProvider, metricsExposed bool) (*metricsListener, error) {
 	ml := &metricsListener{
 		labels: labels,
 		cntConnections: prometheus.NewCounter(prometheus.CounterOpts{
@@ -159,7 +155,6 @@ func newMetricsListener(labels prometheus.Labels, versionStr, storagePath string
 		clusterStatus:  clusterStatus,
 		mu:             &sync.Mutex{},
 		clusterSeenDbs: make(map[string]struct{}),
-		mountPoint:     mountPoint,
 	}
 
 	u32Version, err := version.Encode(versionStr)
@@ -187,6 +182,11 @@ func newMetricsListener(labels prometheus.Labels, versionStr, storagePath string
 
 	if metricsExposed {
 		go func() {
+			// mountPoint is written here, before the first poll, and read
+			// only by pollSysMetrics on this same goroutine.
+			if storagePath != "" {
+				ml.mountPoint = findMountPoint(storagePath)
+			}
 			for ml.pollMetrics() {
 				time.Sleep(metricsUpdateInterval)
 			}
