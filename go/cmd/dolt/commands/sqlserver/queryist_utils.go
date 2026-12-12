@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"regexp"
 	"strings"
@@ -71,13 +72,15 @@ var ErrServerConnectionFailed = errors.New("failed to connect to the dolt sql-se
 // BuildConnectionStringQueryist returns a [cli.LateBindQueryist]
 // that opens a connection to the server at |host|:|port| using
 // |creds| and |tlsMode|, and selects |dbRev| as the default
-// database.
+// database. On each new connection in the pool, the driver sets the session
+// variables named in |sessionParams|. Values are SQL expressions, so string
+// literals must include their quotes.
 //
 // |configName| and |configEmail| are used as the commit identity
 // when the client connects over a loopback address. Non-loopback
 // connections read the identity from CURRENT_USER() so the grant
 // host matches whatever the server assigned.
-func BuildConnectionStringQueryist(_ context.Context, cwdFS filesys.Filesys, creds *cli.UserPassword, apr *argparser.ArgParseResults, host string, port int, tlsMode QueryistTLSMode, dbRev string, configName, configEmail string) (cli.LateBindQueryist, error) {
+func BuildConnectionStringQueryist(_ context.Context, cwdFS filesys.Filesys, creds *cli.UserPassword, apr *argparser.ArgParseResults, host string, port int, tlsMode QueryistTLSMode, dbRev string, configName, configEmail string, sessionParams map[string]string) (cli.LateBindQueryist, error) {
 	clientConfig, err := GetClientConfig(cwdFS, creds, apr)
 	if err != nil {
 		return nil, err
@@ -100,6 +103,12 @@ func BuildConnectionStringQueryist(_ context.Context, cwdFS filesys.Filesys, cre
 	case QueryistTLSMode_NoVerify_FallbackToPlaintext:
 		parsedMySQLConfig.TLS = &tls.Config{InsecureSkipVerify: true}
 		parsedMySQLConfig.AllowFallbackToPlaintext = true
+	}
+
+	if parsedMySQLConfig.Params == nil {
+		parsedMySQLConfig.Params = maps.Clone(sessionParams)
+	} else {
+		maps.Copy(parsedMySQLConfig.Params, sessionParams)
 	}
 
 	mysqlConnector, err := mysql.NewConnector(parsedMySQLConfig)
@@ -147,6 +156,11 @@ type ConnectionQueryist struct {
 }
 
 var _ cli.Queryist = &ConnectionQueryist{}
+
+// SupportsLoadDataLocal reports that statements run on this connection are
+// sent to a SQL server. LOAD DATA LOCAL INFILE reads the named file here and
+// streams it to that server.
+func (ConnectionQueryist) SupportsLoadDataLocal() bool { return true }
 
 func (c ConnectionQueryist) EnableGatherWarnings() {
 	*c.gatherWarnings = true

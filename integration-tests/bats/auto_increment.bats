@@ -804,6 +804,48 @@ SQL
     [[ "$output" =~ "8,8" ]] || false
 }
 
+@test "auto_increment: rewriting a table preserves IDs allocated on a remote branch" {
+    dolt sql -q "CREATE TABLE articles (id INT AUTO_INCREMENT PRIMARY KEY, body TEXT, n INT, FULLTEXT INDEX (body))"
+    dolt commit -Am "create articles"
+    dolt checkout -b side
+    dolt sql -q "INSERT INTO articles (id, body) VALUES (1, 'first'), (500, 'last')"
+    dolt commit -am "add articles on side"
+
+    dolt remote add origin file://./remote
+    dolt push origin main
+    dolt push origin side
+    dolt clone file://./remote clone
+    cd clone
+
+    # Use one session so the insert sees the tracker left by the rewrite.
+    run dolt sql -r csv -q "ALTER TABLE articles DROP COLUMN n;
+        INSERT INTO articles (body) VALUES ('local');
+        SELECT id FROM articles;"
+    [ "$status" -eq 0 ]
+    [ "$output" = $'id\n501' ]
+}
+
+@test "auto_increment: adding a column uses the same column's sequence on a remote branch" {
+    dolt sql -q "CREATE TABLE articles (id INT PRIMARY KEY); INSERT INTO articles VALUES (1)"
+    dolt commit -Am "create articles"
+    dolt checkout -b side
+    dolt sql -q "ALTER TABLE articles ADD COLUMN seq INT NOT NULL AUTO_INCREMENT UNIQUE;
+        INSERT INTO articles (id, seq) VALUES (2, 700)"
+    dolt commit -am "allocate seq on side"
+
+    dolt remote add origin file://./remote
+    dolt push origin main
+    dolt push origin side
+    dolt clone file://./remote clone
+    cd clone
+
+    run dolt sql -r csv -q "ALTER TABLE articles ADD COLUMN seq INT NOT NULL AUTO_INCREMENT UNIQUE;
+        INSERT INTO articles (id) VALUES (3);
+        SELECT seq FROM articles WHERE id = 3;"
+    [ "$status" -eq 0 ]
+    [ "$output" = $'seq\n701' ]
+}
+
 @test "auto_increment: manually set auto increment to original value" {
     dolt sql  <<SQL
 drop table test;

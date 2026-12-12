@@ -1107,6 +1107,7 @@ SQL
 
 # bats test_tags=no_lambda
 @test "sql-shell: printed query time is accurate" {
+    skiponwindows "expect is not installed on Windows"
     expect -c '
 set timeout 2
 spawn dolt sql
@@ -1212,5 +1213,13 @@ expect eof
 @test "sql-shell: sql shell respects revision database as current database" {
     skiponwindows "Need to install expect and make this script work on windows."
     run expect "$BATS_TEST_DIRNAME"/sql-shell-revision-db.expect
+    [ "$status" -eq 0 ]
+}
+
+# bats test_tags=no_lambda
+@test "sql-shell: backslash commands are handled in the shell" {
+    skiponwindows "Need to install expect and make this script work on windows."
+    # https://github.com/dolthub/dolt/issues/12065
+    run $BATS_TEST_DIRNAME/sql-shell-backslash-commands.expect
     [ "$status" -eq 0 ]
 }

@@ -98,6 +98,9 @@ type DoltDatabaseProvider interface {
 	// SessionDatabase returns the SessionDatabase for the specified database, which may name a revision of a base
 	// database.
 	SessionDatabase(ctx *sql.Context, dbName string) (SqlDatabase, bool, error)
+	// WithDatabaseLocked runs |f| with the base database named |name|, or nil if there is none, while no database
+	// with that name can be created or dropped. |f| must not use the provider.
+	WithDatabaseLocked(ctx *sql.Context, name string, f func(db SqlDatabase) error) error
 	// BaseDatabase returns the base database for the specified database name. Meant for informational purposes when
 	// managing the session initialization only. Use SessionDatabase for normal database retrieval.
 	BaseDatabase(ctx *sql.Context, dbName string) (SqlDatabase, bool)
@@ -122,6 +125,8 @@ type DoltDatabaseProvider interface {
 	// TxLocks returns the per-engine keymutex used to serialize
 	// transaction commits by working-set reference.
 	TxLocks() keymutex.Keymutex
+	// BranchOps returns the per-engine BranchOps, through which branches are created and deleted.
+	BranchOps() *BranchOps
 }
 
 type SessionDatabaseBranchSpec struct {

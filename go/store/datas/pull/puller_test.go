@@ -415,7 +415,7 @@ func testPuller(t *testing.T, makeDB datasFactory) {
 
 			sinkDS, err := sinkdb.GetDataset(ctx, "ds")
 			require.NoError(t, err)
-			sinkDS, err = sinkdb.FastForward(ctx, sinkDS, rootAddr, "", false)
+			sinkDS, err = sinkdb.FastForward(ctx, sinkDS, rootAddr, "", nil)
 			require.NoError(t, err)
 
 			require.NoError(t, err)

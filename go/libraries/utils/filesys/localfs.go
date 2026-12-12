@@ -320,9 +320,15 @@ func (fs *localFS) Abs(path string) (string, error) {
 
 	if fs.cwd == "" {
 		return filepath.Abs(path)
-	} else {
-		return filepath.Join(fs.cwd, path), nil
 	}
+
+	// On Windows, a path such as \tmp\x has no volume and is not absolute, but it is rooted on the current drive
+	// rather than relative to the working directory.
+	if len(path) > 0 && os.IsPathSeparator(path[0]) {
+		return filepath.Join(filepath.VolumeName(fs.cwd), path), nil
+	}
+
+	return filepath.Join(fs.cwd, path), nil
 }
 
 // LastModified gets the last modified timestamp for a file or directory at a given path

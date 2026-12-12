@@ -180,3 +180,49 @@ SQL
   [ "$status" -eq 0 ]
   [[ "$output" =~ "$EXPECTED" ]] || false
 }
+
+@test "sql-batch: backslash commands run and report errors in batch mode" {
+    # https://github.com/dolthub/dolt/issues/12065
+    for input in '\notacommand' '\notacommand; select 1'; do
+        run bash -c "printf '%s\n' '$input' | dolt sql"
+        [ "$status" -eq 1 ]
+        [[ "$output" =~ "Unknown command: \\notacommand." ]] || false
+        [[ ! "$output" =~ "syntax error" ]] || false
+        [[ ! "$output" =~ "| 1 |" ]] || false
+    done
+
+    for cmd in '\edit' '\pager' '\g' '\G' '\c'; do
+        run bash -c "printf '%s\n' '$cmd' | dolt sql"
+        [ "$status" -eq 1 ]
+        [[ "$output" =~ "$cmd runs only in the interactive shell" ]] || false
+    done
+
+    run bash -c "printf '%s\n' 'create table MARK (pk int primary key); \\ls' | dolt sql"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "Tables in working set:" ]] || false
+    [[ "$output" =~ "MARK" ]] || false
+
+    run bash -c "printf '%s\n' '\\ls' '\\status' | dolt sql"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "Tables in working set:" ]] || false
+    [[ "$output" =~ "MARK" ]] || false
+    [[ "$output" =~ "On branch" ]] || false
+
+    run bash -c "printf '%s\n' 'select 7 as seven; \\ls' | dolt sql"
+    [ "$status" -eq 0 ]
+    [[ "${lines[1]}" =~ "seven" ]] || false
+    [[ "$output" =~ "Tables in working set:" ]] || false
+}
+
+@test "sql-batch: mid-statement backslashes are not commands and hash comments work" {
+    # https://github.com/dolthub/dolt/issues/12065
+    run bash -c "printf '%s\n' 'select 42 as answer # ; \\ls' ';' | dolt sql"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "| 42     |" ]] || false
+    [[ ! "$output" =~ "Tables in working set" ]] || false
+
+    run bash -c "printf '%s\n' 'select 1 \\ls;' | dolt sql"
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ "syntax error" ]] || false
+    [[ ! "$output" =~ "Tables in working set" ]] || false
+}

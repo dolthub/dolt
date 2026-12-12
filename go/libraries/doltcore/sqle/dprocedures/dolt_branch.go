@@ -32,6 +32,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/utils/argparser"
 	"github.com/dolthub/dolt/go/libraries/utils/config"
 	"github.com/dolthub/dolt/go/libraries/utils/filesys"
+	"github.com/dolthub/dolt/go/store/datas"
 )
 
 var (
@@ -70,19 +71,27 @@ func doDoltBranch(ctx *sql.Context, args []string) (int, error) {
 		return 1, fmt.Errorf("Could not load database %s", dbName)
 	}
 
+	if apr.Contains(cli.OrphanFlag) {
+		for _, opt := range ap.Supported {
+			if opt.Name != cli.OrphanFlag && opt.Name != cli.ForceFlag && apr.Contains(opt.Name) {
+				return 1, fmt.Errorf("--%s cannot be used with --%s", cli.OrphanFlag, opt.Name)
+			}
+		}
+	}
+
 	var rsc doltdb.ReplicationStatusController
 
 	switch {
 	case apr.Contains(cli.CopyFlag):
-		err = copyBranch(ctx, dbData, apr, &rsc, true)
+		err = copyBranch(ctx, dbName, dbData, apr, &rsc, true)
 	case apr.Contains(cli.MoveFlag):
 		err = renameBranch(ctx, dbData, apr, dSess, dbName, &rsc)
 	case apr.Contains(cli.DeleteFlag), apr.Contains(cli.DeleteForceFlag):
 		err = deleteBranches(ctx, dbData, apr, dSess, dbName, &rsc)
 	case apr.Contains(cli.SetUpstreamToFlag):
-		err = setBranchUpstream(ctx, dbData, apr, &rsc)
+		err = setBranchUpstream(ctx, dbName, dbData, apr, &rsc)
 	default:
-		err = createNewBranch(ctx, dbData, apr, &rsc)
+		err = createNewBranch(ctx, dbName, dbData, apr, &rsc)
 	}
 
 	if err != nil {
@@ -125,6 +134,9 @@ func renameBranch(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *argpar
 	if err := branch_control.CanDeleteBranch(ctx, oldBranchName); err != nil {
 		return err
 	}
+	if err := dsess.CheckWritePrivilege(ctx); err != nil {
+		return err
+	}
 	if err := branch_control.CanCreateBranch(ctx, newBranchName); err != nil {
 		return err
 	}
@@ -160,15 +172,11 @@ func renameBranch(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *argpar
 	}
 	activeSessionBranch := headRef.GetPath()
 
-	err = actions.RenameBranch(ctx, dbData, oldBranchName, newBranchName, force, rsc)
+	err = sess.BranchOps().RenameBranch(ctx, dbName, dbData, oldBranchName, newBranchName, force, rsc)
 	if err != nil {
 		if existsErr := actions.BranchExistsError(err); existsErr != nil {
 			return existsErr
 		}
-		return err
-	}
-	err = branch_control.AddAdminForContext(ctx, newBranchName)
-	if err != nil {
 		return err
 	}
 
@@ -243,6 +251,9 @@ func deleteBranches(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *argp
 			return err
 		}
 	}
+	if err = dsess.CheckWritePrivilege(ctx); err != nil {
+		return err
+	}
 
 	dSess := dsess.DSessFromSess(ctx.Session)
 	for _, branchName := range apr.Args {
@@ -270,27 +281,19 @@ func deleteBranches(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *argp
 				"running `dolt checkout <another_branch> and restarting the sql-server", branchName, dbName)
 		}
 
-		remote := apr.Contains(cli.RemoteParam)
-
-		err = actions.DeleteBranch(ctx, dbData, branchName, actions.DeleteOptions{
+		err = dSess.BranchOps().DeleteBranch(ctx, dbName, dbData, branchName, actions.DeleteOptions{
 			Force:  force,
-			Remote: remote,
+			Remote: apr.Contains(cli.RemoteParam),
 		}, rsc)
 		if err != nil {
 			return err
 		}
 
-		// If the session has this branch checked out, we need to change that to the default head
-		headRef, err := dSess.CWBHeadRef(ctx, currBase)
+		// Drop this session's state for the branch, so that it doesn't try to commit changes to it. If the session has
+		// the branch checked out, it switches to the default head.
+		err = dSess.RemoveBranchState(ctx, currBase, branchName)
 		if err != nil {
 			return err
-		}
-
-		if headRef == ref.NewBranchRef(branchName) {
-			err = dSess.RemoveBranchState(ctx, currBase, branchName)
-			if err != nil {
-				return err
-			}
 		}
 	}
 
@@ -324,7 +327,6 @@ func validateBranchNotActiveInAnySession(ctx *sql.Context, branchName string) er
 		return nil
 	}
 	sessionManager := runningServer.SessionManager()
-	branchRef := ref.NewBranchRef(branchName)
 
 	return sessionManager.Iter(func(session sql.Session) (bool, error) {
 		if session.ID() == ctx.Session.ID() {
@@ -336,20 +338,13 @@ func validateBranchNotActiveInAnySession(ctx *sql.Context, branchName string) er
 			return false, fmt.Errorf("unexpected session type: %T", session)
 		}
 
-		sessionDbName := sess.Session.GetCurrentDatabase()
-		baseName, _ := doltdb.SplitRevisionDbName(sessionDbName)
-		if len(baseName) == 0 || baseName != currentDbName {
+		activeHead, ok, err := sess.ActiveHead(ctx, currentDbName)
+		if err != nil || !ok {
+			// A session that's on another database, or whose head we can't resolve, isn't using this branch
 			return false, nil
 		}
 
-		activeBranchRef, err := sess.CWBHeadRef(ctx, sessionDbName)
-		if err != nil {
-			// The above will throw an error if the current DB doesn't have a head ref, in which case we don't need to
-			// consider it
-			return false, nil
-		}
-
-		if ref.Equals(branchRef, activeBranchRef) {
+		if strings.EqualFold(activeHead, branchName) {
 			return false, fmt.Errorf("unsafe to delete or rename branches in use in other sessions; " +
 				"use --force to force the change")
 		}
@@ -363,11 +358,11 @@ func loadConfig(ctx *sql.Context) *env.DoltCliConfig {
 	// When executing branch actions from SQL, we don't have access to a DoltEnv like we do from
 	// within the CLI. We can fake it here enough to get a DoltCliConfig, but we can't rely on the
 	// DoltEnv because tests and production will run with different settings (e.g. in-mem versus file).
-	dEnv := env.Load(ctx, env.GetCurrentUserHomeDir, filesys.LocalFS, doltdb.LocalDirDoltDB, "")
+	dEnv := env.LoadWithoutDB(ctx, env.GetCurrentUserHomeDir, filesys.LocalFS, doltdb.LocalDirDoltDB, "")
 	return dEnv.Config
 }
 
-func setBranchUpstream(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *argparser.ArgParseResults, rsc *doltdb.ReplicationStatusController) error {
+func setBranchUpstream(ctx *sql.Context, dbName string, dbData env.DbData[*sql.Context], apr *argparser.ArgParseResults, rsc *doltdb.ReplicationStatusController) error {
 	var branchName, fullRemote string
 	var err error
 
@@ -383,7 +378,7 @@ func setBranchUpstream(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *a
 			return err
 		}
 		if !ok {
-			return createNewBranch(ctx, dbData, apr, rsc)
+			return createNewBranch(ctx, dbName, dbData, apr, rsc)
 		}
 	}
 
@@ -411,7 +406,7 @@ func setBranchUpstream(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *a
 	return nil
 }
 
-func createNewBranch(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *argparser.ArgParseResults, rsc *doltdb.ReplicationStatusController) error {
+func createNewBranch(ctx *sql.Context, dbName string, dbData env.DbData[*sql.Context], apr *argparser.ArgParseResults, rsc *doltdb.ReplicationStatusController) error {
 	if apr.NArg() == 0 || apr.NArg() > 2 {
 		return InvalidArgErr
 	}
@@ -463,11 +458,14 @@ func createNewBranch(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *arg
 		}
 	}
 
-	err = branch_control.CanCreateBranch(ctx, branchName)
+	err = checkCanCreateBranch(ctx, branchName, apr.Contains(cli.ForceFlag))
 	if err != nil {
 		return err
 	}
-	err = actions.CreateBranchWithStartPt(ctx, dbData, branchName, startPt, apr.Contains(cli.ForceFlag), rsc)
+	if apr.Contains(cli.OrphanFlag) {
+		return createOrphanBranch(ctx, dbName, dbData, branchName, startPt, apr.Contains(cli.ForceFlag), rsc)
+	}
+	err = createBranch(ctx, dbName, dbData, branchName, startPt, apr.Contains(cli.ForceFlag), rsc)
 	if err != nil {
 		return err
 	}
@@ -483,9 +481,77 @@ func createNewBranch(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *arg
 	return nil
 }
 
+// checkCanCreateBranch returns an error if the current user may not create |branchName|, or, when |force| is set, may not
+// overwrite it.
+func checkCanCreateBranch(ctx *sql.Context, branchName string, force bool) error {
+	if err := branch_control.CanCreateBranch(ctx, branchName); err != nil {
+		return err
+	}
+	// Force can overwrite an existing branch, so it needs the permission to delete one. The check runs even if the
+	// branch does not exist: an unauthorized user could simply rerun the command without the force flag.
+	if force {
+		if err := branch_control.CanDeleteBranch(ctx, branchName); err != nil {
+			return err
+		}
+		return dsess.CheckWritePrivilege(ctx)
+	}
+	return nil
+}
+
+// createBranch creates |branchName| at |startPt|, overwriting an existing branch if |force| is set, and makes the current
+// user an admin of it.
+func createBranch(ctx *sql.Context, dbName string, dbData env.DbData[*sql.Context], branchName, startPt string, force bool, rsc *doltdb.ReplicationStatusController) error {
+	startCommit, err := actions.ResolveNewBranchStartPt(ctx, dbData, branchName, startPt, force)
+	if err != nil {
+		return err
+	}
+	return createBranchAtCommit(ctx, dbName, dbData.Ddb, branchName, startCommit, force, rsc)
+}
+
+// createBranchAtCommit creates |branchName| at |commit|, overwriting an existing branch if |force| is set, and makes the
+// current user an admin of it.
+func createBranchAtCommit(ctx *sql.Context, dbName string, ddb *doltdb.DoltDB, branchName string, commit *doltdb.Commit, force bool, rsc *doltdb.ReplicationStatusController) error {
+	opts := dsess.CreateBranchOptions{Force: force, GrantAdmin: true}
+	err := dsess.DSessFromSess(ctx.Session).BranchOps().CreateBranch(ctx, dbName, ddb, branchName, commit, opts, rsc)
+	if err != nil {
+		return actions.NewBranchError(err, branchName)
+	}
+	return nil
+}
+
+// createOrphanBranch points |branchName| at a new parentless commit holding the root of |startPt|. The commit message
+// names the start point so the commit cannot hash identically to the repository's initial commit.
+func createOrphanBranch(ctx *sql.Context, dbName string, dbData env.DbData[*sql.Context], branchName, startPt string, force bool, rsc *doltdb.ReplicationStatusController) error {
+	startCommit, err := actions.ResolveNewBranchStartPt(ctx, dbData, branchName, startPt, force)
+	if err != nil {
+		return err
+	}
+	startHash, err := startCommit.HashOf()
+	if err != nil {
+		return err
+	}
+	root, err := startCommit.GetRootValue(ctx)
+	if err != nil {
+		return err
+	}
+	props, _, err := dsess.NewCommitStagedProps(ctx, fmt.Sprintf("Initialize orphan branch %s from %s", branchName, startHash.String()))
+	if err != nil {
+		return err
+	}
+	meta, err := datas.NewCommitMetaWithAuthorCommitter(props.Author, props.Committer, props.Message)
+	if err != nil {
+		return err
+	}
+	orphan, err := dbData.Ddb.CommitDanglingRoot(ctx, root, meta)
+	if err != nil {
+		return err
+	}
+	return createBranchAtCommit(ctx, dbName, dbData.Ddb, branchName, orphan, force, rsc)
+}
+
 // copyBranch takes arguments from |apr| to create a branch from another branch. If |giveAdminPrivs| is true, then the
 // new branch will receive branch control admin privileges.
-func copyBranch(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *argparser.ArgParseResults, rsc *doltdb.ReplicationStatusController, giveAdminPrivs bool) error {
+func copyBranch(ctx *sql.Context, dbName string, dbData env.DbData[*sql.Context], apr *argparser.ArgParseResults, rsc *doltdb.ReplicationStatusController, giveAdminPrivs bool) error {
 	if apr.NArg() != 2 {
 		return InvalidArgErr
 	}
@@ -501,23 +567,16 @@ func copyBranch(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *argparse
 	}
 
 	force := apr.Contains(cli.ForceFlag)
-	return copyABranch(ctx, dbData, srcBr, destBr, force, giveAdminPrivs, rsc)
+	return copyABranch(ctx, dbName, dbData, srcBr, destBr, force, giveAdminPrivs, rsc)
 }
 
 // copyABranch copies |srcBr| to |destBr|, forcing the copy if |force| is set, and giving branch control admin privileges
 // if |giveAdminPrivs| is set.
-func copyABranch(ctx *sql.Context, dbData env.DbData[*sql.Context], srcBr string, destBr string, force bool, giveAdminPrivs bool, rsc *doltdb.ReplicationStatusController) error {
-	if err := branch_control.CanCreateBranch(ctx, destBr); err != nil {
+func copyABranch(ctx *sql.Context, dbName string, dbData env.DbData[*sql.Context], srcBr string, destBr string, force bool, giveAdminPrivs bool, rsc *doltdb.ReplicationStatusController) error {
+	if err := checkCanCreateBranch(ctx, destBr, force); err != nil {
 		return err
 	}
-	// If force is enabled, we can overwrite the destination branch, so we require a permission check here, even if the
-	// destination branch doesn't exist. An unauthorized user could simply rerun the command without the force flag.
-	if force {
-		if err := branch_control.CanDeleteBranch(ctx, destBr); err != nil {
-			return err
-		}
-	}
-	err := actions.CopyBranchOnDB(ctx, dbData.Ddb, srcBr, destBr, force, rsc)
+	err := dsess.DSessFromSess(ctx.Session).BranchOps().CopyBranch(ctx, dbName, dbData.Ddb, srcBr, destBr, force, giveAdminPrivs, rsc)
 	if err != nil {
 		if err == doltdb.ErrBranchNotFound {
 			return fmt.Errorf("fatal: A branch named '%s' not found", srcBr)
@@ -529,13 +588,6 @@ func copyABranch(ctx *sql.Context, dbData env.DbData[*sql.Context], srcBr string
 			return fmt.Errorf("fatal: Unexpected error copying branch from '%s' to '%s'", srcBr, destBr)
 		}
 	}
-
-	if giveAdminPrivs {
-		if err = branch_control.AddAdminForContext(ctx, destBr); err != nil {
-			return err
-		}
-	}
-
 	return nil
 }
 

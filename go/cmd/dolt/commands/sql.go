@@ -22,17 +22,19 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/abiosoft/readline"
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/ishell"
+	"github.com/dolthub/readline"
 	"github.com/dolthub/vitess/go/vt/sqlparser"
 	"github.com/dolthub/vitess/go/vt/vterrors"
 	"github.com/fatih/color"
 	"github.com/flynn-archive/go-shlex"
+	"github.com/go-sql-driver/mysql"
 	"github.com/gocraft/dbr/v2"
 	"github.com/gocraft/dbr/v2/dialect"
 	textunicode "golang.org/x/text/encoding/unicode"
@@ -102,19 +104,21 @@ const (
 	binaryAsHexFlag       = "binary-as-hex"
 	skipBinaryAsHexFlag   = "skip-binary-as-hex"
 	disableAutoGCFlag     = "disable-auto-gc"
+	localInfileFlag       = "local-infile"
 	// TODO: Consider simplifying to use MySQL's skip pattern with single flag definition
 	// MySQL handles both --binary-as-hex and --skip-binary-as-hex with one option definition
 	// and uses disabled_my_option to distinguish between enable/disable
 
-	welcomeMsg = `# Welcome to the DoltSQL shell.
+	editCommand = "\\edit"
+	// clearStatementTerminator discards the statement being entered.
+	clearStatementTerminator = "\\c"
+	welcomeMsg               = `# Welcome to the DoltSQL shell.
 # Statements must be terminated with ';'.
 # "exit" or "quit" (or Ctrl-D) to exit. "\help" for help.`
 )
 
-// TODO: get rid of me, use a real integration point to define system variables
-func init() {
-	dsqle.AddDoltSystemVariables()
-}
+// verticalOutputLineTerminators select vertical result formatting in the shell.
+var verticalOutputLineTerminators = []string{"\\g", "\\G"}
 
 type SqlCmd struct {
 	VersionStr string
@@ -158,6 +162,7 @@ func (cmd SqlCmd) ArgParser() *argparser.ArgParser {
 	// TODO: MySQL uses a skip- pattern for negating flags and doesn't show them in help
 	ap.SupportsFlag(skipBinaryAsHexFlag, "", "Disable binary data as hex output.")
 	ap.SupportsFlag(disableAutoGCFlag, "", "Disable automatically running GC.")
+	ap.SupportsFlag(localInfileFlag, "", "Allow {{.EmphasisLeft}}LOAD DATA LOCAL INFILE{{.EmphasisRight}} to send files from this machine to the server. Only available when connected to a server.")
 	return ap
 }
 
@@ -218,6 +223,8 @@ func (cmd SqlCmd) Exec(ctx context.Context, commandStr string, args []string, dE
 		return HandleVErrAndExitCode(errhand.BuildDError("cannot use both --%s and --%s", binaryAsHexFlag, skipBinaryAsHexFlag).Build(), usage)
 	}
 
+	localInfile := apr.Contains(localInfileFlag)
+
 	enableAutoGC := true
 	if apr.Contains(disableAutoGCFlag) {
 		enableAutoGC = false
@@ -236,11 +243,11 @@ func (cmd SqlCmd) Exec(ctx context.Context, commandStr string, args []string, dE
 
 	if query, queryOK := apr.GetValue(QueryFlag); queryOK {
 		if apr.Contains(saveFlag) {
-			return SaveQuery(queryist.Context, queryist.Queryist, apr, query, format, usage, binaryAsHex)
+			return SaveQuery(queryist.Context, queryist.Queryist, apr, query, format, usage, binaryAsHex, localInfile)
 		}
-		return queryMode(queryist.Context, queryist.Queryist, apr, query, format, usage, binaryAsHex)
+		return queryMode(queryist.Context, queryist.Queryist, apr, query, format, usage, binaryAsHex, localInfile, cliCtx)
 	} else if savedQueryName, exOk := apr.GetValue(executeFlag); exOk {
-		return executeSavedQuery(queryist.Context, queryist.Queryist, savedQueryName, format, usage, binaryAsHex)
+		return executeSavedQuery(queryist.Context, queryist.Queryist, savedQueryName, format, usage, binaryAsHex, localInfile)
 	} else if apr.Contains(listSavedFlag) {
 		return listSavedQueries(queryist.Context, queryist.Queryist, format, usage)
 	} else {
@@ -283,13 +290,13 @@ func (cmd SqlCmd) Exec(ctx context.Context, commandStr string, args []string, dE
 		if isTty {
 			// In shell mode, default to hex format unless explicitly disabled
 			shellBinaryAsHex := !apr.Contains(skipBinaryAsHexFlag)
-			err := execShell(queryist.Context, queryist.Queryist, format, cliCtx, shellBinaryAsHex)
+			err := execShell(queryist.Context, queryist.Queryist, format, cliCtx, shellBinaryAsHex, localInfile)
 			if err != nil {
 				return sqlHandleVErrAndExitCode(queryist.Queryist, errhand.VerboseErrorFromError(err), usage)
 			}
 		} else {
 			input = transform.NewReader(input, textunicode.BOMOverride(transform.Nop))
-			info, err := execBatchMode(queryist.Context, queryist.Queryist, input, continueOnError, format, binaryAsHex)
+			info, err := execBatchMode(queryist.Context, queryist.Queryist, input, continueOnError, format, binaryAsHex, localInfile, cliCtx)
 			if err != nil {
 				return sqlHandleVErrAndExitCode(queryist.Queryist, errhand.VerboseErrorFromError(err), usage)
 			}
@@ -329,7 +336,7 @@ func restrictLoadFileToWorkingDirectory(ctx *sql.Context) error {
 	if err != nil {
 		wd = "/dev/null"
 	}
-	return dsqle.AssignSystemVariables(ctx, map[string]any{"secure_file_priv": wd})
+	return ctx.SystemVariables().AssignValues(ctx, map[string]any{"secure_file_priv": wd})
 }
 
 // handleLegacyArguments is a temporary function to parse args, and print a error and explanation when the old form is provided.
@@ -373,10 +380,10 @@ func (cmd SqlCmd) handleLegacyArguments(ap *argparser.ArgParser, commandStr stri
 
 func listSavedQueries(ctx *sql.Context, qryist cli.Queryist, format engine.PrintResultFormat, usage cli.UsagePrinter) int {
 	query := "SELECT * FROM " + doltdb.DoltQueryCatalogTableName
-	return sqlHandleVErrAndExitCode(qryist, execSingleQuery(ctx, qryist, query, format, false), usage)
+	return sqlHandleVErrAndExitCode(qryist, execSingleQuery(ctx, qryist, query, format, false, false), usage)
 }
 
-func executeSavedQuery(ctx *sql.Context, qryist cli.Queryist, savedQueryName string, format engine.PrintResultFormat, usage cli.UsagePrinter, binaryAsHex bool) int {
+func executeSavedQuery(ctx *sql.Context, qryist cli.Queryist, savedQueryName string, format engine.PrintResultFormat, usage cli.UsagePrinter, binaryAsHex bool, localInfile bool) int {
 	var buffer bytes.Buffer
 	buffer.WriteString("SELECT query FROM dolt_query_catalog where id = ?")
 	searchQuery, err := dbr.InterpolateForDialect(buffer.String(), []interface{}{savedQueryName}, dialect.MySQL)
@@ -402,9 +409,10 @@ func executeSavedQuery(ctx *sql.Context, qryist cli.Queryist, savedQueryName str
 	}
 
 	cli.PrintErrf("Executing saved query '%s':\n%s\n", savedQueryName, query)
-	return sqlHandleVErrAndExitCode(qryist, execSingleQuery(ctx, qryist, query, format, binaryAsHex), usage)
+	return sqlHandleVErrAndExitCode(qryist, execSingleQuery(ctx, qryist, query, format, binaryAsHex, localInfile), usage)
 }
 
+// queryMode executes |query| in batch mode and returns the CLI exit status.
 func queryMode(
 	ctx *sql.Context,
 	qryist cli.Queryist,
@@ -413,11 +421,13 @@ func queryMode(
 	format engine.PrintResultFormat,
 	usage cli.UsagePrinter,
 	binaryAsHex bool,
+	localInfile bool,
+	cliCtx cli.CliContext,
 ) int {
 	_, continueOnError := apr.GetValue(continueFlag)
 
 	input := strings.NewReader(query)
-	info, err := execBatchMode(ctx, qryist, input, continueOnError, format, binaryAsHex)
+	info, err := execBatchMode(ctx, qryist, input, continueOnError, format, binaryAsHex, localInfile, cliCtx)
 	if err != nil {
 		return sqlHandleVErrAndExitCode(qryist, errhand.VerboseErrorFromError(err), usage)
 	}
@@ -449,10 +459,10 @@ func isDoltCheckoutCall(stmt sqlparser.Statement) bool {
 	return strings.EqualFold(call.ProcName.Name.String(), "dolt_checkout")
 }
 
-func SaveQuery(ctx *sql.Context, qryist cli.Queryist, apr *argparser.ArgParseResults, query string, format engine.PrintResultFormat, usage cli.UsagePrinter, binaryAsHex bool) int {
+func SaveQuery(ctx *sql.Context, qryist cli.Queryist, apr *argparser.ArgParseResults, query string, format engine.PrintResultFormat, usage cli.UsagePrinter, binaryAsHex bool, localInfile bool) int {
 	saveName := apr.GetValueOrDefault(saveFlag, "")
 
-	verr := execSingleQuery(ctx, qryist, query, format, binaryAsHex)
+	verr := execSingleQuery(ctx, qryist, query, format, binaryAsHex, localInfile)
 	if verr != nil {
 		return sqlHandleVErrAndExitCode(qryist, verr, usage)
 	}
@@ -492,9 +502,10 @@ func execSingleQuery(
 	query string,
 	format engine.PrintResultFormat,
 	binaryAsHex bool,
+	localInfile bool,
 ) errhand.VerboseError {
 
-	sqlSch, rowIter, _, err := processQuery(sqlCtx, query, qryist)
+	sqlSch, rowIter, _, err := processQuery(sqlCtx, query, qryist, localInfile)
 	if err != nil {
 		return formatQueryError("", err)
 	}
@@ -661,39 +672,28 @@ func validateSqlArgs(apr *argparser.ArgParseResults) error {
 
 // execBatchMode runs all the queries in the input reader.
 // It returns metadata about the executed statements.
-func execBatchMode(ctx *sql.Context, qryist cli.Queryist, input io.Reader, continueOnErr bool, format engine.PrintResultFormat, binaryAsHex bool) (batchExecInfo, error) {
+func execBatchMode(ctx *sql.Context, qryist cli.Queryist, input io.Reader, continueOnErr bool, format engine.PrintResultFormat, binaryAsHex bool, localInfile bool, cliCtx cli.CliContext) (batchExecInfo, error) {
 	var info batchExecInfo
 	var stmtCount int
-	scanner := NewStreamScanner(input)
-	var query string
-	for scanner.Scan() {
+	err := NewStreamScanner(input).scanStatements(func(cmd string) error {
+		sql.SessionCommandEnd(ctx.Session)
+		sql.SessionCommandBegin(ctx.Session)
+		info.isLoneDoltCheckout = false
+		return handleBatchError(&info, continueOnErr, execBatchCommand(ctx, cmd, cliCtx))
+	}, func(query string, statementLine int) error {
 		// The session we get is wrapped in a command begin/end block.
 		// By ending the command and starting a new one, Auto GC is able
 		// to form safe points if/when it is enabled.
 		sql.SessionCommandEnd(ctx.Session)
 		sql.SessionCommandBegin(ctx.Session)
-		if fileReadProg != nil {
-			updateFileReadProgressOutput()
-			fileReadProg.setReadBytes(int64(len(scanner.Bytes())))
-		}
-		query += scanner.Text()
-		if len(query) == 0 || query == "\n" {
-			continue
-		}
 
 		sqlMode := sql.LoadSqlMode(ctx)
-
 		sqlStatement, err := sqlparser.ParseWithOptions(ctx, query, sqlMode.ParserOptions())
 		if err == sqlparser.ErrEmpty {
-			continue
-		} else if err != nil {
-			info.isLoneDoltCheckout = false
-			err = buildBatchSqlErr(scanner.state.statementStartLine, query, err)
-			if !continueOnErr {
-				return batchExecInfo{}, err
-			} else {
-				cli.PrintErrln(err.Error())
-			}
+			return nil
+		}
+		if err != nil {
+			return handleBatchError(&info, continueOnErr, buildBatchSqlErr(statementLine, query, err))
 		}
 
 		stmtCount++
@@ -701,15 +701,9 @@ func execBatchMode(ctx *sql.Context, qryist cli.Queryist, input io.Reader, conti
 
 		// store start time for query
 		ctx.SetQueryTime(time.Now())
-		sqlSch, rowIter, _, err := processParsedQuery(ctx, query, qryist, sqlStatement)
+		sqlSch, rowIter, _, err := processParsedQuery(ctx, query, qryist, sqlStatement, localInfile)
 		if err != nil {
-			info.isLoneDoltCheckout = false
-			err = buildBatchSqlErr(scanner.state.statementStartLine, query, err)
-			if !continueOnErr {
-				return batchExecInfo{}, err
-			} else {
-				cli.PrintErrln(err.Error())
-			}
+			return handleBatchError(&info, continueOnErr, buildBatchSqlErr(statementLine, query, err))
 		}
 
 		if rowIter != nil {
@@ -721,25 +715,48 @@ func execBatchMode(ctx *sql.Context, qryist cli.Queryist, input io.Reader, conti
 					fileReadProg.printNewLineIfNeeded()
 				}
 			}
-			err = engine.PrettyPrintResults(ctx, format, sqlSch, rowIter, false, false, false, binaryAsHex)
-			if err != nil {
-				info.isLoneDoltCheckout = false
-				err = buildBatchSqlErr(scanner.state.statementStartLine, query, err)
-				if !continueOnErr {
-					return batchExecInfo{}, err
-				} else {
-					cli.PrintErrln(err.Error())
-				}
+			if err = engine.PrettyPrintResults(ctx, format, sqlSch, rowIter, false, false, false, binaryAsHex); err != nil {
+				return handleBatchError(&info, continueOnErr, buildBatchSqlErr(statementLine, query, err))
 			}
 		}
-		query = ""
-	}
-
-	if err := scanner.Err(); err != nil {
-		return batchExecInfo{}, buildBatchSqlErr(scanner.state.statementStartLine, query, err)
+		return nil
+	})
+	if err != nil {
+		return batchExecInfo{}, err
 	}
 
 	return info, nil
+}
+
+// execBatchCommand runs a single backslash command |cmd| in batch mode,
+// rejecting interactive-only commands.
+func execBatchCommand(ctx *sql.Context, cmd string, cliCtx cli.CliContext) error {
+	if cmd == clearStatementTerminator || slices.Contains(verticalOutputLineTerminators, cmd) {
+		return fmt.Errorf("%s runs only in the interactive shell", cmd)
+	}
+	_, subCmd, err := preprocessQuery(cmd)
+	if err != nil {
+		return err
+	}
+	switch subCmd.(type) {
+	case SlashEdit, SlashPager, WarningOn, WarningOff:
+		return fmt.Errorf("\\%s runs only in the interactive shell", subCmd.Name())
+	}
+	return handleSlashCommand(ctx, subCmd, cmd, cliCtx)
+}
+
+// handleBatchError resets checkout tracking on |info| and returns |err|, or
+// prints it and returns nil when |continueOnErr| is true.
+func handleBatchError(info *batchExecInfo, continueOnErr bool, err error) error {
+	if err == nil {
+		return nil
+	}
+	info.isLoneDoltCheckout = false
+	if !continueOnErr {
+		return err
+	}
+	cli.PrintErrln(err.Error())
+	return nil
 }
 
 func buildBatchSqlErr(stmtStartLine int, query string, err error) error {
@@ -748,7 +765,7 @@ func buildBatchSqlErr(stmtStartLine int, query string, err error) error {
 
 // execShell starts a SQL shell. Returns when the user exits the shell. The Root of the sqlEngine may
 // be updated by any queries which were processed.
-func execShell(sqlCtx *sql.Context, qryist cli.Queryist, format engine.PrintResultFormat, cliCtx cli.CliContext, binaryAsHex bool) error {
+func execShell(sqlCtx *sql.Context, qryist cli.Queryist, format engine.PrintResultFormat, cliCtx cli.CliContext, binaryAsHex bool, localInfile bool) error {
 	_ = iohelp.WriteLine(cli.CliOut, welcomeMsg)
 	historyFile := filepath.Join(".sqlhistory") // history file written to working dir
 
@@ -764,23 +781,16 @@ func execShell(sqlCtx *sql.Context, qryist cli.Queryist, format engine.PrintResu
 		DisableAutoSaveHistory: true,
 	}
 
-	verticalOutputLineTerminators := []string{"\\g", "\\G"}
-	// clearStatementTerminator mirrors the MySQL client's `\c` escape: it discards the statement
-	// currently being entered (however many lines it spans) without executing it.
-	clearStatementTerminator := "\\c"
-	backSlashCommands := make([]string, 0, len(slashCmds))
-	for _, cmd := range slashCmds {
-		backSlashCommands = append(backSlashCommands, "\\"+cmd.Name())
-	}
+	specialTerminators := append(slices.Clone(verticalOutputLineTerminators), clearStatementTerminator)
 
 	shellConf := ishell.UninterpretedConfig{
 		ReadlineConfig: &rlConf,
 		QuitKeywords: []string{
 			"quit", "exit", "quit()", "exit()",
 		},
-		LineTerminator:     ";",
-		SpecialTerminators: append(append([]string{}, verticalOutputLineTerminators...), clearStatementTerminator),
-		BackSlashCmds:      backSlashCommands,
+		LineTerminator:      ";",
+		SpecialTerminators:  specialTerminators,
+		AnyBackslashCommand: true,
 	}
 
 	shell := ishell.NewUninterpreted(&shellConf)
@@ -857,7 +867,7 @@ func execShell(sqlCtx *sql.Context, qryist cli.Queryist, format engine.PrintResu
 
 		var nextPrompt string
 		var multiPrompt string
-		cont := func() bool {
+		func() {
 			subCtx, stop := signal.NotifyContext(initialCtx, os.Interrupt, syscall.SIGTERM)
 			defer stop()
 
@@ -867,13 +877,15 @@ func execShell(sqlCtx *sql.Context, qryist cli.Queryist, format engine.PrintResu
 			defer stopAfter()
 			sqlCtx.SetQueryTime(time.Now())
 
-			cmdType, subCmd, newQuery, err := preprocessQuery(query, lastSqlCmd, cliCtx)
+			cmdType, subCmd, err := preprocessQuery(query)
+			if err == nil && cmdType == TransformCommand {
+				query, err = execEditor(lastSqlCmd, ".sql", cliCtx)
+				// Strip trailing editor whitespace so history appends ';' directly after SQL.
+				query = strings.TrimRight(query, " \t\n\r\v\f")
+			}
 			if err != nil {
 				shell.Println(color.RedString(err.Error()))
-				return true
-			}
-
-			if cmdType == DoltCliCommand {
+			} else if cmdType == DoltCliCommand {
 				_, okOn := subCmd.(WarningOn)
 				_, okOff := subCmd.(WarningOff)
 
@@ -904,7 +916,6 @@ func execShell(sqlCtx *sql.Context, qryist cli.Queryist, format engine.PrintResu
 				}
 			} else {
 				if cmdType == TransformCommand {
-					query = newQuery
 					trackHistory(shell, query+";")
 				}
 				lastSqlCmd = query
@@ -917,7 +928,7 @@ func execShell(sqlCtx *sql.Context, qryist cli.Queryist, format engine.PrintResu
 				} else if err == nil {
 					var sqlSch sql.Schema
 					var rowIter sql.RowIter
-					sqlSch, rowIter, _, err = processParsedQuery(sqlCtx, query, qryist, sqlStmt)
+					sqlSch, rowIter, _, err = processParsedQuery(sqlCtx, query, qryist, sqlStmt, localInfile)
 					if err != nil {
 						verr := formatQueryError("", err)
 						shell.Println(verr.Verbose())
@@ -943,13 +954,7 @@ func execShell(sqlCtx *sql.Context, qryist cli.Queryist, format engine.PrintResu
 			}
 
 			nextPrompt, multiPrompt = postCommandUpdate(sqlCtx, qryist)
-
-			return true
 		}()
-
-		if !cont {
-			return
-		}
 
 		shell.SetPrompt(nextPrompt)
 		shell.SetMultiPrompt(multiPrompt)
@@ -974,42 +979,35 @@ func trackHistory(shell *ishell.Shell, query string) {
 	}
 }
 
+// CommandType says how the shell or batch handles a query.
 type CommandType int
 
-// CommandType is used to determine how to handle a query. See preprocessQuery.
 const (
+	// DoltCliCommand runs the [cli.Command] for a backslash command.
 	DoltCliCommand CommandType = iota
+	// SqlShellCommand sends the query to SQL.
 	SqlShellCommand
+	// TransformCommand runs $EDITOR on the last statement for a bare \edit.
 	TransformCommand
 )
 
-// preprocessQuery takes the user's query and returns the command type, the command, and the query to execute. The
-// CommandType returned is going to be used to determine how to handle the query.
-//   - DoltCliCommand: the cli.Command returned should be executed. Query string is empty, and should be ignored.
-//   - TransformCommand: The 'lastQuery' argument will be transformed into something else, using the EDITOR.
-//     The query returned will be the edited query, and should be entered into the user's command history. The cli.Command will be nil.
-//   - SqlShellCommand: cli.Command will be nil. The query returned will be identical to the query passed in.
-func preprocessQuery(query, lastQuery string, cliCtx cli.CliContext) (CommandType, cli.Command, string, error) {
-	// strip leading whitespace
-	query = strings.TrimLeft(query, " \t\n\r\v\f")
+// preprocessQuery classifies trimmed |query| from shell or batch input without
+// running it, returning the CommandType and command for |query|.
+func preprocessQuery(query string) (CommandType, cli.Command, error) {
 	if strings.HasPrefix(query, "\\") {
-		if query == "\\edit" {
+		if query == editCommand {
 			// \edit is a special case. Maybe we'll generalize this in the future.
-			updatedQuery, err := execEditor(lastQuery, ".sql", cliCtx)
-			if err != nil {
-				return TransformCommand, nil, "", err
-			}
-			// Trailing newlines are common in editors, so may as well trim all whitespace.
-			updatedQuery = strings.TrimRight(updatedQuery, " \t\n\r\v\f")
-			return TransformCommand, nil, updatedQuery, nil
+			return TransformCommand, SlashEdit{}, nil
 		}
 
-		cmd, ok := findSlashCmd(query[1:])
+		name := strings.TrimSuffix(strings.Fields(query)[0], ";")
+		cmd, ok := findSlashCmd(name[1:])
 		if ok {
-			return DoltCliCommand, cmd, "", nil
+			return DoltCliCommand, cmd, nil
 		}
+		return SqlShellCommand, nil, fmt.Errorf("Unknown command: %s. Use `\\help` for a list of commands.", name)
 	}
-	return SqlShellCommand, nil, query, nil
+	return SqlShellCommand, nil, nil
 }
 
 // postCommandUpdate is a helper function that is run after the shell has completed a command. It updates the database
@@ -1190,7 +1188,7 @@ func prepend(s string, ss []string) []string {
 
 // processQuery processes a single query. The Root of the sqlEngine will be updated if necessary.
 // Returns the schema and the row iterator for the results, which may be nil, and an error if one occurs.
-func processQuery(ctx *sql.Context, query string, qryist cli.Queryist) (sql.Schema, sql.RowIter, *sql.QueryFlags, error) {
+func processQuery(ctx *sql.Context, query string, qryist cli.Queryist, localInfile bool) (sql.Schema, sql.RowIter, *sql.QueryFlags, error) {
 	sqlStatement, err := sqlparser.Parse(query)
 	if err == sqlparser.ErrEmpty {
 		// silently skip empty statements
@@ -1198,13 +1196,21 @@ func processQuery(ctx *sql.Context, query string, qryist cli.Queryist) (sql.Sche
 	} else if err != nil {
 		return nil, nil, nil, err
 	}
-	return processParsedQuery(ctx, query, qryist, sqlStatement)
+	return processParsedQuery(ctx, query, qryist, sqlStatement, localInfile)
+}
+
+var errLoadDataLocalDisabled = fmt.Errorf("LOAD DATA LOCAL INFILE is disabled; run dolt sql with --%s to enable it", localInfileFlag)
+
+// loadDataLocalQueryist is a client connected to a SQL server. LOAD DATA LOCAL
+// INFILE is read by that client. The embedded engine does not implement this.
+type loadDataLocalQueryist interface {
+	SupportsLoadDataLocal() bool
 }
 
 // processParsedQuery processes a single query with the parsed statement provided. The Root of the sqlEngine
 // will be updated if necessary. Returns the schema and the row iterator for the results, which may be nil,
-// and an error if one occurs.
-func processParsedQuery(ctx *sql.Context, query string, qryist cli.Queryist, sqlStatement sqlparser.Statement) (sql.Schema, sql.RowIter, *sql.QueryFlags, error) {
+// and an error if one occurs. |localInfile| permits LOAD DATA LOCAL INFILE to send the file it names.
+func processParsedQuery(ctx *sql.Context, query string, qryist cli.Queryist, sqlStatement sqlparser.Statement, localInfile bool) (sql.Schema, sql.RowIter, *sql.QueryFlags, error) {
 	switch s := sqlStatement.(type) {
 	case *sqlparser.Use, *sqlparser.Commit:
 		_, ri, _, err := qryist.Query(ctx, query)
@@ -1231,7 +1237,18 @@ func processParsedQuery(ctx *sql.Context, query string, qryist cli.Queryist, sql
 		return sch, newRowIter, nil, nil
 	case *sqlparser.Load:
 		if s.Local {
-			return nil, nil, nil, fmt.Errorf("LOCAL supported only in sql-server mode")
+			// The embedded engine has no client to stream a local file. A
+			// sql-server connection does: this process is the client.
+			if local, ok := qryist.(loadDataLocalQueryist); !ok || !local.SupportsLoadDataLocal() {
+				return nil, nil, nil, fmt.Errorf("LOCAL supported only in sql-server mode")
+			}
+			if !localInfile {
+				return nil, nil, nil, errLoadDataLocalDisabled
+			}
+			// Allow only the file this statement names. The driver rejects any
+			// other path the server requests.
+			mysql.RegisterLocalFile(s.Infile)
+			defer mysql.DeregisterLocalFile(s.Infile)
 		}
 		sch, ri, _, err := qryist.Query(ctx, query)
 		if err != nil {

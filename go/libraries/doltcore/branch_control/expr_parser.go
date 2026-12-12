@@ -16,6 +16,7 @@ package branch_control
 
 import (
 	"math"
+	"strings"
 	"sync"
 	"unicode/utf8"
 
@@ -55,6 +56,60 @@ var indexPool = &sync.Pool{
 type MatchExpression struct {
 	CollectionIndex uint32  // CollectionIndex represents this expression's index in its parent slice.
 	SortOrders      []int32 // These are the sort orders that will be compared against when matching a given rune.
+}
+
+// EscapeExpression returns the expression that matches exactly |str|, by escaping the characters that expressions
+// otherwise treat as wildcards or as the escape character.
+func EscapeExpression(str string) string {
+	if !strings.ContainsAny(str, `\%_`) {
+		return str
+	}
+	var sb strings.Builder
+	sb.Grow(len(str))
+	for _, r := range str {
+		switch r {
+		case '\\', '%', '_':
+			sb.WriteRune('\\')
+		}
+		sb.WriteRune(r)
+	}
+	return sb.String()
+}
+
+// IsExactExpression returns whether the expression |expr| matches exactly one string, as it has no unescaped wildcard
+// characters.
+func IsExactExpression(expr string) bool {
+	escaped := false
+	for _, r := range expr {
+		switch {
+		case escaped:
+			escaped = false
+		case r == '\\':
+			escaped = true
+		case r == '%' || r == '_':
+			return false
+		}
+	}
+	return true
+}
+
+// UnescapeExpression returns the string that the exact expression |expr| matches. See IsExactExpression.
+func UnescapeExpression(expr string) string {
+	if !strings.ContainsRune(expr, '\\') {
+		return expr
+	}
+	var sb strings.Builder
+	sb.Grow(len(expr))
+	escaped := false
+	for _, r := range expr {
+		if r == '\\' && !escaped {
+			escaped = true
+			continue
+		}
+		escaped = false
+		sb.WriteRune(r)
+	}
+	return sb.String()
 }
 
 // FoldExpression folds the given expression into its smallest form. Expressions have two wildcard operators:

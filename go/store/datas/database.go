@@ -139,9 +139,11 @@ type Database interface {
 	// FastForward sets the head of |ds| to the commit at |newHeadAddr| if it is a descendant of
 	// the current head. If the update cannot be performed, for example because another writer has
 	// moved the head concurrently, err will be non-nil.
-	// If |workingSetPath| is non-empty, the working set at that path is updated to match the new head.
-	// When |allowDirtyWorking| is true, the working set may have unstaged changes, such as ignored tables.
-	FastForward(ctx context.Context, ds Dataset, newHeadAddr hash.Hash, workingSetPath string, allowDirtyWorking bool) (Dataset, error)
+	// If |workingSetPath| is non-empty, the working set at that path is updated to match the new head. Its
+	// staged root must match the current head. Its working root must match too, unless |dirtyWorking| is
+	// non-nil and names it as |dirtyWorking.ExpectedWorkingRoot|, in which case the new working root is
+	// |dirtyWorking.NewWorkingRoot|.
+	FastForward(ctx context.Context, ds Dataset, newHeadAddr hash.Hash, workingSetPath string, dirtyWorking *DirtyWorkingRootUpdate) (Dataset, error)
 
 	// Stats may return some kind of struct that reports statistics about the
 	// ChunkStore that backs this Database instance. The type is

@@ -143,6 +143,19 @@ log_output_has() {
     fi
 }
 
+# Removes all access to a file or directory. chmod has no effect on Windows, so deny access with an ACL there.
+deny_all_access() {
+    if [ "$IS_WINDOWS" == true ]; then
+        local rights="F"
+        if [ -d "$1" ]; then
+            rights="(OI)(CI)F"
+        fi
+        MSYS2_ARG_CONV_EXCL='*' icacls "$(cygpath -w "$1")" /deny "$USERNAME:$rights" >/dev/null
+    else
+        chmod 000 "$1"
+    fi
+}
+
 parquet() {
   if [ -z "$PARQUET_RUNTIME_JAR" ]; then
     echo "must supply PARQUET_RUNTIME_JAR to use parquet cli"

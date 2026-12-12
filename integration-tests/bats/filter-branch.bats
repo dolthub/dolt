@@ -83,6 +83,32 @@ teardown() {
     [[ "$output" =~ "4,4" ]] || false
 }
 
+@test "filter-branch: removes a leftover scratch branch" {
+    dolt branch dolt_filter_branch
+
+    dolt filter-branch --branches -q "DELETE FROM test WHERE pk > 1;"
+    run dolt branch
+    [ "$status" -eq 0 ]
+    [[ ! "$output" =~ "dolt_filter_branch" ]] || false
+
+    run dolt sql -q "SELECT count(*) FROM test" -r csv
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "2" ]] || false
+}
+
+@test "filter-branch: transaction control" {
+    dolt filter-branch -q "START TRANSACTION; INSERT INTO test VALUES (8,8); ROLLBACK; INSERT INTO test VALUES (9,9); SAVEPOINT s; INSERT INTO test VALUES (10,10); ROLLBACK TO s; COMMIT;"
+    run dolt sql -q "SELECT pk FROM test ORDER BY pk" -r csv
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "9" ]] || false
+    [[ ! "$output" =~ "8" ]] || false
+    [[ ! "$output" =~ "10" ]] || false
+
+    run dolt branch
+    [ "$status" -eq 0 ]
+    [[ ! "$output" =~ "dolt_filter_branch" ]] || false
+}
+
 @test "filter-branch: filter tags" {
     dolt sql <<SQL
 create table t (pk int primary key);
@@ -250,6 +276,26 @@ function setup_write_test {
         [ "$status" -eq 0 ]
         [[ "$output" =~ "pk,c1" ]] || false
     done
+}
+
+@test "filter-branch: add an AUTO_INCREMENT column to empty and populated tables" {
+    dolt checkout -b populated
+    dolt sql -q "CREATE TABLE t (id VARCHAR(8) PRIMARY KEY); INSERT INTO t VALUES ('a'), ('b');"
+    dolt commit -Am "add populated table"
+    dolt checkout main
+
+    dolt filter-branch --all -q "CREATE TABLE IF NOT EXISTS t (id VARCHAR(8) PRIMARY KEY);
+        ALTER TABLE t ADD COLUMN row_index INT NOT NULL AUTO_INCREMENT UNIQUE;"
+
+    run dolt sql -r csv -q "SELECT id, row_index FROM t"
+    [ "$status" -eq 0 ]
+    [ "$output" = "id,row_index" ]
+
+    dolt checkout populated
+    dolt sql -q "INSERT INTO t (id) VALUES ('c')"
+    run dolt sql -r csv -q "SELECT id, row_index FROM t ORDER BY id"
+    [ "$status" -eq 0 ]
+    [ "$output" = $'id,row_index\na,1\nb,2\nc,3' ]
 }
 
 @test "filter-branch: ADD/DROP table" {
