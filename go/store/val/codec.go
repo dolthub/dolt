@@ -625,7 +625,7 @@ func writeDatetime(buf []byte, val time.Time) {
 }
 
 func compareDatetime(l, r []byte) int {
-	return compareUint64(readUint64(l), readUint64(r))
+	return compareInt64(readInt64(l), readInt64(r))
 }
 
 func readEnum(val []byte) uint16 {
@@ -663,7 +663,7 @@ func writeString(buf []byte, val string) {
 }
 
 func compareString(l, r []byte) int {
-	return bytes.Compare(l, r) // TODO: ignore last byte?
+	return bytes.Compare(l[:len(l)-1], r[:len(r)-1]) // TODO: ignore last byte?
 }
 
 func readByteString(val []byte) []byte {
