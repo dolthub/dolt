@@ -17,6 +17,8 @@ package tree
 import (
 	"testing"
 
+	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/go-mysql-server/sql/types"
 	"github.com/stretchr/testify/require"
 )
 
@@ -47,4 +49,49 @@ func TestToMysqlJsonPathQuotesKeys(t *testing.T) {
 			require.Equal(t, tt.want, loc.toMysqlJsonPath())
 		})
 	}
+}
+
+// Both producers of location keys, the in-memory differ and the scanner used by indexed documents, must store the
+// decoded object key, so that equivalent spellings of a key are the same location.
+func TestJsonLocationKeyEscapes(t *testing.T) {
+	for _, tt := range []struct{ encoded, decoded, path string }{
+		{`a\nb`, "a\nb", `$."a\nb"`},
+		{`a\\nb`, `a\nb`, `$."a\\nb"`},
+		{`a\"b`, `a"b`, `$."a\"b"`},
+		{`\u0030`, "0", `$."0"`},
+		{`a\u000Ab`, "a\nb", `$."a\nb"`},
+	} {
+		t.Run(tt.encoded, func(t *testing.T) {
+			scanner := ScanJsonFromBeginning([]byte(`{"` + tt.encoded + `":true}`))
+			require.NoError(t, scanner.AdvanceToNextLocation())
+			require.NoError(t, scanner.AdvanceToNextLocation())
+			fromScanner := scanner.currentPath.key
+
+			fromPath, err := jsonPathElementsFromMySQLJsonPath([]byte(`$."` + tt.encoded + `"`))
+			require.NoError(t, err)
+
+			fromValue := newRootLocation()
+			fromValue.appendObjectKey([]byte(tt.decoded))
+
+			require.Equal(t, fromValue.key, fromScanner)
+			require.Equal(t, fromValue.key, fromPath.key)
+			require.Equal(t, tt.path, MySqlJsonPathFromKey(fromScanner))
+		})
+	}
+}
+
+// Inserting a key into an indexed document must encode it again.
+func TestIndexedJsonDocumentInsertEscapedKey(t *testing.T) {
+	ctx := sql.NewEmptyContext()
+	ns := NewTestNodeStore()
+	root, err := SerializeJsonToAddr(ctx, ns, types.JSONDocument{Val: map[string]interface{}{"z": 1}})
+	require.NoError(t, err)
+
+	doc, changed, err := NewIndexedJsonDocument(root, ns).Insert(ctx, `$."a\nb\\c"`, types.JSONDocument{Val: 2})
+	require.NoError(t, err)
+	require.True(t, changed)
+
+	val, err := doc.ToInterface(ctx)
+	require.NoError(t, err)
+	require.Equal(t, map[string]interface{}{"a\nb\\c": float64(2), "z": float64(1)}, val)
 }

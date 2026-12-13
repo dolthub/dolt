@@ -17,6 +17,7 @@ package tree
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -233,18 +234,13 @@ func (p jsonLocation) toMysqlJsonPath() string {
 }
 
 // appendMysqlJsonPathKey appends an object key to a MySQL JSON path. Like MySQL, it leaves the key bare only when it is
-// a valid ECMAScript identifier, and otherwise wraps it in double quotes, escaping any quotes and backslashes.
+// a valid ECMAScript identifier, and otherwise wraps it in double quotes, escaped as a JSON string.
 func appendMysqlJsonPathKey(path []byte, key []byte) []byte {
 	if isBareMysqlJsonPathKey(key) {
 		return append(path, key...)
 	}
 	path = append(path, '"')
-	for _, b := range key {
-		if b == '"' || b == '\\' {
-			path = append(path, '\\')
-		}
-		path = append(path, b)
-	}
+	path = append(path, escapeKey(key)...)
 	return append(path, '"')
 }
 
@@ -318,12 +314,27 @@ const (
 	lexStateEscapedQuotedKey lexState = 5
 )
 
+// escapeKey encodes a decoded object key as the contents of a JSON string, without the surrounding quotes, using the
+// same escaping as the serialized document.
 func escapeKey(key []byte) []byte {
-	return bytes.Replace(key, []byte(`"`), []byte(`\"`), -1)
+	// Marshalling a string cannot fail.
+	quoted, _ := types.JSONDocument{Val: string(key)}.JSONString()
+	return []byte(quoted[1 : len(quoted)-1])
 }
 
+// unescapeKey decodes the contents of a quoted JSON string, so that location keys hold the object key itself and
+// different spellings of a key (such as `\u0030` and `0`) are the same location.
 func unescapeKey(key []byte) []byte {
-	return bytes.Replace(key, []byte(`\"`), []byte(`"`), -1)
+	if bytes.IndexByte(key, '\\') == -1 {
+		return key
+	}
+	var decoded string
+	quoted := append(append([]byte{'"'}, key...), '"')
+	if err := json.Unmarshal(quoted, &decoded); err != nil {
+		// Not a valid JSON string, which only a user-supplied path can be. Only unescape quotes.
+		return bytes.ReplaceAll(key, []byte(`\"`), []byte(`"`))
+	}
+	return []byte(decoded)
 }
 
 // IsJsonKeyPrefix computes whether one key encodes a json location that is a prefix of another.
