@@ -155,11 +155,19 @@ func (rs *RemoteChunkStore) getRelativeStorePath(ctx context.Context, cs RemoteS
 	if err != nil {
 		return "", err
 	}
+	// The store may report its path with symlinks resolved, such as /private/var for /var on macOS, while the root
+	// keeps them. Resolve both so the relative path does not climb out of the root with "..", or neither if the
+	// store's path does not exist.
+	if resolvedRoot, err := filepath.EvalSymlinks(httproot); err == nil {
+		if resolvedStore, err := filepath.EvalSymlinks(cspath); err == nil {
+			httproot, cspath = resolvedRoot, resolvedStore
+		}
+	}
 	prefix, err := filepath.Rel(httproot, cspath)
 	if err != nil {
 		return "", err
 	}
-	return prefix, nil
+	return filepath.ToSlash(prefix), nil
 }
 
 func (rs *RemoteChunkStore) GetDownloadLocations(ctx context.Context, req *remotesapi.GetDownloadLocsRequest) (*remotesapi.GetDownloadLocsResponse, error) {

@@ -72,7 +72,7 @@ func (cmd AddCmd) ArgParser() *argparser.ArgParser {
 	return cli.CreateAddArgParser(false)
 }
 
-// generateAddSql returns the query that will call the `DOLT_ADD` stored proceudre.
+// generateAddSql returns the query that will call the `DOLT_ADD` stored procedure.
 // This function assumes that the inputs are validated table names, which cannot contain quotes.
 func generateAddSql(apr *argparser.ArgParseResults) string {
 	var buffer bytes.Buffer
@@ -506,7 +506,7 @@ func (ps *patchState) addRemainingInTable(c *ishell.Context) {
 }
 
 // reset resets the state to the beginning of the workflow. This is done by querying the dolt_workspace_* tables for
-// the details required for the patch workflow, then reseting the appropriate state variables.
+// the details required for the patch workflow, then resetting the appropriate state variables.
 func (ps *patchState) reset(c *ishell.Context) {
 	changeCounts, err := queryForUnstagedChanges(ps.sqlCtx, ps.queryist, ps.tables)
 	if err != nil {

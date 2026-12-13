@@ -46,7 +46,7 @@ When the command line does not specify where to push with the {{.LessThan}}remot
 
 When the command line does not specify what to push with {{.LessThan}}refspec{{.GreaterThan}}... then the current branch will be used.
 
-A remote's branch can be deleted by pushing an empty source ref: ` + "`dolt push origin :branch`" + `
+A remote's branch or tag can be deleted by pushing an empty source ref: ` + "`dolt push origin :branch`" + ` or ` + "`dolt push origin :refs/tags/tag`" + `
 
 When neither the command-line does not specify what to push, the default behavior is used, which corresponds to the current branch being pushed to the corresponding upstream branch, but as a safety measure, the push is aborted if the upstream branch does not have the same name as the local one.
 `,
@@ -197,14 +197,19 @@ func handlePushError(err error, usage cli.UsagePrinter) int {
 	}
 
 	var verr errhand.VerboseError
-	switch err {
-	case actions.ErrUnknownPushErr:
-		s, ok := status.FromError(err)
-		if ok && s.Code() == codes.PermissionDenied {
+	switch {
+	case errors.Is(err, actions.ErrUnknownPushErr):
+		s := status.Convert(err)
+		var rpcErr *remotestorage.RpcError
+		isRPC := errors.As(err, &rpcErr)
+		if isRPC {
+			s = remotestorage.GetStatus(rpcErr)
+		}
+		if s.Code() == codes.PermissionDenied {
 			cli.Println("hint: have you logged into DoltHub using 'dolt login'?")
 			cli.Println("hint: check that user.email in 'dolt config --list' has write perms to DoltHub repo")
 		}
-		if rpcErr, ok := err.(*remotestorage.RpcError); ok {
+		if isRPC {
 			verr = errhand.BuildDError("error: push failed").AddCause(err).AddDetails("%s", rpcErr.FullDetails()).Build()
 		} else {
 			verr = errhand.BuildDError("error: push failed").AddCause(err).Build()

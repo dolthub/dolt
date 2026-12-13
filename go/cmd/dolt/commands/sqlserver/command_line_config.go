@@ -70,6 +70,9 @@ var _ servercfg.ServerConfig = (*commandLineServerConfig)(nil)
 // MCPPort returns nil for command-line config, which does not persist MCP settings.
 func (cfg *commandLineServerConfig) MCPPort() *int { return nil }
 
+// MCPHost returns nil for command-line config.
+func (cfg *commandLineServerConfig) MCPHost() *string { return nil }
+
 // MCPUser returns nil for command-line config.
 func (cfg *commandLineServerConfig) MCPUser() *string { return nil }
 
@@ -198,7 +201,7 @@ func NewCommandLineConfig(creds *cli.UserPassword, apr *argparser.ArgParseResult
 	if maxWaitConnsTimeoutStr, ok := apr.GetValue(maxWaitConsTimeoutFlag); ok {
 		maxWaitConnsTimeout, err := time.ParseDuration(maxWaitConnsTimeoutStr)
 		if err != nil {
-			return nil, fmt.Errorf("invalid duration value for --max-wait-connections-timeout '%s'", maxWaitConnsTimeoutStr)
+			return nil, fmt.Errorf("invalid duration value for --max-connections-timeout '%s'", maxWaitConnsTimeoutStr)
 		}
 		config.withMaxWaitConnectionsTimeout(maxWaitConnsTimeout)
 	}
@@ -335,6 +338,16 @@ func (cfg *commandLineServerConfig) RequireSecureTransport() bool {
 	return cfg.requireSecureTransport
 }
 
+// TLSMinVersion returns the minimum TLS version string configured for the listener, or "" if unset.
+func (cfg *commandLineServerConfig) TLSMinVersion() string {
+	return ""
+}
+
+// TLSCipherSuites returns the list of enabled TLS 1.2 cipher suite names, or nil if unset.
+func (cfg *commandLineServerConfig) TLSCipherSuites() []string {
+	return nil
+}
+
 // MaxLoggedQueryLen is the max length of queries written to the logs.  Queries longer than this number are truncated.
 // If this value is 0 then the query is not truncated and will be written to the logs in its entirety.  If the value
 // is less than 0 then the queries will be omitted from the logs completely
@@ -379,6 +392,14 @@ func (cfg *commandLineServerConfig) MetricsTLSKey() string {
 
 func (cfg *commandLineServerConfig) MetricsTLSCA() string {
 	return ""
+}
+
+func (cfg *commandLineServerConfig) MetricsTLSMinVersion() string {
+	return ""
+}
+
+func (cfg *commandLineServerConfig) MetricsTLSCipherSuites() []string {
+	return nil
 }
 
 func (cfg *commandLineServerConfig) MetricsJwksConfig() *servercfg.JwksConfig {
@@ -455,6 +476,14 @@ func (cfg *commandLineServerConfig) WithHost(host string) *commandLineServerConf
 func (cfg *commandLineServerConfig) WithPort(port int) *commandLineServerConfig {
 	cfg.port = port
 	cfg.valuesSet[servercfg.PortKey] = struct{}{}
+	return cfg
+}
+
+// WithBranchActivityTracking updates whether branch activity is tracked and returns the called
+// `*commandLineServerConfig`, which is useful for chaining calls.
+func (cfg *commandLineServerConfig) WithBranchActivityTracking(enabled bool) *commandLineServerConfig {
+	cfg.branchActivityTracking = enabled
+	cfg.valuesSet[servercfg.BranchActivityTrackingKey] = struct{}{}
 	return cfg
 }
 

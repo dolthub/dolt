@@ -536,6 +536,73 @@ teardown() {
 
     run dolt push origin main
     [ "$status" -eq 0 ]
+
+    # The ignored table and its data must survive the push, alongside the pushed commit.
+    cd ../remote_repo
+    run dolt sql -q "SELECT * FROM ignored_table ORDER BY id" -r csv
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "id" ]] || false
+    [[ "${lines[1]}" = "1" ]] || false
+    run dolt sql -q "SELECT * FROM t ORDER BY id" -r csv
+    [ "$status" -eq 0 ]
+    [[ "${lines[1]}" = "1" ]] || false
+    [[ "${lines[2]}" = "2" ]] || false
+    run dolt sql -q "SELECT * FROM dolt_status" -r csv
+    [ "$status" -eq 0 ]
+    [[ ! "$output" =~ "ignored_table" ]] || false
+    [[ ! "$output" =~ ",t," ]] || false
+
+    # Further writes to the ignored table do not block subsequent pushes.
+    dolt sql -q "INSERT INTO ignored_table VALUES (2)"
+    cd ../local_repo
+    dolt sql -q "INSERT INTO t VALUES (3)"
+    dolt commit -am "Third commit"
+    run dolt push origin main
+    [ "$status" -eq 0 ]
+
+    cd ../remote_repo
+    run dolt sql -q "SELECT * FROM ignored_table ORDER BY id" -r csv
+    [ "$status" -eq 0 ]
+    [[ "${lines[1]}" = "1" ]] || false
+    [[ "${lines[2]}" = "2" ]] || false
+    run dolt sql -q "SELECT count(*) FROM t" -r csv
+    [ "$status" -eq 0 ]
+    [[ "${lines[1]}" = "3" ]] || false
+}
+
+@test "remotes-sql-server: push fails rather than overwrite an ignored table that the pushed commit adds" {
+    skiponwindows "Missing dependencies"
+
+    make_repo remote_repo
+    cd remote_repo
+    dolt sql -q "CREATE TABLE t (id INT PRIMARY KEY)"
+    dolt sql -q "INSERT INTO dolt_ignore VALUES ('ignored_table', true)"
+    dolt add .
+    dolt commit -m "Initial commit"
+
+    dolt sql -q "CREATE TABLE ignored_table (id INT PRIMARY KEY)"
+    dolt sql -q "INSERT INTO ignored_table VALUES (1)"
+
+    REMOTESAPI_PORT=$(definePORT)
+    start_sql_server_with_args --host 0.0.0.0 --remotesapi-port="$REMOTESAPI_PORT"
+
+    cd ..
+    dolt clone "http://localhost:$REMOTESAPI_PORT/remote_repo" local_repo
+    cd local_repo
+    dolt sql -q "DELETE FROM dolt_ignore"
+    dolt sql -q "CREATE TABLE ignored_table (id INT PRIMARY KEY)"
+    dolt sql -q "INSERT INTO ignored_table VALUES (100)"
+    dolt add .
+    dolt commit -m "Commit ignored_table"
+
+    run dolt push origin main
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "target has uncommitted changes" ]] || false
+
+    cd ../remote_repo
+    run dolt sql -q "SELECT * FROM ignored_table" -r csv
+    [ "$status" -eq 0 ]
+    [[ "${lines[1]}" = "1" ]] || false
 }
 
 get_head_commit() {

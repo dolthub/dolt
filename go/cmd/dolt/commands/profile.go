@@ -19,7 +19,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -33,6 +32,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
 	"github.com/dolthub/dolt/go/libraries/utils/argparser"
 	"github.com/dolthub/dolt/go/libraries/utils/config"
+	"github.com/dolthub/dolt/go/libraries/utils/osutil"
 	eventsapi "github.com/dolthub/eventsapi_schema/dolt/services/eventsapi/v1alpha1"
 )
 
@@ -262,7 +262,7 @@ func prettyPrintProfile(profileName string, profile Profile, verbose bool) {
 	}
 }
 
-// setGlobalConfigPermissions sets permissions on global config file to 0600 to protect potentially sensitive information (credentials)
+// setGlobalConfigPermissions restricts the global config file to its owner to protect potentially sensitive information (credentials)
 func setGlobalConfigPermissions(dEnv *env.DoltEnv) error {
 	homeDir, err := env.GetCurrentUserHomeDir()
 	if err != nil {
@@ -272,7 +272,7 @@ func setGlobalConfigPermissions(dEnv *env.DoltEnv) error {
 	if err != nil {
 		return errhand.BuildDError("error: failed to get global config path: %s", err).Build()
 	}
-	err = os.Chmod(path, 0600)
+	err = osutil.RestrictToOwner(path)
 	if err != nil {
 		return errhand.BuildDError("error: failed to set permissions on global config: %s", err).Build()
 	}

@@ -148,7 +148,14 @@ func (s journalChunkSource) getManyCompressed(ctx context.Context, eg *errgroup.
 			} else {
 				bufReqs = append(bufReqs, rec)
 			}
-			reqs[i].found = true
+		}
+		// The caller retries with |reqs| after gcBehavior_Block, so no record
+		// is marked found until every match has passed |keeper|.
+		for _, rec := range fileReqs {
+			reqs[rec.idx].found = true
+		}
+		for _, rec := range bufReqs {
+			reqs[rec.idx].found = true
 		}
 		for _, rec := range bufReqs {
 			cc, err := s.journal.getCompressedChunkAtRange(rec.r, *reqs[rec.idx].a)
@@ -225,7 +232,8 @@ func (s journalChunkSource) reader(ctx context.Context, behavior dherrors.FatalB
 
 func (s journalChunkSource) getRecordRanges(ctx context.Context, behavior dherrors.FatalBehavior, requests []getRecord, keeper keeperF) (map[hash.Hash]Range, gcBehavior, error) {
 	ranges := make(map[hash.Hash]Range, len(requests))
-	for _, req := range requests {
+	matched := make([]int, 0, len(requests))
+	for i, req := range requests {
 		if req.found {
 			continue
 		}
@@ -239,8 +247,13 @@ func (s journalChunkSource) getRecordRanges(ctx context.Context, behavior dherro
 		if keeper != nil && keeper(h) {
 			return nil, gcBehavior_Block, nil
 		}
-		req.found = true // update |requests|
+		matched = append(matched, i)
 		ranges[h] = rng
+	}
+	// The caller retries with |requests| after gcBehavior_Block, so no record
+	// is marked found until every match has passed |keeper|.
+	for _, i := range matched {
+		requests[i].found = true
 	}
 	return ranges, gcBehavior_Continue, nil
 }

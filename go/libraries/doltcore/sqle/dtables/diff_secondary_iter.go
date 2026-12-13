@@ -364,6 +364,7 @@ func (p *SecondaryDiffPartition) GetRowIter(ctx *sql.Context) (sql.RowIter, erro
 	}
 
 	go func() {
+		defer sendRecoveredPanic(child, iter.errChan)
 		iter.queueRows(child)
 	}()
 

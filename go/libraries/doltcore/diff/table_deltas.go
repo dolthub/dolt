@@ -27,7 +27,6 @@ import (
 	"github.com/dolthub/dolt/go/libraries/utils/set"
 	"github.com/dolthub/dolt/go/store/hash"
 	"github.com/dolthub/dolt/go/store/prolly/tree"
-	"github.com/dolthub/dolt/go/store/types"
 )
 
 type TableDiffType int
@@ -68,10 +67,6 @@ type TableDelta struct {
 	ToTable          *doltdb.Table
 	FromRootObject   doltdb.RootObject
 	ToRootObject     doltdb.RootObject
-	FromNodeStore    tree.NodeStore
-	ToNodeStore      tree.NodeStore
-	FromVRW          types.ValueReadWriter
-	ToVRW            types.ValueReadWriter
 	FromSch          schema.Schema
 	ToSch            schema.Schema
 	FromFks          []doltdb.ForeignKey
@@ -142,93 +137,251 @@ func GetStagedUnstagedTableDeltas(ctx context.Context, roots doltdb.Roots) (stag
 // GetTableDeltas returns a slice of TableDelta objects for each table that changed between fromRoot and toRoot.
 // It matches tables across roots by finding Schemas with Column tags in common.
 func GetTableDeltas(ctx context.Context, fromRoot, toRoot doltdb.RootValue) (deltas []TableDelta, err error) {
-	fromVRW := fromRoot.VRW()
-	fromNS := fromRoot.NodeStore()
-	toVRW := toRoot.VRW()
-	toNS := toRoot.NodeStore()
+	fromHash, err := fromRoot.HashOf()
+	if err != nil {
+		return nil, err
+	}
+
+	toHash, err := toRoot.HashOf()
+	if err != nil {
+		return nil, err
+	}
+
+	if fromHash == toHash {
+		return nil, nil
+	}
+
+	fromFkcHash, err := fromRoot.GetForeignKeyCollectionHash(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	toFkcHash, err := toRoot.GetForeignKeyCollectionHash(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var fromFkc, toFkc *doltdb.ForeignKeyCollection
+	if !fromFkcHash.IsEmpty() {
+		fromFkc, err = fromRoot.GetForeignKeyCollection(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if toFkcHash == fromFkcHash {
+		toFkc = fromFkc
+	} else if !toFkcHash.IsEmpty() {
+		toFkc, err = toRoot.GetForeignKeyCollection(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	fromDeltas := make([]TableDelta, 0)
-	err = fromRoot.IterTables(ctx, func(name doltdb.TableName, tbl *doltdb.Table, sch schema.Schema) (stop bool, err error) {
-		c, err := fromRoot.GetForeignKeyCollection(ctx)
-		if err != nil {
-			return true, err
-		}
-		fks, _ := c.KeysForTable(name)
-		parentSchs, err := getFkParentSchs(ctx, fromRoot, fks...)
-		if err != nil {
-			return false, err
+	toDeltas := make([]TableDelta, 0)
+	seenFrom := make(map[doltdb.TableName]struct{})
+	seenTo := make(map[doltdb.TableName]struct{})
+	changedTables := make([]doltdb.TableName, 0)
+
+	appendFromTable := func(name doltdb.TableName, tbl *doltdb.Table) error {
+		if _, ok := seenFrom[name]; ok {
+			return nil
 		}
 
+		sch, err := tbl.GetSchema(ctx)
+		if err != nil {
+			return err
+		}
+
+		var fks []doltdb.ForeignKey
+		if fromFkc != nil {
+			fks, _ = fromFkc.KeysForTable(name)
+		}
+
+		parentSchs, err := getFkParentSchs(ctx, fromRoot, fks...)
+		if err != nil {
+			return err
+		}
+
+		seenFrom[name] = struct{}{}
 		fromDeltas = append(fromDeltas, TableDelta{
 			FromName:         name,
 			FromTable:        tbl,
 			FromSch:          sch,
 			FromFks:          fks,
 			FromFksParentSch: parentSchs,
-			FromVRW:          fromVRW,
-			FromNodeStore:    fromNS,
-			ToVRW:            toVRW,
-			ToNodeStore:      toNS,
 		})
-		return
-	})
-	if err != nil {
-		return nil, err
-	}
-	err = fromRoot.IterRootObjects(ctx, func(name doltdb.TableName, tbl doltdb.RootObject) (stop bool, err error) {
-		fromDeltas = append(fromDeltas, TableDelta{
-			FromName:       name,
-			FromRootObject: tbl,
-			FromSch:        schema.EmptySchema,
-			FromVRW:        fromVRW,
-			FromNodeStore:  fromNS,
-			ToVRW:          toVRW,
-			ToNodeStore:    toNS,
-		})
-		return
-	})
-	if err != nil {
-		return nil, err
+		return nil
 	}
 
-	toDeltas := make([]TableDelta, 0)
-	err = toRoot.IterTables(ctx, func(name doltdb.TableName, tbl *doltdb.Table, sch schema.Schema) (stop bool, err error) {
-		c, err := toRoot.GetForeignKeyCollection(ctx)
-		if err != nil {
-			return true, err
+	appendToTable := func(name doltdb.TableName, tbl *doltdb.Table) error {
+		if _, ok := seenTo[name]; ok {
+			return nil
 		}
 
-		fks, _ := c.KeysForTable(name)
+		sch, err := tbl.GetSchema(ctx)
+		if err != nil {
+			return err
+		}
+
+		var fks []doltdb.ForeignKey
+		if toFkc != nil {
+			fks, _ = toFkc.KeysForTable(name)
+		}
+
 		parentSchs, err := getFkParentSchs(ctx, toRoot, fks...)
 		if err != nil {
-			return false, err
+			return err
 		}
 
+		seenTo[name] = struct{}{}
 		toDeltas = append(toDeltas, TableDelta{
 			ToName:         name,
 			ToTable:        tbl,
 			ToSch:          sch,
 			ToFks:          fks,
 			ToFksParentSch: parentSchs,
-			FromVRW:        fromVRW,
-			FromNodeStore:  fromNS,
-			ToVRW:          toVRW,
-			ToNodeStore:    toNS,
+		})
+		return nil
+	}
+
+	for d, err := range DiffTableAddresses(ctx, fromRoot, toRoot) {
+		if err != nil {
+			return nil, err
+		}
+
+		changedTables = append(changedTables, d.Name)
+
+		if d.Type != tree.AddedDiff {
+			tbl, ok, err := doltdb.GetTable(ctx, fromRoot, d.From)
+			if err != nil {
+				return nil, err
+			}
+
+			if !ok {
+				return nil, fmt.Errorf("table %s at address %s not found in source root", d.Name, d.From)
+			}
+
+			if err := appendFromTable(d.Name, tbl); err != nil {
+				return nil, err
+			}
+		}
+
+		if d.Type != tree.RemovedDiff {
+			tbl, ok, err := doltdb.GetTable(ctx, toRoot, d.To)
+			if err != nil {
+				return nil, err
+			}
+
+			if !ok {
+				return nil, fmt.Errorf("table %s at address %s not found in target root", d.Name, d.To)
+			}
+
+			if err := appendToTable(d.Name, tbl); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	// Include tables whose address did not change, but whose foreign keys or referenced
+	// parent schemas may have changed (so TableDelta.HasFKChanges can return true).
+	if fromFkc != nil || toFkc != nil {
+		fkCandidates := make(map[doltdb.TableName]struct{})
+
+		if fromFkcHash != toFkcHash {
+			checked := make(map[doltdb.TableName]struct{})
+			collectFKDiffTables := func(fkc *doltdb.ForeignKeyCollection) {
+				if fkc == nil {
+					return
+				}
+
+				for _, fk := range fkc.AllKeys() {
+					folded := fk.TableName.FoldCase()
+					if _, ok := checked[folded]; ok {
+						continue
+					}
+
+					checked[folded] = struct{}{}
+					var fromDeclared, toDeclared []doltdb.ForeignKey
+					if fromFkc != nil {
+						fromDeclared, _ = fromFkc.KeysForTable(fk.TableName)
+					}
+
+					if toFkc != nil {
+						toDeclared, _ = toFkc.KeysForTable(fk.TableName)
+					}
+
+					if !foreignKeySlicesDeepEqual(fromDeclared, toDeclared) {
+						fkCandidates[fk.TableName] = struct{}{}
+					}
+				}
+			}
+
+			collectFKDiffTables(fromFkc)
+			collectFKDiffTables(toFkc)
+		}
+
+		for _, changed := range changedTables {
+			if fromFkc != nil {
+				_, refBy := fromFkc.KeysForTable(changed)
+				for _, fk := range refBy {
+					fkCandidates[fk.TableName] = struct{}{}
+				}
+			}
+
+			if toFkc != nil && toFkc != fromFkc {
+				_, refBy := toFkc.KeysForTable(changed)
+				for _, fk := range refBy {
+					fkCandidates[fk.TableName] = struct{}{}
+				}
+			}
+		}
+
+		for cand := range fkCandidates {
+			fromTbl, resolvedFrom, ok, err := doltdb.GetTableInsensitive(ctx, fromRoot, cand)
+			if err != nil {
+				return nil, err
+			}
+
+			if ok {
+				name := doltdb.TableName{Name: resolvedFrom, Schema: cand.Schema}
+				if err := appendFromTable(name, fromTbl); err != nil {
+					return nil, err
+				}
+			}
+
+			toTbl, resolvedTo, ok, err := doltdb.GetTableInsensitive(ctx, toRoot, cand)
+			if err != nil {
+				return nil, err
+			}
+
+			if ok {
+				name := doltdb.TableName{Name: resolvedTo, Schema: cand.Schema}
+				if err := appendToTable(name, toTbl); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
+	err = fromRoot.IterRootObjects(ctx, func(name doltdb.TableName, tbl doltdb.RootObject) (stop bool, err error) {
+		fromDeltas = append(fromDeltas, TableDelta{
+			FromName:       name,
+			FromRootObject: tbl,
+			FromSch:        schema.EmptySchema,
 		})
 		return
 	})
 	if err != nil {
 		return nil, err
 	}
+
 	err = toRoot.IterRootObjects(ctx, func(name doltdb.TableName, tbl doltdb.RootObject) (stop bool, err error) {
 		toDeltas = append(toDeltas, TableDelta{
-			ToName:        name,
-			ToRootObject:  tbl,
-			ToSch:         schema.EmptySchema,
-			FromVRW:       fromVRW,
-			FromNodeStore: fromNS,
-			ToVRW:         toVRW,
-			ToNodeStore:   toNS,
+			ToName:       name,
+			ToRootObject: tbl,
+			ToSch:        schema.EmptySchema,
 		})
 		return
 	})
@@ -270,6 +423,20 @@ func GetTableDeltas(ctx context.Context, fromRoot, toRoot doltdb.RootValue) (del
 	})
 
 	return deltas, nil
+}
+
+func foreignKeySlicesDeepEqual(a, b []doltdb.ForeignKey) bool {
+	if len(a) != len(b) {
+		return false
+	}
+
+	for i := range a {
+		if !a[i].DeepEquals(b[i]) {
+			return false
+		}
+	}
+
+	return true
 }
 
 func getFkParentSchs(ctx context.Context, root doltdb.RootValue, fks ...doltdb.ForeignKey) (map[doltdb.TableName]schema.Schema, error) {

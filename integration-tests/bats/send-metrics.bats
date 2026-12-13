@@ -113,7 +113,9 @@ teardown() {
     DOLT_EVENTS_EMITTER=logger DOLT_SQL_SERVER_HEARTBEAT_INTERVAL=1s dolt sql-server -l debug > heartbeats.out 2>&1 &
     server_pid=$!
     sleep 5
+    # Wait for the server to exit; on Windows kill returns first, and a late heartbeat could land in the next check.
     kill $server_pid
+    wait $server_pid || true
 
     cat heartbeats.out
 
@@ -125,6 +127,7 @@ teardown() {
     server_pid=$!
     sleep 5
     kill $server_pid
+    wait $server_pid || true
 
     cat heartbeats.out
 

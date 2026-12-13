@@ -16,6 +16,8 @@ package remotestorage
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	"github.com/cenkalti/backoff/v4"
 	"google.golang.org/grpc"
@@ -31,8 +33,21 @@ func grpcBackOff(ctx context.Context) backoff.BackOff {
 }
 
 func RetryingUnaryClientInterceptor(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	var lastErr error
 	doit := func() error {
-		return processGrpcErr(invoker(ctx, method, req, reply, cc, opts...))
+		lastErr = invoker(ctx, method, req, reply, cc, opts...)
+		return processGrpcErr(lastErr)
 	}
-	return backoff.Retry(doit, grpcBackOff(ctx))
+	err := backoff.Retry(doit, grpcBackOff(ctx))
+	return withLastAttemptErr(ctx, err, lastErr)
+}
+
+// withLastAttemptErr adds |lastErr| to the message of |err| when |err| is
+// the context error which ended our retries, so that the error says why the
+// attempts before the deadline failed. The result still wraps |err|.
+func withLastAttemptErr(ctx context.Context, err, lastErr error) error {
+	if err == nil || lastErr == nil || err == lastErr || ctx.Err() == nil || !errors.Is(err, ctx.Err()) {
+		return err
+	}
+	return fmt.Errorf("%w; last attempt failed with: %v", err, lastErr)
 }

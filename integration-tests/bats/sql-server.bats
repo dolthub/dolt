@@ -1691,6 +1691,15 @@ data_dir: $DATA_DIR
     ! [[ $output =~ "temp1" ]] || false
 }
 
+@test "sql-server: invalid --max-connections-timeout names the flag in the error" {
+    cd repo1
+    PORT=$( definePORT )
+    run dolt sql-server --port $PORT --max-connections-timeout soon
+    [ $status -ne 0 ]
+    [[ $output =~ "invalid duration value for --max-connections-timeout 'soon'" ]] || false
+    [[ ! $output =~ "max-wait-connections-timeout" ]] || false
+}
+
 # When the deprecated user section is included in a config.yaml file, we expect the server to
 # start up, but emit a warning about the user section not being used anymore.
 #

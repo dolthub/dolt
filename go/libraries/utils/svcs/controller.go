@@ -179,27 +179,26 @@ func (c *Controller) Register(svc Service) error {
 }
 
 func (c *Controller) Stop() {
+	c.requestStop()
+	<-c.stoppedCh
+}
+
+// requestStop signals Start to shut down, or finishes shutdown if Start never ran.
+func (c *Controller) requestStop() {
 	c.mu.Lock()
-	if c.state == controllerState_created {
+	defer c.mu.Unlock()
+
+	switch c.state {
+	case controllerState_created:
 		// Nothing ever ran, we can transition directly to stopped.
 		// TODO: Is a more correct contract to put an error into initErr here? The services never started successfully...
 		c.state = controllerState_stopped
 		close(c.startCh)
 		close(c.stoppedCh)
-		c.mu.Unlock()
-		return
-	} else if c.state == controllerState_stopped {
-		// We already stopped.
-		c.mu.Unlock()
-		return
-	} else if c.state != controllerState_stopping {
-		// We should only do this transition once. We signal to |Start|
-		// by closing the |stopCh|.
+	case controllerState_starting, controllerState_running:
 		close(c.stopCh)
 		c.state = controllerState_stopping
-		c.mu.Unlock()
 	}
-	<-c.stoppedCh
 }
 
 func (c *Controller) Start(ctx context.Context) error {

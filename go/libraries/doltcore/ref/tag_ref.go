@@ -41,8 +41,11 @@ var InvalidTagNameRegex = regexp.MustCompile(strings.Join([]string{
 
 // IsValidTagName validates that tagName passes naming constraints.
 func IsValidTagName(tagName string) bool {
-	return !InvalidTagNameRegex.MatchString(tagName)
+	return len(tagName) <= MaxRefNameLength && !InvalidTagNameRegex.MatchString(tagName)
 }
+
+// EmptyTagRef is the source of a refspec that deletes a tag, e.g. ":refs/tags/v1".
+var EmptyTagRef = TagRef{""}
 
 type TagRef struct {
 	tag string

@@ -99,6 +99,33 @@ teardown() {
     [[ "$output" =~ "3,Table" ]] || false
 }
 
+@test "dump: SQL type - geometry bytes that need escaping roundtrip" {
+    # https://github.com/dolthub/dolt/issues/12257
+    # The x coordinates hold a 0x27 byte and a 0x5c byte.
+    dolt sql <<SQL
+CREATE TABLE t (pk INT PRIMARY KEY, p POINT);
+INSERT INTO t VALUES
+  (1, ST_GeomFromWKB(UNHEX('01010000000000000027000040000000000000F03F'))),
+  (2, ST_GeomFromWKB(UNHEX('0101000000000000005C000040000000000000F03F')));
+SQL
+
+    run dolt sql -r csv -q "SELECT pk, HEX(ST_AsBinary(p)) FROM t ORDER BY pk"
+    [ "$status" -eq 0 ]
+    expected="$output"
+
+    run dolt dump
+    [ "$status" -eq 0 ]
+    [ -f doltdump.sql ]
+
+    dolt sql -q "DROP TABLE t"
+    run dolt sql < doltdump.sql
+    [ "$status" -eq 0 ]
+
+    run dolt sql -r csv -q "SELECT pk, HEX(ST_AsBinary(p)) FROM t ORDER BY pk"
+    [ "$status" -eq 0 ]
+    [ "$output" = "$expected" ]
+}
+
 @test "dump: SQL type - no-create-db flag" {
     dolt sql -q "CREATE TABLE new_table(pk int primary key);"
     dolt sql -q "INSERT INTO new_table VALUES (1);"
@@ -382,6 +409,55 @@ SQL
     run dolt sql -q "show create procedure dorepeat2"
     [ "$status" -eq 0 ]
     [[ "$output" =~ 'CREATE PROCEDURE dorepeat2(p2' ]] || false
+}
+
+@test "dump: SQL type - triggers and procedures with compound bodies" {
+    # The END_TRIGGER and END_TRIGGER_1 columns appear unquoted in the trigger body, and END_PROCEDURE in the procedure
+    # body, so the dump must pick delimiters that do not occur in either.
+    dolt sql <<SQL
+CREATE TABLE people (id INT PRIMARY KEY, title VARCHAR(20), age INT, END_TRIGGER INT, END_TRIGGER_1 INT);
+CREATE TABLE log (END_PROCEDURE INT PRIMARY KEY, n INT);
+delimiter //
+CREATE TRIGGER people_bi BEFORE INSERT ON people FOR EACH ROW
+BEGIN
+  SET NEW.title = 'Trainee';
+  SET NEW.age = 18;
+  SET NEW.END_TRIGGER = 1;
+  SET NEW.END_TRIGGER_1 = 2;
+END//
+CREATE PROCEDURE add_log(x INT)
+BEGIN
+  INSERT INTO log VALUES (x, 0);
+  UPDATE log SET n = END_PROCEDURE * 2 WHERE END_PROCEDURE = x;
+END//
+SQL
+    dolt add .
+    dolt commit -m "create trigger and procedure"
+
+    run dolt dump
+    [ "$status" -eq 0 ]
+    [ -f doltdump.sql ]
+
+    run grep -c "^delimiter END_TRIGGER_2$" doltdump.sql
+    [ "$output" -eq 1 ]
+    run grep -c "^delimiter END_PROCEDURE_1$" doltdump.sql
+    [ "$output" -eq 1 ]
+
+    rm -rf ./.dolt
+    dolt init
+
+    run dolt sql < doltdump.sql
+    [ "$status" -eq 0 ]
+
+    dolt sql -q "INSERT INTO people (id) VALUES (1);"
+    run dolt sql -r csv -q "SELECT * FROM people;"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "1,Trainee,18,1,2" ]] || false
+
+    dolt sql -q "CALL add_log(3);"
+    run dolt sql -r csv -q "SELECT * FROM log;"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "3,6" ]] || false
 }
 
 @test "dump: SQL type - with keyless tables" {

@@ -34,7 +34,7 @@ setupCustomEditorScript() {
       echo "mv $1 \$1" >> rebaseScript.sh
     fi
     chmod +x rebaseScript.sh
-    export EDITOR=$PWD/rebaseScript.sh
+    export EDITOR="$(scriptcommand "$PWD/rebaseScript.sh")"
     export DOLT_TEST_FORCE_OPEN_EDITOR="1"
 }
 

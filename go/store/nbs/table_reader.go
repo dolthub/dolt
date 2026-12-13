@@ -66,6 +66,9 @@ var _ ToChunker = CompressedChunk{}
 
 // NewCompressedChunk creates a CompressedChunk
 func NewCompressedChunk(h hash.Hash, buff []byte) (CompressedChunk, error) {
+	if len(buff) < checksumSize {
+		return CompressedChunk{}, errors.New("compressed chunk is too short")
+	}
 	dataLen := uint64(len(buff)) - checksumSize
 
 	chksum := binary.BigEndian.Uint32(buff[dataLen:])
@@ -572,6 +575,9 @@ func (tr tableReader) findOffsets(reqs []getRecord, keeper keeperF) (ors offsetR
 	filterIdx := uint32(0)
 	filterLen := uint32(len(tr.prefixes))
 	ors = make(offsetRecSlice, 0, len(reqs))
+	// The caller retries with |reqs| after gcBehavior_Block, so no record is
+	// marked found until every match has passed |keeper|.
+	matched := make([]int, 0, len(reqs))
 
 	// Iterate over |reqs| and |tr.prefixes| (both sorted by address) and build the set
 	// of table locations which must be read in order to satisfy |reqs|.
@@ -608,6 +614,7 @@ func (tr tableReader) findOffsets(reqs []getRecord, keeper keeperF) (ors offsetR
 		}
 
 		// record all offsets within the table which contain the data required.
+		found := false
 		for j := filterIdx; j < filterLen && req.prefix == tr.prefixes[j]; j++ {
 			m, err := tr.idx.entrySuffixMatches(j, req.a)
 			if err != nil {
@@ -617,7 +624,8 @@ func (tr tableReader) findOffsets(reqs []getRecord, keeper keeperF) (ors offsetR
 				if keeper != nil && keeper(*req.a) {
 					return nil, false, gcBehavior_Block, nil
 				}
-				reqs[i].found = true
+				found = true
+				matched = append(matched, i)
 				entry, err := tr.idx.indexEntry(j, nil)
 				if err != nil {
 					return nil, false, gcBehavior_Continue, err
@@ -627,11 +635,14 @@ func (tr tableReader) findOffsets(reqs []getRecord, keeper keeperF) (ors offsetR
 			}
 		}
 
-		if !reqs[i].found {
+		if !found {
 			remaining = true
 		}
 	}
 
+	for _, i := range matched {
+		reqs[i].found = true
+	}
 	sort.Sort(ors)
 	return ors, remaining, gcBehavior_Continue, nil
 }

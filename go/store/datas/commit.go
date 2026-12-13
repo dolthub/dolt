@@ -87,10 +87,6 @@ func (c *Commit) Addr() hash.Hash {
 }
 
 func NewCommitForValue(ctx context.Context, cs chunks.ChunkStore, vrw types.ValueReadWriter, ns tree.NodeStore, v types.Value, opts CommitOptions) (*Commit, error) {
-	if opts.Parents == nil || len(opts.Parents) == 0 {
-		return nil, errors.New("cannot create commit without parents")
-	}
-
 	return newCommitForValue(ctx, cs, vrw, ns, v, opts)
 }
 
@@ -185,7 +181,11 @@ func newCommitForValue(ctx context.Context, cs chunks.ChunkStore, vrw types.Valu
 		return nil, err
 	}
 	for i := range heights {
-		parents[i], err = serial.TryGetRootAsCommit([]byte(parentValues[i].(types.SerialMessage)), serial.MessagePrefixSz)
+		sm, ok := parentValues[i].(types.SerialMessage)
+		if !ok {
+			return nil, fmt.Errorf("newCommitForValue: could not load parent commit %s", opts.Parents[i].String())
+		}
+		parents[i], err = serial.TryGetRootAsCommit([]byte(sm), serial.MessagePrefixSz)
 		if err != nil {
 			return nil, err
 		}

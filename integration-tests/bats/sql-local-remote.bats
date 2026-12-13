@@ -1349,7 +1349,7 @@ SQL
     touch rebaseScript.sh
     echo "#!/bin/bash" >> rebaseScript.sh
     chmod +x rebaseScript.sh
-    export EDITOR=$PWD/rebaseScript.sh
+    export EDITOR="$(scriptcommand "$PWD/rebaseScript.sh")"
     export DOLT_TEST_FORCE_OPEN_EDITOR="1"
 
     run dolt --verbose-engine-setup rebase -i main

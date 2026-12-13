@@ -387,7 +387,7 @@ teardown() {
 
 @test "backup: restore works from non-dolt directory" {
     cd repo1
-    backupFileUrl="file://$BATS_TEST_TMPDIR/backup"
+    backupFileUrl="$(fileurl "$BATS_TEST_TMPDIR/backup")"
     dolt sql<<EOF
 create table t (i int);
 insert into t values (1), (2);

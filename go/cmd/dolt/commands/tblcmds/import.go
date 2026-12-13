@@ -495,10 +495,14 @@ func (cmd ImportCmd) Exec(ctx context.Context, commandStr string, args []string,
 	apr := cli.ParseArgsOrDie(ap, args, help)
 	var verr errhand.VerboseError
 
-	dEnv, err := commands.MaybeMigrateEnv(ctx, dEnv)
+	migratedEnv, err := commands.MaybeMigrateEnv(ctx, dEnv)
 	if err != nil {
 		verr = errhand.BuildDError("could not load manifest for gc").AddCause(err).Build()
 		return commands.HandleVErrAndExitCode(verr, usage)
+	}
+	if migratedEnv != dEnv {
+		defer migratedEnv.Close()
+		dEnv = migratedEnv
 	}
 
 	verr = validateImportArgs(apr)
@@ -520,6 +524,7 @@ func (cmd ImportCmd) Exec(ctx context.Context, commandStr string, args []string,
 		verr = errhand.BuildDError("could not build sql engine for import").AddCause(err).Build()
 		return commands.HandleVErrAndExitCode(verr, usage)
 	}
+	defer eng.Close()
 	sqlCtx, err := eng.NewLocalContext(ctx)
 	if err != nil {
 		verr = errhand.BuildDError("could not build sql context for import").AddCause(err).Build()
@@ -863,7 +868,7 @@ func getImportSchema(ctx *sql.Context, root doltdb.RootValue, dEnv *env.DoltEnv,
 }
 
 // generateAllTextSchema returns a schema where each column has a text type. Primary key columns will have type
-// varchar(16383) because text type is not supported for priamry keys.
+// varchar(16383) because text type is not supported for primary keys.
 func generateAllTextSchema(rd table.ReadCloser, impOpts *importOptions) (schema.Schema, error) {
 	var cols []schema.Column
 	err := rd.GetSchema().GetAllCols().Iter(func(tag uint64, col schema.Column) (stop bool, err error) {

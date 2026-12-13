@@ -21,6 +21,11 @@ teardown() {
 
 setup_signed_gpg() {
     export GNUPGHOME="$BATS_TMPDIR/gnupg-$$"
+    # Git Bash rewrites GNUPGHOME to D:/... when starting dolt.exe, and the
+    # Git Bash gpg that dolt runs then reads that as a relative path.
+    if [ "$IS_WINDOWS" == true ]; then
+        export MSYS2_ENV_CONV_EXCL="GNUPGHOME"
+    fi
     rm -rf "$GNUPGHOME"
     mkdir -p "$GNUPGHOME"
     chmod 700 "$GNUPGHOME"

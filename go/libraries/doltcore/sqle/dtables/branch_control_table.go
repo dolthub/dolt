@@ -24,6 +24,7 @@ import (
 	"github.com/dolthub/vitess/go/sqltypes"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/branch_control"
+	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/index"
 )
 
@@ -72,6 +73,7 @@ var accessSchema = sql.Schema{
 // BranchControlTable provides a layer over the branch_control.Access structure, exposing it as a system table.
 type BranchControlTable struct {
 	*branch_control.Access
+	edits *statementEdits
 }
 
 var _ sql.Table = BranchControlTable{}
@@ -86,7 +88,7 @@ var _ sql.RowDeleter = BranchControlTable{}
 
 // NewBranchControlTable returns a new BranchControlTable.
 func NewBranchControlTable(access *branch_control.Access) BranchControlTable {
-	return BranchControlTable{access}
+	return BranchControlTable{Access: access, edits: &statementEdits{}}
 }
 
 // Name implements the interface sql.Table.
@@ -155,23 +157,37 @@ func (tbl BranchControlTable) Deleter(context *sql.Context) sql.RowDeleter {
 
 // StatementBegin implements the interface sql.TableEditor.
 func (tbl BranchControlTable) StatementBegin(ctx *sql.Context) {
-	//TODO: will use the binlog to implement
+	tbl.RWMutex.Lock()
+	defer tbl.RWMutex.Unlock()
+	tbl.edits.clear()
 }
 
 // DiscardChanges implements the interface sql.TableEditor.
 func (tbl BranchControlTable) DiscardChanges(ctx *sql.Context, errorEncountered error) error {
-	//TODO: will use the binlog to implement
+	tbl.RWMutex.Lock()
+	defer tbl.RWMutex.Unlock()
+	tbl.edits.undo()
 	return nil
 }
 
 // StatementComplete implements the interface sql.TableEditor.
 func (tbl BranchControlTable) StatementComplete(ctx *sql.Context) error {
-	//TODO: will use the binlog to implement
+	tbl.RWMutex.Lock()
+	defer tbl.RWMutex.Unlock()
+	tbl.edits.clear()
 	return nil
 }
 
 // Insert implements the interface sql.RowInserter.
 func (tbl BranchControlTable) Insert(ctx *sql.Context, row sql.Row) error {
+	database := strings.ToLower(branch_control.FoldExpression(row[0].(string)))
+	branch := strings.ToLower(branch_control.FoldExpression(row[1].(string)))
+	return withReferents(ctx, database, branch, func(errMissing error) error {
+		return tbl.insertRow(ctx, row, errMissing)
+	})
+}
+
+func (tbl BranchControlTable) insertRow(ctx *sql.Context, row sql.Row, errMissing error) error {
 	tbl.RWMutex.Lock()
 	defer tbl.RWMutex.Unlock()
 
@@ -195,11 +211,15 @@ func (tbl BranchControlTable) Insert(ctx *sql.Context, row sql.Row) error {
 		insertHost := branchAwareSession.GetHost()
 		// As we've folded the branch expression, we can use it directly as though it were a normal branch name to
 		// determine if the user attempting the insertion has permission to perform the insertion.
-		_, modPerms := tbl.Match(database, branch, insertUser, insertHost)
+		_, modPerms := tbl.MatchExpressionsForUser(database, branch, insertUser, insertHost)
 		if modPerms&branch_control.Permissions_Admin != branch_control.Permissions_Admin {
 			permStr, _ := accessSchema[4].Type.(sql.SetType).BitsToString(uint64(perms))
 			return branch_control.ErrInsertingAccessRow.New(insertUser, insertHost, database, branch, user, host, permStr)
 		}
+	}
+
+	if errMissing != nil {
+		return errMissing
 	}
 
 	// We check if we're inserting a subset (or exact match) of an already-existing row. We only consider this a subset
@@ -216,12 +236,25 @@ func (tbl BranchControlTable) Insert(ctx *sql.Context, row sql.Row) error {
 			sql.Row{database, branch, user, host, permBits})
 	}
 
-	tbl.Access.Insert(database, branch, user, host, perms)
+	tbl.insert(database, branch, user, host, perms)
 	return nil
 }
 
 // Update implements the interface sql.RowUpdater.
 func (tbl BranchControlTable) Update(ctx *sql.Context, old sql.Row, new sql.Row) error {
+	oldDatabase := strings.ToLower(branch_control.FoldExpression(old[0].(string)))
+	oldBranch := strings.ToLower(branch_control.FoldExpression(old[1].(string)))
+	newDatabase := strings.ToLower(branch_control.FoldExpression(new[0].(string)))
+	newBranch := strings.ToLower(branch_control.FoldExpression(new[1].(string)))
+	if oldDatabase == newDatabase && oldBranch == newBranch {
+		return tbl.updateRow(ctx, old, new, nil)
+	}
+	return withReferents(ctx, newDatabase, newBranch, func(errMissing error) error {
+		return tbl.updateRow(ctx, old, new, errMissing)
+	})
+}
+
+func (tbl BranchControlTable) updateRow(ctx *sql.Context, old sql.Row, new sql.Row, errMissing error) error {
 	tbl.RWMutex.Lock()
 	defer tbl.RWMutex.Unlock()
 
@@ -277,14 +310,14 @@ func (tbl BranchControlTable) Update(ctx *sql.Context, old sql.Row, new sql.Row)
 		if !branch_control.HasDatabasePrivileges(branchAwareSession, oldDatabase) {
 			// As we've folded the branch expression, we can use it directly as though it were a normal branch name to
 			// determine if the user attempting the update has permission to perform the update on the old branch name.
-			_, modPerms := tbl.Match(oldDatabase, oldBranch, insertUser, insertHost)
+			_, modPerms := tbl.MatchExpressionsForUser(oldDatabase, oldBranch, insertUser, insertHost)
 			if modPerms&branch_control.Permissions_Admin != branch_control.Permissions_Admin {
 				return branch_control.ErrUpdatingRow.New(insertUser, insertHost, oldDatabase, oldBranch, oldUser, oldHost)
 			}
 		}
 		if !branch_control.HasDatabasePrivileges(branchAwareSession, newDatabase) {
 			// Similar to the block above, we check if the user has permission to use the new branch name
-			_, modPerms := tbl.Match(newDatabase, newBranch, insertUser, insertHost)
+			_, modPerms := tbl.MatchExpressionsForUser(newDatabase, newBranch, insertUser, insertHost)
 			if modPerms&branch_control.Permissions_Admin != branch_control.Permissions_Admin {
 				return branch_control.ErrUpdatingToRow.
 					New(insertUser, insertHost, oldDatabase, oldBranch, oldUser, oldHost, newDatabase, newBranch)
@@ -292,8 +325,11 @@ func (tbl BranchControlTable) Update(ctx *sql.Context, old sql.Row, new sql.Row)
 		}
 	}
 
-	tbl.Access.Delete(oldDatabase, oldBranch, oldUser, oldHost)
-	tbl.Access.Insert(newDatabase, newBranch, newUser, newHost, newPerms)
+	if errMissing != nil {
+		return errMissing
+	}
+	tbl.delete(oldDatabase, oldBranch, oldUser, oldHost)
+	tbl.insert(newDatabase, newBranch, newUser, newHost, newPerms)
 	return nil
 }
 
@@ -316,17 +352,82 @@ func (tbl BranchControlTable) Delete(ctx *sql.Context, row sql.Row) error {
 		insertHost := branchAwareSession.GetHost()
 		// As we've folded the branch expression, we can use it directly as though it were a normal branch name to
 		// determine if the user attempting the deletion has permission to perform the deletion.
-		_, modPerms := tbl.Match(database, branch, insertUser, insertHost)
+		_, modPerms := tbl.MatchExpressionsForUser(database, branch, insertUser, insertHost)
 		if modPerms&branch_control.Permissions_Admin != branch_control.Permissions_Admin {
 			return branch_control.ErrDeletingRow.New(insertUser, insertHost, database, branch, user, host)
 		}
 	}
 
-	tbl.Access.Delete(database, branch, user, host)
+	tbl.delete(database, branch, user, host)
 	return nil
 }
 
 // Close implements the interface sql.Closer.
 func (tbl BranchControlTable) Close(context *sql.Context) error {
 	return branch_control.SaveData(context)
+}
+
+// withReferents runs |f|, which adds a row with the folded expressions |database| and |branch|. A row whose database
+// expression matches exactly one database refers to that database, and if its branch expression also matches exactly
+// one branch, to that branch. Such rows must not outlive what they refer to, or they would apply to a later database or
+// branch with its name. So |f| runs while what the row refers to can be neither created nor deleted, and |errMissing|
+// is the error to return if it does not exist. Otherwise |errMissing| is nil.
+func withReferents(ctx *sql.Context, database, branch string, f func(errMissing error) error) error {
+	if !branch_control.IsExactExpression(database) {
+		return f(nil)
+	}
+	sess, ok := ctx.Session.(*dsess.DoltSession)
+	if !ok {
+		// Not a SQL session, such as when loading the table
+		return f(nil)
+	}
+	dbName := branch_control.UnescapeExpression(database)
+	exactBranch := branch_control.IsExactExpression(branch)
+	branchName := branch_control.UnescapeExpression(branch)
+	withDatabase := func() error {
+		return sess.Provider().WithDatabaseLocked(ctx, dbName, func(db dsess.SqlDatabase) error {
+			if db == nil {
+				return f(branch_control.ErrNoSuchDatabase.New(dbName))
+			}
+			if !exactBranch {
+				return f(nil)
+			}
+			_, exists, err := db.DbData().Ddb.HasBranch(ctx, branchName)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				return f(branch_control.ErrNoSuchBranch.New(dbName, branchName))
+			}
+			return f(nil)
+		})
+	}
+	if !exactBranch {
+		return withDatabase()
+	}
+	// Lock the branch first, as BranchOps may use the provider while holding its locks.
+	return sess.BranchOps().WithBranchLocked(ctx, dbName, branchName, withDatabase)
+}
+
+// insert adds the row, which must not exist, and records how to undo it. Assumes that the expressions have already
+// been folded.
+func (tbl BranchControlTable) insert(database, branch, user, host string, perms branch_control.Permissions) {
+	tbl.Access.Insert(database, branch, user, host, perms)
+	tbl.edits.record(func() {
+		tbl.Access.Delete(database, branch, user, host)
+	})
+}
+
+// delete removes the row if it exists, and records how to undo it. Assumes that the expressions have already been
+// folded.
+func (tbl BranchControlTable) delete(database, branch, user, host string) {
+	node := tbl.ExactMatch(database, branch, user, host)
+	if node == nil {
+		return
+	}
+	perms := node.Data.Permissions
+	tbl.Access.Delete(database, branch, user, host)
+	tbl.edits.record(func() {
+		tbl.Access.Insert(database, branch, user, host, perms)
+	})
 }

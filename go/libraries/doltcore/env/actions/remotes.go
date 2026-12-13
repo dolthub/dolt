@@ -59,7 +59,7 @@ const (
 	// PushResultTypeForced indicates an existing remote branch was
 	// force-updated.
 	PushResultTypeForced
-	// PushResultTypeDeleted indicates a remote branch was deleted.
+	// PushResultTypeDeleted indicates a remote branch or tag was deleted.
 	PushResultTypeDeleted
 	// PushResultTypeNewTag indicates a new remote tag was created.
 	PushResultTypeNewTag
@@ -135,13 +135,18 @@ func Push(ctx context.Context, tempTableDir string, mode ref.UpdateMode, destRef
 		err = srcDB.SetHeadToCommit(ctx, remoteRef, commit)
 	case ref.FastForwardOnly:
 		// Working sets with only ignored tables are allowed through
-		// fast-forward updates without failing the workspace check.
-		onlyIgnored := false
+		// fast-forward updates, and the ignored tables are kept.
+		var newWorking doltdb.RootValue
 		roots, err := destDB.ResolveBranchRoots(ctx, destRef)
 		if err == nil {
-			onlyIgnored, _ = diff.WorkingSetContainsOnlyIgnoredTables(ctx, roots)
+			if onlyIgnored, _ := diff.WorkingSetContainsOnlyIgnoredTables(ctx, roots); onlyIgnored {
+				newWorking, err = workingRootKeepingIgnoredTables(ctx, roots, commit)
+				if err != nil {
+					return nil, err
+				}
+			}
 		}
-		err = destDB.FastForwardWithWorkspaceCheck(ctx, destRef, commit, onlyIgnored)
+		err = destDB.FastForwardWithWorkspaceCheck(ctx, destRef, commit, roots.Working, newWorking)
 		if err != nil {
 			return nil, err
 		}
@@ -238,6 +243,12 @@ func push[C doltdb.Context](ctx C, rsr env.RepoStateReader[C], tmpDir string, sr
 		}
 		return PushToRemoteBranch(ctx, rsr, tmpDir, opts.Mode, opts.SrcRef, opts.DestRef, opts.RemoteRef, src, dest, *remote, statsCh)
 	case ref.TagRefType:
+		if opts.SrcRef == ref.EmptyTagRef {
+			if err := deleteRemoteTag(ctx, opts.DestRef, dest, *remote); err != nil {
+				return nil, err
+			}
+			return &PushRefResult{Type: PushResultTypeDeleted}, nil
+		}
 		if err := pushTagToRemote(ctx, tmpDir, opts.SrcRef, opts.DestRef, src, dest, statsCh); err != nil {
 			return nil, err
 		}
@@ -271,6 +282,23 @@ func buildReturnMsg(success, setUpstream, failed []string, remoteUrl string, err
 		retMsg = fmt.Sprintf("%s\n%s", retMsg, uMsg)
 	}
 	return retMsg, err
+}
+
+// workingRootKeepingIgnoredTables returns the root of |commit| with the ignored tables of
+// |roots.Working| added. It returns datas.ErrDirtyWorkspace if any of them cannot be added.
+func workingRootKeepingIgnoredTables(ctx context.Context, roots doltdb.Roots, commit *doltdb.Commit) (doltdb.RootValue, error) {
+	commitRoot, err := commit.GetRootValue(ctx)
+	if err != nil {
+		return nil, err
+	}
+	newWorking, notMoved, err := MoveUntrackedTables(ctx, roots.Working, roots.Staged, commitRoot)
+	if err != nil {
+		return nil, err
+	}
+	if len(notMoved) > 0 {
+		return nil, datas.ErrDirtyWorkspace
+	}
+	return newWorking, nil
 }
 
 // PushTag pushes a commit tag and all underlying data from a local source database to a remote destination database.
@@ -341,7 +369,7 @@ func PushToRemoteBranch[C doltdb.Context](ctx C, rsr env.RepoStateReader[C], tem
 	case doltdb.ErrUpToDate, doltdb.ErrIsAhead, ErrCantFF, datas.ErrMergeNeeded, datas.ErrDirtyWorkspace, ErrShallowPushImpossible:
 		return nil, err
 	default:
-		return nil, fmt.Errorf("%w; %s", ErrUnknownPushErr, err.Error())
+		return nil, fmt.Errorf("%w; %w", ErrUnknownPushErr, err)
 	}
 }
 
@@ -358,6 +386,13 @@ func pushTagToRemote(ctx context.Context, tempTableDir string, srcRef, destRef r
 	}
 
 	cli.Println()
+	return nil
+}
+
+func deleteRemoteTag(ctx context.Context, toDelete ref.DoltRef, remoteDB *doltdb.DoltDB, remote env.Remote) error {
+	if err := remoteDB.DeleteTag(ctx, toDelete); err != nil {
+		return fmt.Errorf("%w; '%s' from remote '%s'; %s", ErrFailedToDeleteRemote, toDelete.String(), remote.Name, err)
+	}
 	return nil
 }
 

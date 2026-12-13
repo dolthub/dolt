@@ -17,6 +17,7 @@ package prolly
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 
 	"github.com/dolthub/dolt/go/store/hash"
@@ -26,7 +27,7 @@ import (
 )
 
 type AddressMap struct {
-	addresses tree.StaticMap[stringSlice, address, lexicographic]
+	addresses tree.StaticMap[[]byte, address, Lexicographic]
 }
 
 func NewEmptyAddressMap(ns tree.NodeStore) (AddressMap, error) {
@@ -42,23 +43,22 @@ func NewEmptyAddressMap(ns tree.NodeStore) (AddressMap, error) {
 
 func NewAddressMap(node *tree.Node, ns tree.NodeStore) (AddressMap, error) {
 	return AddressMap{
-		addresses: tree.StaticMap[stringSlice, address, lexicographic]{
+		addresses: tree.StaticMap[[]byte, address, Lexicographic]{
 			Root:      node,
 			NodeStore: ns,
-			Order:     lexicographic{},
+			Order:     Lexicographic{},
 		},
 	}, nil
 }
 
-type stringSlice []byte
-
 type address []byte
 
-type lexicographic struct{}
+// Lexicographic is a bytewise lexicographic tree.Ordering for AddressMap keys.
+type Lexicographic struct{}
 
-var _ tree.Ordering[stringSlice] = lexicographic{}
+var _ tree.Ordering[[]byte] = Lexicographic{}
 
-func (l lexicographic) Compare(ctx context.Context, left, right stringSlice) (int, error) {
+func (l Lexicographic) Compare(ctx context.Context, left, right []byte) (int, error) {
 	return bytes.Compare(left, right), nil
 }
 
@@ -72,6 +72,10 @@ func (c AddressMap) Height() int {
 
 func (c AddressMap) Node() *tree.Node {
 	return c.addresses.Root
+}
+
+func (c AddressMap) NodeStore() tree.NodeStore {
+	return c.addresses.NodeStore
 }
 
 func (c AddressMap) HashOf() hash.Hash {
@@ -91,7 +95,7 @@ func (c AddressMap) WalkNodes(ctx context.Context, cb tree.NodeCb) error {
 }
 
 func (c AddressMap) Get(ctx context.Context, name string) (addr hash.Hash, err error) {
-	err = c.addresses.Get(ctx, stringSlice(name), func(n stringSlice, a address) error {
+	err = c.addresses.Get(ctx, []byte(name), func(n []byte, a address) error {
 		if n != nil {
 			addr = hash.New(a)
 		}
@@ -101,7 +105,7 @@ func (c AddressMap) Get(ctx context.Context, name string) (addr hash.Hash, err e
 }
 
 func (c AddressMap) Has(ctx context.Context, name string) (ok bool, err error) {
-	return c.addresses.Has(ctx, stringSlice(name))
+	return c.addresses.Has(ctx, []byte(name))
 }
 
 // IterAll calls |cb| with the name and address of every entry
@@ -125,7 +129,7 @@ func (c AddressMap) IterAllBytes(ctx context.Context, cb func(name []byte, addre
 		return err
 	}
 
-	var n stringSlice
+	var n []byte
 	var a address
 	for {
 		n, a, err = iter.Next(ctx)
@@ -143,40 +147,100 @@ func (c AddressMap) IterAllBytes(ctx context.Context, cb func(name []byte, addre
 	return nil
 }
 
+// IterKeyRange calls |cb| with the name and address of every entry whose key is
+// in the half-open range [start, stop), in key order. An empty |start| starts
+// from the beginning of the map; an empty |stop| iterates through the end of
+// the map. Iteration stops early if |cb| returns true or a non-nil error.
+// The name is a string copy that the caller may retain.
+func (c AddressMap) IterKeyRange(ctx context.Context, start, stop string, cb func(name string, address hash.Hash) (bool, error)) error {
+	return c.IterKeyRangeBytes(ctx, []byte(start), []byte(stop), func(name []byte, addr hash.Hash) (bool, error) {
+		return cb(string(name), addr)
+	})
+}
+
+// IterKeyRangeBytes is like IterKeyRange but passes each name as raw bytes
+// instead of a string, avoiding a copy per entry.
+//
+// The name passed to |cb| is only valid for the duration of the call, so a
+// caller that needs to retain it must copy it first.
+func (c AddressMap) IterKeyRangeBytes(ctx context.Context, start, stop []byte, cb func(name []byte, address hash.Hash) (bool, error)) error {
+	iter, err := c.addresses.IterKeyRange(ctx, start, stop)
+	if err != nil {
+		return err
+	}
+
+	var n []byte
+	var a address
+	for {
+		n, a, err = iter.Next(ctx)
+		if err == io.EOF {
+			break
+		}
+
+		if err != nil {
+			return err
+		}
+
+		done, err := cb(n, hash.New(a))
+		if err != nil {
+			return err
+		}
+
+		if done {
+			break
+		}
+	}
+
+	return nil
+}
+
 func (c AddressMap) Editor() AddressMapEditor {
 	return AddressMapEditor{
 		addresses: c.addresses.Mutate(),
 	}
 }
 
+// MaxAddressMapKeyLength is the longest name an AddressMap accepts. Node offsets are 16 bits wide and an
+// internal node must hold at least two keys, so longer keys would panic or wrap when serialized.
+const MaxAddressMapKeyLength = 16 * 1024
+
+var ErrAddressMapKeyTooLong = fmt.Errorf("address map key exceeds %d bytes", MaxAddressMapKeyLength)
+
 type AddressMapEditor struct {
-	addresses tree.MutableMap[stringSlice, address, lexicographic, tree.StaticMap[stringSlice, address, lexicographic]]
+	addresses tree.MutableMap[[]byte, address, Lexicographic, tree.StaticMap[[]byte, address, Lexicographic]]
 }
 
 func (wr AddressMapEditor) Add(ctx context.Context, name string, addr hash.Hash) error {
-	return wr.addresses.Put(ctx, stringSlice(name), addr[:])
+	return wr.put(ctx, name, addr)
 }
 
 func (wr AddressMapEditor) Update(ctx context.Context, name string, addr hash.Hash) error {
-	return wr.addresses.Put(ctx, stringSlice(name), addr[:])
+	return wr.put(ctx, name, addr)
+}
+
+func (wr AddressMapEditor) put(ctx context.Context, name string, addr hash.Hash) error {
+	if len(name) > MaxAddressMapKeyLength {
+		return ErrAddressMapKeyTooLong
+	}
+	return wr.addresses.Put(ctx, []byte(name), addr[:])
 }
 
 func (wr AddressMapEditor) Delete(ctx context.Context, name string) error {
-	return wr.addresses.Delete(ctx, stringSlice(name))
+	return wr.addresses.Delete(ctx, []byte(name))
 }
 
 func (wr AddressMapEditor) Flush(ctx context.Context) (AddressMap, error) {
 	sm := wr.addresses.Static
 	serializer := message.NewAddressMapSerializer(sm.NodeStore.Pool())
-	fn := tree.ApplyMutations[stringSlice, lexicographic, message.AddressMapSerializer]
+	fn := tree.ApplyMutations[[]byte, Lexicographic, message.AddressMapSerializer]
 
-	root, err := fn(ctx, sm.NodeStore, sm.Root, lexicographic{}, serializer, wr.addresses.Mutations())
+	root, err := fn(ctx, sm.NodeStore, sm.Root, Lexicographic{}, serializer, wr.addresses.Mutations())
 	if err != nil {
 		return AddressMap{}, err
 	}
 
 	return AddressMap{
-		addresses: tree.StaticMap[stringSlice, address, lexicographic]{
+		addresses: tree.StaticMap[[]byte, address, Lexicographic]{
 			Root:      root,
 			NodeStore: sm.NodeStore,
 			Order:     sm.Order,

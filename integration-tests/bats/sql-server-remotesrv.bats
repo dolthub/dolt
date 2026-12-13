@@ -906,6 +906,11 @@ GRANT CLONE_ADMIN ON *.* TO clone_admin_user@'localhost';
     [[ "$status" -eq 0 ]] || false
     [[ ! "$output" =~ "target has uncommitted changes" ]] || false
 
+    # The ignored table must survive both pushes.
+    run dolt --port $PORT --host 127.0.0.1 -u $SQL_USER -p rootpass --no-tls --use-db remote sql -q "SHOW TABLES"
+    [[ "$status" -eq 0 ]] || false
+    [[ "$output" =~ "tmp_scratch" ]] || false
+
     # Add a real (non-ignored) uncommitted change to the remote; push must now fail.
     dolt --port $PORT --host 127.0.0.1 -u $SQL_USER -p rootpass --no-tls --use-db remote sql -q "INSERT INTO names VALUES ('zeek');"
 

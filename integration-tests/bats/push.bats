@@ -51,6 +51,32 @@ teardown() {
     [[ "$output" =~ "t1" ]] || false
 }
 
+@test "push: HEAD resolves to the current branch" {
+    cd repo1
+    dolt checkout -b feature/current
+    dolt push -u origin HEAD
+    run dolt branch -r
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "origin/feature/current" ]] || false
+    [[ ! "$output" =~ "origin/HEAD" ]] || false
+
+    cd ../repo2
+    dolt fetch origin
+    dolt checkout feature/current
+    run dolt sql -r csv -q "select * from t1"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "0,0" ]] || false
+
+    cd ../repo1
+    dolt push origin HEAD:renamed
+    cd ../repo2
+    dolt fetch origin
+    dolt checkout renamed
+    run dolt sql -r csv -q "select * from t1"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "0,0" ]] || false
+}
+
 @test "push: reject invalid destination branch names" {
     cd repo1
     for branch in /bad ////origin/bad bad..name bad.lock bad/; do
@@ -373,6 +399,39 @@ assert_push_forced() {
     run dolt push origin :to_delete
     [ "$status" -eq 0 ]
     [[ "$output" =~ "- [deleted]             to_delete" ]] || false
+}
+
+@test "push: delete remote tag" {
+    cd repo1
+    setup_remote_server
+    dolt tag v1
+    dolt tag v2
+    dolt push origin v1 v2
+
+    run dolt push origin :refs/tags/v1
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "- [deleted]             v1" ]] || false
+
+    run dolt push origin :refs/tags/v1
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ "tag not found" ]] || false
+
+    run dolt push -u origin :refs/tags/v2
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ "cannot set upstream for tag" ]] || false
+
+    # the local tag is kept
+    run dolt tag
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "v1" ]] || false
+
+    cd $TESTDIRS
+    dolt clone file://rem1 repo3
+    cd repo3
+    run dolt tag
+    [ "$status" -eq 0 ]
+    [[ ! "$output" =~ "v1" ]] || false
+    [[ "$output" =~ "v2" ]] || false
 }
 
 @test "push: push refspec with different destination name reports src to dest" {

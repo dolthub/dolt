@@ -120,32 +120,32 @@ var DoltCreateDatabaseScripts = []queries.ScriptTest{
 			{
 				Query:          "CREATE DATABASE `mydb@branch`",
 				ExpectedErr:    sql.ErrWrongDBName,
-				ExpectedErrStr: "mydb@branch",
+				ExpectedErrStr: "Incorrect database name 'mydb@branch'",
 			},
 			{
 				Query:          "CREATE DATABASE `mydb/too`",
 				ExpectedErr:    sql.ErrWrongDBName,
-				ExpectedErrStr: "mydb/too",
+				ExpectedErrStr: "Incorrect database name 'mydb/too'",
 			},
 			{
 				Query:          "CREATE SCHEMA `mydb@branch`",
 				ExpectedErr:    sql.ErrWrongDBName,
-				ExpectedErrStr: "mydb@branch",
+				ExpectedErrStr: "Incorrect database name 'mydb@branch'",
 			},
 			{
 				Query:          "CREATE SCHEMA `mydb/too`",
 				ExpectedErr:    sql.ErrWrongDBName,
-				ExpectedErrStr: "mydb/too",
+				ExpectedErrStr: "Incorrect database name 'mydb/too'",
 			},
 			{
 				Query:          "CREATE DATABASE IF NOT EXISTS `mydb@branch`",
 				ExpectedErr:    sql.ErrWrongDBName,
-				ExpectedErrStr: "mydb@branch",
+				ExpectedErrStr: "Incorrect database name 'mydb@branch'",
 			},
 			{
 				Query:          "CREATE SCHEMA IF NOT EXISTS `mydb/too`",
 				ExpectedErr:    sql.ErrWrongDBName,
-				ExpectedErrStr: "mydb/too",
+				ExpectedErrStr: "Incorrect database name 'mydb/too'",
 			},
 			{
 				Query:    "START TRANSACTION",
@@ -154,7 +154,7 @@ var DoltCreateDatabaseScripts = []queries.ScriptTest{
 			{
 				Query:          "CREATE DATABASE `mydb@txbad`",
 				ExpectedErr:    sql.ErrWrongDBName,
-				ExpectedErrStr: "mydb@txbad",
+				ExpectedErrStr: "Incorrect database name 'mydb@txbad'",
 			},
 			{
 				Query:    "CREATE DATABASE tx_ok",

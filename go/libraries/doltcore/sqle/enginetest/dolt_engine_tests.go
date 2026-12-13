@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -118,11 +119,10 @@ func testAutoIncrementTrackerWithLockMode(t *testing.T, harness DoltEnginetestHa
 		vars := sqle.NewEngineVariables()
 		localHarness.WithEngineVariables(vars)
 		ctx := sql.NewContextWithVariables(context.Background(), vars)
-		err := vars.System.(sql.ContextAwareSystemVariableRegistry).AssignValuesWithContext(ctx, map[string]interface{}{"innodb_autoinc_lock_mode": lockMode})
+		err := vars.System.AssignValues(ctx, map[string]interface{}{"innodb_autoinc_lock_mode": lockMode})
 		require.NoError(t, err)
 	} else {
-		// External harnesses use the default registry.
-		require.NoError(t, sql.SystemVariables.AssignValues(map[string]interface{}{"innodb_autoinc_lock_mode": lockMode}))
+		t.Skip("harness does not expose engine variables")
 	}
 
 	setupScripts := []setup.SetupScript{[]string{
@@ -1166,6 +1166,7 @@ func RunDoltAutoIncrementTests(t *testing.T, h DoltEnginetestHarness) {
 		// doing commits on different branches is antagonistic to engine reuse, use a new engine on each script
 		func() {
 			h := h.NewHarness(t)
+			h.UseLocalFileSystem()
 			defer h.Close()
 			enginetest.TestScript(t, h, script)
 		}()
@@ -1177,6 +1178,7 @@ func RunDoltAutoIncrementPreparedTests(t *testing.T, h DoltEnginetestHarness) {
 		// doing commits on different branches is antagonistic to engine reuse, use a new engine on each script
 		func() {
 			h := h.NewHarness(t)
+			h.UseLocalFileSystem()
 			defer h.Close()
 			enginetest.TestScript(t, h, script)
 		}()
@@ -1643,6 +1645,7 @@ func RunCommitDiffSystemTableTestsPrepared(t *testing.T, harness DoltEnginetestH
 	}
 }
 
+// RunDoltDiffSystemTableTests runs the dolt_diff_<table> script tests against |h|.
 func RunDoltDiffSystemTableTests(t *testing.T, h DoltEnginetestHarness) {
 	for _, test := range DiffSystemTableScriptTests {
 		t.Run(test.Name, func(t *testing.T) {
@@ -1661,8 +1664,21 @@ func RunDoltDiffSystemTableTests(t *testing.T, h DoltEnginetestHarness) {
 			enginetest.TestScript(t, h, test)
 		}()
 	}
+
+	remoteURL := "file://" + filepath.ToSlash(filepath.Join(t.TempDir(), "remote"))
+	for _, test := range diffSystemTableShallowCloneScripts(remoteURL) {
+		t.Run(test.Name, func(t *testing.T) {
+			h = h.NewHarness(t)
+			h.UseLocalFileSystem()
+			defer h.Close()
+			h.Setup(setup.MydbData)
+			enginetest.TestScript(t, h, test)
+		})
+	}
 }
 
+// RunDoltDiffSystemTableTestsPrepared runs the dolt_diff_<table> script tests
+// with prepared statements against |h|.
 func RunDoltDiffSystemTableTestsPrepared(t *testing.T, h DoltEnginetestHarness) {
 	for _, test := range DiffSystemTableScriptTests {
 		t.Run(test.Name, func(t *testing.T) {
@@ -1680,6 +1696,17 @@ func RunDoltDiffSystemTableTestsPrepared(t *testing.T, h DoltEnginetestHarness) 
 			h.Setup(setup.MydbData)
 			enginetest.TestScriptPrepared(t, h, test)
 		}()
+	}
+
+	remoteURL := "file://" + filepath.ToSlash(filepath.Join(t.TempDir(), "remote"))
+	for _, test := range diffSystemTableShallowCloneScripts(remoteURL) {
+		t.Run(test.Name, func(t *testing.T) {
+			h = h.NewHarness(t)
+			h.UseLocalFileSystem()
+			defer h.Close()
+			h.Setup(setup.MydbData)
+			enginetest.TestScriptPrepared(t, h, test)
+		})
 	}
 }
 
@@ -2579,5 +2606,27 @@ func RunDoltCommitVerificationScripts(t *testing.T, harness DoltEnginetestHarnes
 
 		enginetest.TestScript(t, harness, script)
 		harness.Close()
+	}
+}
+
+func RunDoltMergeSamePrimaryKeyChangeTests(t *testing.T, h DoltEnginetestHarness) {
+	for _, script := range MergeSamePrimaryKeyChangeScripts {
+		func() {
+			h := h.NewHarness(t)
+			defer h.Close()
+			h.Setup(setup.MydbData)
+			enginetest.TestScript(t, h, script)
+		}()
+	}
+}
+
+func RunDoltMergeSamePrimaryKeyChangePreparedTests(t *testing.T, h DoltEnginetestHarness) {
+	for _, script := range MergeSamePrimaryKeyChangeScripts {
+		func() {
+			h := h.NewHarness(t)
+			defer h.Close()
+			h.Setup(setup.MydbData)
+			enginetest.TestScriptPrepared(t, h, script)
+		}()
 	}
 }

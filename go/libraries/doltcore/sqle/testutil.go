@@ -127,7 +127,7 @@ func NewTestSQLCtxWithProvider(ctx context.Context, pro dsess.DoltDatabaseProvid
 			panic("NewTestSQLCtxWithProvider requires a non-nil engine variable bundle when an owner is supplied")
 		}
 	}
-	s, err := dsess.NewDoltSession(sql.NewBaseSessionWithVariables(vars), pro, config, branch_control.CreateDefaultController(ctx), statsPro, writer.NewWriteSession, gcSafepointController, nil)
+	s, err := dsess.NewDoltSession(sql.NewBaseSessionWithVariables(vars), pro, config, branch_control.CreateDefaultController(ctx), statsPro, writer.NewWriteSession, gcSafepointController, nil, nil)
 	if err != nil {
 		panic(err)
 	}

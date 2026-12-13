@@ -454,7 +454,7 @@ func (t StaticMap[K, V, O]) IterKeyRange(ctx context.Context, start, stop K) (*O
 		return curr.compare(hi) >= 0
 	}
 
-	if stopF(lo) {
+	if lo.outOfBounds() || stopF(lo) {
 		return &OrderedTreeIter[K, V]{curr: nil}, nil
 	}
 

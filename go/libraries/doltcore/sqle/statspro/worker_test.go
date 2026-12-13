@@ -33,6 +33,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/branch_control"
+	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/gcctx"
 	"github.com/dolthub/dolt/go/libraries/doltcore/dtestutils"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
@@ -123,6 +124,71 @@ func TestAnalyze(t *testing.T) {
 	for _, tableStats := range sc.Stats.stats {
 		require.Equal(t, 3, len(tableStats))
 	}
+}
+
+// TestAnalyzeRevisionQualifiedTable verifies that ANALYZE TABLE on a revision-qualified table updates the statistics
+// of that revision rather than those of the session's current branch.
+func TestAnalyzeRevisionQualifiedTable(t *testing.T) {
+	for _, name := range []string{"mydb/feature", "mydb@feature", "mydb/feat/x", "mydb@feat/x"} {
+		t.Run(name, func(t *testing.T) {
+			threads := sql.NewBackgroundThreads()
+			defer threads.Shutdown()
+			ctx, sqlEng, sc := defaultSetup(t, threads, true, false)
+
+			_, branch := doltdb.SplitRevisionDbName(name)
+			require.NoError(t, executeQuery(ctx, sqlEng, "call dolt_commit('-Am', 'setup')"))
+			require.NoError(t, executeQuery(ctx, sqlEng, "call dolt_branch('"+branch+"')"))
+			require.NoError(t, executeQuery(ctx, sqlEng, "insert into `mydb/"+branch+"`.xy values (1000, 1000)"))
+			rows, err := executeQueryResults(ctx, sqlEng, "select count(*) from `mydb/"+branch+"`.xy")
+			require.NoError(t, err)
+			branchRowCnt := uint64(rows[0][0].(int64))
+
+			require.NoError(t, executeQuery(ctx, sqlEng, "analyze table `"+name+"`.xy"))
+
+			sc.mu.Lock()
+			branchStats := sc.Stats.stats[tableIndexesKey{"mydb", branch, "xy", ""}]
+			sc.mu.Unlock()
+			require.NotEmpty(t, branchStats)
+			require.Equal(t, branchRowCnt, branchStats[0].RowCnt)
+		})
+	}
+}
+
+// TestCommitHashRevisionUsesDefaultBranchStats verifies that a commit hash revision database, which has no statistics
+// of its own, uses those of the default branch.
+func TestCommitHashRevisionUsesDefaultBranchStats(t *testing.T) {
+	threads := sql.NewBackgroundThreads()
+	defer threads.Shutdown()
+	ctx, sqlEng, sc := defaultSetup(t, threads, true, false)
+
+	require.NoError(t, executeQuery(ctx, sqlEng, "call dolt_commit('-Am', 'setup')"))
+	rows, err := executeQueryResults(ctx, sqlEng, "select dolt_hashof('main')")
+	require.NoError(t, err)
+	revDbName := "mydb/" + rows[0][0].(string)
+
+	require.NoError(t, runQueries(ctx, sqlEng,
+		"insert into xy values (1000, 1000)",
+		"call dolt_commit('-Am', 'diverge')",
+		"call dolt_stats_restart()",
+		"call dolt_stats_wait()",
+		"call dolt_stats_stop()",
+	))
+
+	revDb, err := dsess.DSessFromSess(ctx.Session).Provider().Database(ctx, revDbName)
+	require.NoError(t, err)
+	revTable, ok, err := revDb.GetTableInsensitive(ctx, "xy")
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	rowCnt, err := sc.RowCount(ctx, "", revDbName, revTable)
+	require.NoError(t, err)
+	require.Equal(t, uint64(501), rowCnt)
+	tableStats, err := sc.GetTableStats(ctx, "", revDbName, revTable)
+	require.NoError(t, err)
+	require.Len(t, tableStats, 3)
+	primary, ok := sc.GetStats(ctx, sql.NewStatQualifier(revDbName, "", "xy", "primary"), nil)
+	require.True(t, ok)
+	require.Equal(t, uint64(501), primary.RowCount())
 }
 
 // TestAnalyzeTableResultsNotOverwrittenByWorker verifies that ANALYZE TABLE
@@ -636,6 +702,23 @@ func TestRotateBackingDb(t *testing.T) {
 
 }
 
+func TestFailedRotateStorage(t *testing.T) {
+	threads := sql.NewBackgroundThreads()
+	defer threads.Shutdown()
+	ctx, _, sc := defaultSetup(t, threads, false, false)
+
+	prev, ok := sc.kv.(*prollyStats)
+	require.True(t, ok)
+
+	// Without a home directory provider, creating the new stats database fails.
+	sc.getUserHomeDir = nil
+	require.Error(t, sc.rotateStorage(ctx))
+
+	// The rotation closed |prev|, which must not be left in place to be used or closed again.
+	require.Same(t, prev.mem, sc.kv)
+	require.Equal(t, 4, sc.kv.Len())
+}
+
 func TestPanic(t *testing.T) {
 	threads := sql.NewBackgroundThreads()
 	defer threads.Shutdown()
@@ -700,22 +783,22 @@ func emptySetupDetail(t *testing.T, threads *sql.BackgroundThreads, memOnly bool
 	})
 
 	setTimers(t, ctx, 1*time.Millisecond, 100*time.Millisecond)
-	vars := ctx.SystemVariables().(sql.ContextAwareSystemVariableRegistry)
+	vars := ctx.SystemVariables()
 	if memOnly {
-		require.NoError(t, vars.AssignValuesWithContext(ctx, map[string]interface{}{
+		require.NoError(t, vars.AssignValues(ctx, map[string]interface{}{
 			dsess.DoltStatsMemoryOnly: int8(1),
 		}))
 	} else {
-		require.NoError(t, vars.AssignValuesWithContext(ctx, map[string]interface{}{
+		require.NoError(t, vars.AssignValues(ctx, map[string]interface{}{
 			dsess.DoltStatsMemoryOnly: int8(0),
 		}))
 	}
 	if gcEnabled {
-		require.NoError(t, vars.AssignValuesWithContext(ctx, map[string]interface{}{
+		require.NoError(t, vars.AssignValues(ctx, map[string]interface{}{
 			dsess.DoltStatsGCEnabled: int8(1),
 		}))
 	} else {
-		require.NoError(t, vars.AssignValuesWithContext(ctx, map[string]interface{}{
+		require.NoError(t, vars.AssignValues(ctx, map[string]interface{}{
 			dsess.DoltStatsGCEnabled: int8(0),
 		}))
 	}
@@ -875,7 +958,7 @@ func newTestEngine(ctx context.Context, t *testing.T, dEnv *env.DoltEnv, threads
 
 	gcSafepointController := gcctx.NewGCSafepointController()
 
-	doltSession, err := dsess.NewDoltSession(sql.NewBaseSessionWithVariables(vars), pro, dEnv.Config.WriteableConfig(), branch_control.CreateDefaultController(ctx), sc, writer.NewWriteSession, gcSafepointController, nil)
+	doltSession, err := dsess.NewDoltSession(sql.NewBaseSessionWithVariables(vars), pro, dEnv.Config.WriteableConfig(), branch_control.CreateDefaultController(ctx), sc, writer.NewWriteSession, gcSafepointController, nil, nil)
 	if err != nil {
 		panic(err)
 	}
@@ -884,7 +967,7 @@ func newTestEngine(ctx context.Context, t *testing.T, dEnv *env.DoltEnv, threads
 	sqlCtx.SetCurrentDatabase(mrEnv.GetFirstDatabase())
 
 	ctxGen := func(ctx context.Context) (*sql.Context, error) {
-		doltSession, err := dsess.NewDoltSession(sql.NewBaseSessionWithVariables(vars), pro, dEnv.Config.WriteableConfig(), branch_control.CreateDefaultController(ctx), sc, writer.NewWriteSession, gcSafepointController, nil)
+		doltSession, err := dsess.NewDoltSession(sql.NewBaseSessionWithVariables(vars), pro, dEnv.Config.WriteableConfig(), branch_control.CreateDefaultController(ctx), sc, writer.NewWriteSession, gcSafepointController, nil, nil)
 		if err != nil {
 			return nil, err
 		}

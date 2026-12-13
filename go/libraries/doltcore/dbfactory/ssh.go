@@ -25,8 +25,10 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/xtaci/smux"
 	"google.golang.org/grpc"
@@ -160,7 +162,7 @@ func (SSHRemoteFactory) CreateDB(ctx context.Context, nbf *types.NomsBinFormat, 
 
 	// Create chunk store backed by the remote gRPC service.
 	client := remotesapi.NewChunkStoreServiceClient(grpcConn)
-	cs, err := remotestorage.NewDoltChunkStoreFromPath(procCtx, nbf, urlObj.Path, path, false, client)
+	cs, err := remotestorage.NewDoltChunkStoreFromPath(procCtx, nbf, sshRepoPath(urlObj), path, false, client)
 	if err != nil {
 		conn.CloseWithErr(err)
 		return nil, nil, nil, sshRemoteError(stderrDone, &stderrBuf, path, "failed to create chunk store", err)
@@ -240,8 +242,15 @@ func parseSSHURL(urlObj *url.URL) (host, port, path, user string) {
 	return
 }
 
+// sshRepoPath returns the repository path that names |urlObj|'s repository to the transfer server. The server
+// serves only the repository that --data-dir names, but refuses a path with "." or ".." components, so the path
+// is cleaned.
+func sshRepoPath(urlObj *url.URL) string {
+	return path.Clean("/" + urlObj.Path)
+}
+
 // buildTransferCommand constructs the exec.Cmd for the transfer subprocess.
-// It runs ssh [-p port] [user@]host "<dolt> --data-dir <path> transfer",
+// It runs ssh [-p port] -- [user@]host "<dolt> --data-dir <path> transfer",
 // using DOLT_SSH_COMMAND as the SSH command if set (default "ssh"), and
 // DOLT_SSH_EXEC_PATH as the remote dolt binary path if set (default "dolt").
 func buildTransferCommand(host, port, path, user string) (*exec.Cmd, error) {
@@ -255,22 +264,74 @@ func buildTransferCommand(host, port, path, user string) (*exec.Cmd, error) {
 		remoteDolt = "dolt"
 	}
 
+	if err := validateSSHHostPart("host", host); err != nil {
+		return nil, err
+	}
+	if err := validateSSHHostPart("user", user); err != nil {
+		return nil, err
+	}
+	if err := validateSSHRepoPath(path); err != nil {
+		return nil, err
+	}
+
 	sshTarget := host
 	if user != "" {
 		sshTarget = user + "@" + host
 	}
 
+	// The remote shell parses this string, so |path| must not contain shell metacharacters.
 	remoteCmd := fmt.Sprintf("%s --data-dir %s transfer", remoteDolt, path)
 	sshArgs := strings.Fields(sshCommand)
 	if len(sshArgs) == 0 {
 		return nil, fmt.Errorf("invalid %s: empty", EnvSSHCommand)
 	}
 
-	args := append(sshArgs[1:], sshTarget, remoteCmd)
+	args := make([]string, 0, len(sshArgs)+4)
+	args = append(args, sshArgs[1:]...)
 	if port != "" {
-		args = append(sshArgs[1:], "-p", port, sshTarget, remoteCmd)
+		args = append(args, "-p", port)
 	}
+	args = append(args, "--", sshTarget, remoteCmd)
 	return exec.Command(sshArgs[0], args...), nil
+}
+
+// validateSSHHostPart rejects an ssh user or host that ssh could parse as an option or that is malformed. |kind|
+// names the part in the error.
+func validateSSHHostPart(kind, s string) error {
+	if strings.HasPrefix(s, "-") {
+		return fmt.Errorf("invalid ssh remote: %s must not start with '-'", kind)
+	}
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return fmt.Errorf("invalid ssh remote: %s contains whitespace or control characters", kind)
+		}
+	}
+	return nil
+}
+
+// validateSSHRepoPath restricts the repository path to characters that need no quoting in the remote shell
+// command, since the remote shell is not necessarily POSIX.
+func validateSSHRepoPath(p string) error {
+	if p == "" {
+		return fmt.Errorf("invalid ssh remote: missing repository path")
+	}
+	if strings.HasPrefix(p, "-") {
+		return fmt.Errorf("invalid ssh remote: repository path must not start with '-'")
+	}
+	for _, r := range p {
+		if !isSSHRepoPathChar(r) {
+			return fmt.Errorf("invalid ssh remote: repository path contains unsupported character %q", r)
+		}
+	}
+	return nil
+}
+
+func isSSHRepoPathChar(r rune) bool {
+	switch {
+	case 'a' <= r && r <= 'z', 'A' <= r && r <= 'Z', '0' <= r && r <= '9':
+		return true
+	}
+	return strings.ContainsRune("._~/:@+=,-", r)
 }
 
 // sshConnection holds all resources for an SSH transfer connection and

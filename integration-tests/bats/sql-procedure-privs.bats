@@ -1,5 +1,6 @@
 #!/usr/bin/env bats
 load $BATS_TEST_DIRNAME/helper/common.bash
+load $BATS_TEST_DIRNAME/helper/query-server-common.bash
 
 # Suite of tests to validate restrictions on procedure privileges.
 
@@ -31,6 +32,7 @@ setup() {
 }
 
 teardown() {
+    stop_sql_server 1
     delete_test_repo
     teardown_common
 }
@@ -152,6 +154,61 @@ SQL
 
   dolt -u mike -p pwd sql -q "GRANT EXECUTE ON PROCEDURE mydb.user_proc TO neil@localhost"
   dolt -u neil -p pwd sql -q "call user_proc()"
+}
+
+@test "sql-procedure-privs: procedures that write to a branch require a SQL write privilege" {
+    cd mydb
+    dolt sql -q "create table t (pk int primary key)"
+    dolt commit -Am "create t"
+    dolt sql -q "call dolt_checkout('-b', 'feature'); insert into t values (10); call dolt_commit('-am', 'feature row');"
+    cd ..
+
+    dolt sql -q "CREATE USER alice@localhost IDENTIFIED BY 'pwd'"
+    dolt sql -q "CREATE USER merger@localhost IDENTIFIED BY 'pwd'"
+    dolt sql -q "GRANT SELECT, INSERT, UPDATE, DELETE, EXECUTE ON mydb.* TO alice@localhost"
+    dolt sql -q "GRANT SELECT, EXECUTE ON mydb.* TO mike@localhost"
+    dolt sql -q "GRANT SELECT, EXECUTE ON mydb.* TO merger@localhost"
+    # The default branch_control row gives mike and alice write on every branch; merger may only merge into main.
+    dolt sql -q "INSERT INTO dolt_branch_control VALUES ('mydb', 'main', 'merger', '%', 'merge')"
+
+    # The privileges file created above has no root account for the readiness probe to use.
+    SQL_USER=alice DOLT_REMOTE_PASSWORD=pwd start_sql_server mydb
+
+    dolt -u alice -p pwd --use-db mydb sql -q "insert into t values (1)"
+
+    # mike has EXECUTE but no write privilege, so he cannot discard alice's uncommitted row.
+    # The default row's write implies merge, so committing and merging need a write privilege too.
+    for call in "dolt_reset('--hard')" "dolt_clean()" "dolt_stash('push', 'mike')" "dolt_checkout('t')" "dolt_commit('-am', 'mike')" "dolt_merge('feature')"; do
+        run dolt -u mike -p pwd --use-db mydb sql -q "call $call"
+        [ $status -ne 0 ]
+        [[ $output =~ "command denied to user 'mike'" ]] || false
+    done
+
+    run dolt -u alice -p pwd --use-db mydb sql -r csv -q "select pk from t order by pk"
+    [ $status -eq 0 ]
+    [ "${lines[1]}" = "1" ]
+
+    # A merge-only account can still commit and merge into main, but not discard working changes.
+    run dolt -u merger -p pwd --use-db mydb sql -q "call dolt_reset('--hard')"
+    [ $status -ne 0 ]
+    [[ $output =~ "does not have the correct permissions" ]] || false
+
+    dolt -u merger -p pwd --use-db mydb sql -q "call dolt_commit('-am', 'commit alice row')"
+    dolt -u merger -p pwd --use-db mydb sql -q "call dolt_merge('feature')"
+
+    run dolt -u alice -p pwd --use-db mydb sql -r csv -q "select pk from t as of 'HEAD' order by pk"
+    [ $status -eq 0 ]
+    [ "${lines[1]}" = "1" ]
+    [ "${lines[2]}" = "10" ]
+
+    # Turning off dolt_procedures_require_write_privilege restores the EXECUTE-only behavior.
+    dolt sql -q "SET @@GLOBAL.dolt_procedures_require_write_privilege = 0"
+    dolt -u alice -p pwd --use-db mydb sql -q "insert into t values (2)"
+    dolt -u mike -p pwd --use-db mydb sql -q "call dolt_reset('--hard')"
+
+    run dolt -u alice -p pwd --use-db mydb sql -r csv -q "select count(*) from t where pk = 2"
+    [ $status -eq 0 ]
+    [ "${lines[1]}" = "0" ]
 }
 
 # TODO - Alter Routine Grants can be created and revoked (tested in enginetests), but we can't

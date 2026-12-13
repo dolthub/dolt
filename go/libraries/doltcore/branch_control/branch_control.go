@@ -19,7 +19,6 @@ import (
 	goerrors "errors"
 	"fmt"
 	"os"
-	"strings"
 	"sync/atomic"
 
 	flatbuffers "github.com/dolthub/flatbuffers/v23/go"
@@ -27,6 +26,7 @@ import (
 	"gopkg.in/src-d/go-errors.v1"
 
 	"github.com/dolthub/dolt/go/gen/fb/serial"
+	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/utils/filesys"
 )
 
@@ -41,6 +41,8 @@ var (
 	ErrUpdatingToRow         = errors.NewKind("`%s`@`%s` cannot update the row [%q, %q, %q, %q] to the new branch expression [%q, %q]")
 	ErrDeletingRow           = errors.NewKind("`%s`@`%s` cannot delete the row [%q, %q, %q, %q]")
 	ErrMissingController     = errors.NewKind("a context has a non-nil session but is missing its branch controller")
+	ErrNoSuchBranch          = errors.NewKind("database `%s` has no branch `%s`; an entry for exactly one branch requires the branch to exist")
+	ErrNoSuchDatabase        = errors.NewKind("there is no database `%s`; an entry for exactly one database requires the database to exist")
 )
 
 // Context represents the interface that must be inherited from the context.
@@ -148,14 +150,14 @@ func (controller *Controller) LoadData(ctx context.Context, data []byte, isFirst
 
 	// The Deserialize functions acquire write locks, so we don't acquire them here
 	if err = controller.Access.Deserialize(access); err != nil {
-		// TODO: More principaled rollback. Hopefully this does not fail.
+		// TODO: More principled rollback. Hopefully this does not fail.
 		if rollback != nil {
 			_ = controller.LoadData(ctx, *rollback, isFirstLoad)
 		}
 		return err
 	}
 	if err = controller.Namespace.Deserialize(namespace); err != nil {
-		// TODO: More principaled rollback. Hopefully this does not fail.
+		// TODO: More principled rollback. Hopefully this does not fail.
 		if rollback != nil {
 			_ = controller.LoadData(ctx, *rollback, isFirstLoad)
 		}
@@ -257,18 +259,49 @@ func CheckAccessForBranch(ctx context.Context, database, branch string, flags Pe
 	if controller == nil {
 		return ErrMissingController.New()
 	}
+	database = getDatabaseNameOnly(database)
+	rebasedBranch, err := RebasedBranch(branchAwareSession, database, branch)
+	if err != nil {
+		return err
+	}
+
 	controller.Access.RWMutex.RLock()
 	defer controller.Access.RWMutex.RUnlock()
 
 	user := branchAwareSession.GetUser()
 	host := branchAwareSession.GetHost()
-	database = getDatabaseNameOnly(database)
-	// Get the permissions for the branch, user, and host combination
-	_, perms := controller.Access.Match(database, branch, user, host)
-	if perms&flags == flags {
-		return nil
+	for _, b := range []string{branch, rebasedBranch} {
+		if b == "" {
+			continue
+		}
+		// Get the permissions for the branch, user, and host combination
+		_, perms := controller.Access.MatchNames(database, b, user, host)
+		if perms&flags != flags {
+			return ErrIncorrectPermissions.New(user, host, b)
+		}
 	}
-	return ErrIncorrectPermissions.New(user, host, branch)
+	return nil
+}
+
+// RebasedBranch returns the branch being rebased when |branch| of |database| is the working branch of an active
+// rebase, and an empty string otherwise. The working branch replaces the rebased branch when the rebase finishes, so
+// an access check on the working branch must also pass on the rebased branch.
+func RebasedBranch(branchAwareSession Context, database, branch string) (string, error) {
+	if rac, ok := branchAwareSession.(rebaseAwareContext); ok {
+		return rac.GetRebasedBranch(database, branch)
+	}
+	return "", nil
+}
+
+// rebaseAwareContext is implemented by a Context that can report the branch being rebased on a rebase working branch.
+type rebaseAwareContext interface {
+	GetRebasedBranch(database, branch string) (string, error)
+}
+
+// rebaseAwareConvertible is implemented by a ContextConvertible that can report the branch being rebased on a rebase
+// working branch.
+type rebaseAwareConvertible interface {
+	GetRebasedBranch(ctx *sql.Context, database, branch string) (string, error)
 }
 
 // CanCreateBranch returns whether the given context can create a branch with the given name. In general, SQL statements
@@ -313,25 +346,37 @@ func CanDeleteBranch(ctx context.Context, branchName string) error {
 	if controller == nil {
 		return ErrMissingController.New()
 	}
+	database := getDatabaseNameOnly(branchAwareSession.GetCurrentDatabase())
+	rebasedBranch, err := RebasedBranch(branchAwareSession, database, branchName)
+	if err != nil {
+		return err
+	}
+
 	controller.Access.RWMutex.RLock()
 	defer controller.Access.RWMutex.RUnlock()
 
 	user := branchAwareSession.GetUser()
 	host := branchAwareSession.GetHost()
-	database := getDatabaseNameOnly(branchAwareSession.GetCurrentDatabase())
-	// Get the permissions for the branch, user, and host combination
-	_, perms := controller.Access.Match(database, branchName, user, host)
-	// If the user has the write or admin flags, then we allow access
-	if (perms&Permissions_Write == Permissions_Write) || (perms&Permissions_Admin == Permissions_Admin) {
-		return nil
+	for _, b := range []string{branchName, rebasedBranch} {
+		if b == "" {
+			continue
+		}
+		// Get the permissions for the branch, user, and host combination
+		_, perms := controller.Access.MatchNames(database, b, user, host)
+		// If the user has the write or admin flags, then we allow access
+		if (perms&Permissions_Write != Permissions_Write) && (perms&Permissions_Admin != Permissions_Admin) {
+			return ErrCannotDeleteBranch.New(user, host, branchName)
+		}
 	}
-	return ErrCannotDeleteBranch.New(user, host, branchName)
+	return nil
 }
 
-// AddAdminForContext adds an entry in the access table for the user represented by the given context. If the
-// context is missing some functionality that is needed to perform the addition, such as a user or the Controller, then
-// this simply returns.
-func AddAdminForContext(ctx context.Context, branchName string) error {
+// AddBranchAdmin makes the user of the given context an admin of |branch| in |database|, by adding an access entry
+// that matches exactly that database, branch and user, even if their names contain characters that expressions treat
+// as wildcards, and the host of the user's account. It does nothing if the user is already an admin. If the context is
+// missing some functionality that is needed to perform the addition, such as a user or the Controller, then this
+// simply returns.
+func AddBranchAdmin(ctx context.Context, database string, branch string) error {
 	branchAwareSession := GetBranchAwareSession(ctx)
 	if branchAwareSession == nil {
 		return nil
@@ -343,18 +388,61 @@ func AddAdminForContext(ctx context.Context, branchName string) error {
 
 	user := branchAwareSession.GetUser()
 	host := branchAwareSession.GetHost()
-	database := getDatabaseNameOnly(branchAwareSession.GetCurrentDatabase())
+	database = getDatabaseNameOnly(database)
 	// Check if we already have admin permissions for the given branch, as there's no need to do another insertion if so
 	controller.Access.RWMutex.RLock()
-	_, modPerms := controller.Access.Match(database, branchName, user, host)
+	_, modPerms := controller.Access.MatchNames(database, branch, user, host)
 	controller.Access.RWMutex.RUnlock()
 	if modPerms&Permissions_Admin == Permissions_Admin {
 		return nil
 	}
 	controller.Access.RWMutex.Lock()
-	controller.Access.Insert(database, branchName, user, host, Permissions_Admin)
+	controller.Access.Insert(EscapeExpression(database), EscapeExpression(branch), EscapeExpression(user), host,
+		Permissions_Admin)
 	controller.Access.RWMutex.Unlock()
 	return SaveData(ctx)
+}
+
+// RemoveBranchEntries removes the entries for exactly the database |database| and the branch |branch|, such as the
+// one that AddBranchAdmin adds for the creator of a branch. Entries for other databases or branches, including
+// patterns that match this branch, are kept. Callers remove these entries when no branch has the name, as an entry
+// for exactly one branch must not outlive it, or it would apply to a later branch with the same name.
+func RemoveBranchEntries(ctx context.Context, database string, branch string) error {
+	branchAwareSession := GetBranchAwareSession(ctx)
+	if branchAwareSession == nil {
+		return nil
+	}
+	controller := branchAwareSession.GetController()
+	if controller == nil {
+		return nil
+	}
+	controller.Access.RWMutex.Lock()
+	removed := controller.Access.deleteBranchRows(getDatabaseNameOnly(database), branch)
+	controller.Access.RWMutex.Unlock()
+	if !removed {
+		return nil
+	}
+	return SaveData(ctx)
+}
+
+// RemoveDatabaseEntries removes the entries for exactly the database |database|, whatever their branch, such as when
+// the database is dropped. Entries for database patterns that match |database| are kept. An entry for exactly one
+// database must not outlive it, or it would apply to a later database with the same name.
+//
+// Returns whether any entries were removed. The caller saves the change with SaveData, which it may do later, as
+// saving can wait for replication.
+func RemoveDatabaseEntries(ctx context.Context, database string) bool {
+	branchAwareSession := GetBranchAwareSession(ctx)
+	if branchAwareSession == nil {
+		return false
+	}
+	controller := branchAwareSession.GetController()
+	if controller == nil {
+		return false
+	}
+	controller.Access.RWMutex.Lock()
+	defer controller.Access.RWMutex.Unlock()
+	return controller.Access.deleteDatabaseRows(getDatabaseNameOnly(database))
 }
 
 // GetBranchAwareSession returns the session contained within the context. If the context does NOT contain a session,
@@ -396,6 +484,13 @@ var _ Context = (*convertedContext)(nil)
 
 func (cc *convertedContext) GetBranch() (string, error) {
 	return cc.convertible.GetBranch(cc.ctx)
+}
+
+func (cc *convertedContext) GetRebasedBranch(database, branch string) (string, error) {
+	if rac, ok := cc.convertible.(rebaseAwareConvertible); ok {
+		return rac.GetRebasedBranch(cc.ctx, database, branch)
+	}
+	return "", nil
 }
 
 func (cc *convertedContext) GetCurrentDatabase() string {
@@ -448,9 +543,8 @@ func HasDatabasePrivileges(ctx Context, database string) bool {
 	return hasSuper || isGlobalAdmin || isDatabaseAdmin
 }
 
-// getDatabaseNameOnly gets the database name only, which is useful for when the database name includes a revision.
-// This is a direct reimplementation of the logic in dsess.SplitRevisionDbName, however we cannot use that function due
-// to import cycles.
+// getDatabaseNameOnly strips any revision qualifier, `/` or `@` delimited, from |dbName|.
 func getDatabaseNameOnly(dbName string) string {
-	return strings.SplitN(dbName, "/", 2)[0]
+	base, _ := doltdb.SplitRevisionDbName(dbName)
+	return base
 }

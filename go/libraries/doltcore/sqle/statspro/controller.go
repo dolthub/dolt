@@ -36,7 +36,6 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/dbfactory"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
-	"github.com/dolthub/dolt/go/libraries/doltcore/sqle"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dprocedures"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
 	"github.com/dolthub/dolt/go/libraries/utils/earl"
@@ -295,16 +294,10 @@ func (sc *StatsController) descError(d string, err error) {
 }
 
 func (sc *StatsController) GetTableStats(ctx *sql.Context, sch, db string, table sql.Table) ([]sql.Statistic, error) {
-	key, err := sc.statsKey(ctx, sch, db, table.Name())
+	st, err := sc.tableStats(ctx, sch, db, table.Name())
 	if err != nil {
 		return nil, err
 	}
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
-	if sc.Stats == nil {
-		return nil, nil
-	}
-	st := sc.Stats.stats[key]
 	var ret []sql.Statistic
 	for _, s := range st {
 		ret = append(ret, s)
@@ -312,33 +305,16 @@ func (sc *StatsController) GetTableStats(ctx *sql.Context, sch, db string, table
 	return ret, nil
 }
 
+// AnalyzeTable implements sql.StatsProvider. |dbName| is the session's current database, not necessarily the database
+// of |table|, so the database and revision are taken from |table| itself.
 func (sc *StatsController) AnalyzeTable(ctx *sql.Context, table sql.Table, dbName string) (err error) {
-	dSess := dsess.DSessFromSess(ctx.Session)
-
-	var branch string
-	if strings.Contains(dbName, "/") {
-		parts := strings.Split(dbName, "/")
-		if len(parts) == 2 {
-			dbName = parts[0]
-			branch = parts[1]
-		}
+	dsTable, ok := table.(sql.DatabaseSchemaTable)
+	if !ok {
+		return fmt.Errorf("cannot analyze table %s: not a Dolt table", table.Name())
 	}
-	if branch == "" {
-		var err error
-		branch, err = dSess.GetBranch(ctx)
-		if err != nil {
-			return err
-		}
-
-		if branch == "" {
-			branch = env.DefaultInitBranch
-		}
-	}
-
-	db, err := sc.pro.Database(ctx, dbName)
-	sqlDb, err := sqle.RevisionDbForBranch(ctx, db.(dsess.SqlDatabase), branch, branch+"/"+dbName)
-	if err != nil {
-		return err
+	sqlDb, ok := dsTable.DatabaseSchema().(dsess.SqlDatabase)
+	if !ok {
+		return fmt.Errorf("cannot analyze table %s: not a Dolt table", table.Name())
 	}
 
 	newStats := newRootStats()
@@ -387,13 +363,11 @@ func (sc *StatsController) SetStats(ctx *sql.Context, s sql.Statistic) error {
 }
 
 func (sc *StatsController) GetStats(ctx *sql.Context, qual sql.StatQualifier, cols []string) (sql.Statistic, bool) {
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
-	key, err := sc.statsKey(ctx, qual.Schema(), qual.Db(), qual.Table())
+	st, err := sc.tableStats(ctx, qual.Schema(), qual.Db(), qual.Table())
 	if err != nil {
 		return nil, false
 	}
-	for _, s := range sc.Stats.stats[key] {
+	for _, s := range st {
 		if strings.EqualFold(s.Qualifier().Index(), qual.Index()) {
 			return s, true
 		}
@@ -479,14 +453,56 @@ func (sc *StatsController) statsKey(ctx *sql.Context, schema, dbName, table stri
 	return key, nil
 }
 
+// tableStats returns the statistics of |tableName| in |dbName|. Statistics are only collected for branches, so a
+// revision without its own, such as a commit hash, uses those of the default branch.
+func (sc *StatsController) tableStats(ctx *sql.Context, schema, dbName, tableName string) ([]*stats.Statistic, error) {
+	key, err := sc.statsKey(ctx, schema, dbName, tableName)
+	if err != nil {
+		return nil, err
+	}
+	sc.mu.Lock()
+	if sc.Stats == nil {
+		sc.mu.Unlock()
+		return nil, nil
+	}
+	st, ok := sc.Stats.stats[key]
+	sc.mu.Unlock()
+	if ok {
+		return st, nil
+	}
+
+	baseName, _ := doltdb.SplitRevisionDbName(dbName)
+	defaultBranch, err := defaultBranchOf(ctx, baseName)
+	if err != nil {
+		sc.descError("resolving default branch of "+baseName, err)
+		return nil, nil
+	}
+	key.branch = strings.ToLower(defaultBranch)
+
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	return sc.Stats.stats[key], nil
+}
+
+// defaultBranchOf returns the branch a new connection to |baseName| starts on.
+func defaultBranchOf(ctx *sql.Context, baseName string) (string, error) {
+	db, err := dsess.DSessFromSess(ctx.Session).Provider().Database(ctx, baseName)
+	if err != nil {
+		return "", err
+	}
+	sqlDb, ok := db.(dsess.SqlDatabase)
+	if !ok {
+		return "", nil
+	}
+	return dsess.DefaultHead(ctx, baseName, sqlDb)
+}
+
 func (sc *StatsController) RowCount(ctx *sql.Context, schema, dbName string, table sql.Table) (uint64, error) {
-	key, err := sc.statsKey(ctx, schema, dbName, table.Name())
+	st, err := sc.tableStats(ctx, schema, dbName, table.Name())
 	if err != nil {
 		return 0, err
 	}
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
-	for _, s := range sc.Stats.stats[key] {
+	for _, s := range st {
 		if strings.EqualFold(s.Qualifier().Index(), "PRIMARY") {
 			return s.RowCnt, nil
 		}
@@ -495,13 +511,11 @@ func (sc *StatsController) RowCount(ctx *sql.Context, schema, dbName string, tab
 }
 
 func (sc *StatsController) DataLength(ctx *sql.Context, schema, dbName string, table sql.Table) (uint64, error) {
-	key, err := sc.statsKey(ctx, schema, dbName, table.Name())
+	st, err := sc.tableStats(ctx, schema, dbName, table.Name())
 	if err != nil {
 		return 0, err
 	}
-	sc.mu.Lock()
-	defer sc.mu.Unlock()
-	for _, s := range sc.Stats.stats[key] {
+	for _, s := range st {
 		if strings.EqualFold(s.Qualifier().Index(), "PRIMARY") {
 			return s.RowCnt, nil
 		}
@@ -545,13 +559,6 @@ func (sc *StatsController) lockedRotateStorage(ctx context.Context) error {
 	}
 
 	sc.kv.Close()
-
-	if sc.statsBackingDb != nil {
-		if err := sc.rm(sc.statsBackingDb); err != nil {
-			return err
-		}
-	}
-
 	var mem *memStats
 	switch kv := sc.kv.(type) {
 	case *prollyStats:
@@ -561,9 +568,16 @@ func (sc *StatsController) lockedRotateStorage(ctx context.Context) error {
 	default:
 		mem = NewMemStats()
 	}
+	// Serve stats from memory until the new store opens, so a failed rotation doesn't leave the closed store in use.
+	sc.kv = mem
+
+	if sc.statsBackingDb != nil {
+		if err := sc.rm(sc.statsBackingDb); err != nil {
+			return err
+		}
+	}
 
 	if len(sc.dbFs) == 0 {
-		sc.kv = mem
 		sc.statsBackingDb = nil
 		return nil
 	}

@@ -18,10 +18,13 @@ import (
 	"bytes"
 	"fmt"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/dolthub/dolt/go/libraries/doltcore/remotesrv"
 )
 
 func TestBuildTransferCommand(t *testing.T) {
@@ -40,21 +43,21 @@ func TestBuildTransferCommand(t *testing.T) {
 			name:     "basic host and path",
 			host:     "example.com",
 			path:     "/data/myrepo",
-			wantArgs: []string{"ssh", "example.com", "dolt --data-dir /data/myrepo transfer"},
+			wantArgs: []string{"ssh", "--", "example.com", "dolt --data-dir /data/myrepo transfer"},
 		},
 		{
 			name:     "with user",
 			host:     "example.com",
 			path:     "/data/myrepo",
 			user:     "neil",
-			wantArgs: []string{"ssh", "neil@example.com", "dolt --data-dir /data/myrepo transfer"},
+			wantArgs: []string{"ssh", "--", "neil@example.com", "dolt --data-dir /data/myrepo transfer"},
 		},
 		{
 			name:     "with port",
 			host:     "example.com",
 			port:     "2222",
 			path:     "/data/myrepo",
-			wantArgs: []string{"ssh", "-p", "2222", "example.com", "dolt --data-dir /data/myrepo transfer"},
+			wantArgs: []string{"ssh", "-p", "2222", "--", "example.com", "dolt --data-dir /data/myrepo transfer"},
 		},
 		{
 			name:     "with user and port",
@@ -62,28 +65,28 @@ func TestBuildTransferCommand(t *testing.T) {
 			port:     "2222",
 			path:     "/data/myrepo",
 			user:     "neil",
-			wantArgs: []string{"ssh", "-p", "2222", "neil@example.com", "dolt --data-dir /data/myrepo transfer"},
+			wantArgs: []string{"ssh", "-p", "2222", "--", "neil@example.com", "dolt --data-dir /data/myrepo transfer"},
 		},
 		{
 			name:     "custom SSH command",
 			host:     "example.com",
 			path:     "/data/myrepo",
 			envSSH:   "/usr/bin/my-ssh",
-			wantArgs: []string{"/usr/bin/my-ssh", "example.com", "dolt --data-dir /data/myrepo transfer"},
+			wantArgs: []string{"/usr/bin/my-ssh", "--", "example.com", "dolt --data-dir /data/myrepo transfer"},
 		},
 		{
 			name:     "SSH command with arguments",
 			host:     "example.com",
 			path:     "/data/myrepo",
 			envSSH:   "ssh -i /path/to/key -o StrictHostKeyChecking=no",
-			wantArgs: []string{"ssh", "-i", "/path/to/key", "-o", "StrictHostKeyChecking=no", "example.com", "dolt --data-dir /data/myrepo transfer"},
+			wantArgs: []string{"ssh", "-i", "/path/to/key", "-o", "StrictHostKeyChecking=no", "--", "example.com", "dolt --data-dir /data/myrepo transfer"},
 		},
 		{
 			name:     "custom remote dolt path",
 			host:     "example.com",
 			path:     "/data/myrepo",
 			envExec:  "/usr/local/bin/dolt",
-			wantArgs: []string{"ssh", "example.com", "/usr/local/bin/dolt --data-dir /data/myrepo transfer"},
+			wantArgs: []string{"ssh", "--", "example.com", "/usr/local/bin/dolt --data-dir /data/myrepo transfer"},
 		},
 		{
 			name:     "custom SSH and remote dolt",
@@ -92,7 +95,7 @@ func TestBuildTransferCommand(t *testing.T) {
 			user:     "ubuntu",
 			envSSH:   "/path/to/wrapper.sh",
 			envExec:  "/opt/dolt/bin/dolt",
-			wantArgs: []string{"/path/to/wrapper.sh", "ubuntu@example.com", "/opt/dolt/bin/dolt --data-dir /data/myrepo transfer"},
+			wantArgs: []string{"/path/to/wrapper.sh", "--", "ubuntu@example.com", "/opt/dolt/bin/dolt --data-dir /data/myrepo transfer"},
 		},
 		{
 			name:    "empty SSH command errors",
@@ -106,7 +109,78 @@ func TestBuildTransferCommand(t *testing.T) {
 			host:     "i-0abc123def456",
 			path:     "/home/ubuntu/mydb",
 			envSSH:   "/path/to/ssm-wrapper.sh",
-			wantArgs: []string{"/path/to/ssm-wrapper.sh", "i-0abc123def456", "dolt --data-dir /home/ubuntu/mydb transfer"},
+			wantArgs: []string{"/path/to/ssm-wrapper.sh", "--", "i-0abc123def456", "dolt --data-dir /home/ubuntu/mydb transfer"},
+		},
+		{
+			name:     "SSH command arguments with port",
+			host:     "example.com",
+			port:     "2222",
+			path:     "/data/myrepo",
+			user:     "neil",
+			envSSH:   "ssh -i /path/to/key",
+			wantArgs: []string{"ssh", "-i", "/path/to/key", "-p", "2222", "--", "neil@example.com", "dolt --data-dir /data/myrepo transfer"},
+		},
+		{
+			name:     "permitted path characters",
+			host:     "example.com",
+			path:     "/C:/data/my_repo-1.0/~a+b=c,d@e",
+			wantArgs: []string{"ssh", "--", "example.com", "dolt --data-dir /C:/data/my_repo-1.0/~a+b=c,d@e transfer"},
+		},
+		{
+			name:    "dash-prefixed user rejected",
+			host:    "example.com",
+			path:    "/data/myrepo",
+			user:    "-oProxyCommand=x",
+			wantErr: "user must not start with '-'",
+		},
+		{
+			name:    "dash-prefixed host rejected",
+			host:    "-oX",
+			path:    "/data/myrepo",
+			wantErr: "host must not start with '-'",
+		},
+		{
+			name:    "user with space rejected",
+			host:    "example.com",
+			path:    "/data/myrepo",
+			user:    "a b",
+			wantErr: "user contains whitespace or control characters",
+		},
+		{
+			name:    "host with control character rejected",
+			host:    "example.com\n",
+			path:    "/data/myrepo",
+			wantErr: "host contains whitespace or control characters",
+		},
+		{
+			name:    "path with semicolon rejected",
+			host:    "example.com",
+			path:    "/repo;touch x",
+			wantErr: "repository path contains unsupported character",
+		},
+		{
+			name:    "path with command substitution rejected",
+			host:    "example.com",
+			path:    "/repo$(id)",
+			wantErr: "repository path contains unsupported character '$'",
+		},
+		{
+			name:    "path with space rejected",
+			host:    "example.com",
+			path:    "/data/my repo",
+			wantErr: "repository path contains unsupported character ' '",
+		},
+		{
+			name:    "path starting with dash rejected",
+			host:    "example.com",
+			path:    "-repo",
+			wantErr: "repository path must not start with '-'",
+		},
+		{
+			name:    "empty path rejected",
+			host:    "example.com",
+			path:    "",
+			wantErr: "missing repository path",
 		},
 	}
 
@@ -328,6 +402,92 @@ func TestSSHURLParsing(t *testing.T) {
 			assert.Equal(t, tt.wantPort, port, "port")
 			assert.Equal(t, tt.wantPath, path, "path")
 			assert.Equal(t, tt.wantUser, user, "user")
+		})
+	}
+}
+
+func TestSSHURLRejected(t *testing.T) {
+	// URLs whose parsed user or host could be taken as an ssh option are rejected before ssh runs.
+	tests := []struct {
+		name    string
+		url     string
+		urlObj  *url.URL
+		wantErr string
+	}{
+		{
+			name:    "dash-prefixed user",
+			url:     "ssh://-oProxyCommand=x@h/p",
+			wantErr: "user must not start with '-'",
+		},
+		{
+			name:    "percent-encoded dash-prefixed user",
+			url:     "ssh://%2DoProxyCommand=x@h/p",
+			wantErr: "user must not start with '-'",
+		},
+		{
+			name:    "percent-encoded space in user",
+			url:     "ssh://a%20b@h/p",
+			wantErr: "user contains whitespace or control characters",
+		},
+		{
+			name:    "dash-prefixed host",
+			url:     "ssh://-oProxyCommand=x/p",
+			wantErr: "host must not start with '-'",
+		},
+		{
+			name:    "dash-prefixed user in host",
+			urlObj:  &url.URL{Scheme: "ssh", Host: "-oProxyCommand=x@h", Path: "/p"},
+			wantErr: "user must not start with '-'",
+		},
+		{
+			name:    "dash-prefixed host after user in host",
+			urlObj:  &url.URL{Scheme: "ssh", Host: "u@-oProxyCommand=x", Path: "/p"},
+			wantErr: "host must not start with '-'",
+		},
+		{
+			name:    "shell metacharacter in path",
+			url:     "ssh://h/repo;touch%20x",
+			wantErr: "repository path contains unsupported character ';'",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			urlObj := tt.urlObj
+			if urlObj == nil {
+				var err error
+				urlObj, err = url.Parse(tt.url)
+				require.NoError(t, err)
+			}
+
+			host, port, path, user := parseSSHURL(urlObj)
+			_, err := buildTransferCommand(host, port, path, user)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.NotContains(t, err.Error(), "ProxyCommand")
+		})
+	}
+}
+
+func TestSSHRepoPath(t *testing.T) {
+	tests := []struct {
+		url  string
+		want string
+	}{
+		{"ssh://myhost/data/repo", "/data/repo"},
+		{"ssh://myhost/data/repo/", "/data/repo"},
+		{"ssh://myhost/data/work/../repo", "/data/repo"},
+		{"ssh://myhost/data/./repo", "/data/repo"},
+		{"ssh://myhost/../repo", "/repo"},
+		{"ssh://myhost/data/repo/.dolt", "/data/repo/.dolt"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.url, func(t *testing.T) {
+			u, err := url.Parse(tt.url)
+			require.NoError(t, err)
+			got := sshRepoPath(u)
+			assert.Equal(t, tt.want, got)
+			assert.NoError(t, remotesrv.ValidateRepoPath(strings.Trim(got, "/")))
 		})
 	}
 }

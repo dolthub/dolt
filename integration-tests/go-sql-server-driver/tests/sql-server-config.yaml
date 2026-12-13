@@ -415,3 +415,69 @@ tests:
       result:
         columns: ["contents"]
         rows: [["system_variables:\n  secure_file_priv: \"\"\n"]]
+- name: reading or writing server files requires the FILE privilege
+  repos:
+  - name: repo1
+    with_files:
+      - name: "known_contents"
+        contents: "secret\n"
+    server:
+      args: ["-P", '{{get_port "repo1"}}']
+      dynamic_port: repo1
+  connections:
+  - on: repo1
+    queries:
+    - query: "select @@GLOBAL.secure_file_priv"
+      result:
+        columns: ["@@GLOBAL.secure_file_priv"]
+        rows: [[""]]
+    - exec: "create table t (contents text)"
+    - exec: "create user reader@'%' identified by 'pw'"
+    - exec: "grant select on repo1.t to reader@'%'"
+    - exec: "create user db_user@'%' identified by 'pw'"
+    - exec: "grant all on repo1.* to db_user@'%'"
+    - exec: "create user file_user@'%' identified by 'pw'"
+    - exec: "grant file on *.* to file_user@'%'"
+    - exec: "grant select, insert on repo1.* to file_user@'%'"
+  - on: repo1
+    user: reader
+    password: pw
+    queries:
+    - query: "select load_file('known_contents')"
+      error_match: "command denied to user 'reader'@'%'"
+    - exec: "select 'planted' into outfile 'written_by_reader'"
+      error_match: "command denied to user 'reader'@'%'"
+  - on: repo1
+    user: db_user
+    password: pw
+    queries:
+    - query: "select load_file('known_contents')"
+      error_match: "command denied to user 'db_user'@'%'"
+    - query: "select load_file('.doltcfg/privileges.db') is null"
+      error_match: "command denied to user 'db_user'@'%'"
+    - exec: "select * from repo1.t into dumpfile 'written_by_db_user'"
+      error_match: "command denied to user 'db_user'@'%'"
+    - exec: "load data infile 'known_contents' into table repo1.t"
+      error_match: "command denied to user 'db_user'@'%'"
+  - on: repo1
+    user: file_user
+    password: pw
+    queries:
+    - query: "select load_file('known_contents')"
+      result:
+        columns: ["load_file('known_contents')"]
+        rows: [["secret\n"]]
+    - query: "select load_file('written_by_reader') is null, load_file('written_by_db_user') is null"
+      result:
+        columns: ["load_file('written_by_reader') is null", "load_file('written_by_db_user') is null"]
+        rows: [["1", "1"]]
+    - exec: "select 'written' into outfile 'written_by_file_user'"
+    - query: "select load_file('written_by_file_user')"
+      result:
+        columns: ["load_file('written_by_file_user')"]
+        rows: [["written\n"]]
+    - exec: "load data infile 'known_contents' into table repo1.t"
+    - query: "select contents from repo1.t"
+      result:
+        columns: ["contents"]
+        rows: [["secret"]]

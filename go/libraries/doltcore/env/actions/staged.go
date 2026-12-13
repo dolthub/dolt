@@ -40,14 +40,69 @@ func StageTables(ctx context.Context, roots doltdb.Roots, tbls []doltdb.TableNam
 }
 
 func StageAllTables(ctx context.Context, roots doltdb.Roots, filterIgnoredTables bool) (doltdb.Roots, error) {
-	tbls, err := doltdb.UnionTableNames(ctx, roots.Staged, roots.Working)
+	stagedHash, err := roots.Staged.HashOf()
 	if err != nil {
 		return doltdb.Roots{}, err
 	}
 
-	roots, err = StageTables(ctx, roots, tbls, filterIgnoredTables)
+	workingHash, err := roots.Working.HashOf()
 	if err != nil {
 		return doltdb.Roots{}, err
+	}
+
+	if stagedHash == workingHash {
+		return roots, nil
+	}
+
+	tblDeltas, err := diff.GetTableDeltas(ctx, roots.Staged, roots.Working)
+	if err != nil {
+		return doltdb.Roots{}, err
+	}
+
+	tbls := make([]doltdb.TableName, 0, len(tblDeltas))
+	for _, td := range tblDeltas {
+		if strings.HasPrefix(td.FromName.Name, diff.DBPrefix) || strings.HasPrefix(td.ToName.Name, diff.DBPrefix) {
+			continue
+		}
+
+		if td.IsDrop() {
+			tbls = append(tbls, td.FromName)
+		} else {
+			tbls = append(tbls, td.ToName)
+		}
+	}
+
+	if len(tbls) > 0 {
+		if filterIgnoredTables {
+			filteredTables, err := doltdb.FilterIgnoredTables(ctx, tbls, roots)
+			if len(filteredTables.Conflicts) > 0 {
+				return doltdb.Roots{}, filteredTables.Conflicts[0]
+			}
+
+			if err != nil {
+				return doltdb.Roots{}, err
+			}
+
+			tbls = filteredTables.DontIgnore
+		}
+
+		if len(tbls) > 0 {
+			workingBeforeClear := roots.Working
+			roots.Working, err = clearEmptyConflicts(ctx, tbls, roots.Working)
+			if err != nil {
+				return doltdb.Roots{}, err
+			}
+
+			if roots.Working != workingBeforeClear {
+				roots.Staged, err = MoveTablesBetweenRoots(ctx, tbls, roots.Working, roots.Staged)
+			} else {
+				roots.Staged, err = moveTablesBetweenRootsWithDeltas(ctx, tbls, roots.Staged, tblDeltas)
+			}
+
+			if err != nil {
+				return doltdb.Roots{}, err
+			}
+		}
 	}
 
 	roots, err = StageAllSchemas(ctx, roots)
@@ -119,7 +174,7 @@ func StageDatabase(ctx context.Context, roots doltdb.Roots) (doltdb.Roots, error
 }
 
 func StageModifiedAndDeletedTables(ctx context.Context, roots doltdb.Roots) (doltdb.Roots, error) {
-	_, unstaged, err := diff.GetStagedUnstagedTableDeltas(ctx, roots)
+	unstaged, err := diff.GetTableDeltas(ctx, roots.Staged, roots.Working)
 	if err != nil {
 		return doltdb.Roots{}, err
 	}

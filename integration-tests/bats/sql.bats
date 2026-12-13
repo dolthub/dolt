@@ -1038,6 +1038,7 @@ SQL
 }
 
 @test "sql: output formats" {
+    skiponwindows "parquet cli is not installed on Windows"
     dolt sql <<SQL
     CREATE TABLE test (
     a int primary key,
@@ -1108,6 +1109,7 @@ SQL
 }
 
 @test "sql: empty output exports properly" {
+    skiponwindows "parquet cli is not installed on Windows"
     dolt sql <<SQL
     CREATE TABLE test (
     a int primary key,
@@ -1152,6 +1154,7 @@ SQL
 }
 
 @test "sql: output for escaped longtext exports properly" {
+    skiponwindows "parquet cli is not installed on Windows"
  dolt sql <<SQL
     CREATE TABLE test (
     a int primary key,

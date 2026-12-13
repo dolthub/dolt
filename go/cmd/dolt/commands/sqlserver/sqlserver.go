@@ -57,6 +57,7 @@ const (
 	goldenMysqlConn             = "golden"
 	eventSchedulerStatus        = "event-scheduler"
 	mcpPortFlag                 = "mcp-port"
+	mcpHostFlag                 = "mcp-host"
 	mcpUserFlag                 = "mcp-user"
 	mcpPasswordFlag             = "mcp-password"
 	mcpDatabaseFlag             = "mcp-database"
@@ -142,6 +143,10 @@ SUPPORTED CONFIG FILE FIELDS:
 
 {{.EmphasisLeft}}listener.tls_key{{.EmphasisRight}}: The path to the TLS key used for secure transport.
 
+{{.EmphasisLeft}}listener.tls_min_version{{.EmphasisRight}}: The minimum TLS version accepted by the server ("1.2" or "1.3"). Defaults to "1.2". Requires listener.tls_key and listener.tls_cert.
+
+{{.EmphasisLeft}}listener.tls_cipher_suites{{.EmphasisRight}}: A list of TLS 1.2 cipher suite names (Go crypto/tls names) enabled on the server. Order is ignored. Has no effect on TLS 1.3 connections. Defaults to Go's crypto/tls default. Requires listener.tls_key and listener.tls_cert.
+
 {{.EmphasisLeft}}remotesapi.port{{.EmphasisRight}}: A port to listen for remote API operations on. If set to a positive integer, this server will accept connections from clients to clone, pull, etc. databases being served.
 
 {{.EmphasisLeft}}remotesapi.read_only{{.EmphasisRight}}: Boolean flag which disables the ability to perform pushes against the server.
@@ -216,6 +221,7 @@ func (cmd SqlServerCmd) ArgParserWithName(name string) *argparser.ArgParser {
 	ap.SupportsString(eventSchedulerStatus, "", "status", "Determines whether the Event Scheduler is enabled and running on the server. It has one of the following values: 'ON', 'OFF' or 'DISABLED'.")
 	// Start an MCP HTTP server connected to this sql-server on the given port
 	ap.SupportsUint(mcpPortFlag, "", "port", "If provided, runs a Dolt MCP HTTP server on this port alongside the sql-server.")
+	ap.SupportsString(mcpHostFlag, "", "host", fmt.Sprintf("Host address for the MCP HTTP server to bind to (requires --mcp-port). Defaults to `%s`.", servercfg.DefaultMCPHost))
 	// MCP SQL credentials (user required when MCP enabled; password optional)
 	ap.SupportsString(mcpUserFlag, "", "user", "SQL user for MCP to connect as (required when --mcp-port is set).")
 	ap.SupportsString(mcpPasswordFlag, "", "password", "Optional SQL password for MCP to connect with (requires --mcp-user).")
@@ -298,6 +304,13 @@ func StartServer(ctx context.Context, versionStr, commandStr string, args []stri
 		mcpPortPtr = &mcpPort
 	}
 
+	// Optional MCP HTTP bind host
+	var mcpHostPtr *string
+	if mh, ok := apr.GetValue(mcpHostFlag); ok {
+		host := mh
+		mcpHostPtr = &host
+	}
+
 	// Optional MCP SQL user
 	var mcpUserPtr *string
 	if mu, ok := apr.GetValue(mcpUserFlag); ok {
@@ -325,6 +338,9 @@ func StartServer(ctx context.Context, versionStr, commandStr string, args []stri
 	if mcpPortPtr == nil {
 		mcpPortPtr = serverConfig.MCPPort()
 	}
+	if mcpHostPtr == nil {
+		mcpHostPtr = serverConfig.MCPHost()
+	}
 	if mcpUserPtr == nil {
 		mcpUserPtr = serverConfig.MCPUser()
 	}
@@ -334,7 +350,7 @@ func StartServer(ctx context.Context, versionStr, commandStr string, args []stri
 	if mcpDatabasePtr == nil {
 		mcpDatabasePtr = serverConfig.MCPDatabase()
 	}
-	if err := validateAndPrepareMCP(serverConfig, mcpPortPtr, mcpUserPtr, mcpPasswordPtr, mcpDatabasePtr); err != nil {
+	if err := validateAndPrepareMCP(serverConfig, mcpPortPtr, mcpHostPtr, mcpUserPtr, mcpPasswordPtr, mcpDatabasePtr); err != nil {
 		return err
 	}
 
@@ -350,8 +366,13 @@ func StartServer(ctx context.Context, versionStr, commandStr string, args []stri
 	// Build MCP config if any MCP-related options are present
 	var mcpCfg *MCPConfig
 	if mcpPortPtr != nil || (mcpUserPtr != nil && *mcpUserPtr != "") || (mcpPasswordPtr != nil && *mcpPasswordPtr != "") || (mcpDatabasePtr != nil && *mcpDatabasePtr != "") {
+		mcpHost := servercfg.DefaultMCPHost
+		if mcpHostPtr != nil && *mcpHostPtr != "" {
+			mcpHost = *mcpHostPtr
+		}
 		mcpCfg = &MCPConfig{
 			Port:     mcpPortPtr,
+			Host:     mcpHost,
 			User:     mcpUserPtr,
 			Password: mcpPasswordPtr,
 			Database: mcpDatabasePtr,
