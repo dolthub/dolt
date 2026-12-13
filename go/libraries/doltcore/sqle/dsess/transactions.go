@@ -649,9 +649,6 @@ const (
 // that occurred inside the transaction, or a result of a transaction merge) that
 // transaction will be rolled back.
 //
-// The justification for this behavior is that we want to protect the working
-// set from conflicts with the above settings.
-//
 // If dolt_force_transaction_commit = 0, and a transaction introduces a
 // documented constraint violation (either as a result of a merge that occurred
 // inside the transaction, or a result of a transaction merge) that transaction
