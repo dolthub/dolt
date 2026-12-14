@@ -32,9 +32,10 @@ import (
 // unlistedDoltSystemVariables are registered in every engine but omitted from
 // DoltSystemVariableNames.
 var unlistedDoltSystemVariables = map[string]struct{}{
-	"signingkey":   {},
-	"gpgsign":      {},
-	"sql_warnings": {},
+	"signingkey":                 {},
+	"gpgsign":                    {},
+	"sql_warnings":               {},
+	"innodb_adaptive_hash_index": {},
 }
 
 // DoltSystemVariableNames returns the names of Dolt's own system variables.
@@ -390,6 +391,14 @@ func newDoltSystemVariables() []sql.SystemVariable {
 			Scope:   sql.GetMysqlScope(sql.SystemVariableScope_Both),
 			Type:    types.NewSystemBoolType("sql_warnings"),
 			Default: int8(1),
+		},
+		&sql.MysqlSystemVariable{
+			Name:              "innodb_adaptive_hash_index",
+			Scope:             sql.GetMysqlScope(sql.SystemVariableScope_Global),
+			Dynamic:           true,
+			SetVarHintApplies: false,
+			Type:              types.NewSystemBoolType("innodb_adaptive_hash_index"),
+			Default:           int8(0),
 		},
 	}
 }

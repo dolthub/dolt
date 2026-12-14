@@ -72,10 +72,11 @@ func TestDoltSystemVariablesIndependentRegistries(t *testing.T) {
 		require.Equal(t, expected, defB, name)
 	}
 
-	for _, name := range []string{"binlog_ignore_dbs", "dolt_stats_enabled", "dolt_dont_merge_json", "sql_warnings"} {
+	for _, name := range []string{"binlog_ignore_dbs", "dolt_stats_enabled", "dolt_dont_merge_json", "sql_warnings", "innodb_adaptive_hash_index"} {
 		_, _, ok := a.System.GetGlobal(name)
 		require.True(t, ok, name)
 	}
+	require.NotContains(t, DoltSystemVariableNames(), "innodb_adaptive_hash_index")
 
 	defA, _, _ := a.System.GetGlobal("log_bin_branch")
 	defB, _, _ := b.System.GetGlobal("log_bin_branch")
