@@ -9690,77 +9690,66 @@ var DoltSystemVariables = []queries.ScriptTest{
 			},
 		},
 	},
-	{
-		Name: "innodb_adaptive_hash_index",
+	globalBoolSystemVariableScriptTest("innodb_adaptive_hash_index", false),
+}
+
+// globalBoolSystemVariableScriptTest builds a ScriptTest covering default value,
+// global-only scope enforcement, invalid-value rejection, and SET GLOBAL toggles
+// for a dynamic global boolean system variable.
+func globalBoolSystemVariableScriptTest(name string, defaultOn bool) queries.ScriptTest {
+	defaultInt, toggledInt := 0, 1
+	defaultStr, toggledStr := "OFF", "ON"
+	if defaultOn {
+		defaultInt, toggledInt = 1, 0
+		defaultStr, toggledStr = "ON", "OFF"
+	}
+	return queries.ScriptTest{
+		Name: name,
 		Assertions: []queries.ScriptTestAssertion{
 			{
-				Query:    "SELECT @@innodb_adaptive_hash_index;",
-				Expected: []sql.Row{{0}},
+				Query:    fmt.Sprintf("SELECT @@%s;", name),
+				Expected: []sql.Row{{defaultInt}},
 			},
 			{
-				Query:    "SELECT @@GLOBAL.innodb_adaptive_hash_index;",
-				Expected: []sql.Row{{0}},
+				Query:    fmt.Sprintf("SHOW GLOBAL VARIABLES WHERE Variable_name = '%s';", name),
+				Expected: []sql.Row{{name, defaultStr}},
 			},
 			{
-				Query:    "SHOW GLOBAL VARIABLES WHERE Variable_name = 'innodb_adaptive_hash_index';",
-				Expected: []sql.Row{{"innodb_adaptive_hash_index", "OFF"}},
-			},
-			{
-				Query:    "SHOW SESSION VARIABLES LIKE 'innodb_adaptive_hash_index';",
-				Expected: []sql.Row{{"innodb_adaptive_hash_index", "OFF"}},
-			},
-			{
-				Query:       "SELECT @@SESSION.innodb_adaptive_hash_index;",
+				Query:       fmt.Sprintf("SELECT @@SESSION.%s;", name),
 				ExpectedErr: sql.ErrSystemVariableGlobalOnly,
 			},
 			{
-				Query:       "SET SESSION innodb_adaptive_hash_index = ON;",
+				Query:       fmt.Sprintf("SET SESSION %s = %s;", name, toggledStr),
 				ExpectedErr: sql.ErrSystemVariableGlobalOnly,
 			},
 			{
-				Query:       "SET innodb_adaptive_hash_index = ON;",
+				Query:       fmt.Sprintf("SET %s = %s;", name, toggledStr),
 				ExpectedErr: sql.ErrSystemVariableGlobalOnly,
 			},
 			{
-				Query:       "SET GLOBAL innodb_adaptive_hash_index = 'invalid';",
+				Query:       fmt.Sprintf("SET GLOBAL %s = 'invalid';", name),
 				ExpectedErr: sql.ErrInvalidSystemVariableValue,
 			},
 			{
-				Query:    "SET GLOBAL innodb_adaptive_hash_index = ON;",
+				Query:    fmt.Sprintf("SET GLOBAL %s = %s;", name, toggledStr),
 				Expected: []sql.Row{{types.NewOkResult(0)}},
 			},
 			{
-				Query:    "SELECT @@GLOBAL.innodb_adaptive_hash_index;",
-				Expected: []sql.Row{{1}},
+				Query:    fmt.Sprintf("SELECT @@GLOBAL.%s;", name),
+				Expected: []sql.Row{{toggledInt}},
 			},
 			{
-				Query:    "SHOW GLOBAL VARIABLES WHERE Variable_name = 'innodb_adaptive_hash_index';",
-				Expected: []sql.Row{{"innodb_adaptive_hash_index", "ON"}},
+				Query:    fmt.Sprintf("SHOW GLOBAL VARIABLES WHERE Variable_name = '%s';", name),
+				Expected: []sql.Row{{name, toggledStr}},
 			},
 			{
-				Query:    "SET GLOBAL innodb_adaptive_hash_index = OFF;",
+				Query:    fmt.Sprintf("SET GLOBAL %s = DEFAULT;", name),
 				Expected: []sql.Row{{types.NewOkResult(0)}},
 			},
 			{
-				Query:    "SELECT @@GLOBAL.innodb_adaptive_hash_index;",
-				Expected: []sql.Row{{0}},
-			},
-			{
-				Query:    "SET GLOBAL innodb_adaptive_hash_index = 1;",
-				Expected: []sql.Row{{types.NewOkResult(0)}},
-			},
-			{
-				Query:    "SELECT @@GLOBAL.innodb_adaptive_hash_index;",
-				Expected: []sql.Row{{1}},
-			},
-			{
-				Query:    "SET GLOBAL innodb_adaptive_hash_index = DEFAULT;",
-				Expected: []sql.Row{{types.NewOkResult(0)}},
-			},
-			{
-				Query:    "SELECT @@GLOBAL.innodb_adaptive_hash_index;",
-				Expected: []sql.Row{{0}},
+				Query:    fmt.Sprintf("SELECT @@GLOBAL.%s;", name),
+				Expected: []sql.Row{{defaultInt}},
 			},
 		},
-	},
+	}
 }

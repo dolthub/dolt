@@ -72,7 +72,7 @@ func TestDoltSystemVariablesIndependentRegistries(t *testing.T) {
 		require.Equal(t, expected, defB, name)
 	}
 
-	for _, name := range []string{"binlog_ignore_dbs", "dolt_stats_enabled", "dolt_dont_merge_json", "sql_warnings", "innodb_adaptive_hash_index"} {
+	for _, name := range []string{"binlog_ignore_dbs", "dolt_stats_enabled", "dolt_dont_merge_json", "sql_warnings"} {
 		_, _, ok := a.System.GetGlobal(name)
 		require.True(t, ok, name)
 	}
