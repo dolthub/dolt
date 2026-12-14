@@ -217,10 +217,15 @@ func (cmd SqlCmd) Exec(ctx context.Context, commandStr string, args []string, dE
 		}
 	}
 
-	// Determine binary-as-hex behavior from flags (default false for non-interactive modes)
 	binaryAsHex := apr.Contains(binaryAsHexFlag)
-	if binaryAsHex && apr.Contains(skipBinaryAsHexFlag) { // We stray from MYSQL here to make usage clear for users
+	skipBinaryAsHex := apr.Contains(skipBinaryAsHexFlag)
+	if binaryAsHex && skipBinaryAsHex {
 		return HandleVErrAndExitCode(errhand.BuildDError("cannot use both --%s and --%s", binaryAsHexFlag, skipBinaryAsHexFlag).Build(), usage)
+	}
+	if !binaryAsHex && !skipBinaryAsHex && (format == engine.FormatTabular || format == engine.FormatVertical) {
+		// Default terminals to hex notation so raw binary bytes do not corrupt
+		// human-readable output while leaving scripts and exports unchanged.
+		binaryAsHex = checkIsTerminal()
 	}
 
 	localInfile := apr.Contains(localInfileFlag)
@@ -289,7 +294,7 @@ func (cmd SqlCmd) Exec(ctx context.Context, commandStr string, args []string, dE
 
 		if isTty {
 			// In shell mode, default to hex format unless explicitly disabled
-			shellBinaryAsHex := !apr.Contains(skipBinaryAsHexFlag)
+			shellBinaryAsHex := !skipBinaryAsHex
 			err := execShell(queryist.Context, queryist.Queryist, format, cliCtx, shellBinaryAsHex, localInfile)
 			if err != nil {
 				return sqlHandleVErrAndExitCode(queryist.Queryist, errhand.VerboseErrorFromError(err), usage)

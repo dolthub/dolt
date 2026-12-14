@@ -17,16 +17,19 @@ package sqlserver
 import (
 	"context"
 	"crypto/tls"
-	sql2 "database/sql"
+	sqlclient "database/sql"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net"
 	"regexp"
 	"strings"
 
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/go-mysql-server/sql/types"
+	"github.com/dolthub/vitess/go/sqltypes"
 	"github.com/dolthub/vitess/go/vt/sqlparser"
 	"github.com/go-sql-driver/mysql"
 	"github.com/gocraft/dbr/v2"
@@ -36,7 +39,6 @@ import (
 	"github.com/dolthub/dolt/go/cmd/dolt/commands/engine"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/servercfg"
-	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/sqlutil"
 	"github.com/dolthub/dolt/go/libraries/utils/argparser"
 	"github.com/dolthub/dolt/go/libraries/utils/filesys"
 )
@@ -116,7 +118,7 @@ func BuildConnectionStringQueryist(_ context.Context, cwdFS filesys.Filesys, cre
 		return nil, err
 	}
 
-	conn := &dbr.Connection{DB: sql2.OpenDB(mysqlConnector), EventReceiver: nil, Dialect: dialect.MySQL}
+	conn := &dbr.Connection{DB: sqlclient.OpenDB(mysqlConnector), EventReceiver: nil, Dialect: dialect.MySQL}
 
 	gatherWarnings := false
 	queryist := ConnectionQueryist{connection: conn, gatherWarnings: &gatherWarnings}
@@ -212,6 +214,9 @@ func (c ConnectionQueryist) QueryWithBindings(ctx *sql.Context, query string, _ 
 	return c.Query(ctx, query)
 }
 
+// MysqlRowWrapper buffers a [sqlclient.Rows] result set in memory as a
+// [sql.RowIter]. It lets CLI commands and formatters consume remote server
+// results through the same interface as embedded queries.
 type MysqlRowWrapper struct {
 	rows    []sql.Row
 	schema  sql.Schema
@@ -221,7 +226,8 @@ type MysqlRowWrapper struct {
 
 var _ sql.RowIter = (*MysqlRowWrapper)(nil)
 
-func NewMysqlRowWrapper(sqlRows *sql2.Rows) (*MysqlRowWrapper, error) {
+// NewMysqlRowWrapper drains |sqlRows| into a MysqlRowWrapper and closes it.
+func NewMysqlRowWrapper(sqlRows *sqlclient.Rows) (*MysqlRowWrapper, error) {
 	colTypes, err := sqlRows.ColumnTypes()
 	if err != nil {
 		return nil, err
@@ -229,16 +235,40 @@ func NewMysqlRowWrapper(sqlRows *sql2.Rows) (*MysqlRowWrapper, error) {
 	schema := make(sql.Schema, len(colTypes))
 	vRow := make([]*string, len(colTypes))
 	iRow := make([]interface{}, len(colTypes))
-	rows := make([]sql.Row, 0)
+	// Infer fixed BINARY/BIT widths from the first non-nil value's byte length,
+	// since the server pads them to column width and the driver omits Length().
+	inferLen := make([]func(string), len(colTypes))
 	for i, colType := range colTypes {
-		schema[i] = &sql.Column{
+		col := &sql.Column{
 			Name:     colType.Name(),
-			Type:     sqlutil.DatabaseTypeNameToSqlType(colType.DatabaseTypeName()),
+			Type:     types.LongText,
 			Nullable: true,
 		}
+		switch strings.ToUpper(colType.DatabaseTypeName()) {
+		case sqltypes.Binary.String():
+			col.Type = types.MustCreateBinary(sqltypes.Binary, math.MaxUint8)
+			inferLen[i] = func(s string) {
+				if len(s) <= math.MaxUint8 {
+					col.Type = types.MustCreateBinary(sqltypes.Binary, int64(len(s)))
+					inferLen[i] = nil
+				}
+			}
+		case sqltypes.VarBinary.String():
+			col.Type = types.MustCreateBinary(sqltypes.VarBinary, math.MaxUint16)
+		case sqltypes.Bit.String():
+			col.Type = types.MustCreateBitType(types.BitTypeMaxBits)
+			inferLen[i] = func(s string) {
+				if bits := len(s) * 8; bits > 0 && bits <= types.BitTypeMaxBits {
+					col.Type = types.MustCreateBitType(uint8(bits))
+					inferLen[i] = nil
+				}
+			}
+		}
+		schema[i] = col
 		iRow[i] = &vRow[i]
 	}
 
+	rows := make([]sql.Row, 0)
 	for sqlRows.Next() {
 		err := sqlRows.Scan(iRow...)
 		if err != nil {
@@ -246,9 +276,13 @@ func NewMysqlRowWrapper(sqlRows *sql2.Rows) (*MysqlRowWrapper, error) {
 		}
 		sqlRow := make(sql.Row, len(vRow))
 		for i, val := range vRow {
-			if val != nil {
-				sqlRow[i] = *val
+			if val == nil {
+				continue
 			}
+			if infer := inferLen[i]; infer != nil {
+				infer(*val)
+			}
+			sqlRow[i] = *val
 		}
 
 		rows = append(rows, sqlRow)

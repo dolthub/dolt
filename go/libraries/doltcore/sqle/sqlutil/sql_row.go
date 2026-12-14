@@ -16,28 +16,28 @@ package sqlutil
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/dolthub/go-mysql-server/sql"
-	gmstypes "github.com/dolthub/go-mysql-server/sql/types"
 
 	// Necessary for the empty context used by some functions to be initialized with system vars
 	_ "github.com/dolthub/go-mysql-server/sql/variables"
-	"github.com/dolthub/vitess/go/sqltypes"
 )
 
-// BinaryAsHexDisplayValue is a wrapper for binary values that should be displayed as hex strings.
-type BinaryAsHexDisplayValue string
+// HexLiteral is an uppercase hex literal (0x1F) emitted verbatim by writers.
+type HexLiteral string
+
+// NewHexLiteral formats |b| as a HexLiteral.
+func NewHexLiteral(b []byte) HexLiteral {
+	return HexLiteral(fmt.Sprintf("0x%X", b))
+}
 
 // SqlColToStr is a utility function for converting a sql column of type interface{} to a string.
 // NULL values are treated as empty strings. Handle nil separately if you require other behavior.
 func SqlColToStr(ctx *sql.Context, sqlType sql.Type, col interface{}) (string, error) {
 	if col != nil {
-		if hexVal, ok := col.(BinaryAsHexDisplayValue); ok {
-			return string(hexVal), nil
-		}
-
 		switch typedCol := col.(type) {
+		case HexLiteral:
+			return string(typedCol), nil
 		case bool:
 			if typedCol {
 				return "1", nil
@@ -46,11 +46,10 @@ func SqlColToStr(ctx *sql.Context, sqlType sql.Type, col interface{}) (string, e
 			}
 		case sql.SpatialColumnType:
 			res, err := sqlType.SQL(ctx, nil, col)
-			hexRes := fmt.Sprintf("0x%X", res.Raw())
 			if err != nil {
 				return "", err
 			}
-			return hexRes, nil
+			return string(NewHexLiteral(res.Raw())), nil
 		default:
 			res, err := sqlType.SQL(ctx, nil, col)
 			if err != nil {
@@ -61,22 +60,4 @@ func SqlColToStr(ctx *sql.Context, sqlType sql.Type, col interface{}) (string, e
 	}
 
 	return "", nil
-}
-
-// DatabaseTypeNameToSqlType converts a MySQL wire protocol database type name
-// to a go-mysql-server sql.Type. This uses the same type mapping logic as the existing
-// Dolt type system for consistency.
-// TODO: Add support for BLOB types (TINYBLOB, BLOB, MEDIUMBLOB, LONGBLOB) and BIT type
-// as confirmed by testing MySQL 8.4+ binary-as-hex behavior
-func DatabaseTypeNameToSqlType(databaseTypeName string) sql.Type {
-	typeName := strings.ToLower(databaseTypeName)
-	switch typeName {
-	case "binary":
-		return gmstypes.MustCreateBinary(sqltypes.Binary, 255)
-	case "varbinary":
-		return gmstypes.MustCreateBinary(sqltypes.VarBinary, 255)
-	default:
-		// Default to LongText for all other types (as was done before)
-		return gmstypes.LongText
-	}
 }
