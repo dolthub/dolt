@@ -469,7 +469,7 @@ func (t *Table) SetAutoIncrementValue(ctx context.Context, val AutoIncrementStat
 // currently in the table. This is necessary after merges, since the rows inserted
 // on one branch may conflict with an AUTO INCREMENT set on the other branch.
 func (t *Table) ResetAutoIncrementValue(ctx *sql.Context) (*Table, error) {
-	maxRowVal, err := GetMaxAutoIncrementValue(ctx, t)
+	maxRowVal, err := getMaxAutoIncrementValue(ctx, t)
 	if err != nil {
 		return nil, err
 	}
