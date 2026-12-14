@@ -76,7 +76,6 @@ func TestDoltSystemVariablesIndependentRegistries(t *testing.T) {
 		_, _, ok := a.System.GetGlobal(name)
 		require.True(t, ok, name)
 	}
-	require.NotContains(t, DoltSystemVariableNames(), "innodb_adaptive_hash_index")
 
 	defA, _, _ := a.System.GetGlobal("log_bin_branch")
 	defB, _, _ := b.System.GetGlobal("log_bin_branch")
@@ -106,4 +105,8 @@ func TestDynamicHookReadsItsRegistry(t *testing.T) {
 	require.NoError(t, a.System.AssignValues(ctxA, map[string]interface{}{dsess.ReplicateToRemote: "missing"}))
 	_, err = hook.Execute(context.Background(), datas.Dataset{}, nil)
 	require.Error(t, err)
+}
+
+func TestDoltSystemVariableNames(t *testing.T) {
+	require.NotContains(t, DoltSystemVariableNames(), "innodb_adaptive_hash_index")
 }
