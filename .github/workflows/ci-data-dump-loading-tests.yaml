@@ -1,6 +1,12 @@
 name: Test Data Dump Loading integrations
 
 on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Commit to test, for release validation.'
+        required: true
+        type: string
   pull_request:
     paths:
       - 'go/**'
@@ -22,6 +28,8 @@ jobs:
           timezone: ${{ vars.CI_TIMEZONE || 'America/Los_Angeles' }}
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
       - name: Copy go package
         run: cp -r ./go ./integration-tests/go
       - name: Test data dump loading integrations

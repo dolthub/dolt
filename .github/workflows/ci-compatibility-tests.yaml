@@ -1,6 +1,12 @@
 name: Check Compatibility
 
 on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Commit to test, for release validation.'
+        required: true
+        type: string
   pull_request:
     branches: [ main ]
     paths:
@@ -25,6 +31,8 @@ jobs:
         with:
           timezone: ${{ vars.CI_TIMEZONE || 'America/Los_Angeles' }}
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
       - name: Set up Go toolchain
         uses: ./.github/actions/setup-go-toolchain
       - uses: actions/setup-node@v4

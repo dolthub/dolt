@@ -1,6 +1,12 @@
 name: Check Formatting, Committers and Generated Code
 
 on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Commit to test, for release validation.'
+        required: true
+        type: string
   pull_request:
     branches: [ main ]
 
@@ -21,6 +27,7 @@ jobs:
           timezone: ${{ vars.CI_TIMEZONE || 'America/Los_Angeles' }}
       - uses: actions/checkout@v6
         with:
+          ref: ${{ inputs.ref }}
           submodules: true
       - name: Setup Go 1.x
         uses: actions/setup-go@v5
@@ -41,6 +48,10 @@ jobs:
             echo "code is formatted"
           else
             echo "code is not formatted"
+            if [ "${{ github.event_name }}" != "pull_request" ]; then
+              echo "Only pull requests are formatted automatically. Format this commit before releasing it."
+              exit 1;
+            fi
             if [ "${{ github.repository }}" != "dolthub/dolt" ]; then
               echo "Pull requests from forks must be manually formatted."
               echo "Please run dolt/go/utils/repofmt/format_repo.sh to format this pull request."

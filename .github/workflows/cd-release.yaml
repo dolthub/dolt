@@ -27,14 +27,40 @@ jobs:
           fi
           echo "version=$version" >> $GITHUB_OUTPUT
 
+  resolve-commit:
+    runs-on: ubuntu-22.04
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.inputs.branch }}
+      - name: Resolve the branch to the commit being released
+        id: resolve
+        run: echo "sha=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
+
+  validate:
+    needs: resolve-commit
+    uses: ./.github/workflows/ci-release-validation.yaml
+    with:
+      ref: ${{ needs.resolve-commit.outputs.sha }}
+    secrets: inherit
+
   profile-benchmark-dolt:
     runs-on: ubuntu-22.04
-    needs: format-version
+    needs: [ format-version, resolve-commit, validate ]
     name: Trigger Benchmark Profile K8s Workflows
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.inputs.branch }}
+      # The release builds from the branch, so it must still be the commit that was validated.
+      - name: Check the branch is still the validated commit
+        run: |
+          if [ "$(git rev-parse HEAD)" != "${{ needs.resolve-commit.outputs.sha }}" ]; then
+            echo "${{ github.event.inputs.branch }} moved during validation. Run the release again."
+            exit 1
+          fi
       - name: Get sha
         id: get_sha
         run: |
