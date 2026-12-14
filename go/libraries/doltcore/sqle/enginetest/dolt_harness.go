@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -69,6 +70,11 @@ type DoltHarness struct {
 	// server indicates whether the harness will create a running MySQL server.
 	server bool
 }
+
+// sessionsMade counts the sessions made by NewSession and NewContextWithClient,
+// to give each its own connection ID. A harness's own session is connection 1,
+// so these start at 2.
+var sessionsMade atomic.Uint32
 
 func (d *DoltHarness) UseLocalFileSystem() {
 	d.useLocalFilesystem = true
@@ -491,7 +497,10 @@ func (d *DoltHarness) newSessionWithClient(client sql.Client) *dsess.DoltSession
 	localConfig := d.multiRepoEnv.Config()
 	pro := d.session.Provider()
 
-	dSession, err := dsess.NewDoltSession(sql.NewBaseSessionWithClientServerWithVariables("address", client, 1, d.variables), pro.(dsess.DoltDatabaseProvider), localConfig, d.branchControl, d.statsPro, writer.NewWriteSession, d.gcSafepointController, d.branchActivityTracker, d.writePrivilegeChecker())
+	// Each session is its own connection, so that sessions running queries at
+	// the same time do not collide in the process list.
+	connectionID := sessionsMade.Add(1) + 1
+	dSession, err := dsess.NewDoltSession(sql.NewBaseSessionWithClientServerWithVariables("address", client, connectionID, d.variables), pro.(dsess.DoltDatabaseProvider), localConfig, d.branchControl, d.statsPro, writer.NewWriteSession, d.gcSafepointController, d.branchActivityTracker, d.writePrivilegeChecker())
 	require.NoError(d.t, err)
 	dSession.SetCurrentDatabase("mydb")
 	return dSession
