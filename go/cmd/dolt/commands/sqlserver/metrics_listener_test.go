@@ -27,23 +27,27 @@ func TestMetricsListener_PollSysMetrics(t *testing.T) {
 	// https://github.com/dolthub/dolt/issues/12920
 	t.Run("local directory", func(t *testing.T) {
 		dir := t.TempDir()
-
-		ml, err := newMetricsListener(nil, "0.0.0", dir, nil, false)
-		require.NoError(t, err)
-		defer ml.Close()
-
-		ml.pollSysMetrics()
+		ml := newPolledMetricsListener(t, dir)
 		assertDiskUsage(t, ml, dir)
 	})
 
 	t.Run("empty storage path", func(t *testing.T) {
-		ml, err := newMetricsListener(nil, "0.0.0", "", nil, false)
-		require.NoError(t, err)
-		defer ml.Close()
-
-		ml.pollSysMetrics()
+		ml := newPolledMetricsListener(t, "")
 		assert.Equal(t, 0.0, testutil.ToFloat64(ml.diskUsage))
 	})
+}
+
+// newPolledMetricsListener creates a metricsListener for |storagePath|,
+// registers Close with |t| cleanup, and runs one pollSysMetrics pass.
+func newPolledMetricsListener(t *testing.T, storagePath string) *metricsListener {
+	t.Helper()
+
+	ml, err := newMetricsListener(nil, "0.0.0", storagePath, nil, false)
+	require.NoError(t, err)
+	t.Cleanup(ml.Close)
+
+	ml.pollSysMetrics()
+	return ml
 }
 
 // assertDiskUsage verifies that |ml| recorded disk usage matching [disk.Usage]

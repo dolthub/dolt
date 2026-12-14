@@ -18,14 +18,12 @@ package sqlserver
 
 import (
 	"fmt"
-	"net"
 	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
-	"unsafe"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -37,23 +35,8 @@ import (
 	"github.com/dolthub/dolt/go/libraries/utils/svcs"
 )
 
-var (
-	// kernel32DLL loads Windows kernel32 procedures used by test helpers.
-	kernel32DLL = windows.NewLazySystemDLL("kernel32.dll")
-	// procDefineDosDevW resolves DefineDosDeviceW in kernel32.dll.
-	procDefineDosDevW = kernel32DLL.NewProc("DefineDosDeviceW")
-	// offlineDriveSeqNum varies RFC 5737 test targets across calls.
-	offlineDriveSeqNum atomic.Uint32
-)
-
-const (
-	// dddRawTargetPath passes the raw NT device path to DefineDosDeviceW.
-	dddRawTargetPath = 0x00000001
-	// dddRemoveDefinition removes an existing DOS device mapping.
-	dddRemoveDefinition = 0x00000002
-	// dddExactMatchOnRemove removes only the matching target mapping.
-	dddExactMatchOnRemove = 0x00000004
-)
+// offlineDriveSeqNum varies RFC 5737 test targets across calls.
+var offlineDriveSeqNum atomic.Uint32
 
 func TestDiskUsagePath(t *testing.T) {
 	// https://github.com/dolthub/dolt/issues/12920
@@ -70,6 +53,16 @@ func TestDiskUsagePath(t *testing.T) {
 		{name: "unc root with trailing slash", input: `\\server\share\`, expected: `\\server\share\`},
 		{name: "unc subdir without trailing slash", input: `\\server\share\data`, expected: `\\server\share\data\`},
 		{name: "unc forward slashes", input: `//server/share`, expected: `\\server\share\`},
+		{
+			name:     "volume guid without trailing slash",
+			input:    `\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}`,
+			expected: `\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\`,
+		},
+		{
+			name:     "volume guid with trailing slash",
+			input:    `\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\`,
+			expected: `\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\`,
+		},
 	}
 
 	for _, tt := range tests {
@@ -86,25 +79,24 @@ func TestNewMetricsListenerWindows(t *testing.T) {
 		setupOfflineNetworkDrive(t)
 
 		start := time.Now()
-		ml, err := newMetricsListener(nil, "0.0.0", dir, nil, false)
-		require.NoError(t, err)
-		defer ml.Close()
-
-		ml.pollSysMetrics()
+		ml := newPolledMetricsListener(t, dir)
 		assert.Less(t, time.Since(start), 5*time.Second)
 		assertDiskUsage(t, ml, dir)
 	})
 
 	t.Run("lowercase drive letter", func(t *testing.T) {
 		dir := t.TempDir()
-		require.GreaterOrEqual(t, len(dir), 2)
 		lowerDir := strings.ToLower(dir[:1]) + dir[1:]
+		ml := newPolledMetricsListener(t, lowerDir)
+		assertDiskUsage(t, ml, dir)
+	})
 
-		ml, err := newMetricsListener(nil, "0.0.0", lowerDir, nil, false)
-		require.NoError(t, err)
-		defer ml.Close()
-
-		ml.pollSysMetrics()
+	t.Run("volume guid path", func(t *testing.T) {
+		// Windows rejects bare volume GUID roots without a trailing backslash,
+		// so strip it to verify diskUsagePath restores the required separator.
+		dir := t.TempDir()
+		volGUID := strings.TrimSuffix(newVolumeGUIDPath(t, dir), `\`)
+		ml := newPolledMetricsListener(t, volGUID)
 		assertDiskUsage(t, ml, dir)
 	})
 }
@@ -167,19 +159,11 @@ func setupOfflineNetworkDrive(t *testing.T) {
 	targetPtr, err := windows.UTF16PtrFromString(target)
 	require.NoError(t, err)
 
-	r, _, callErr := procDefineDosDevW.Call(
-		dddRawTargetPath,
-		uintptr(unsafe.Pointer(drivePtr)),
-		uintptr(unsafe.Pointer(targetPtr)),
-	)
-	require.NotZero(t, r, "DefineDosDeviceW failed for %s -> %s: %v", drive, target, callErr)
+	require.NoError(t, windows.DefineDosDevice(windows.DDD_RAW_TARGET_PATH, drivePtr, targetPtr))
 
 	t.Cleanup(func() {
-		_, _, _ = procDefineDosDevW.Call(
-			dddRawTargetPath|dddRemoveDefinition|dddExactMatchOnRemove,
-			uintptr(unsafe.Pointer(drivePtr)),
-			uintptr(unsafe.Pointer(targetPtr)),
-		)
+		const removeFlags = windows.DDD_RAW_TARGET_PATH | windows.DDD_REMOVE_DEFINITION | windows.DDD_EXACT_MATCH_ON_REMOVE
+		_ = windows.DefineDosDevice(removeFlags, drivePtr, targetPtr)
 	})
 
 	require.Equal(t, uint32(windows.DRIVE_REMOTE), windows.GetDriveType(drivePtr))
@@ -201,13 +185,18 @@ func newUnusedDriveLetter(t *testing.T) string {
 	return ""
 }
 
-// newLocalPort reserves and releases an ephemeral loopback TCP port for |t|.
-func newLocalPort(t *testing.T) int {
+// newVolumeGUIDPath returns the Windows volume GUID path for the volume
+// hosting |dir|.
+func newVolumeGUIDPath(t *testing.T, dir string) string {
 	t.Helper()
 
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	dirPtr, err := windows.UTF16PtrFromString(dir)
 	require.NoError(t, err)
-	port := lis.Addr().(*net.TCPAddr).Port
-	require.NoError(t, lis.Close())
-	return port
+
+	mountBuf := make([]uint16, windows.MAX_PATH+1)
+	require.NoError(t, windows.GetVolumePathName(dirPtr, &mountBuf[0], uint32(len(mountBuf))))
+
+	volBuf := make([]uint16, windows.MAX_PATH+1)
+	require.NoError(t, windows.GetVolumeNameForVolumeMountPoint(&mountBuf[0], &volBuf[0], uint32(len(volBuf))))
+	return windows.UTF16ToString(volBuf)
 }

@@ -28,9 +28,6 @@ import (
 //
 // [GetDiskFreeSpaceExW]: https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getdiskfreespaceexw
 func diskUsagePath(storagePath string) string {
-	if storagePath == "" {
-		return ""
-	}
 	p := filepath.FromSlash(storagePath)
 	if strings.HasPrefix(p, `\\`) && !strings.HasSuffix(p, `\`) {
 		return p + `\`
