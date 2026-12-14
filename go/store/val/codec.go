@@ -663,7 +663,7 @@ func writeString(buf []byte, val string) {
 }
 
 func compareString(l, r []byte) int {
-	return bytes.Compare(l[:len(l)-1], r[:len(r)-1]) // TODO: ignore last byte?
+	return bytes.Compare(l[:len(l)-1], r[:len(r)-1])
 }
 
 func readByteString(val []byte) []byte {
