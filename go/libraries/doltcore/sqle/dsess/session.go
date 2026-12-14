@@ -813,6 +813,7 @@ func (d *DoltSession) doltCommitBranchStates(
 // A nil pending slice requests working-set-only updates. Otherwise, the |pending| slice must be the same length as
 // |states|. Each index in |pending| contains a pending commit corresponding to the branch state at the same index in
 // |states|, or nil if that branch state is a working-set only update.
+// Returns ErrDirtyWorkingSets if any branch state not in |states| has uncommitted changes.
 func (d *DoltSession) commitBranchStates(
 	ctx *sql.Context,
 	states []*branchState,
@@ -822,6 +823,7 @@ func (d *DoltSession) commitBranchStates(
 	if ctx.IsSubStatement() {
 		return nil, sql.ErrCommitNotAllowedInSubStatement.New()
 	}
+
 	dtx, ok := tx.(*DoltTransaction)
 	if !ok {
 		return nil, fmt.Errorf("expected a DoltTransaction")
@@ -829,6 +831,10 @@ func (d *DoltSession) commitBranchStates(
 
 	if len(states) != len(pending) && pending != nil {
 		return nil, fmt.Errorf("pending commits must be the same length as states")
+	}
+
+	if err := checkNoOtherDirtyBranches(d.DirtyBranches(), states); err != nil {
+		return nil, err
 	}
 
 	changes := make([]workingSetAndHead, len(states))
@@ -862,6 +868,25 @@ func (d *DoltSession) commitBranchStates(
 	ctx.SetTransaction(nil)
 	d.notifyDoltgresTransactionCommitted()
 	return commits, nil
+}
+
+// checkNoOtherDirtyBranches returns ErrDirtyWorkingSets if |dirty| contains any branch not represented in |states|.
+func checkNoOtherDirtyBranches(dirty []DirtyBranch, states []*branchState) error {
+	for _, d := range dirty {
+		found := false
+		for _, bs := range states {
+			if strings.EqualFold(bs.dbState.dbName, d.DbName) && strings.EqualFold(bs.head, d.Branch) {
+				found = true
+				break
+			}
+		}
+
+		if !found {
+			return ErrDirtyWorkingSets
+		}
+	}
+
+	return nil
 }
 
 func (d *DoltSession) validateDoltCommit(currDb string, dirtyBranchState *branchState) error {
@@ -993,19 +1018,13 @@ func (d *DoltSession) CommitWorkingSet(ctx *sql.Context, dbName string, tx sql.T
 		return err
 	}
 
-	for _, dirty := range d.dirtyWorkingSets() {
-		if dirty != state {
-			return ErrDirtyWorkingSets
-		}
-	}
-
 	_, err = d.commitBranchStates(ctx, []*branchState{state}, tx, nil)
 	return err
 }
 
 // DoltCommit commits the currently checked out working set, creating a new dolt commit with the properties given.
 // Clients should typically use CommitTransaction, which performs additional checks, instead of this method.
-// If there are multiple dirty working sets, this method returns ErrDirtyWorkingSets.
+// Only |dbName| may have pending changes, or ErrDirtyWorkingSets is returned.
 // Use DoltCommitMulti to commit multiple across multiple branches in one transaction.
 func (d *DoltSession) DoltCommit(
 	ctx *sql.Context,
@@ -1013,10 +1032,6 @@ func (d *DoltSession) DoltCommit(
 	tx sql.Transaction,
 	commit *doltdb.PendingCommit,
 ) (*doltdb.Commit, error) {
-	if len(d.dirtyWorkingSets()) > 1 {
-		return nil, ErrDirtyWorkingSets
-	}
-
 	commits, err := d.DoltCommitMulti(ctx, tx, []string{dbName}, []*doltdb.PendingCommit{commit})
 	if err != nil {
 		return nil, err
@@ -1029,9 +1044,7 @@ func (d *DoltSession) DoltCommit(
 // |dbNames| name the revision database names to commit (e.g. `mydb@branch1`)
 // |pending| contains the pending commit for each branch named, in the same order. A nil entry commits no dolt commit
 // for that branch, only a working set update.
-// This method does not enforce that all the branches named are dirty, or that no other dirty working sets exist.
-// Callers must choose the semantics of which branches they wish to commit, which of them will have corresponding
-// HEAD updates, and enforce their own business logic checks.
+// If any branch not named in |dbNames| has uncommitted changes, ErrDirtyWorkingSets is returned.
 func (d *DoltSession) DoltCommitMulti(
 	ctx *sql.Context,
 	tx sql.Transaction,

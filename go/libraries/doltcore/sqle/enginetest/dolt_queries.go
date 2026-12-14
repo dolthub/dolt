@@ -611,13 +611,13 @@ var DoltScripts = []queries.ScriptTest{
 		},
 	},
 	{
-		Name: "dolt_commit with only ignored table changes closes the transaction",
+		Name: "dolt_commit with only ignored table changes leaves transaction open unless --skip-empty",
 		SetUpScript: []string{
 			"INSERT INTO dolt_ignore VALUES ('ignored_*', true)",
 			"CALL dolt_add('dolt_ignore')",
 			"CALL dolt_commit('-m', 'set up ignore rules')",
-			"START TRANSACTION",
 			"CREATE TABLE ignored_t1 (pk int primary key)",
+			"START TRANSACTION",
 			"INSERT INTO ignored_t1 VALUES (42)",
 		},
 		Assertions: []queries.ScriptTestAssertion{
@@ -626,8 +626,28 @@ var DoltScripts = []queries.ScriptTest{
 				ExpectedErrStr: "nothing to commit",
 			},
 			{
-				// Even though there was nothing to commit, the SQL transaction should be committed and
-				// a new session should be able to see the new data in the table.
+				// Because dolt_commit failed with nothing to commit, the SQL transaction must remain open.
+				Query:    "ROLLBACK",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "SELECT * FROM ignored_t1 ORDER BY pk",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "START TRANSACTION",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:            "INSERT INTO ignored_t1 VALUES (42)",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "CALL dolt_commit('-Am', 'commit ignored changes', '--skip-empty')",
+				Expected: []sql.Row{},
+			},
+			{
+				// With --skip-empty, dolt_commit succeeds and commits the SQL transaction so a new session sees it.
 				NewSession: true,
 				Query:      "SELECT * FROM ignored_t1 ORDER BY pk",
 				Expected:   []sql.Row{{42}},

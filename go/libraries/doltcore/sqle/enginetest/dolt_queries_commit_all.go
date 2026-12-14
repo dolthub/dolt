@@ -385,6 +385,196 @@ var DoltCommitAllTransactionTests = []queries.TransactionTest{
 			},
 		},
 	},
+	{
+		Name: "single-branch dolt_commit conflict on another dirty branch aborts the whole batch",
+		SetUpScript: []string{
+			"create table t (pk int primary key, v int)",
+			"insert into t values (1, 0)",
+			"call dolt_commit('-Am', 'setup')",
+			"call dolt_branch('b1')",
+			"set autocommit = 0",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:            "/* client a */ start transaction",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "/* client a */ insert into t values (2, 20)",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "/* client a */ update `mydb/b1`.t set v = 100 where pk = 1",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "/* client b */ start transaction",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "/* client b */ update `mydb/b1`.t set v = 200 where pk = 1",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "/* client b */ commit",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:       "/* client a */ call dolt_commit('-am', 'should abort')",
+				ExpectedErr: sql.ErrLockDeadlock,
+			},
+			{
+				Query: "/* client b */ select * from t as of 'HEAD' order by pk",
+				Expected: []sql.Row{
+					{1, 0},
+				},
+			},
+			{
+				Query: "/* client b */ select * from t order by pk",
+				Expected: []sql.Row{
+					{1, 0},
+				},
+			},
+			{
+				Query: "/* client b */ select * from `mydb/b1`.t order by pk",
+				Expected: []sql.Row{
+					{1, 200},
+				},
+			},
+		},
+	},
+	{
+		Name: "single-branch dolt_commit merges nonconflicting concurrent edits across target head and dirty working set",
+		SetUpScript: []string{
+			"create table t (pk int primary key, v int)",
+			"insert into t values (1, 0)",
+			"call dolt_commit('-Am', 'setup')",
+			"call dolt_branch('b1')",
+			"set autocommit = 0",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:            "/* client a */ start transaction",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "/* client a */ insert into t values (2, 20)",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "/* client a */ insert into `mydb/b1`.t values (10, 100)",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "/* client b */ start transaction",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "/* client b */ insert into t values (3, 30)",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "/* client b */ insert into `mydb/b1`.t values (11, 110)",
+				SkipResultsCheck: true,
+			},
+			{
+				Query: "/* client b */ call dolt_commit('-am', 'client b main')",
+				Expected: []sql.Row{
+					{doltCommit},
+				},
+			},
+			{
+				Query: "/* client a */ call dolt_commit('-am', 'client a main')",
+				Expected: []sql.Row{
+					{doltCommit},
+				},
+			},
+			{
+				Query: "/* client b */ select * from t as of 'HEAD' order by pk",
+				Expected: []sql.Row{
+					{1, 0},
+					{2, 20},
+					{3, 30},
+				},
+			},
+			{
+				Query: "/* client b */ select message from dolt_log limit 2",
+				Expected: []sql.Row{
+					{"client a main"},
+					{"client b main"},
+				},
+			},
+			{
+				Query: "/* client b */ select * from `mydb/b1`.t as of 'HEAD' order by pk",
+				Expected: []sql.Row{
+					{1, 0},
+				},
+			},
+			{
+				Query: "/* client b */ select * from `mydb/b1`.t order by pk",
+				Expected: []sql.Row{
+					{1, 0},
+					{10, 100},
+					{11, 110},
+				},
+			},
+		},
+	},
+	{
+		Name: "single-branch dolt_commit stale amend rolls back other dirty working set",
+		SetUpScript: []string{
+			"create table t (pk int primary key, v int)",
+			"insert into t values (1, 0)",
+			"call dolt_commit('-Am', 'setup')",
+			"call dolt_branch('b1')",
+			"set autocommit = 0",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:            "/* client a */ start transaction",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "/* client a */ insert into t values (2, 20)",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "/* client a */ insert into `mydb/b1`.t values (10, 100)",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "/* client b */ start transaction",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "/* client b */ insert into t values (3, 30)",
+				SkipResultsCheck: true,
+			},
+			{
+				Query: "/* client b */ call dolt_commit('-am', 'advance main')",
+				Expected: []sql.Row{
+					{doltCommit},
+				},
+			},
+			{
+				Query:       "/* client a */ call dolt_commit('--amend', '-am', 'stale amend')",
+				ExpectedErr: sql.ErrLockDeadlock,
+			},
+			{
+				Query: "/* client b */ select * from t as of 'HEAD' order by pk",
+				Expected: []sql.Row{
+					{1, 0},
+					{3, 30},
+				},
+			},
+			{
+				Query: "/* client b */ select * from `mydb/b1`.t order by pk",
+				Expected: []sql.Row{
+					{1, 0},
+				},
+			},
+		},
+	},
 }
 
 var DoltCommitAllTests = []queries.ScriptTest{
@@ -472,7 +662,7 @@ var DoltCommitAllTests = []queries.ScriptTest{
 		},
 	},
 	{
-		Name: "dolt_commit retains its single dirty branch restriction",
+		Name: "dolt_commit commits target branch head and persists other dirty working sets",
 		SetUpScript: []string{
 			"create table t (pk int primary key, v int)",
 			"insert into t values (1, 0)",
@@ -486,26 +676,55 @@ var DoltCommitAllTests = []queries.ScriptTest{
 		},
 		Assertions: []queries.ScriptTestAssertion{
 			{
-				Query:          "call dolt_commit('-am', 'single')",
-				ExpectedErrStr: "Cannot commit changes on more than one branch / database",
+				Query: "call dolt_commit('-am', 'single')",
+				Expected: []sql.Row{
+					{doltCommit},
+				},
 			},
 			{
-				Query: "select * from `mydb/main`.t as of 'HEAD'",
+				Query: "select * from `mydb/main`.t as of 'HEAD' order by pk",
+				Expected: []sql.Row{
+					{1, 0},
+					{2, 20},
+				},
+			},
+			{
+				Query: "select * from `mydb/b1`.t as of 'HEAD' order by pk",
 				Expected: []sql.Row{
 					{1, 0},
 				},
 			},
 			{
-				Query: "select * from `mydb/b1`.t as of 'HEAD'",
+				Query: "select * from `mydb/b1`.t order by pk",
+				Expected: []sql.Row{
+					{1, 0},
+					{2, 20},
+				},
+			},
+			{
+				Query: "select * from `mydb/b2`.t as of 'HEAD' order by pk",
 				Expected: []sql.Row{
 					{1, 0},
 				},
 			},
 			{
-				Query: "select * from `mydb/b2`.t as of 'HEAD'",
+				Query: "select * from `mydb/b2`.t order by pk",
 				Expected: []sql.Row{
 					{1, 0},
+					{2, 20},
 				},
+			},
+			{
+				Query:            "insert into `mydb/main`.t values (3, 30)",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "insert into `mydb/b1`.t values (3, 30)",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "insert into `mydb/b2`.t values (3, 30)",
+				SkipResultsCheck: true,
 			},
 			{
 				Query: "call dolt_commit_all('-am', 'all branches')",
