@@ -835,7 +835,7 @@ func getTableWriter(ctx *sql.Context, engine *gms.Engine, tableName, databaseNam
 		return nil, nil, err
 	}
 
-	tracker, err := dsess.NewAutoIncrementTracker(ctx, sqlDatabase.Name(), ws)
+	tracker, err := dsess.GetAutoIncrementTracker(ctx, sqlDatabase.GetGlobalState())
 	if err != nil {
 		return nil, nil, err
 	}

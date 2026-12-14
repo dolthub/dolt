@@ -33,6 +33,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/durable"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
+	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/globalstate"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/index"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/overrides"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/sqlutil"
@@ -396,16 +397,28 @@ func (wtm *WorkspaceTableModifier) getWorkspaceTableWriter(ctx *sql.Context, tar
 		}
 	}
 
-	gst, err := dsess.NewAutoIncrementTracker(ctx, "dolt", wtm.ws)
+	dbName := ctx.GetCurrentDatabase()
+	db, ok := ds.Provider().BaseDatabase(ctx, dbName)
+	if !ok {
+		return nil, nil, fmt.Errorf("database %s not found", dbName)
+	}
+
+	gsp, ok := db.(globalstate.GlobalStateProvider)
+	if !ok {
+		return nil, nil, fmt.Errorf("database %s does not contain global state store", dbName)
+	}
+
+	gst, err := dsess.GetAutoIncrementTracker(ctx, gsp.GetGlobalState())
 	if err != nil {
 		return nil, nil, err
 	}
 
-	owner, err := ds.ForkWorkingSet(ctx, ctx.GetCurrentDatabase(), wtm.ws, targetStaging)
+	owner, err := ds.ForkWorkingSet(ctx, dbName, wtm.ws, targetStaging)
 	if err != nil {
 		return nil, nil, err
 	}
-	writeSession := writer.NewWriteSession(ctx.GetCurrentDatabase(), owner, gst, editor.Options{TargetStaging: targetStaging})
+
+	writeSession := writer.NewWriteSession(dbName, owner, gst, editor.Options{TargetStaging: targetStaging})
 	tableWriter, err := writeSession.GetTableWriter(ctx, wtm.tableName)
 	if err != nil {
 		return nil, nil, err

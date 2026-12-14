@@ -2003,39 +2003,16 @@ func (db Database) dropTable(ctx *sql.Context, tableName string) error {
 // removeTableFromAutoIncrementTracker updates the global auto increment tracking as necessary to deal with the table
 // given being dropped or truncated. The auto increment value for this table after this operation will either be reset
 // back to 1 if this table only exists in the working set given, or to the highest value in all other working sets
-// otherwise. This operation is expensive if the
+// otherwise.
 func (db Database) removeTableFromAutoIncrementTracker(
 	ctx *sql.Context,
 	tableName doltdb.TableName,
 	ddb *doltdb.DoltDB,
 	ws ref.WorkingSetRef,
 ) error {
-	branches, err := ddb.GetBranches(ctx)
+	roots, err := ddb.ResolveUniqueBranchRootValues(ctx, &ws, false)
 	if err != nil {
 		return err
-	}
-
-	var wses []*doltdb.WorkingSet
-	for _, b := range branches {
-		wsRef, err := ref.WorkingSetRefForHead(b)
-		if err != nil {
-			return err
-		}
-
-		if wsRef == ws {
-			// skip this branch, we've deleted it here
-			continue
-		}
-
-		ws, err := ddb.ResolveWorkingSet(ctx, wsRef)
-		if err == doltdb.ErrWorkingSetNotFound {
-			// skip, continue working on other branches
-			continue
-		} else if err != nil {
-			return err
-		}
-
-		wses = append(wses, ws)
 	}
 
 	ait, err := dsess.GetAutoIncrementTracker(ctx, db.gs)
@@ -2043,12 +2020,7 @@ func (db Database) removeTableFromAutoIncrementTracker(
 		return err
 	}
 
-	err = ait.DropRelation(ctx, tableName, wses...)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return ait.DropRelationWithRoots(ctx, tableName, roots...)
 }
 
 // CreateTable creates a table with the name and schema given.

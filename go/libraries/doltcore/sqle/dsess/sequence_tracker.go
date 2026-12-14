@@ -18,17 +18,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/dolthub/go-mysql-server/sql"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/gcctx"
 	"github.com/dolthub/dolt/go/libraries/doltcore/ref"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess/mutexmap"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/globalstate"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/globalstate/sequences"
+	"github.com/dolthub/dolt/go/store/hash"
+	"github.com/dolthub/dolt/go/store/prolly"
+	"github.com/dolthub/dolt/go/store/prolly/tree"
 )
 
 type LockMode int64
@@ -92,15 +97,12 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) staticAssertTypes(
 	var _ globalstate.SequenceTracker[RelationType, StateType, ValueType] = a
 }
 
-// NewSequenceTrackerFromRoots creates and initializes a new SequenceTracker by querying |relationSource| for
-// objects that need to be globally tracked, and computing a single tracked global state for each object by merging
-// the state at every root in |roots|
-func NewSequenceTrackerFromRoots[
+func newSequenceTracker[
 	RelationType sequences.SequencedRelation[RelationType, ValueType, StateType],
 	StateType sequences.SequenceState[StateType, ValueType],
 	ValueType comparable,
-](ctx context.Context, dbName string, relationSource doltdb.RelationSource[RelationType], roots ...doltdb.Rootish) (*SequenceTracker[RelationType, StateType, ValueType], error) {
-	ait := SequenceTracker[RelationType, StateType, ValueType]{
+](ctx context.Context, dbName string, relationSource doltdb.RelationSource[RelationType]) *SequenceTracker[RelationType, StateType, ValueType] {
+	return &SequenceTracker[RelationType, StateType, ValueType]{
 		dbName:         dbName,
 		lockMode:       currentLockMode(ctx),
 		sequences:      &SyncMap[doltdb.TableName, StateType]{},
@@ -109,11 +111,15 @@ func NewSequenceTrackerFromRoots[
 		cancelInit:     make(chan struct{}),
 		relationSource: relationSource,
 	}
+}
+
+func (a *SequenceTracker[RelationType, StateType, ValueType]) startAsyncInit(ctx context.Context, initFn func(context.Context)) {
 	gcSafepointController := getGCSafepointController(ctx)
 	if gcSafepointController != nil {
 		ctx = gcctx.WithGCSafepointController(ctx, gcSafepointController)
 	}
-	// initWithRoots runs in a background goroutine that can outlive the request that
+
+	// Initialization runs in a background goroutine that can outlive the request that
 	// triggered it (e.g. the CREATE DATABASE statement that creates this tracker). Detach
 	// it from the caller's cancellation so a query returning doesn't cancel initialization.
 	initCtx := context.WithoutCancel(ctx)
@@ -123,9 +129,25 @@ func NewSequenceTrackerFromRoots[
 			gcctx.SessionCommandBegin(initCtx)
 			defer gcctx.SessionCommandEnd(initCtx)
 		}
-		ait.initWithRoots(initCtx, ait.init, roots...)
+
+		initFn(initCtx)
 	}()
-	return &ait, nil
+}
+
+// NewSequenceTrackerFromRoots creates and initializes a new SequenceTracker by querying |relationSource| for
+// objects that need to be globally tracked, and computing a single tracked global state for each object by merging
+// the state at every root in |roots|
+func NewSequenceTrackerFromRoots[
+	RelationType sequences.SequencedRelation[RelationType, ValueType, StateType],
+	StateType sequences.SequenceState[StateType, ValueType],
+	ValueType comparable,
+](ctx context.Context, dbName string, relationSource doltdb.RelationSource[RelationType], roots ...doltdb.Rootish) (*SequenceTracker[RelationType, StateType, ValueType], error) {
+	ait := newSequenceTracker[RelationType, StateType, ValueType](ctx, dbName, relationSource)
+	ait.startAsyncInit(ctx, func(initCtx context.Context) {
+		ait.initWithRoots(initCtx, ait.init, roots...)
+	})
+
+	return ait, nil
 }
 
 func getGCSafepointController(ctx context.Context) *gcctx.GCSafepointController {
@@ -218,20 +240,20 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) Next(ctx *sql.Cont
 		return nextValue, err
 	}
 
-	relationName = relationName.ToLower()
+	key := relationName.ToLower()
 
 	// The read-modify-write of the sequence below must be atomic across concurrent inserters. In
 	// interleaved lock mode (the default) the engine holds no statement-level lock, so we take a
 	// short per-table lock here.
 	if a.lockMode == LockMode_Interleaved {
-		release, err := a.mm.Lock(ctx, relationName)
+		release, err := a.mm.Lock(ctx, key)
 		if err != nil {
 			return nextValue, err
 		}
 		defer release()
 	}
 
-	currState, ok := loadSequenceState(a.sequences, relationName)
+	currState, ok := a.sequences.Load(key)
 	if !ok {
 		// Missing tracker state after initialization can happen when a running sql-server discovers a database
 		// restored after startup, so initialize it here.
@@ -250,7 +272,7 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) Next(ctx *sql.Cont
 		if err != nil {
 			return nextValue, err
 		}
-		a.sequences.Store(relationName, nextState)
+		a.sequences.Store(key, nextState)
 		return currentVal, nil
 	}
 
@@ -273,7 +295,7 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) Next(ctx *sql.Cont
 				return nextValue, err
 			}
 		}
-		a.sequences.Store(relationName, givenState)
+		a.sequences.Store(key, givenState)
 		return given, nil
 	}
 
@@ -289,27 +311,29 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) Set(ctx *sql.Conte
 		return newRelation, err
 	}
 
-	relationName = relationName.ToLower()
+	key := relationName.ToLower()
 
-	release, err := a.mm.Lock(ctx, relationName)
+	release, err := a.mm.Lock(ctx, key)
 	if err != nil {
 		return newRelation, err
 	}
 	defer release()
 
-	existing, ok := loadSequenceState(a.sequences, relationName)
+	existing, ok := a.sequences.Load(key)
 	if !ok {
-		a.sequences.Store(relationName, newSequenceState)
+		a.sequences.Store(key, newSequenceState)
 		return table.SetSequenceState(ctx, newSequenceState)
 	}
+
 	gt := newSequenceState.GreaterThan(existing)
 	if gt && a.validateBounds(ctx, relationName, newSequenceState, false) {
-		a.sequences.Store(relationName, newSequenceState)
+		a.sequences.Store(key, newSequenceState)
 		return table.SetSequenceState(ctx, newSequenceState)
 	} else if gt {
 		// Value is greater but out of bounds, don't update
 		return table, nil
 	}
+
 	// Value is not greater than current, do deep check across branches
 	return a.deepSet(ctx, relationName, table, ws, newSequenceState)
 }
@@ -329,6 +353,7 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) deepSet(ctx *sql.C
 	if err != nil {
 		return newRelation, err
 	}
+
 	if !success {
 		// If the relation wasn't actually updated (most likely because we just tried to set the AUTO_INCREMENT counter
 		// to something less than a value already in the table), then there's nothing more to do.
@@ -341,8 +366,9 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) deepSet(ctx *sql.C
 	}
 
 	if a.validateBounds(ctx, relationName, maxAutoInc, false) {
-		a.sequences.Store(relationName, maxAutoInc)
+		a.sequences.Store(relationName.ToLower(), maxAutoInc)
 	}
+
 	return relation, nil
 }
 
@@ -359,8 +385,9 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) InitSequenceForRew
 	if err := a.awaitInit(ctx); err != nil {
 		return err
 	}
-	relationName = relationName.ToLower()
-	release, err := a.mm.Lock(ctx, relationName)
+
+	key := relationName.ToLower()
+	release, err := a.mm.Lock(ctx, key)
 	if err != nil {
 		return err
 	}
@@ -370,7 +397,8 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) InitSequenceForRew
 	if err != nil {
 		return err
 	}
-	a.sequences.Store(relationName, state)
+
+	a.sequences.Store(key, state)
 	return nil
 }
 
@@ -382,88 +410,127 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) stateAcrossOtherBr
 	state StateType,
 	doltdbs ...*doltdb.DoltDB,
 ) (StateType, error) {
+	var roots []doltdb.RootValue
 	for _, db := range doltdbs {
-		branches, err := db.GetBranches(ctx)
+		dbRoots, err := db.ResolveUniqueBranchRootValues(ctx, &ws, true)
 		if err != nil {
 			return state, err
 		}
 
-		remotes, err := db.GetRemoteRefs(ctx)
-		if err != nil {
-			return state, err
-		}
+		roots = append(roots, dbRoots...)
+	}
 
-		rootRefs := make([]ref.DoltRef, 0, len(branches)+len(remotes))
-		rootRefs = append(rootRefs, branches...)
-		rootRefs = append(rootRefs, remotes...)
+	merged, _, err := a.mergeRelationStateFromRoots(ctx, relationName, roots, &state)
+	if err != nil {
+		return state, err
+	}
 
-		for _, b := range rootRefs {
-			var rootish doltdb.Rootish
-			switch b.GetType() {
-			case ref.BranchRefType:
-				wsRef, err := ref.WorkingSetRefForHead(b)
-				if err != nil {
-					return state, err
-				}
+	return merged, nil
+}
 
-				if wsRef == ws {
-					// we don't need to check the working set we're updating
+// mergeRelationStateFromRoots computes the merged sequence state for |relationName| across |roots|,
+// deduplicating shared root hashes and table chunk addresses while preserving |relationName| casing
+// for exact-case table lookup.
+func (a *SequenceTracker[RelationType, StateType, ValueType]) mergeRelationStateFromRoots(
+	ctx context.Context,
+	relationName doltdb.TableName,
+	roots []doltdb.RootValue,
+	initial *StateType,
+) (merged StateType, hasMerged bool, err error) {
+	if initial != nil {
+		merged = *initial
+		hasMerged = true
+	}
+
+	seenRoots := make(map[hash.Hash]struct{}, len(roots))
+	seenTableAddrs := make(map[hash.Hash]struct{})
+	var schemaHasSeq sync.Map
+	addrSrc, isAddrSrc := a.relationSource.(doltdb.AddressableRelationSource[RelationType])
+
+	for _, root := range roots {
+		if root != nil {
+			rh, err := root.HashOf()
+			if err != nil {
+				return merged, false, err
+			}
+
+			if !rh.IsEmpty() {
+				if _, seen := seenRoots[rh]; seen {
 					continue
 				}
-
-				ws, err := db.ResolveWorkingSet(ctx, wsRef)
-				if err == doltdb.ErrWorkingSetNotFound {
-					// use the branch head if there isn't a working set for it
-					cm, err := db.ResolveCommitRef(ctx, b)
-					if err != nil {
-						return state, err
-					}
-					rootish = cm
-				} else if err != nil {
-					return state, err
-				} else {
-					rootish = ws
-				}
-			case ref.RemoteRefType:
-				cm, err := db.ResolveCommitRef(ctx, b)
-				if err != nil {
-					return state, err
-				}
-				rootish = cm
+				seenRoots[rh] = struct{}{}
 			}
+		}
 
-			root, err := rootish.ResolveRootValue(ctx)
+		var relation RelationType
+		var exists bool
+		if isAddrSrc && root != nil {
+			resolvedName, found, err := root.ResolveTableName(ctx, relationName)
 			if err != nil {
-				return state, err
+				return merged, false, err
 			}
 
-			table, _, ok, err := a.relationSource.GetRelation(ctx, root, relationName)
-			if err != nil {
-				return state, err
-			}
-			if !ok {
+			if !found {
 				continue
 			}
 
-			hasAutoIncrement, err := table.HasSequenceState(ctx)
+			tableAddr, found, err := root.GetTableHash(ctx, doltdb.TableName{
+				Name:   resolvedName,
+				Schema: relationName.Schema,
+			})
 			if err != nil {
-				return state, err
+				return merged, false, err
 			}
 
-			if !hasAutoIncrement {
+			if !found {
 				continue
 			}
 
-			seq, err := table.GetSequenceState(ctx)
-			if err != nil {
-				return state, err
+			if !tableAddr.IsEmpty() {
+				if _, seen := seenTableAddrs[tableAddr]; seen {
+					continue
+				}
+				seenTableAddrs[tableAddr] = struct{}{}
 			}
 
-			state = state.Merge(seq)
+			relation, exists, err = addrSrc.GetRelationByAddr(ctx, root, tableAddr)
+			if err != nil {
+				return merged, false, err
+			}
+		} else {
+			relation, _, exists, err = a.relationSource.GetRelation(ctx, root, relationName)
+			if err != nil {
+				return merged, false, err
+			}
+		}
+
+		if !exists {
+			continue
+		}
+
+		hasAutoIncrement, err := relationHasSequenceState(ctx, relation, &schemaHasSeq)
+		if err != nil {
+			return merged, false, err
+		}
+
+		if !hasAutoIncrement {
+			continue
+		}
+
+		seq, err := relation.GetSequenceState(ctx)
+		if err != nil {
+			return merged, false, err
+		}
+
+		if !hasMerged {
+			merged = seq
+			hasMerged = true
+		} else {
+			merged = merged.Merge(seq)
 		}
 	}
 
-	return state, nil
+	return merged, hasMerged, nil
 }
 
 // AddNewRelation initializes a new table with an auto increment column to the tracker, as necessary
@@ -494,55 +561,41 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) AddNewRelation(ctx
 // To establish the new auto increment value, callers must also pass all other working sets in scope that may include
 // a table with the same name, omitting the working set that just deleted the table named.
 func (a *SequenceTracker[RelationType, StateType, ValueType]) DropRelation(ctx *sql.Context, relationName doltdb.TableName, wses ...*doltdb.WorkingSet) error {
+	roots := make([]doltdb.RootValue, 0, len(wses))
+	for _, ws := range wses {
+		if ws != nil {
+			roots = append(roots, ws.WorkingRoot())
+		}
+	}
+
+	return a.DropRelationWithRoots(ctx, relationName, roots...)
+}
+
+// DropRelationWithRoots drops the relation with the name given, computing the new global sequence state
+// from |roots| (all other branch roots in scope, excluding the root that just deleted the relation).
+func (a *SequenceTracker[RelationType, StateType, ValueType]) DropRelationWithRoots(ctx *sql.Context, relationName doltdb.TableName, roots ...doltdb.RootValue) error {
 	err := a.awaitInit(ctx)
 	if err != nil {
 		return err
 	}
 
-	relationName = relationName.ToLower()
+	key := relationName.ToLower()
 
-	release, err := a.mm.Lock(ctx, relationName)
+	release, err := a.mm.Lock(ctx, key)
 	if err != nil {
 		return err
 	}
 	defer release()
 
-	// A State representing the "furthest along" state among all working sets.
-	var mergedState *StateType
-
-	// Get the new highest value from all tables in the working sets given
-	for _, ws := range wses {
-		table, _, exists, err := a.relationSource.GetRelation(ctx, ws.WorkingRoot(), relationName)
-		if err != nil {
-			return err
-		}
-
-		if !exists {
-			continue
-		}
-
-		hasAutoIncrement, err := table.HasSequenceState(ctx)
-		if err != nil {
-			return err
-		}
-		if hasAutoIncrement {
-			seq, err := table.GetSequenceState(ctx)
-			if err != nil {
-				return err
-			}
-			if mergedState == nil {
-				mergedState = &seq
-			} else {
-				*mergedState = (*mergedState).Merge(seq)
-			}
-
-		}
+	mergedState, hasMerged, err := a.mergeRelationStateFromRoots(ctx, relationName, roots, nil)
+	if err != nil {
+		return err
 	}
 
-	if mergedState != nil {
-		a.sequences.Store(relationName, *mergedState)
+	if hasMerged {
+		a.sequences.Store(key, mergedState)
 	} else {
-		a.sequences.Delete(relationName)
+		a.sequences.Delete(key)
 	}
 
 	return nil
@@ -588,16 +641,9 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) awaitInit(ctx cont
 	}
 }
 
-// This method will initialize the SequenceTracker state with all
-// data from the tables found in |roots|.  This method closes the
-// |init| channel when it completes. It is meant to be run in a
-// goroutine, as in `go a.initWithRoots(...)`.
-//
-// It is the caller's responsibility to ensure that whatever |ctx|
-// |initWithRoots| is called with appropriately outlives the end of
-// the method and that it participates in GC lifecycle callbacks
-// appropriately, if that is necessary.
-func (a *SequenceTracker[RelationType, StateType, ValueType]) initWithRoots(ctx context.Context, init chan struct{}, roots ...doltdb.Rootish) {
+// runInit runs |initFn| with a context canceled if |a.cancelInit| is closed, records any
+// error in |a.initErr|, and closes |init| when finished.
+func (a *SequenceTracker[RelationType, StateType, ValueType]) runInit(ctx context.Context, init chan struct{}, initFn func(context.Context) error) {
 	defer close(init)
 
 	// Cancel the parent context so that the errgroup work will
@@ -613,7 +659,39 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) initWithRoots(ctx 
 		}
 	}()
 
-	a.initErr = a.mergeRoots(ctx, roots)
+	a.initErr = initFn(ctx)
+}
+
+// This method will initialize the SequenceTracker state with all
+// data from the tables found in |roots|.  This method closes the
+// |init| channel when it completes. It is meant to be run in a
+// goroutine, as in `go a.initWithRoots(...)`.
+//
+// It is the caller's responsibility to ensure that whatever |ctx|
+// |initWithRoots| is called with appropriately outlives the end of
+// the method and that it participates in GC lifecycle callbacks
+// appropriately, if that is necessary.
+func (a *SequenceTracker[RelationType, StateType, ValueType]) initWithRoots(ctx context.Context, init chan struct{}, roots ...doltdb.Rootish) {
+	a.runInit(ctx, init, func(initCtx context.Context) error {
+		return a.mergeRoots(initCtx, roots)
+	})
+}
+
+// initFromDB resolves all unique branch and remote roots from |db| and merges their sequence state.
+func (a *SequenceTracker[RelationType, StateType, ValueType]) initFromDB(ctx context.Context, init chan struct{}, db *doltdb.DoltDB) {
+	a.runInit(ctx, init, func(initCtx context.Context) error {
+		roots, err := db.ResolveUniqueBranchRootValues(initCtx, nil, true)
+		if err != nil {
+			return err
+		}
+
+		rootishes := make([]doltdb.Rootish, len(roots))
+		for i, r := range roots {
+			rootishes[i] = r
+		}
+
+		return a.mergeRoots(initCtx, rootishes)
+	})
 }
 
 // MergeRoots raises the tracked sequence state for every relation found in |roots| to the
@@ -628,17 +706,180 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) MergeRoots(ctx con
 	if err := a.awaitInit(ctx); err != nil {
 		return err
 	}
+
 	return a.mergeRoots(ctx, roots)
 }
 
+// MergeRootDiff raises the tracked sequence state for every relation added or modified between
+// |from| and |to| to the value that |to| records, skipping unchanged relations in O(Δ log T)
+// when supported by the relation source.
+func (a *SequenceTracker[RelationType, StateType, ValueType]) MergeRootDiff(ctx context.Context, from, to doltdb.RootValue) error {
+	if err := a.awaitInit(ctx); err != nil {
+		return err
+	}
+
+	if to == nil {
+		return nil
+	}
+
+	if from == nil {
+		return a.mergeRoots(ctx, []doltdb.Rootish{to})
+	}
+
+	fromHash, err := from.HashOf()
+	if err != nil {
+		return err
+	}
+
+	toHash, err := to.HashOf()
+	if err != nil {
+		return err
+	}
+
+	if !fromHash.IsEmpty() && fromHash == toHash {
+		return nil
+	}
+
+	addrSrc, ok := a.relationSource.(doltdb.AddressableRelationSource[RelationType])
+	if !ok {
+		return a.mergeRoots(ctx, []doltdb.Rootish{to})
+	}
+
+	var schemaHasSeq sync.Map
+	for d, err := range diff.DiffTableAddresses(ctx, from, to) {
+		if err != nil {
+			return err
+		}
+
+		if d.Type == tree.RemovedDiff {
+			continue
+		}
+
+		relation, found, err := addrSrc.GetRelationByAddr(ctx, to, d.To)
+		if err != nil {
+			return err
+		}
+
+		if !found {
+			continue
+		}
+
+		if err := a.inspectAndMergeRelation(ctx, d.Name, relation, &schemaHasSeq); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+type tableAddrKey struct {
+	name doltdb.TableName
+	addr hash.Hash
+}
+
+type schemaHashProvider interface {
+	GetSchemaHash(ctx context.Context) (hash.Hash, error)
+}
+
+func relationHasSequenceState[
+	RelationType interface {
+		HasSequenceState(context.Context) (bool, error)
+	},
+](ctx context.Context, relation RelationType, schemaHasSeq *sync.Map) (bool, error) {
+	if schemaHasSeq != nil {
+		if shp, ok := any(relation).(schemaHashProvider); ok {
+			sh, err := shp.GetSchemaHash(ctx)
+			if err != nil {
+				return false, err
+			}
+
+			if !sh.IsEmpty() {
+				if cached, ok := schemaHasSeq.Load(sh); ok {
+					return cached.(bool), nil
+				}
+
+				hasSeq, err := relation.HasSequenceState(ctx)
+				if err != nil {
+					return false, err
+				}
+
+				schemaHasSeq.Store(sh, hasSeq)
+				return hasSeq, nil
+			}
+		}
+	}
+
+	return relation.HasSequenceState(ctx)
+}
+
+func (a *SequenceTracker[RelationType, StateType, ValueType]) inspectAndMergeRelation(
+	ctx context.Context,
+	relationName doltdb.TableName,
+	relation RelationType,
+	schemaHasSeq *sync.Map,
+) error {
+	hasSequenceState, err := relationHasSequenceState(ctx, relation, schemaHasSeq)
+	if err != nil {
+		return err
+	}
+
+	if !hasSequenceState {
+		return nil
+	}
+
+	seq, err := relation.GetSequenceState(ctx)
+	if err != nil {
+		return err
+	}
+
+	return a.mergeSequenceState(ctx, relationName, seq)
+}
+
 // mergeRoots reads every relation in every root and merges its sequence state into the
-// tracker. Roots are read concurrently; the per-relation merge itself is serialized by
-// the same lock the mutators take.
+// tracker. Shared roots and shared (tableName, tableAddr) entries are deduplicated so
+// identical tables across branches are only loaded once.
 func (a *SequenceTracker[RelationType, StateType, ValueType]) mergeRoots(ctx context.Context, roots []doltdb.Rootish) error {
+	if len(roots) == 0 {
+		return nil
+	}
+
+	seenRootish := make(map[hash.Hash]struct{}, len(roots))
+	uniqueRootish := make([]doltdb.Rootish, 0, len(roots))
+	for _, root := range roots {
+		if root == nil {
+			continue
+		}
+
+		h, err := root.HashOf()
+		if err != nil {
+			return err
+		}
+
+		if !h.IsEmpty() {
+			if _, seen := seenRootish[h]; seen {
+				continue
+			}
+			seenRootish[h] = struct{}{}
+		}
+
+		uniqueRootish = append(uniqueRootish, root)
+	}
+
+	if len(uniqueRootish) == 0 {
+		return nil
+	}
+
+	if addrSrc, ok := a.relationSource.(doltdb.AddressableRelationSource[RelationType]); ok {
+		return a.mergeAddressableRoots(ctx, addrSrc, uniqueRootish)
+	}
+
+	var seenRootVals sync.Map
+	var schemaHasSeq sync.Map
 	eg, ctx := errgroup.WithContext(ctx)
 	eg.SetLimit(128)
 
-	for _, root := range roots {
+	for _, root := range uniqueRootish {
+		root := root
 		eg.Go(func() error {
 			if ctx.Err() != nil {
 				return context.Cause(ctx)
@@ -649,22 +890,179 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) mergeRoots(ctx con
 				return err
 			}
 
+			if r != nil {
+				rh, err := r.HashOf()
+				if err != nil {
+					return err
+				}
+
+				if !rh.IsEmpty() {
+					if _, loaded := seenRootVals.LoadOrStore(rh, struct{}{}); loaded {
+						return nil
+					}
+				}
+			}
+
 			for relationName, relation := range a.relationSource.IterRelations(ctx, r) {
-				hasSequenceState, err := relation.HasSequenceState(ctx)
-				if err != nil {
-					return err
-				}
-				if !hasSequenceState {
-					continue
-				}
-				seq, err := relation.GetSequenceState(ctx)
-				if err != nil {
-					return err
-				}
-				if err := a.mergeSequenceState(ctx, relationName, seq); err != nil {
+				if err := a.inspectAndMergeRelation(ctx, relationName, relation, &schemaHasSeq); err != nil {
 					return err
 				}
 			}
+
+			return nil
+		})
+	}
+
+	return eg.Wait()
+}
+
+// mergeAddressableRoots merges sequence state across |roots| using RootValue.TableAddressMap.
+// The first resolved root establishes a base address map that is scanned once, while subsequent
+// distinct roots diff against it in O(Δ log T) via DiffAddressMaps, deduplicating (tableName, addr)
+// pairs across all roots.
+func (a *SequenceTracker[RelationType, StateType, ValueType]) mergeAddressableRoots(
+	ctx context.Context,
+	addrSrc doltdb.AddressableRelationSource[RelationType],
+	roots []doltdb.Rootish,
+) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+
+	var seenRootVals sync.Map
+	var seenAddrMaps sync.Map
+	var seenTables sync.Map
+	var schemaHasSeq sync.Map
+
+	processEntry := func(ctx context.Context, r doltdb.RootValue, encodedName string, tableAddr hash.Hash) error {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+
+		tableName, ok := doltdb.DecodeTableNameFromSerialization(encodedName)
+		if !ok {
+			return nil
+		}
+
+		if !tableAddr.IsEmpty() {
+			key := tableAddrKey{
+				name: tableName.ToLower(),
+				addr: tableAddr,
+			}
+			if _, loaded := seenTables.LoadOrStore(key, struct{}{}); loaded {
+				return nil
+			}
+		}
+
+		relation, found, err := addrSrc.GetRelationByAddr(ctx, r, tableAddr)
+		if err != nil {
+			return err
+		}
+
+		if !found {
+			return nil
+		}
+
+		return a.inspectAndMergeRelation(ctx, tableName, relation, &schemaHasSeq)
+	}
+
+	firstRoot, err := roots[0].ResolveRootValue(ctx)
+	if err != nil {
+		return err
+	}
+
+	var baseAM prolly.AddressMap
+	hasBaseAM := false
+	if firstRoot != nil {
+		rh, err := firstRoot.HashOf()
+		if err != nil {
+			return err
+		}
+
+		if !rh.IsEmpty() {
+			seenRootVals.Store(rh, struct{}{})
+		}
+
+		baseAM, err = firstRoot.TableAddressMap(ctx)
+		if err != nil {
+			return err
+		}
+
+		hasBaseAM = true
+		if amHash := baseAM.HashOf(); !amHash.IsEmpty() {
+			seenAddrMaps.Store(amHash, struct{}{})
+		}
+	}
+
+	eg, egCtx := errgroup.WithContext(ctx)
+	eg.SetLimit(128)
+
+	if hasBaseAM {
+		eg.Go(func() error {
+			return baseAM.IterAll(egCtx, func(encodedName string, tableAddr hash.Hash) error {
+				return processEntry(egCtx, firstRoot, encodedName, tableAddr)
+			})
+		})
+	}
+
+	for _, root := range roots[1:] {
+		root := root
+		eg.Go(func() error {
+			if egCtx.Err() != nil {
+				return context.Cause(egCtx)
+			}
+
+			r, err := root.ResolveRootValue(egCtx)
+			if err != nil {
+				return err
+			}
+
+			if r == nil {
+				return nil
+			}
+
+			rh, err := r.HashOf()
+			if err != nil {
+				return err
+			}
+
+			if !rh.IsEmpty() {
+				if _, loaded := seenRootVals.LoadOrStore(rh, struct{}{}); loaded {
+					return nil
+				}
+			}
+
+			am, err := r.TableAddressMap(egCtx)
+			if err != nil {
+				return err
+			}
+
+			if amHash := am.HashOf(); !amHash.IsEmpty() {
+				if _, loaded := seenAddrMaps.LoadOrStore(amHash, struct{}{}); loaded {
+					return nil
+				}
+			}
+
+			if !hasBaseAM {
+				return am.IterAll(egCtx, func(encodedName string, tableAddr hash.Hash) error {
+					return processEntry(egCtx, r, encodedName, tableAddr)
+				})
+			}
+
+			for d, err := range diff.DiffAddressMaps(egCtx, baseAM, am) {
+				if err != nil {
+					return err
+				}
+
+				if d.Type == tree.RemovedDiff {
+					continue
+				}
+
+				if err := processEntry(egCtx, r, d.Key, d.To); err != nil {
+					return err
+				}
+			}
+
 			return nil
 		})
 	}

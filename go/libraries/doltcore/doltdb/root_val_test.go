@@ -159,3 +159,75 @@ func TestFbTableMapIter(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, "events", name)
 }
+
+type trackingTableMap struct {
+	entries []string
+	visited int
+	iterErr error
+}
+
+func (m *trackingTableMap) Get(_ context.Context, name string) (hash.Hash, error) {
+	return hash.Hash{}, nil
+}
+
+func (m *trackingTableMap) Iter(_ context.Context, cb func(name string, addr hash.Hash) (bool, error)) error {
+	if m.iterErr != nil {
+		return m.iterErr
+	}
+
+	for _, name := range m.entries {
+		m.visited++
+		stop, err := cb(name, hash.Hash{})
+		if err != nil {
+			return err
+		}
+
+		if stop {
+			return nil
+		}
+	}
+
+	return nil
+}
+
+type stubTableMapStorage struct {
+	rootValueStorage
+	tm tableMap
+}
+
+func (s stubTableMapStorage) GetTablesMap(_ context.Context, _ types.ValueReadWriter, _ tree.NodeStore, _ string) (tableMap, error) {
+	return s.tm, nil
+}
+
+func TestResolveTableNameEarlyStopAndErrorPropagation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("StopsEarlyOnCaseInsensitiveMatch", func(t *testing.T) {
+		tm := &trackingTableMap{
+			entries: []string{"Alpha", "Beta", "Gamma", "Delta"},
+		}
+		rv := &rootValue{
+			st: stubTableMapStorage{tm: tm},
+		}
+
+		resolved, found, err := rv.ResolveTableName(ctx, TableName{Name: "beta"})
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, "Beta", resolved)
+		require.Equal(t, 2, tm.visited, "ResolveTableName must stop iterating immediately once a match is found")
+	})
+
+	t.Run("PropagatesIterationError", func(t *testing.T) {
+		sentinel := errors.New("table map read error")
+		tm := &trackingTableMap{
+			iterErr: sentinel,
+		}
+		rv := &rootValue{
+			st: stubTableMapStorage{tm: tm},
+		}
+
+		_, found, err := rv.ResolveTableName(ctx, TableName{Name: "beta"})
+		require.ErrorIs(t, err, sentinel)
+		require.False(t, found)
+	})
+}
