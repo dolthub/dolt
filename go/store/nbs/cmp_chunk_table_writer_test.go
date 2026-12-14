@@ -271,7 +271,16 @@ func TestCmpChunkTableWriterLargeIndex(t *testing.T) {
 func TestNewCmpChunkTableWriter(t *testing.T) {
 	// https://github.com/dolthub/dolt/issues/11240
 	t.Run("bounded write channel buffer", func(t *testing.T) {
+		tw, err := NewCmpChunkTableWriter(t.TempDir())
+		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, tw.Cancel())
+		}()
+
+		bfs, ok := tw.sink.backingSink.(*BufferedFileByteSink)
+		require.True(t, ok)
+
 		const maxBufferedBytes = 64 * 1024 * 1024
-		require.LessOrEqual(t, defaultChBufferSize*defaultTableSinkBlockSize, maxBufferedBytes)
+		require.LessOrEqual(t, cap(bfs.writeCh)*bfs.blockSize, maxBufferedBytes)
 	})
 }

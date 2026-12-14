@@ -71,7 +71,7 @@ type GenericTableWriter interface {
 const defaultTableSinkBlockSize = 2 * 1024 * 1024
 
 // defaultChBufferSize is the channel capacity in defaultTableSinkBlockSize
-// blocks for buffered file writes (16 MiB total).
+// blocks for buffered file writes (about 16 MiB).
 const defaultChBufferSize = 8
 
 // ErrNotFinished is an error returned by a CmpChunkTableWriter when a call to Flush* is called before Finish is called

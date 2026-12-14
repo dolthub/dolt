@@ -705,6 +705,10 @@ func (asw *ArchiveStreamWriter) writeCompressedChunk(chunker CompressedChunk) (b
 			}
 			samples[i] = &chk
 		}
+		// Drop snappyQueue before staging samples so subsequent chunks convert
+		// immediately and a mid-flush error cannot re-stage queued samples.
+		asw.snappyQueue = nil
+
 		rawDictionary := buildDictionary(samples)
 		asw.snappyDict, err = gozstd.NewCDict(rawDictionary)
 		if err != nil {
@@ -727,8 +731,6 @@ func (asw *ArchiveStreamWriter) writeCompressedChunk(chunker CompressedChunk) (b
 				return 0, err
 			}
 		}
-		// drop the queue to ensure we immediately convert any future snappy chunks to archives since we have the dictionary now.
-		asw.snappyQueue = nil
 		return bytesWritten, nil
 	}
 
