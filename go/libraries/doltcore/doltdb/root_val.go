@@ -132,6 +132,8 @@ type RootValue interface {
 	SetFeatureVersion(v FeatureVersion) (RootValue, error)
 	// SetTableHash sets the table with the given case-sensitive name to the new hash, and returns a new root.
 	SetTableHash(ctx context.Context, tName TableName, h hash.Hash) (RootValue, error)
+	// TableAddressMap returns the prolly.AddressMap storing all tables in this root across all schemas.
+	TableAddressMap(ctx context.Context) (prolly.AddressMap, error)
 	// TableListHash returns a unique digest of the list of table names
 	TableListHash() uint64
 	// VRW returns this root's ValueReadWriter.
@@ -470,6 +472,10 @@ func GetAllSchemas(ctx context.Context, root RootValue) (map[TableName]schema.Sc
 	}
 
 	return m, nil
+}
+
+func (root *rootValue) TableAddressMap(ctx context.Context) (prolly.AddressMap, error) {
+	return root.st.GetAddressMap(root.vrw, root.ns)
 }
 
 func (root *rootValue) TableListHash() uint64 {
@@ -1287,6 +1293,55 @@ func ValidateForeignKeysOnSchemas(ctx *sql.Context, tableResolver TableResolver,
 	}
 
 	return root.PutForeignKeyCollection(ctx, fkCollection)
+}
+
+// UpdateColumnTags updates column tags on |tableName| in |root| according to
+// |mapping| (old tag to new tag) and returns the updated root.
+//
+// Table schemas and the root's foreign key collection are stored separately in
+// |root| and both reference columns by tag, so updating them together keeps
+// secondary indexes and foreign keys consistent with the new tags.
+func UpdateColumnTags(ctx context.Context, root RootValue, tableName TableName, mapping map[uint64]uint64) (RootValue, error) {
+	tbl, ok, err := root.GetTable(ctx, tableName)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("%w: '%s'", ErrTableNotFound, tableName.Name)
+	}
+
+	sch, err := tbl.GetSchema(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	newSch, err := sch.ReplaceColumnTags(mapping)
+	if err != nil {
+		return nil, fmt.Errorf("failed to update table schema: %w", err)
+	}
+
+	tbl, err = tbl.UpdateSchema(ctx, newSch)
+	if err != nil {
+		return nil, fmt.Errorf("failed to update table schema: %w", err)
+	}
+
+	root, err = root.PutTable(ctx, tableName, tbl)
+	if err != nil {
+		return nil, fmt.Errorf("failed to put table in root: %w", err)
+	}
+
+	fkc, err := root.GetForeignKeyCollection(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if updatedFKC, changed := fkc.ReplaceColumnTags(tableName, mapping); changed {
+		root, err = root.PutForeignKeyCollection(ctx, updatedFKC)
+		if err != nil {
+			return nil, fmt.Errorf("failed to update foreign keys: %w", err)
+		}
+	}
+
+	return root, nil
 }
 
 // GetAllTagsForRoots gets all tags for |roots|.

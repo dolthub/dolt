@@ -16,6 +16,7 @@ package sqlserver
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -184,6 +185,15 @@ func TestServerBadArgs(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInvalidMaxConnectionsTimeout(t *testing.T) {
+	apr, err := SqlServerCmd{}.ArgParser().Parse([]string{"--max-connections-timeout", "soon"})
+	require.NoError(t, err)
+
+	_, err = NewCommandLineConfig(nil, apr, "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--max-connections-timeout 'soon'")
 }
 
 func TestServerGoodParams(t *testing.T) {
@@ -702,6 +712,7 @@ listener:
 
 # mcp_server:
   # port: 7007
+  # host: localhost
   # user: root
   # password: ""
   # database: ""
@@ -969,4 +980,15 @@ func TestServerStopReleasesDatabaseLocks(t *testing.T) {
 	require.NoError(t, lck.LockWithTimeout(25*time.Millisecond), "expected sub_db's lock to be free after server stop")
 	require.NoError(t, lck.Unlock())
 	require.NoError(t, lck.Close())
+}
+
+// newLocalPort reserves and releases an ephemeral loopback TCP port for |t|.
+func newLocalPort(t *testing.T) int {
+	t.Helper()
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := lis.Addr().(*net.TCPAddr).Port
+	require.NoError(t, lis.Close())
+	return port
 }

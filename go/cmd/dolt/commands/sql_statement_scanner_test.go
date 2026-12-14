@@ -266,6 +266,9 @@ in quote'`,
 			},
 			lineNums: []int{1, 2, 2, 3, 7},
 		},
+		{input: "\\tables\nselect 1;", statements: []string{`\tables`, `select 1`}, lineNums: []int{1, 2}},
+		{input: `\tables; select 1`, statements: []string{`\tables`, `select 1`}, lineNums: []int{1, 1}},
+		{input: "select 'first\n\\second\nthird' as v;", statements: []string{"select 'first\n\\second\nthird' as v"}, lineNums: []int{1}},
 	}
 
 	for _, tt := range testcases {
@@ -284,6 +287,7 @@ in quote'`,
 				i++
 			}
 
+			require.Equal(t, len(tt.statements), i)
 			require.NoError(t, scanner.Err())
 		})
 	}

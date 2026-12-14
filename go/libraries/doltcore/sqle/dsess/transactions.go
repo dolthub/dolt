@@ -28,6 +28,7 @@ import (
 	"github.com/dolthub/vitess/go/mysql"
 	"github.com/sirupsen/logrus"
 
+	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/durable"
 	"github.com/dolthub/dolt/go/libraries/doltcore/merge"
@@ -58,34 +59,6 @@ var ErrUnresolvedConstraintViolationsCommit = errors.New("Committing this transa
 
 // ConstraintViolationsListPrefix is the label appended before the violation list in commit errors.
 const ConstraintViolationsListPrefix = "\nConstraint violations: "
-
-// TODO: remove this
-func TransactionsDisabled(ctx *sql.Context) bool {
-	enabled, err := ctx.GetSessionVariable(ctx, TransactionsDisabledSysVar)
-	if err != nil {
-		panic(err)
-	}
-
-	switch enabled.(int8) {
-	case 0:
-		return false
-	case 1:
-		return true
-	default:
-		panic(fmt.Sprintf("Unexpected value %v", enabled))
-	}
-}
-
-// DisabledTransaction is a no-op transaction type that lets us feature-gate transaction logic changes
-type DisabledTransaction struct{}
-
-func (d DisabledTransaction) String() string {
-	return "Disabled transaction"
-}
-
-func (d DisabledTransaction) IsReadOnly() bool {
-	return false
-}
 
 type DoltTransaction struct {
 	// branches holds the branch states loaded in this transaction. They're dropped when it stops being its session's
@@ -454,7 +427,8 @@ func (tx *DoltTransaction) commitHeads(
 				}
 			}
 
-			if err := tx.validateWorkingSetForCommit(ctx, ws, ff); err != nil {
+			force := change.commit != nil && change.commit.Force
+			if err := tx.validateWorkingSetForCommit(ctx, existing, ws, ff, force); err != nil {
 				return nil, nil, err
 			}
 
@@ -463,9 +437,6 @@ func (tx *DoltTransaction) commitHeads(
 			if pending != nil {
 				ws, pending, expectedHead, err = prepareDoltCommit(ctx, change.dbName, startPoint.db, workingSetsAtTxStart[i], pending, ws, states[i].EditOpts())
 				if err != nil {
-					return nil, nil, err
-				}
-				if err := tx.validateWorkingSetForCommit(ctx, ws, ff); err != nil {
 					return nil, nil, err
 				}
 			}
@@ -665,30 +636,30 @@ const (
 )
 
 // validateWorkingSetForCommit validates that the working set given is legal to
-// commit according to the session settings. Returns an error if the given
-// working set has conflicts or constraint violations and the session settings
-// do not allow them.
+// commit according to the session settings. Returns an error if the transaction
+// introduces new conflicts or constraint violations relative to |existing| and
+// the session settings do not allow them. Pre-existing conflicts or constraint
+// violations that were already present in |existing| are permitted to remain.
 //
 // If dolt_allow_commit_conflicts = 0 and dolt_force_transaction_commit = 0, and
-// a transaction's post-commit working set contains a documented conflict
-// ( either as a result of a merge that occurred inside the transaction, or a
-// result of a transaction merge) that transaction will be rolled back.
+// a transaction introduces a documented conflict (either as a result of a merge
+// that occurred inside the transaction, or a result of a transaction merge) that
+// transaction will be rolled back.
 //
-// The justification for this behavior is that we want to protect the working
-// set from conflicts with the above settings.
-//
-// If dolt_force_transaction_commit = 0, and a transaction's post-commit working
-// set contains a documented constraint violation ( either as a result of a merge
-// that occurred inside the transaction, or a result of a transaction merge)
-// that transaction will be rolled back.
-//
-// The justification for this behavior is that we want to protect the working
-// set from constraint violations with the above settings.
+// If dolt_force_transaction_commit = 0, and a transaction introduces a
+// documented constraint violation (either as a result of a merge that occurred
+// inside the transaction, or a result of a transaction merge) that transaction
+// will be rolled back.
 // TODO: should this validate staged as well?
-func (tx *DoltTransaction) validateWorkingSetForCommit(ctx *sql.Context, workingSet *doltdb.WorkingSet, isFf ffMerge) error {
+func (tx *DoltTransaction) validateWorkingSetForCommit(ctx *sql.Context, existing, workingSet *doltdb.WorkingSet, isFf ffMerge, force bool) error {
 	forceTransactionCommit, err := ctx.GetSessionVariable(ctx, ForceTransactionCommit)
 	if err != nil {
 		return err
+	}
+
+	forceCommit := force || forceTransactionCommit.(int8) == 1
+	if isFf == isFfMerge && forceCommit {
+		return nil
 	}
 
 	allowCommitConflicts, err := ctx.GetSessionVariable(ctx, AllowCommitConflicts)
@@ -696,20 +667,21 @@ func (tx *DoltTransaction) validateWorkingSetForCommit(ctx *sql.Context, working
 		return err
 	}
 
-	hasSchemaConflicts := false
-	if workingSet.MergeState() != nil {
-		hasSchemaConflicts = workingSet.MergeState().HasSchemaConflicts()
+	hasSchemaConflicts := hasIntroducedSchemaConflicts(existing, workingSet)
+
+	var existingRoot doltdb.RootValue
+	if existing != nil {
+		existingRoot = existing.WorkingRoot()
 	}
 
 	workingRoot := workingSet.WorkingRoot()
-	hasDataConflicts, err := doltdb.HasConflicts(ctx, workingRoot)
+	conflictTables, tablesWithViolations, err := diff.TablesWithIntroducedConflictsAndViolations(ctx, existingRoot, workingRoot)
 	if err != nil {
 		return err
 	}
-	hasConstraintViolations, err := doltdb.HasConstraintViolations(ctx, workingRoot)
-	if err != nil {
-		return err
-	}
+
+	hasDataConflicts := len(conflictTables) > 0
+	hasConstraintViolations := len(tablesWithViolations) > 0
 
 	if hasDataConflicts || hasSchemaConflicts {
 		// TODO: Sometimes this returns the wrong error. Define an internal
@@ -727,8 +699,8 @@ func (tx *DoltTransaction) validateWorkingSetForCommit(ctx *sql.Context, working
 		}
 
 		// If there were conflicts before merge with the persisted working set, whether we allow it to be committed is a
-		// session setting
-		if !(allowCommitConflicts.(int8) == 1 || forceTransactionCommit.(int8) == 1) {
+		// session setting or per-commit --force flag.
+		if !(allowCommitConflicts.(int8) == 1 || forceCommit) {
 			rollbackErr := tx.rollback(ctx)
 			if rollbackErr != nil {
 				return rollbackErr
@@ -740,6 +712,7 @@ func (tx *DoltTransaction) validateWorkingSetForCommit(ctx *sql.Context, working
 			if err != nil {
 				return err
 			}
+
 			if autocommit {
 				return ErrUnresolvedConflictsAutoCommit
 			} else {
@@ -756,12 +729,7 @@ func (tx *DoltTransaction) validateWorkingSetForCommit(ctx *sql.Context, working
 
 		// TODO: We need to add more granularity in terms of what types of constraint violations can be committed. For example,
 		// in the case of foreign_key_checks=0 you should be able to commit foreign key violations.
-		if forceTransactionCommit.(int8) != 1 {
-			tablesWithViolations, err := doltdb.TablesWithConstraintViolations(ctx, workingRoot)
-			if err != nil {
-				return err
-			}
-
+		if !forceCommit {
 			var messageBuilder strings.Builder
 			for tableIndex, tableName := range tablesWithViolations {
 				table, _, err := workingRoot.GetTable(ctx, tableName)
@@ -868,6 +836,32 @@ func (tx *DoltTransaction) validateWorkingSetForCommit(ctx *sql.Context, working
 	}
 
 	return nil
+}
+
+// hasIntroducedSchemaConflicts returns true if |workingSet| has any schema-conflicted table
+// that was not already present in |existing|'s merge state.
+func hasIntroducedSchemaConflicts(existing, workingSet *doltdb.WorkingSet) bool {
+	if workingSet == nil || workingSet.MergeState() == nil || !workingSet.MergeState().HasSchemaConflicts() {
+		return false
+	}
+
+	if existing == nil || existing.MergeState() == nil || !existing.MergeState().HasSchemaConflicts() {
+		return true
+	}
+
+	existingTables := existing.MergeState().TablesWithSchemaConflicts()
+	existingSet := make(map[doltdb.TableName]struct{}, len(existingTables))
+	for _, tbl := range existingTables {
+		existingSet[tbl] = struct{}{}
+	}
+
+	for _, tbl := range workingSet.MergeState().TablesWithSchemaConflicts() {
+		if _, ok := existingSet[tbl]; !ok {
+			return true
+		}
+	}
+
+	return false
 }
 
 // CreateSavepoint creates a new savepoint with the name and roots given. In

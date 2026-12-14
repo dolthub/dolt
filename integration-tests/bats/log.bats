@@ -642,7 +642,7 @@ export NO_COLOR=1
     # each commit gets its parents in the log
     run dolt log --parents
     [ $status -eq 0 ]
-    regex='commit .* .*\n'
+    regex='commit [0-9a-v]{32} [0-9a-v]{32}'
     [[ "$output" =~ $regex ]] || false
 }
 

@@ -445,3 +445,21 @@ func TestWalkNodesSkipsKeyAddresses(t *testing.T) {
 		}
 	}
 }
+
+func TestNodeStoreReadManyMissingChunk(t *testing.T) {
+	ctx := context.Background()
+	keys, values := randomNodeItemPairs(t, 10)
+	ts := &chunks.TestStorage{}
+	ns := NewNodeStore(ts.NewView())
+	present, err := ns.Write(ctx, newLeafNode(keys, values))
+	require.NoError(t, err)
+
+	nodes, err := ns.ReadMany(ctx, hash.HashSlice{present})
+	require.NoError(t, err)
+	require.Len(t, nodes, 1)
+	assert.Equal(t, present, nodes[0].HashOf())
+
+	missing := hash.Of([]byte("TestNodeStoreReadManyMissingChunk"))
+	_, err = ns.ReadMany(ctx, hash.HashSlice{present, missing})
+	require.ErrorContains(t, err, missing.String())
+}

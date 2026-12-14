@@ -41,6 +41,10 @@ teardown() {
 
 @test "sql-export: test abs path outfile" {
     CURR_DIR=$(pwd)
+    if [ "$IS_WINDOWS" == true ]; then
+        # dolt.exe needs the Windows form of the path inside the SQL string.
+        CURR_DIR=$(pwd -W)
+    fi
     run dolt sql -q "select * from t order by i, j, k into outfile '$CURR_DIR/outfile.out';"
     [ "$status" -eq 0 ]
     [ -f outfile.out ]
@@ -55,6 +59,10 @@ teardown() {
 
 @test "sql-export: test abs path dumpfile" {
     CURR_DIR=$(pwd)
+    if [ "$IS_WINDOWS" == true ]; then
+        # dolt.exe needs the Windows form of the path inside the SQL string.
+        CURR_DIR=$(pwd -W)
+    fi
     run dolt sql -q "select * from t order by i, j, k limit 1 into dumpfile '$CURR_DIR/dumpfile.out';"
     [ "$status" -eq 0 ]
     [ -f dumpfile.out ]

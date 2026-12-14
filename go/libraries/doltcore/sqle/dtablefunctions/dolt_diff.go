@@ -84,7 +84,7 @@ func (dtf *DiffTableFunction) IndexedAccess(ctx *sql.Context, lookup sql.IndexLo
 
 // GetIndexes implements sql.IndexAddressable
 func (dtf *DiffTableFunction) GetIndexes(ctx *sql.Context) ([]sql.Index, error) {
-	indexes := index.MakeDiffTableIndexes(dtf.Name(), dtf.tableDelta.ToSch, dtf.tableDelta.FromSch, dtf.tableDelta.ToNodeStore, false)
+	indexes := index.MakeDiffTableIndexes(dtf.Name(), dtf.tableDelta.ToSch, dtf.tableDelta.FromSch, dtf.toRefDetails.root.NodeStore(), false)
 
 	if dtf.tableDelta.ToTable == nil {
 		// The entire table was removed.
@@ -243,7 +243,7 @@ func (dtf *DiffTableFunction) WithExpressions(ctx *sql.Context, expressions ...s
 		if _, ok := expr.(sql.FunctionExpression); ok {
 			return nil, ErrInvalidNonLiteralArgument.New(dtf.Name(), expr.String())
 		}
-		if containsColumnReference(ctx, expr) {
+		if containsUnsupportedExpression(ctx, expr) {
 			return nil, ErrInvalidNonLiteralArgument.New(dtf.Name(), expr.String())
 		}
 		strVal := expr.String()
@@ -307,14 +307,17 @@ func (dtf *DiffTableFunction) WithExpressions(ctx *sql.Context, expressions ...s
 	return &newDtf, nil
 }
 
-// containsColumnReference reports whether |expr| contains a column reference, such as an outer
-// reference like branch.name, including when nested inside another expression. Arguments are
-// evaluated without a row during binding, so column references must be rejected up front to
-// fail with a clear error instead of an internal field lookup error.
-func containsColumnReference(ctx *sql.Context, expr sql.Expression) bool {
+// containsUnsupportedExpression reports whether |expr| contains an expression that cannot be evaluated without a row or
+// execution context during binding (such as an outer column reference like branch.name or an unevaluated subquery),
+// including when nested inside another expression.
+func containsUnsupportedExpression(ctx *sql.Context, expr sql.Expression) bool {
 	return transform.InspectExpr(ctx, expr, func(ctx *sql.Context, e sql.Expression) bool {
-		_, ok := e.(*expression.GetField)
-		return ok
+		switch e.(type) {
+		case *expression.GetField, *plan.Subquery:
+			return true
+		default:
+			return false
+		}
 	})
 }
 

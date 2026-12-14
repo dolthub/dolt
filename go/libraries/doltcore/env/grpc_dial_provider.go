@@ -125,8 +125,11 @@ func (p GRPCDialProvider) GetGRPCDialParams(grpcConfig grpcendpoint.Config) (dbf
 	opts = append(opts, grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(remotesrv.MaxGRPCMessageSize)))
 	opts = append(opts, grpc.WithUserAgent(p.getUserAgentString()))
 
-	// Use the failure-driven re-resolving load-balancing policy.
+	// Use the failure-driven re-resolving load-balancing policy. Do not
+	// look up a service config in DNS: one found there would replace this
+	// default, and the lookup slows every name resolution.
 	opts = append(opts, grpc.WithDefaultServiceConfig(grpcreresolve.ServiceConfigJSON))
+	opts = append(opts, grpc.WithDisableServiceConfig())
 
 	if grpcConfig.Creds != nil {
 		opts = append(opts, grpc.WithPerRPCCredentials(grpcConfig.Creds))

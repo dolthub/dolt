@@ -16,6 +16,8 @@ package nbs
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dolthub/dolt/go/store/chunks"
+	"github.com/dolthub/dolt/go/store/constants"
 	"github.com/dolthub/dolt/go/store/hash"
 )
 
@@ -181,5 +184,78 @@ func TestWaitForGCWakesOnContextCancel(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 	case <-time.After(3 * time.Second):
 		t.Fatal("Put stayed parked in waitForGC after its context was canceled")
+	}
+}
+
+// TestStoreGetManyKeeperBlockDeliversEveryChunk drives the drop end to end: a
+// GetMany whose first pass blocks on GC must still deliver every chunk once
+// the GC ends and the read is retried.
+func TestStoreGetManyKeeperBlockDeliversEveryChunk(t *testing.T) {
+	stores := map[string]func(t *testing.T) *NomsBlockStore{
+		"tableFiles": func(t *testing.T) *NomsBlockStore {
+			_, _, _, st := makeStoreWithFakes(t)
+			return st
+		},
+		"journal": func(t *testing.T) *NomsBlockStore {
+			st, err := NewLocalJournalingStore(context.Background(), constants.FormatDoltString, t.TempDir(), NewUnlimitedMemQuotaProvider(), false, nil)
+			require.NoError(t, err)
+			return st
+		},
+	}
+	for name, newStore := range stores {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			st := newStore(t)
+			defer st.Close()
+
+			want := []chunks.Chunk{
+				chunks.NewChunk([]byte("keeper-block-1")),
+				chunks.NewChunk([]byte("keeper-block-2")),
+				chunks.NewChunk([]byte("keeper-block-3")),
+				chunks.NewChunk([]byte("keeper-block-4")),
+			}
+			hashes := hash.NewHashSet()
+			for _, c := range want {
+				require.NoError(t, st.Put(ctx, c, noopGetAddrs))
+				hashes.Insert(c.Hash())
+			}
+			ok, err := st.Commit(ctx, want[0].Hash(), hash.Hash{})
+			require.NoError(t, err)
+			require.True(t, ok)
+
+			// Pass the first record checked, then block on the next.
+			var calls atomic.Int32
+			blocked := make(chan struct{}, 1)
+			keeper := func(hash.Hash) bool {
+				if calls.Add(1) == 1 {
+					return false
+				}
+				select {
+				case blocked <- struct{}{}:
+				default:
+				}
+				return true
+			}
+			require.NoError(t, st.BeginGC(ctx, keeper, chunks.GCMode_Full))
+
+			var mu sync.Mutex
+			got := hash.NewHashSet()
+			done := make(chan error, 1)
+			go func() {
+				done <- st.GetMany(ctx, hashes, func(_ context.Context, c *chunks.Chunk) {
+					mu.Lock()
+					defer mu.Unlock()
+					got.Insert(c.Hash())
+				})
+			}()
+
+			<-blocked
+			st.EndGC(chunks.GCMode_Full)
+
+			require.NoError(t, <-done)
+			for h := range hashes {
+				require.True(t, got.Has(h), "GetMany dropped %s; got %d/%d chunks", h.String(), len(got), len(hashes))
+			}
+		})
 	}
 }

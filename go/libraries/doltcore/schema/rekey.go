@@ -14,48 +14,115 @@
 
 package schema
 
-// RekeyedSchema returns |sch| with the primary key of |target|, or false when |sch| lacks a column of that key or holds it with another type, or has columns or
-// indexes whose rows cannot be rekeyed by copying fields. Columns keep their definitions from |sch|, except
-// that a column joining the primary key becomes NOT NULL, as ALTER TABLE ... ADD PRIMARY KEY makes it.
-func RekeyedSchema(sch, target Schema) (Schema, bool, error) {
-	if sch.GetAllCols().StoredSize() != sch.GetAllCols().Size() {
-		// Virtual columns are not stored, and so cannot be rekeyed by copying fields.
-		return nil, false, nil
+import (
+	"slices"
+
+	"github.com/dolthub/dolt/go/libraries/doltcore/schema/typecompatibility"
+)
+
+var typeCompatChecker = typecompatibility.NewTypeCompatabilityChecker()
+
+// RekeyPlan holds a validated source schema and its rekeyed target schema.
+//
+// Fields are unexported so only NewRekeyPlan can construct a valid plan. The
+// zero value is invalid.
+type RekeyPlan struct {
+	src    Schema
+	target Schema
+}
+
+// Source returns the source schema that the plan rekeys from.
+func (p RekeyPlan) Source() Schema {
+	return p.src
+}
+
+// Target returns the rekeyed schema with the target primary key.
+func (p RekeyPlan) Target() Schema {
+	return p.target
+}
+
+// NewRekeyPlan returns a validated RekeyPlan rekeying |src| to the primary key
+// of |target|, or false if |src| cannot be rekeyed to |target|.
+//
+// Primary-key columns in SQL cannot be NULL, so any column promoted into the
+// primary key gains an explicit NOT NULL constraint (matching ALTER TABLE ...
+// ADD PRIMARY KEY).
+//
+// Each primary-key column adopts |target|'s type so the rekeyed schema's key
+// types match |target| during diffs and merges.
+func NewRekeyPlan(src, target Schema) (RekeyPlan, bool, error) {
+	// Keyless value tuples start with a hidden cardinality field, so stored
+	// column ordinals do not align with tuple fields.
+	if IsKeyless(src) || IsKeyless(target) {
+		return RekeyPlan{}, false, nil
 	}
-	for _, index := range sch.Indexes().AllIndexes() {
+	// Specialized indexes use auxiliary tables or non-standard layouts that
+	// table rekeying does not rebuild.
+	for _, index := range src.Indexes().AllIndexes() {
 		if index.IsFullText() || index.IsVector() || index.IsSpatial() {
-			return nil, false, nil
+			return RekeyPlan{}, false, nil
 		}
 	}
-	targetPK := target.GetPKCols()
-	for _, tc := range targetPK.GetColumns() {
-		col, ok := sch.GetAllCols().GetByTag(tc.Tag)
-		if !ok || !col.TypeInfo.ToSqlType().Equals(tc.TypeInfo.ToSqlType()) {
-			return nil, false, nil
+	srcCols := src.GetAllCols()
+	targetPKColl := target.GetPKCols()
+	targetPKOrdinals := make([]int, targetPKColl.Size())
+	for i, tc := range targetPKColl.cols {
+		srcIdx, ok := sourceColumnIndex(srcCols, tc)
+		if !ok {
+			return RekeyPlan{}, false, nil
 		}
+		col := srcCols.GetByIndex(srcIdx)
+		if col.Virtual || !isBinaryCoercible(col, tc) {
+			return RekeyPlan{}, false, nil
+		}
+		targetPKOrdinals[i] = srcIdx
 	}
 
-	cols := sch.GetAllCols().GetColumns()
-	newCols := make([]Column, len(cols))
-	for i, col := range cols {
-		_, inPK := targetPK.GetByTag(col.Tag)
-		col.IsPartOfPK = inPK
-		if inPK && col.IsNullable() {
-			col.Constraints = append(append([]ColConstraint(nil), col.Constraints...), NotNullConstraint{})
+	cols := srcCols.GetColumns()
+	for _, idx := range src.GetPkOrdinals() {
+		cols[idx].IsPartOfPK = false
+	}
+	for i, srcIdx := range targetPKOrdinals {
+		col := &cols[srcIdx]
+		if col.IsNullable() {
+			col.Constraints = append(slices.Clone(col.Constraints), NotNullConstraint{})
 		}
-		newCols[i] = col
+		col.TypeInfo = targetPKColl.GetByIndex(i).TypeInfo
+		col.IsPartOfPK = true
 	}
-	allCols := NewColCollection(newCols...)
-	pkOrdinals := make([]int, targetPK.Size())
-	for i, tag := range targetPK.Tags {
-		pkOrdinals[i] = allCols.TagToIdx[tag]
+
+	var checks CheckCollection
+	if src.Checks() != nil {
+		checks = src.Checks().Copy()
 	}
-	newSch, err := NewSchema(allCols, pkOrdinals, sch.GetCollation(), nil, sch.Checks())
+	rekeyed, err := NewSchema(NewColCollection(cols...), targetPKOrdinals, src.GetCollation(), nil, checks)
 	if err != nil {
-		return nil, false, err
+		return RekeyPlan{}, false, err
 	}
-	for _, index := range sch.Indexes().AllIndexes() {
-		newSch.Indexes().AddIndex(index)
+	rekeyed.SetComment(src.GetComment())
+	rekeyed.SetTargetRowSize(src.GetTargetRowSize())
+	// Add indexes after NewSchema so each secondary index rebinds its trailing
+	// PK tags to the new primary key.
+	rekeyed.Indexes().AddIndex(src.Indexes().AllIndexes()...)
+	return RekeyPlan{src: src, target: rekeyed}, true, nil
+}
+
+// sourceColumnIndex returns the ordinal of |targetCol| in |src| by tag.
+func sourceColumnIndex(src *ColCollection, targetCol Column) (int, bool) {
+	idx, ok := src.TagToIdx[targetCol.Tag]
+	return idx, ok
+}
+
+// isBinaryCoercible reports whether raw bytes of |src| can be reinterpreted as
+// |target| without rewriting values or changing value collation/sort order.
+//
+// [typecompatibility.TypeCompatibilityChecker.IsTypeChangeCompatible] only
+// inspects SQL types, so this also requires identical storage encodings (for
+// example, inline versus adaptive).
+func isBinaryCoercible(src, target Column) bool {
+	if src.TypeInfo.Encoding() != target.TypeInfo.Encoding() {
+		return false
 	}
-	return newSch, true, nil
+	compat := typeCompatChecker.IsTypeChangeCompatible(src.TypeInfo, target.TypeInfo)
+	return compat.Compatible && !compat.RewriteRows && !compat.InvalidateSecondaryIndexes
 }

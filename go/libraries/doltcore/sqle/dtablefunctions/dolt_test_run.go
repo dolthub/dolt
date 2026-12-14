@@ -120,6 +120,9 @@ func (trtf *TestsRunTableFunction) WithExpressions(ctx *sql.Context, expressions
 		if _, ok := expr.(sql.FunctionExpression); ok {
 			return nil, ErrInvalidNonLiteralArgument.New(trtf.Name(), expr.String())
 		}
+		if containsUnsupportedExpression(ctx, expr) {
+			return nil, ErrInvalidNonLiteralArgument.New(trtf.Name(), expr.String())
+		}
 	}
 
 	newTrtf := *trtf

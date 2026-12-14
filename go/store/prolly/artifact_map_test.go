@@ -200,3 +200,133 @@ func TestArtifactMapSpilledEditsAreMergeArtifacts(t *testing.T) {
 		assertAllMergeArtifacts(t, m.Node())
 	})
 }
+
+func TestDiffIntroducesArtifacts(t *testing.T) {
+	ctx := context.Background()
+	ns := tree.NewTestNodeStore()
+	srcKd := val.NewTupleDescriptor(val.Type{Enc: val.Int16Enc})
+	kb := val.NewTupleBuilder(srcKd, ns)
+
+	buildKey := func(v int16) val.Tuple {
+		kb.PutInt16(0, v)
+		k, err := kb.Build(ctx, sharedPool)
+		require.NoError(t, err)
+		return k
+	}
+
+	addr1 := hash.Of([]byte("theirs1"))
+	addr2 := hash.Of([]byte("theirs2"))
+
+	empty, err := NewArtifactMapFromTuples(ctx, ns, srcKd)
+	require.NoError(t, err)
+
+	// Identical empty maps and zero-value maps introduce nothing.
+	hasConf, hasCV, err := DiffIntroducesArtifacts(ctx, empty, empty)
+	require.NoError(t, err)
+	assert.False(t, hasConf)
+	assert.False(t, hasCV)
+
+	hasConf, hasCV, err = DiffIntroducesArtifacts(ctx, ArtifactMap{}, empty)
+	require.NoError(t, err)
+	assert.False(t, hasConf)
+	assert.False(t, hasCV)
+
+	hasConf, hasCV, err = DiffIntroducesArtifacts(ctx, ArtifactMap{}, ArtifactMap{})
+	require.NoError(t, err)
+	assert.False(t, hasConf)
+	assert.False(t, hasCV)
+
+	// Add one conflict at key 1.
+	edt := empty.Editor()
+	require.NoError(t, edt.Add(ctx, buildKey(1), addr1, ArtifactTypeConflict, []byte("{}"), nil))
+	withOneConflict, err := edt.Flush(ctx)
+	require.NoError(t, err)
+
+	hasConf, hasCV, err = DiffIntroducesArtifacts(ctx, empty, withOneConflict)
+	require.NoError(t, err)
+	assert.True(t, hasConf)
+	assert.False(t, hasCV)
+
+	// Zero-value |from| reports all artifact types present in |to|.
+	hasConf, hasCV, err = DiffIntroducesArtifacts(ctx, ArtifactMap{}, withOneConflict)
+	require.NoError(t, err)
+	assert.True(t, hasConf)
+	assert.False(t, hasCV)
+
+	// Identical non-empty maps short-circuit to false, false.
+	hasConf, hasCV, err = DiffIntroducesArtifacts(ctx, withOneConflict, withOneConflict)
+	require.NoError(t, err)
+	assert.False(t, hasConf)
+	assert.False(t, hasCV)
+
+	// Clearing all artifacts introduces nothing.
+	hasConf, hasCV, err = DiffIntroducesArtifacts(ctx, withOneConflict, empty)
+	require.NoError(t, err)
+	assert.False(t, hasConf)
+	assert.False(t, hasCV)
+
+	// Add a second conflict at key 2.
+	edt = withOneConflict.Editor()
+	require.NoError(t, edt.Add(ctx, buildKey(2), addr1, ArtifactTypeConflict, []byte("{}"), nil))
+	withTwoConflicts, err := edt.Flush(ctx)
+	require.NoError(t, err)
+
+	hasConf, hasCV, err = DiffIntroducesArtifacts(ctx, withOneConflict, withTwoConflicts)
+	require.NoError(t, err)
+	assert.True(t, hasConf)
+	assert.False(t, hasCV)
+
+	// Removing key 2 from withTwoConflicts introduces nothing.
+	hasConf, hasCV, err = DiffIntroducesArtifacts(ctx, withTwoConflicts, withOneConflict)
+	require.NoError(t, err)
+	assert.False(t, hasConf)
+	assert.False(t, hasCV)
+
+	// Adding a CV on top of an existing conflict reports only hasNewCVs.
+	edt = withOneConflict.Editor()
+	require.NoError(t, edt.Add(ctx, buildKey(3), addr1, ArtifactTypeForeignKeyViol, []byte("{}"), nil))
+	withConflictAndCV, err := edt.Flush(ctx)
+	require.NoError(t, err)
+
+	hasConf, hasCV, err = DiffIntroducesArtifacts(ctx, withOneConflict, withConflictAndCV)
+	require.NoError(t, err)
+	assert.False(t, hasConf)
+	assert.True(t, hasCV)
+
+	// Zero-value |from| with both conflicts and CVs in |to| reports both.
+	hasConf, hasCV, err = DiffIntroducesArtifacts(ctx, ArtifactMap{}, withConflictAndCV)
+	require.NoError(t, err)
+	assert.True(t, hasConf)
+	assert.True(t, hasCV)
+
+	// Modifying an existing conflict's metadata reports hasNewConflicts.
+	edt = withOneConflict.Editor()
+	require.NoError(t, edt.Add(ctx, buildKey(1), addr1, ArtifactTypeConflict, []byte(`{"v":2}`), nil))
+	withModifiedConflict, err := edt.Flush(ctx)
+	require.NoError(t, err)
+
+	hasConf, hasCV, err = DiffIntroducesArtifacts(ctx, withOneConflict, withModifiedConflict)
+	require.NoError(t, err)
+	assert.True(t, hasConf)
+	assert.False(t, hasCV)
+
+	// Different key descriptor falls back to checking all artifacts in target.
+	otherKd := val.NewTupleDescriptor(val.Type{Enc: val.Int32Enc})
+	otherKb := val.NewTupleBuilder(otherKd, ns)
+	otherEmpty, err := NewArtifactMapFromTuples(ctx, ns, otherKd)
+	require.NoError(t, err)
+
+	otherKb.PutInt32(0, 1)
+	otherKey, err := otherKb.Build(ctx, sharedPool)
+	require.NoError(t, err)
+
+	edt = otherEmpty.Editor()
+	require.NoError(t, edt.Add(ctx, otherKey, addr2, ArtifactTypeUniqueKeyViol, []byte("{}"), nil))
+	otherWithCV, err := edt.Flush(ctx)
+	require.NoError(t, err)
+
+	hasConf, hasCV, err = DiffIntroducesArtifacts(ctx, withOneConflict, otherWithCV)
+	require.NoError(t, err)
+	assert.False(t, hasConf)
+	assert.True(t, hasCV)
+}

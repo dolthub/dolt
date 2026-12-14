@@ -16,13 +16,18 @@ package doltdb
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dolthub/dolt/go/store/hash"
+	"github.com/dolthub/dolt/go/store/prolly"
+	"github.com/dolthub/dolt/go/store/prolly/tree"
 	"github.com/dolthub/dolt/go/store/types"
 )
 
@@ -78,4 +83,79 @@ func TestFoldString(t *testing.T) {
 	require.Equal(t, "child_1", foldString("CHILD_1"))
 	require.Equal(t, foldString("σ"), foldString("ς"))
 	require.NotEqual(t, foldString("İ"), foldString("i"))
+}
+
+func TestFbTableMapIter(t *testing.T) {
+	ctx := context.Background()
+	ns := tree.NewTestNodeStore()
+	addr, err := ns.Write(ctx, tree.NewEmptyTestNode())
+	require.NoError(t, err)
+
+	empty, err := prolly.NewEmptyAddressMap(ns)
+	require.NoError(t, err)
+
+	editor := empty.Editor()
+	entries := []TableName{
+		{Name: "bare1"},
+		{Name: "bare2"},
+		{Schema: "r", Name: "t0"},
+		{Schema: "r1", Name: "events"},
+		{Schema: "r1", Name: "state"},
+		{Schema: "r10", Name: "events"},
+		{Schema: "r10", Name: "state"},
+		{Schema: "r100", Name: "events"},
+	}
+	for _, tn := range entries {
+		require.NoError(t, editor.Add(ctx, encodeTableNameForSerialization(tn), addr))
+	}
+
+	am, err := editor.Flush(ctx)
+	require.NoError(t, err)
+
+	collect := func(schemaName string) []string {
+		tm := fbTableMap{AddressMap: am, schemaName: schemaName}
+		var names []string
+		err := tm.Iter(ctx, func(name string, h hash.Hash) (bool, error) {
+			require.Equal(t, addr, h)
+			names = append(names, name)
+			return false, nil
+		})
+		require.NoError(t, err)
+		return names
+	}
+
+	assert.Equal(t, []string{"bare1", "bare2"}, collect(""))
+	assert.Equal(t, []string{"t0"}, collect("r"))
+	assert.Equal(t, []string{"events", "state"}, collect("r1"))
+	assert.Equal(t, []string{"events", "state"}, collect("r10"))
+	assert.Equal(t, []string{"events"}, collect("r100"))
+	assert.Empty(t, collect("r2"))
+
+	// Early stop terminates iteration immediately.
+	tm := fbTableMap{AddressMap: am, schemaName: "r1"}
+	var stopped []string
+	err = tm.Iter(ctx, func(name string, _ hash.Hash) (bool, error) {
+		stopped = append(stopped, name)
+		return true, nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"events"}, stopped)
+
+	// Errors propagate from callback.
+	sentinel := errors.New("stop err")
+	err = tm.Iter(ctx, func(_ string, _ hash.Hash) (bool, error) {
+		return false, sentinel
+	})
+	assert.ErrorIs(t, err, sentinel)
+
+	// Prefix-overlapping schema names must not match in decodeTableNameForAddressMap.
+	_, ok := decodeTableNameForAddressMap([]byte("\x00r10\x00events"), "r1")
+	assert.False(t, ok)
+
+	_, ok = decodeTableNameForAddressMap(nil, "")
+	assert.False(t, ok)
+
+	name, ok := decodeTableNameForAddressMap([]byte("\x00r1\x00events"), "r1")
+	assert.True(t, ok)
+	assert.Equal(t, "events", name)
 }

@@ -394,6 +394,10 @@ func (ltf *LogTableFunction) deferExpressions(ctx *sql.Context, expressions ...s
 				err = ErrInvalidNonLiteralArgument.New(ltf.Name(), expr.String())
 				return false
 			}
+			if _, ok := expr.(*plan.Subquery); ok {
+				err = ErrInvalidNonLiteralArgument.New(ltf.Name(), expr.String())
+				return false
+			}
 			if isDeferredExpression(expr) {
 				hasDeferredExpression = true
 			}

@@ -74,24 +74,31 @@ func (cmd SetRefCmd) Exec(ctx context.Context, commandStr string, args []string,
 
 	if apr.Contains("branch") {
 		if apr.Contains("remote-name") || apr.Contains("remote-branch") {
-			verr := errhand.BuildDError("--branch and --branch-name / --remote-branch are mutually exclusive").SetPrintUsage().Build()
-			commands.HandleVErrAndExitCode(verr, usage)
+			verr := errhand.BuildDError("--branch and --remote-name / --remote-branch are mutually exclusive").SetPrintUsage().Build()
+			return commands.HandleVErrAndExitCode(verr, usage)
 		}
 		r = ref.NewBranchRef(apr.MustGetValue("branch"))
 	} else if apr.Contains("remote-name") || apr.Contains("remote-branch") {
 		if !(apr.Contains("remote-branch") && apr.Contains("remote-name")) {
-			verr := errhand.BuildDError("--branch-name and --remote-branch must both be supplied").SetPrintUsage().Build()
-			commands.HandleVErrAndExitCode(verr, usage)
+			verr := errhand.BuildDError("--remote-name and --remote-branch must both be supplied").SetPrintUsage().Build()
+			return commands.HandleVErrAndExitCode(verr, usage)
 		}
 		r = ref.NewRemoteRef(apr.MustGetValue("remote-name"), apr.MustGetValue("remote-branch"))
+	} else {
+		verr := errhand.BuildDError("either --branch or --remote-name and --remote-branch must be supplied").SetPrintUsage().Build()
+		return commands.HandleVErrAndExitCode(verr, usage)
 	}
 
-	h := hash.Parse(apr.MustGetValue("to"))
+	h, ok := hash.MaybeParse(apr.GetValueOrDefault("to", ""))
+	if !ok {
+		verr := errhand.BuildDError("--to must be a valid commit hash").SetPrintUsage().Build()
+		return commands.HandleVErrAndExitCode(verr, usage)
+	}
 
 	err := dEnv.DoltDB(ctx).SetHead(ctx, r, h)
 	if err != nil {
 		verr := errhand.BuildDError("error setting %s to %s", r.String(), h.String()).AddCause(err).Build()
-		commands.HandleVErrAndExitCode(verr, usage)
+		return commands.HandleVErrAndExitCode(verr, usage)
 	}
 
 	return 0

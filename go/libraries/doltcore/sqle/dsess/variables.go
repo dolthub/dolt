@@ -40,7 +40,6 @@ const (
 	DoltCommitOnTransactionCommit        = "dolt_transaction_commit"
 	DoltMultiBranchCommit                = "dolt_multi_branch_commit"
 	DoltCommitOnTransactionCommitMessage = "dolt_transaction_commit_message"
-	TransactionsDisabledSysVar           = "dolt_transactions_disabled"
 	ForceTransactionCommit               = "dolt_force_transaction_commit"
 	CurrentBatchModeKey                  = "batch_mode"
 	DoltOverrideSchema                   = "dolt_override_schema"
@@ -60,6 +59,10 @@ const (
 	DoltLogLevel                         = "dolt_log_level"
 	ShowSystemTables                     = "dolt_show_system_tables"
 	AllowCICreation                      = "dolt_allow_ci_creation"
+
+	// DoltProceduresRequireWritePrivilege makes procedures that need branch_control write also require a SQL
+	// INSERT, UPDATE or DELETE privilege on the database.
+	DoltProceduresRequireWritePrivilege = "dolt_procedures_require_write_privilege"
 
 	DoltClusterRoleVariable         = "dolt_cluster_role"
 	DoltClusterRoleEpochVariable    = "dolt_cluster_role_epoch"

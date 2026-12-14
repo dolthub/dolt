@@ -26,8 +26,6 @@ import (
 	"time"
 
 	filelocks "github.com/dolthub/file-locks"
-	gms "github.com/dolthub/go-mysql-server"
-	"github.com/dolthub/go-mysql-server/memory"
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/stretchr/testify/require"
 
@@ -314,19 +312,32 @@ func lifecycleQuery(t *testing.T, se *SqlEngine, ctx *sql.Context, query string)
 	return rows
 }
 
-type closeCountingDatabase struct {
-	sqle.Database
-	closes *int
-}
+// Real database resources are not independently safe to close twice. All callers
+// must join one engine-owned shutdown without cancelling the caller context.
+func TestSqlEngineRepeatedAndConcurrentCloseStopsWorkers(t *testing.T) {
+	root, home := t.TempDir(), t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		mrEnv, cfg, _ := lifecycleEngineEnvironment(t, ctx, root, home)
+		defer func() { require.NoError(t, mrEnv.Close(ctx)) }()
+		cfg.BranchActivityTracking = true
+		se, err := NewSqlEngine(ctx, mrEnv, cfg)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, se.Close()) }()
+		sqlCtx, err := se.NewLocalContext(ctx)
+		require.NoError(t, err)
+		lifecycleQuery(t, se, sqlCtx, "CREATE DATABASE concurrent_close")
+		sql.SessionEnd(sqlCtx.Session)
 
-func (db closeCountingDatabase) Close() { *db.closes++ }
-
-// TestRebasedSqlEngineCloseClosesDatabases checks that a rebased engine closes the
-// databases it owns, which stops their sequence trackers' background store reads.
-func TestRebasedSqlEngineCloseClosesDatabases(t *testing.T) {
-	closes := 0
-	db := closeCountingDatabase{closes: &closes}
-	se := NewRebasedSqlEngine(gms.NewDefault(memory.NewDBProvider()), map[string]dsess.SqlDatabase{"filter": db})
-	require.NoError(t, se.Close())
-	require.Equal(t, 1, closes)
+		start, errs := make(chan struct{}), make(chan error, 2)
+		for range 2 {
+			go func() { <-start; errs <- se.Close() }()
+		}
+		synctest.Wait()
+		close(start)
+		for range 2 {
+			require.NoError(t, <-errs)
+		}
+		require.NoError(t, se.Close())
+	})
 }

@@ -170,6 +170,9 @@ func (tf *QueryDiffTableFunction) WithExpressions(ctx *sql.Context, expression .
 		if _, ok := expr.(sql.FunctionExpression); ok {
 			return nil, ErrInvalidNonLiteralArgument.New(tf.Name(), expr.String())
 		}
+		if containsUnsupportedExpression(ctx, expr) {
+			return nil, ErrInvalidNonLiteralArgument.New(tf.Name(), expr.String())
+		}
 	}
 
 	newQdtf := *tf

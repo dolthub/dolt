@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -1165,6 +1166,7 @@ func RunDoltAutoIncrementTests(t *testing.T, h DoltEnginetestHarness) {
 		// doing commits on different branches is antagonistic to engine reuse, use a new engine on each script
 		func() {
 			h := h.NewHarness(t)
+			h.UseLocalFileSystem()
 			defer h.Close()
 			enginetest.TestScript(t, h, script)
 		}()
@@ -1176,6 +1178,7 @@ func RunDoltAutoIncrementPreparedTests(t *testing.T, h DoltEnginetestHarness) {
 		// doing commits on different branches is antagonistic to engine reuse, use a new engine on each script
 		func() {
 			h := h.NewHarness(t)
+			h.UseLocalFileSystem()
 			defer h.Close()
 			enginetest.TestScript(t, h, script)
 		}()
@@ -1642,6 +1645,7 @@ func RunCommitDiffSystemTableTestsPrepared(t *testing.T, harness DoltEnginetestH
 	}
 }
 
+// RunDoltDiffSystemTableTests runs the dolt_diff_<table> script tests against |h|.
 func RunDoltDiffSystemTableTests(t *testing.T, h DoltEnginetestHarness) {
 	for _, test := range DiffSystemTableScriptTests {
 		t.Run(test.Name, func(t *testing.T) {
@@ -1660,8 +1664,21 @@ func RunDoltDiffSystemTableTests(t *testing.T, h DoltEnginetestHarness) {
 			enginetest.TestScript(t, h, test)
 		}()
 	}
+
+	remoteURL := "file://" + filepath.ToSlash(filepath.Join(t.TempDir(), "remote"))
+	for _, test := range diffSystemTableShallowCloneScripts(remoteURL) {
+		t.Run(test.Name, func(t *testing.T) {
+			h = h.NewHarness(t)
+			h.UseLocalFileSystem()
+			defer h.Close()
+			h.Setup(setup.MydbData)
+			enginetest.TestScript(t, h, test)
+		})
+	}
 }
 
+// RunDoltDiffSystemTableTestsPrepared runs the dolt_diff_<table> script tests
+// with prepared statements against |h|.
 func RunDoltDiffSystemTableTestsPrepared(t *testing.T, h DoltEnginetestHarness) {
 	for _, test := range DiffSystemTableScriptTests {
 		t.Run(test.Name, func(t *testing.T) {
@@ -1679,6 +1696,17 @@ func RunDoltDiffSystemTableTestsPrepared(t *testing.T, h DoltEnginetestHarness) 
 			h.Setup(setup.MydbData)
 			enginetest.TestScriptPrepared(t, h, test)
 		}()
+	}
+
+	remoteURL := "file://" + filepath.ToSlash(filepath.Join(t.TempDir(), "remote"))
+	for _, test := range diffSystemTableShallowCloneScripts(remoteURL) {
+		t.Run(test.Name, func(t *testing.T) {
+			h = h.NewHarness(t)
+			h.UseLocalFileSystem()
+			defer h.Close()
+			h.Setup(setup.MydbData)
+			enginetest.TestScriptPrepared(t, h, test)
+		})
 	}
 }
 

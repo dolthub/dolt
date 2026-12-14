@@ -361,7 +361,7 @@ DELIM
     [[ "$output" =~ "A bad row was encountered" ]] || false
     [[ "$output" =~ "pk: 1" ]] || false
     [[ "$output" =~ "c: 123456" ]] || false
-    [[ "$output" =~ 'too large for column' ]] || false
+    [[ "$output" =~ "Data too long for column 'c' at row 1" ]] || false
 }
 
 @test "import-update-tables: update table with repeat pk in csv does not throw an error" {

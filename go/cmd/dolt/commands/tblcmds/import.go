@@ -868,7 +868,7 @@ func getImportSchema(ctx *sql.Context, root doltdb.RootValue, dEnv *env.DoltEnv,
 }
 
 // generateAllTextSchema returns a schema where each column has a text type. Primary key columns will have type
-// varchar(16383) because text type is not supported for priamry keys.
+// varchar(16383) because text type is not supported for primary keys.
 func generateAllTextSchema(rd table.ReadCloser, impOpts *importOptions) (schema.Schema, error) {
 	var cols []schema.Column
 	err := rd.GetSchema().GetAllCols().Iter(func(tag uint64, col schema.Column) (stop bool, err error) {

@@ -16,7 +16,6 @@ package sqlserver
 
 import (
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -61,7 +60,8 @@ type metricsListener struct {
 	diskUsage prometheus.Gauge
 	memUsage  prometheus.Gauge
 
-	mountPoint string
+	// storagePath is the directory queried for disk usage metrics.
+	storagePath string
 
 	// used in updating cluster metrics
 	clusterStatus  clusterdb.ClusterStatusProvider
@@ -70,34 +70,12 @@ type metricsListener struct {
 	clusterSeenDbs map[string]struct{}
 }
 
+// newMetricsListener creates and registers Prometheus metrics for the SQL
+// server using |labels|, |versionStr|, |storagePath|, and |clusterStatus|.
+//
+// When |metricsExposed| is true, it starts a background goroutine that polls
+// replication and system metrics until Close is called.
 func newMetricsListener(labels prometheus.Labels, versionStr, storagePath string, clusterStatus clusterdb.ClusterStatusProvider, metricsExposed bool) (*metricsListener, error) {
-	mountPoint := ""
-
-	if storagePath != "" {
-		// Use all=true to include virtual filesystems like overlay in Docker containers.
-		partitions, err := disk.Partitions(true)
-
-		if err != nil {
-			logrus.Info(fmt.Sprintf("Error getting disk partitions: %v", err))
-		} else {
-			bestMatchLen := 0
-			for _, partition := range partitions {
-				mp := partition.Mountpoint
-				if mp == "" {
-					continue
-				}
-				if strings.HasPrefix(storagePath, mp) && len(mp) > bestMatchLen {
-					mountPoint = mp
-					bestMatchLen = len(mp)
-				}
-			}
-
-			if mountPoint == "" {
-				logrus.Info(fmt.Sprintf("Could not find mount point for storage path '%s'", storagePath))
-			}
-		}
-	}
-
 	ml := &metricsListener{
 		labels: labels,
 		cntConnections: prometheus.NewCounter(prometheus.CounterOpts{
@@ -159,7 +137,7 @@ func newMetricsListener(labels prometheus.Labels, versionStr, storagePath string
 		clusterStatus:  clusterStatus,
 		mu:             &sync.Mutex{},
 		clusterSeenDbs: make(map[string]struct{}),
-		mountPoint:     mountPoint,
+		storagePath:    diskUsagePath(storagePath),
 	}
 
 	u32Version, err := version.Encode(versionStr)
@@ -246,6 +224,7 @@ func (ml *metricsListener) pollReplicationMetrics() {
 	ml.clusterSeenDbs = dbNames
 }
 
+// pollSysMetrics samples CPU, memory, and [disk.Usage] gauges for the host.
 func (ml *metricsListener) pollSysMetrics() {
 	percentages, err := cpu.Percent(0, false)
 
@@ -265,12 +244,13 @@ func (ml *metricsListener) pollSysMetrics() {
 		ml.memUsage.Set(memStats.UsedPercent)
 	}
 
-	diskUsage, err := disk.Usage(ml.mountPoint)
-
-	if err != nil {
-		logrus.Infof("Error getting disk usage for mount point '%s': %v", ml.mountPoint, err)
-	} else {
-		ml.diskUsage.Set(diskUsage.UsedPercent)
+	if ml.storagePath != "" {
+		diskUsage, err := disk.Usage(ml.storagePath)
+		if err != nil {
+			logrus.Infof("Error getting disk usage for storage path '%s': %v", ml.storagePath, err)
+		} else {
+			ml.diskUsage.Set(diskUsage.UsedPercent)
+		}
 	}
 
 	//logrus.Infof("Cpu: %.2f%%, Mem: %.2f%%, Disk: %.2f%%", percentages[0], memStats.UsedPercent, diskUsage.UsedPercent)

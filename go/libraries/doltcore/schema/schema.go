@@ -105,6 +105,14 @@ type Schema interface {
 
 	// Copy returns a copy of this Schema that can be safely modified independently.
 	Copy() Schema
+
+	// ReplaceColumnTags returns a copy of this Schema with column tags replaced
+	// according to |mapping| (old tag to new tag).
+	//
+	// Secondary indexes, check constraints, primary key ordinals, and table
+	// metadata are preserved rather than rebuilt from columns alone so tag
+	// changes do not silently drop table definitions.
+	ReplaceColumnTags(mapping map[uint64]uint64) (Schema, error)
 }
 
 // ColumnOrder is used in ALTER TABLE statements to change the order of inserted / modified columns.

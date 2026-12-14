@@ -611,13 +611,13 @@ var DoltScripts = []queries.ScriptTest{
 		},
 	},
 	{
-		Name: "dolt_commit with only ignored table changes closes the transaction",
+		Name: "dolt_commit with only ignored table changes leaves transaction open unless --skip-empty",
 		SetUpScript: []string{
 			"INSERT INTO dolt_ignore VALUES ('ignored_*', true)",
 			"CALL dolt_add('dolt_ignore')",
 			"CALL dolt_commit('-m', 'set up ignore rules')",
-			"START TRANSACTION",
 			"CREATE TABLE ignored_t1 (pk int primary key)",
+			"START TRANSACTION",
 			"INSERT INTO ignored_t1 VALUES (42)",
 		},
 		Assertions: []queries.ScriptTestAssertion{
@@ -626,8 +626,28 @@ var DoltScripts = []queries.ScriptTest{
 				ExpectedErrStr: "nothing to commit",
 			},
 			{
-				// Even though there was nothing to commit, the SQL transaction should be committed and
-				// a new session should be able to see the new data in the table.
+				// Because dolt_commit failed with nothing to commit, the SQL transaction must remain open.
+				Query:    "ROLLBACK",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "SELECT * FROM ignored_t1 ORDER BY pk",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "START TRANSACTION",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:            "INSERT INTO ignored_t1 VALUES (42)",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "CALL dolt_commit('-Am', 'commit ignored changes', '--skip-empty')",
+				Expected: []sql.Row{},
+			},
+			{
+				// With --skip-empty, dolt_commit succeeds and commits the SQL transaction so a new session sees it.
 				NewSession: true,
 				Query:      "SELECT * FROM ignored_t1 ORDER BY pk",
 				Expected:   []sql.Row{{42}},
@@ -1597,13 +1617,8 @@ var DoltScripts = []queries.ScriptTest{
 		},
 	},
 	{
-		// Updating a column tag, when it is used in a foreign key, doesn't currently update
-		// the tag metadata used in the foreign key, so it becomes invalidated.
-		//
-		// TODO: dolt_update_column_tag() should be updated to correct any column tag references
-		//       in index and foreign key definitions.
-		//       https://github.com/dolthub/dolt/issues/10003
-		Name: "Nonmatching column tags – invalidates FK",
+		// https://github.com/dolthub/dolt/issues/10003
+		Name: "Nonmatching column tags – preserves FK",
 		SetUpScript: []string{
 			"CREATE TABLE parent(pk int primary key);",
 			"INSERT INTO parent VALUES (1), (2), (3);",
@@ -1617,8 +1632,157 @@ var DoltScripts = []queries.ScriptTest{
 				Expected: []sql.Row{{0}},
 			},
 			{
-				Query:          "CALL dolt_commit('-Am', 'initial tables');",
-				ExpectedErrStr: "foreign key `fk1` has entered an invalid state, table `t1` has unexpected schema",
+				Query:    "CALL dolt_commit('-Am', 'initial tables');",
+				Expected: []sql.Row{{doltCommit}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/pull/11152
+		Name: "Updating column tag preserves foreign keys, indexes, checks, and table metadata",
+		SetUpScript: []string{
+			"CREATE TABLE parent (pk INT PRIMARY KEY);",
+			"INSERT INTO parent VALUES (1), (2), (3);",
+			`CREATE TABLE t1 (
+				pk INT NOT NULL,
+				region VARCHAR(8) NOT NULL,
+				email VARCHAR(255) NOT NULL,
+				c2 INT,
+				parent_pk INT,
+				PRIMARY KEY (region, pk),
+				UNIQUE KEY email_idx (email(16)) COMMENT 'email lookup',
+				KEY c2_desc_idx (c2 DESC, region),
+				CONSTRAINT email_format CHECK (email LIKE '%@%'),
+				CONSTRAINT fk1 FOREIGN KEY (c2) REFERENCES parent(pk),
+				CONSTRAINT fk_self FOREIGN KEY (region, parent_pk) REFERENCES t1(region, pk)
+			) COLLATE=utf8mb4_general_ci COMMENT='accounts table';`,
+			"INSERT INTO t1 VALUES (1, 'us', 'a@example.com', 1, 1), (2, 'us', 'b@example.com', 2, 1);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL dolt_update_column_tag('parent', 'pk', 9001);",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "CALL dolt_update_column_tag('t1', 'pk', 9002);",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "CALL dolt_update_column_tag('t1', 'email', 9003);",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "CALL dolt_update_column_tag('t1', 'c2', 9004);",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "CALL dolt_update_column_tag('t1', 'parent_pk', 9005);",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "CALL dolt_commit('-Am', 'updated column tags');",
+				Expected: []sql.Row{{doltCommit}},
+			},
+			{
+				Query:          "CALL dolt_update_column_tag('t1', 'c2', 9002);",
+				ExpectedErrStr: "failed to update table schema: two different columns with the same tag",
+			},
+			{
+				Query:    "CALL dolt_verify_constraints('--all');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SHOW CREATE TABLE t1;",
+				Expected: []sql.Row{{"t1", "CREATE TABLE `t1` (\n  `pk` int NOT NULL,\n  `region` varchar(8) NOT NULL,\n  `email` varchar(255) NOT NULL,\n  `c2` int,\n  `parent_pk` int,\n  PRIMARY KEY (`region`,`pk`),\n  KEY `c2_desc_idx` (`c2` DESC,`region`),\n  UNIQUE KEY `email_idx` (`email`(16)) COMMENT 'email lookup',\n  KEY `fk_self` (`region`,`parent_pk`),\n  CONSTRAINT `fk1` FOREIGN KEY (`c2`) REFERENCES `parent` (`pk`),\n  CONSTRAINT `fk_self` FOREIGN KEY (`region`,`parent_pk`) REFERENCES `t1` (`region`,`pk`),\n  CONSTRAINT `email_format` CHECK (`email` LIKE '%@%')\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='accounts table'"}},
+			},
+			{
+				Query:       "INSERT INTO t1 VALUES (3, 'us', 'invalid', 1, 1);",
+				ExpectedErr: sql.ErrCheckConstraintViolated,
+			},
+			{
+				Query:       "INSERT INTO t1 VALUES (3, 'us', 'c@example.com', 99, 1);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:       "INSERT INTO t1 VALUES (3, 'us', 'c@example.com', 1, 99);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:       "DELETE FROM parent WHERE pk = 1;",
+				ExpectedErr: sql.ErrForeignKeyParentViolation,
+			},
+			{
+				Query:       "DELETE FROM t1 WHERE pk = 1;",
+				ExpectedErr: sql.ErrForeignKeyParentViolation,
+			},
+			{
+				Query:    "SELECT pk, email FROM t1 WHERE email = 'b@example.com';",
+				Expected: []sql.Row{{2, "b@example.com"}},
+			},
+			{
+				Query:    "SELECT pk, c2 FROM t1 WHERE c2 = 2;",
+				Expected: []sql.Row{{2, 2}},
+			},
+			{
+				Query:    "SELECT pk, region, email FROM t1 WHERE region = 'us' AND pk = 2;",
+				Expected: []sql.Row{{2, "us", "b@example.com"}},
+			},
+			{
+				Query:    "SELECT pk, region, email, c2, parent_pk FROM t1 ORDER BY pk;",
+				Expected: []sql.Row{{1, "us", "a@example.com", 1, 1}, {2, "us", "b@example.com", 2, 1}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/pull/11152
+		Name: "Updating column tag on keyless table preserves index and foreign key",
+		SetUpScript: []string{
+			"CREATE TABLE k_parent (pk INT PRIMARY KEY);",
+			"INSERT INTO k_parent VALUES (1), (2);",
+			`CREATE TABLE k_child (
+				a INT,
+				b VARCHAR(32),
+				KEY b_idx (b),
+				CONSTRAINT fk_k FOREIGN KEY (a) REFERENCES k_parent(pk)
+			);`,
+			"INSERT INTO k_child VALUES (1, 'one'), (2, 'two');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL dolt_update_column_tag('k_parent', 'pk', 9101);",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "CALL dolt_update_column_tag('k_child', 'a', 9102);",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "CALL dolt_update_column_tag('k_child', 'b', 9103);",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "CALL dolt_commit('-Am', 'updated keyless column tags');",
+				Expected: []sql.Row{{doltCommit}},
+			},
+			{
+				Query:    "CALL dolt_verify_constraints('--all');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SHOW CREATE TABLE k_child;",
+				Expected: []sql.Row{{"k_child", "CREATE TABLE `k_child` (\n  `a` int,\n  `b` varchar(32),\n  KEY `b_idx` (`b`),\n  KEY `fk_k` (`a`),\n  CONSTRAINT `fk_k` FOREIGN KEY (`a`) REFERENCES `k_parent` (`pk`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"}},
+			},
+			{
+				Query:       "INSERT INTO k_child VALUES (99, 'bad');",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:       "DELETE FROM k_parent WHERE pk = 1;",
+				ExpectedErr: sql.ErrForeignKeyParentViolation,
+			},
+			{
+				Query:    "SELECT a, b FROM k_child WHERE b = 'two';",
+				Expected: []sql.Row{{2, "two"}},
 			},
 		},
 	},
@@ -7316,6 +7480,48 @@ var DoltAutoIncrementTests = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "a new auto-increment column starts fresh after removing auto-increment from another column",
+		SetUpScript: []string{
+			"create table t (id int primary key auto_increment)",
+			"insert into t values (10)",
+			"alter table t auto_increment = 500",
+			"alter table t modify id int not null",
+			"alter table t add column seq tinyint unsigned not null auto_increment unique",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "insert into t (id) values (20)",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, InsertID: 2}}},
+			},
+			{
+				Query:    "select id, seq from t order by id",
+				Expected: []sql.Row{{10, uint64(1)}, {20, uint64(2)}},
+			},
+		},
+	},
+	{
+		Name: "add an auto-increment column on a branch-qualified table",
+		SetUpScript: []string{
+			"call dolt_branch('side')",
+			"create table `mydb/side`.t (id varchar(8) primary key)",
+			"insert into `mydb/side`.t values ('a'), ('b')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:            "alter table `mydb/side`.t add column row_index int not null auto_increment unique",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "insert into `mydb/side`.t (id) values ('c')",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, InsertID: 3}}},
+			},
+			{
+				Query:    "select id, row_index from `mydb/side`.t order by id",
+				Expected: []sql.Row{{"a", 1}, {"b", 2}, {"c", 3}},
+			},
+		},
+	},
+	{
 		Name: "drop table",
 		SetUpScript: []string{
 			"create table t (a int primary key auto_increment, b int)",
@@ -7513,6 +7719,39 @@ var DoltAutoIncrementTests = []queries.ScriptTest{
 					{22, 5},
 					{23, 6},
 				},
+			},
+		},
+	},
+	{
+		Name: "preserve auto-increment when rewriting an empty table",
+		SetUpScript: []string{
+			"create table t (id int primary key auto_increment, n int)",
+			"alter table t auto_increment = 500",
+			"alter table t drop column n",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select auto_increment from information_schema.tables where table_schema = database() and table_name = 't'",
+				Expected: []sql.Row{{uint64(500)}},
+			},
+		},
+	},
+	{
+		Name: "preserve auto-increment when rewriting a table with a full-text index",
+		SetUpScript: []string{
+			"create table t (id int auto_increment primary key, txt text, n int, fulltext index (txt))",
+			"insert into t (txt) values ('before')",
+			"alter table t auto_increment = 500",
+			"alter table t drop column n",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "insert into t (txt) values ('after')",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, InsertID: 500}}},
+			},
+			{
+				Query:    "select id, txt from t order by id",
+				Expected: []sql.Row{{1, "before"}, {500, "after"}},
 			},
 		},
 	},
@@ -7908,6 +8147,95 @@ var DoltAutoIncrementTests = []queries.ScriptTest{
 					{2, 2},
 					{101, 101},
 				},
+			},
+		},
+	},
+	{
+		Name: "dolt_pull updates the auto_increment counter",
+		SetUpScript: []string{
+			"call dolt_remote('add', 'origin', 'file://../remote-ai-pull')",
+			"create table t (a int primary key auto_increment, b int)",
+			"call dolt_commit('-Am', 'create t')",
+			"call dolt_push('origin', 'main')",
+			"create database other",
+			"use other",
+			"call dolt_remote('add', 'origin', 'file://../remote-ai-pull')",
+			"call dolt_fetch('origin')",
+			"call dolt_reset('--hard', 'origin/main')",
+			"insert into t (b) values (1)",
+			"call dolt_commit('-am', 'insert into t')",
+			"call dolt_push('origin', 'main')",
+			"use mydb",
+			"call dolt_pull('origin', 'main')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "insert into t (b) values (2)",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, InsertID: 2}}},
+			},
+			{
+				Query:    "select * from t order by a",
+				Expected: []sql.Row{{1, 1}, {2, 2}},
+			},
+		},
+	},
+	{
+		Name: "fast-forward dolt_merge of a fetched branch updates the auto_increment counter",
+		SetUpScript: []string{
+			"call dolt_remote('add', 'origin', 'file://../remote-ai-ff-merge')",
+			"create table t (a int primary key auto_increment, b int)",
+			"call dolt_commit('-Am', 'create t')",
+			"call dolt_push('origin', 'main')",
+			"create database other",
+			"use other",
+			"call dolt_remote('add', 'origin', 'file://../remote-ai-ff-merge')",
+			"call dolt_fetch('origin')",
+			"call dolt_reset('--hard', 'origin/main')",
+			"insert into t (b) values (1)",
+			"call dolt_commit('-am', 'insert into t')",
+			"call dolt_push('origin', 'main')",
+			"use mydb",
+			"call dolt_fetch('origin')",
+			"call dolt_merge('origin/main')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "insert into t (b) values (2)",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, InsertID: 2}}},
+			},
+			{
+				Query:    "select * from t order by a",
+				Expected: []sql.Row{{1, 1}, {2, 2}},
+			},
+		},
+	},
+	{
+		Name: "no-ff dolt_merge of a fetched branch updates the auto_increment counter",
+		SetUpScript: []string{
+			"call dolt_remote('add', 'origin', 'file://../remote-ai-noff-merge')",
+			"create table t (a int primary key auto_increment, b int)",
+			"call dolt_commit('-Am', 'create t')",
+			"call dolt_push('origin', 'main')",
+			"create database other",
+			"use other",
+			"call dolt_remote('add', 'origin', 'file://../remote-ai-noff-merge')",
+			"call dolt_fetch('origin')",
+			"call dolt_reset('--hard', 'origin/main')",
+			"insert into t (b) values (1)",
+			"call dolt_commit('-am', 'insert into t')",
+			"call dolt_push('origin', 'main')",
+			"use mydb",
+			"call dolt_fetch('origin')",
+			"call dolt_merge('--no-ff', 'origin/main')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "insert into t (b) values (2)",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, InsertID: 2}}},
+			},
+			{
+				Query:    "select * from t order by a",
+				Expected: []sql.Row{{1, 1}, {2, 2}},
 			},
 		},
 	},
@@ -8658,6 +8986,11 @@ var DoltIndexPrefixScripts = []queries.ScriptTest{
 				Expected: []sql.Row{{1}, {2}},
 			},
 			{
+				// polygons 1 and 4 share a bounding box, so they are stored as the same cell
+				Query:    "select id from poly where g in (ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 0))'), ST_GeomFromText('POLYGON((0 0,1 1,0 1,0 0))')) order by id",
+				Expected: []sql.Row{{1}, {4}},
+			},
+			{
 				Query:    "select id from poly where g <> ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 0))') order by id",
 				Expected: []sql.Row{{2}, {3}, {4}},
 			},
@@ -8688,6 +9021,268 @@ var DoltIndexPrefixScripts = []queries.ScriptTest{
 			{
 				Query:    "select id from pt where g is null",
 				Expected: []sql.Row{{5}},
+			},
+		},
+	},
+	{
+		Name: "prefix index lookups with ranges that share a prefix",
+		SetUpScript: []string{
+			"create table t (id int primary key, s varchar(10), index (s(2)))",
+			"insert into t values (1, 'abc'), (2, 'abd'), (3, 'abe'), (4, 'ab'), (5, 'b'), (6, 'xyz'), (7, null)",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select id from t where s = 'abc' or s = 'abd' order by id",
+				Expected: []sql.Row{{1}, {2}},
+			},
+			{
+				Query:    "select count(*) from t where s = 'abc' or s = 'abd'",
+				Expected: []sql.Row{{2}},
+			},
+			{
+				Query:    "select count(*) from t where s in ('abc', 'abd', 'abe', 'xyz')",
+				Expected: []sql.Row{{4}},
+			},
+			{
+				Query:    "select id from t where s < 'abc' or s > 'abd' order by id",
+				Expected: []sql.Row{{3}, {4}, {5}, {6}},
+			},
+			{
+				Query:    "select id from t where s > 'abc' order by id",
+				Expected: []sql.Row{{2}, {3}, {5}, {6}},
+			},
+			{
+				Query:    "select id from t where s > 'ab' order by id",
+				Expected: []sql.Row{{1}, {2}, {3}, {5}, {6}},
+			},
+			{
+				Query:    "select id from t where (s > 'ab' and s < 'abd') or s = 'abe' order by id",
+				Expected: []sql.Row{{1}, {3}},
+			},
+			{
+				Query:    "select id from t where s >= 'abd' order by id",
+				Expected: []sql.Row{{2}, {3}, {5}, {6}},
+			},
+			{
+				Query:    "select id from t where s < 'abd' order by id",
+				Expected: []sql.Row{{1}, {4}},
+			},
+			{
+				Query:    "select id from t where s > 'abc' and s < 'abe' order by id",
+				Expected: []sql.Row{{2}},
+			},
+			{
+				Query:    "select id from t where s between 'abc' and 'abd' or s between 'abe' and 'b' order by id",
+				Expected: []sql.Row{{1}, {2}, {3}, {5}},
+			},
+			{
+				Query:    "select id from t where s = 'abc' or s = 'abd' or s is null order by id",
+				Expected: []sql.Row{{1}, {2}, {7}},
+			},
+			{
+				Query:    "select id from t where s in ('abc', 'abd', 'abe') order by s desc",
+				Expected: []sql.Row{{3}, {2}, {1}},
+			},
+		},
+	},
+	{
+		Name: "prefix index lookups on temporary tables with ranges that share a prefix",
+		SetUpScript: []string{
+			"create temporary table t (id int primary key, s varchar(10), index (s(2)))",
+			"insert into t values (1, 'abc'), (2, 'abd'), (3, 'abe'), (4, 'ab'), (5, 'b'), (6, 'xyz'), (7, null)",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select id from t where s = 'abc' or s = 'abd' order by id",
+				Expected: []sql.Row{{1}, {2}},
+			},
+			{
+				Query:    "select count(*) from t where s = 'abc' or s = 'abd'",
+				Expected: []sql.Row{{2}},
+			},
+			{
+				Query:    "select count(*) from t where s in ('abc', 'abd', 'abe', 'xyz')",
+				Expected: []sql.Row{{4}},
+			},
+			{
+				Query:    "select id from t where s < 'abc' or s > 'abd' order by id",
+				Expected: []sql.Row{{3}, {4}, {5}, {6}},
+			},
+			{
+				Query:    "select id from t where s > 'abc' order by id",
+				Expected: []sql.Row{{2}, {3}, {5}, {6}},
+			},
+			{
+				Query:    "select id from t where s > 'ab' order by id",
+				Expected: []sql.Row{{1}, {2}, {3}, {5}, {6}},
+			},
+			{
+				Query:    "select id from t where (s > 'ab' and s < 'abd') or s = 'abe' order by id",
+				Expected: []sql.Row{{1}, {3}},
+			},
+			{
+				Query:    "select id from t where s >= 'abd' order by id",
+				Expected: []sql.Row{{2}, {3}, {5}, {6}},
+			},
+			{
+				Query:    "select id from t where s < 'abd' order by id",
+				Expected: []sql.Row{{1}, {4}},
+			},
+			{
+				Query:    "select id from t where s > 'abc' and s < 'abe' order by id",
+				Expected: []sql.Row{{2}},
+			},
+			{
+				Query:    "select id from t where s between 'abc' and 'abd' or s between 'abe' and 'b' order by id",
+				Expected: []sql.Row{{1}, {2}, {3}, {5}},
+			},
+			{
+				Query:    "select id from t where s = 'abc' or s = 'abd' or s is null order by id",
+				Expected: []sql.Row{{1}, {2}, {7}},
+			},
+			{
+				Query:    "select id from t where s in ('abc', 'abd', 'abe') order by s desc",
+				Expected: []sql.Row{{3}, {2}, {1}},
+			},
+		},
+	},
+	{
+		Name: "case insensitive prefix index lookups with ranges that share a prefix",
+		SetUpScript: []string{
+			"create table t (id int primary key, s varchar(10) collate utf8mb4_0900_ai_ci, index (s(2)))",
+			"insert into t values (1, 'abc'), (2, 'abd'), (3, 'abe'), (4, 'ab'), (5, 'b'), (6, 'xyz'), (7, null)",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select id from t where s = 'abc' or s = 'abd' order by id",
+				Expected: []sql.Row{{1}, {2}},
+			},
+			{
+				Query:    "select count(*) from t where s = 'abc' or s = 'abd'",
+				Expected: []sql.Row{{2}},
+			},
+			{
+				Query:    "select count(*) from t where s in ('abc', 'abd', 'abe', 'xyz')",
+				Expected: []sql.Row{{4}},
+			},
+			{
+				Query:    "select id from t where s < 'abc' or s > 'abd' order by id",
+				Expected: []sql.Row{{3}, {4}, {5}, {6}},
+			},
+			{
+				Query:    "select id from t where s > 'abc' order by id",
+				Expected: []sql.Row{{2}, {3}, {5}, {6}},
+			},
+			{
+				Query:    "select id from t where s > 'ab' order by id",
+				Expected: []sql.Row{{1}, {2}, {3}, {5}, {6}},
+			},
+			{
+				Query:    "select id from t where (s > 'ab' and s < 'abd') or s = 'abe' order by id",
+				Expected: []sql.Row{{1}, {3}},
+			},
+			{
+				Query:    "select id from t where s >= 'abd' order by id",
+				Expected: []sql.Row{{2}, {3}, {5}, {6}},
+			},
+			{
+				Query:    "select id from t where s < 'abd' order by id",
+				Expected: []sql.Row{{1}, {4}},
+			},
+			{
+				Query:    "select id from t where s > 'abc' and s < 'abe' order by id",
+				Expected: []sql.Row{{2}},
+			},
+			{
+				Query:    "select id from t where s between 'abc' and 'abd' or s between 'abe' and 'b' order by id",
+				Expected: []sql.Row{{1}, {2}, {3}, {5}},
+			},
+			{
+				Query:    "select id from t where s = 'abc' or s = 'abd' or s is null order by id",
+				Expected: []sql.Row{{1}, {2}, {7}},
+			},
+			{
+				Query:    "select id from t where s in ('abc', 'abd', 'abe') order by s desc",
+				Expected: []sql.Row{{3}, {2}, {1}},
+			},
+		},
+	},
+	{
+		Name: "binary prefix index lookups with bounds that fill the prefix",
+		SetUpScript: []string{
+			"create table t (id int primary key, s varbinary(10), index (s(2)))",
+			"insert into t values (1, 'aa'), (2, 'ab'), (3, 'abb'), (4, 'abc'), (5, 'b'), (6, null)",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select id from t where s < 'ab' order by id",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "select id from t where s <= 'ab' order by id",
+				Expected: []sql.Row{{1}, {2}},
+			},
+			{
+				Query:    "select id from t where s < 'abc' order by id",
+				Expected: []sql.Row{{1}, {2}, {3}},
+			},
+			{
+				Query:    "select id from t where s > 'ab' order by id",
+				Expected: []sql.Row{{3}, {4}, {5}},
+			},
+			{
+				Query:    "select id from t where s < 'ab' or s = 'abc' order by id",
+				Expected: []sql.Row{{1}, {4}},
+			},
+			{
+				Query:    "select id from t where s < 'ab' or s > 'ab' order by id",
+				Expected: []sql.Row{{1}, {3}, {4}, {5}},
+			},
+		},
+	},
+	{
+		Name: "multi-byte prefix index lookups with ranges that share a prefix",
+		SetUpScript: []string{
+			"create table t (id int primary key, s varchar(10), index (s(1)))",
+			"insert into t values (1, '\u00e9a'), (2, '\u00e9b'), (3, '\u00e8a'), (4, 'e')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select id from t where s = '\u00e9a' or s = '\u00e9b' order by id",
+				Expected: []sql.Row{{1}, {2}},
+			},
+			{
+				Query:    "select id from t where s > '\u00e9a' order by id",
+				Expected: []sql.Row{{2}},
+			},
+			{
+				Query:    "select id from t where s < '\u00e9a' order by id",
+				Expected: []sql.Row{{3}, {4}},
+			},
+		},
+	},
+	{
+		Name: "multi-column prefix index lookups with ranges that share a prefix",
+		SetUpScript: []string{
+			"create table t (id int primary key, a int, s varchar(10), index (a, s(2)))",
+			"insert into t values (1, 1, 'abc'), (2, 1, 'abd'), (3, 2, 'abc'), (4, 2, 'abd'), (5, 1, 'b')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select id from t where a = 1 and (s = 'abc' or s = 'abd') order by id",
+				Expected: []sql.Row{{1}, {2}},
+			},
+			{
+				Query:    "select id from t where (a = 1 and s = 'abc') or (a = 2 and s = 'abd') order by id",
+				Expected: []sql.Row{{1}, {4}},
+			},
+			{
+				Query:    "select id from t where a in (1, 2) and s > 'abc' order by id",
+				Expected: []sql.Row{{2}, {4}, {5}},
+			},
+			{
+				Query:    "select id from t where a in (1, 2) and s in ('abc', 'abd') order by id",
+				Expected: []sql.Row{{1}, {2}, {3}, {4}},
 			},
 		},
 	},
@@ -9079,6 +9674,19 @@ var DoltSystemVariables = []queries.ScriptTest{
 					{"dolt_workspace_test"},
 					{"test"},
 				},
+			},
+		},
+	},
+	{
+		Name: "transactions cannot be disabled",
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:       "SET @@dolt_transactions_disabled=1",
+				ExpectedErr: sql.ErrUnknownSystemVariable,
+			},
+			{
+				Query:       "SELECT @@dolt_transactions_disabled",
+				ExpectedErr: sql.ErrUnknownSystemVariable,
 			},
 		},
 	},

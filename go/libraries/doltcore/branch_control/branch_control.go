@@ -41,6 +41,8 @@ var (
 	ErrUpdatingToRow         = errors.NewKind("`%s`@`%s` cannot update the row [%q, %q, %q, %q] to the new branch expression [%q, %q]")
 	ErrDeletingRow           = errors.NewKind("`%s`@`%s` cannot delete the row [%q, %q, %q, %q]")
 	ErrMissingController     = errors.NewKind("a context has a non-nil session but is missing its branch controller")
+	ErrNoSuchBranch          = errors.NewKind("database `%s` has no branch `%s`; an entry for exactly one branch requires the branch to exist")
+	ErrNoSuchDatabase        = errors.NewKind("there is no database `%s`; an entry for exactly one database requires the database to exist")
 )
 
 // Context represents the interface that must be inherited from the context.
@@ -148,14 +150,14 @@ func (controller *Controller) LoadData(ctx context.Context, data []byte, isFirst
 
 	// The Deserialize functions acquire write locks, so we don't acquire them here
 	if err = controller.Access.Deserialize(access); err != nil {
-		// TODO: More principaled rollback. Hopefully this does not fail.
+		// TODO: More principled rollback. Hopefully this does not fail.
 		if rollback != nil {
 			_ = controller.LoadData(ctx, *rollback, isFirstLoad)
 		}
 		return err
 	}
 	if err = controller.Namespace.Deserialize(namespace); err != nil {
-		// TODO: More principaled rollback. Hopefully this does not fail.
+		// TODO: More principled rollback. Hopefully this does not fail.
 		if rollback != nil {
 			_ = controller.LoadData(ctx, *rollback, isFirstLoad)
 		}
@@ -273,7 +275,7 @@ func CheckAccessForBranch(ctx context.Context, database, branch string, flags Pe
 			continue
 		}
 		// Get the permissions for the branch, user, and host combination
-		_, perms := controller.Access.Match(database, b, user, host)
+		_, perms := controller.Access.MatchNames(database, b, user, host)
 		if perms&flags != flags {
 			return ErrIncorrectPermissions.New(user, host, b)
 		}
@@ -360,7 +362,7 @@ func CanDeleteBranch(ctx context.Context, branchName string) error {
 			continue
 		}
 		// Get the permissions for the branch, user, and host combination
-		_, perms := controller.Access.Match(database, b, user, host)
+		_, perms := controller.Access.MatchNames(database, b, user, host)
 		// If the user has the write or admin flags, then we allow access
 		if (perms&Permissions_Write != Permissions_Write) && (perms&Permissions_Admin != Permissions_Admin) {
 			return ErrCannotDeleteBranch.New(user, host, branchName)
@@ -369,10 +371,12 @@ func CanDeleteBranch(ctx context.Context, branchName string) error {
 	return nil
 }
 
-// AddAdminForContext adds an entry in the access table for the user represented by the given context. If the
-// context is missing some functionality that is needed to perform the addition, such as a user or the Controller, then
-// this simply returns.
-func AddAdminForContext(ctx context.Context, branchName string) error {
+// AddBranchAdmin makes the user of the given context an admin of |branch| in |database|, by adding an access entry
+// that matches exactly that database, branch and user, even if their names contain characters that expressions treat
+// as wildcards, and the host of the user's account. It does nothing if the user is already an admin. If the context is
+// missing some functionality that is needed to perform the addition, such as a user or the Controller, then this
+// simply returns.
+func AddBranchAdmin(ctx context.Context, database string, branch string) error {
 	branchAwareSession := GetBranchAwareSession(ctx)
 	if branchAwareSession == nil {
 		return nil
@@ -384,18 +388,61 @@ func AddAdminForContext(ctx context.Context, branchName string) error {
 
 	user := branchAwareSession.GetUser()
 	host := branchAwareSession.GetHost()
-	database := getDatabaseNameOnly(branchAwareSession.GetCurrentDatabase())
+	database = getDatabaseNameOnly(database)
 	// Check if we already have admin permissions for the given branch, as there's no need to do another insertion if so
 	controller.Access.RWMutex.RLock()
-	_, modPerms := controller.Access.Match(database, branchName, user, host)
+	_, modPerms := controller.Access.MatchNames(database, branch, user, host)
 	controller.Access.RWMutex.RUnlock()
 	if modPerms&Permissions_Admin == Permissions_Admin {
 		return nil
 	}
 	controller.Access.RWMutex.Lock()
-	controller.Access.Insert(database, branchName, user, host, Permissions_Admin)
+	controller.Access.Insert(EscapeExpression(database), EscapeExpression(branch), EscapeExpression(user), host,
+		Permissions_Admin)
 	controller.Access.RWMutex.Unlock()
 	return SaveData(ctx)
+}
+
+// RemoveBranchEntries removes the entries for exactly the database |database| and the branch |branch|, such as the
+// one that AddBranchAdmin adds for the creator of a branch. Entries for other databases or branches, including
+// patterns that match this branch, are kept. Callers remove these entries when no branch has the name, as an entry
+// for exactly one branch must not outlive it, or it would apply to a later branch with the same name.
+func RemoveBranchEntries(ctx context.Context, database string, branch string) error {
+	branchAwareSession := GetBranchAwareSession(ctx)
+	if branchAwareSession == nil {
+		return nil
+	}
+	controller := branchAwareSession.GetController()
+	if controller == nil {
+		return nil
+	}
+	controller.Access.RWMutex.Lock()
+	removed := controller.Access.deleteBranchRows(getDatabaseNameOnly(database), branch)
+	controller.Access.RWMutex.Unlock()
+	if !removed {
+		return nil
+	}
+	return SaveData(ctx)
+}
+
+// RemoveDatabaseEntries removes the entries for exactly the database |database|, whatever their branch, such as when
+// the database is dropped. Entries for database patterns that match |database| are kept. An entry for exactly one
+// database must not outlive it, or it would apply to a later database with the same name.
+//
+// Returns whether any entries were removed. The caller saves the change with SaveData, which it may do later, as
+// saving can wait for replication.
+func RemoveDatabaseEntries(ctx context.Context, database string) bool {
+	branchAwareSession := GetBranchAwareSession(ctx)
+	if branchAwareSession == nil {
+		return false
+	}
+	controller := branchAwareSession.GetController()
+	if controller == nil {
+		return false
+	}
+	controller.Access.RWMutex.Lock()
+	defer controller.Access.RWMutex.Unlock()
+	return controller.Access.deleteDatabaseRows(getDatabaseNameOnly(database))
 }
 
 // GetBranchAwareSession returns the session contained within the context. If the context does NOT contain a session,

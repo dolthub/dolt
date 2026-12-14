@@ -1229,11 +1229,15 @@ func LoadClusterTLSConfig(cfg servercfg.ClusterConfig) (*tls.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &tls.Config{
+	tlsCfg := &tls.Config{
 		Certificates: []tls.Certificate{
 			c,
 		},
-	}, nil
+	}
+	if err := servercfg.ApplyTLSPolicy(tlsCfg, "cluster: remotesapi", rcfg.TLSMinVersion(), rcfg.TLSCipherSuites()); err != nil {
+		return nil, err
+	}
+	return tlsCfg, nil
 }
 
 func newSessionBuilder(se *engine.SqlEngine, config servercfg.ServerConfig) server.SessionBuilder {

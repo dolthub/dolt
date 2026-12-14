@@ -83,12 +83,12 @@ func deserializeFlatbufferForeignKeys(msg types.SerialMessage) (*ForeignKeyColle
 			}
 		}
 
-		tableName, ok := decodeTableNameFromSerialization(string(fk.ChildTableName()))
+		tableName, ok := DecodeTableNameFromSerialization(string(fk.ChildTableName()))
 		if !ok {
 			return nil, fmt.Errorf("could not decode table name: %s", string(fk.ChildTableName()))
 		}
 
-		parentTableName, ok := decodeTableNameFromSerialization(string(fk.ParentTableName()))
+		parentTableName, ok := DecodeTableNameFromSerialization(string(fk.ParentTableName()))
 		if !ok {
 			return nil, fmt.Errorf("could not decode table name: %s", string(fk.ParentTableName()))
 		}

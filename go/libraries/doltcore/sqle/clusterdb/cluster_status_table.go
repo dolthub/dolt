@@ -27,8 +27,13 @@ type ReplicaStatus struct {
 	// As a standby, the last time we received a root update.
 	// As a primary, the last time we pushed a root update to the standby.
 	LastUpdate *time.Time
+	// As a primary, the last time the standby answered a push or a
+	// heartbeat. As a standby, the last time the primary pushed to us or
+	// sent us a heartbeat.
+	LastContact *time.Time
 	// A string describing the last encountered error.  NULL when we are a
-	// standby. NULL when our last replication attempt succeeded.
+	// standby. NULL when our last replication attempt or heartbeat
+	// succeeded.
 	CurrentError *string
 	// The name of the database this replica status represents.
 	Database string
@@ -93,7 +98,7 @@ func replicaStatusesToRows(rss []ReplicaStatus) []sql.Row {
 }
 
 func replicaStatusToRow(rs ReplicaStatus) sql.Row {
-	ret := make(sql.Row, 7)
+	ret := make(sql.Row, 8)
 	ret[0] = rs.Database
 	ret[1] = rs.Remote
 	ret[2] = rs.Role
@@ -107,6 +112,9 @@ func replicaStatusToRow(rs ReplicaStatus) sql.Row {
 	if rs.CurrentError != nil {
 		ret[6] = *rs.CurrentError
 	}
+	if rs.LastContact != nil {
+		ret[7] = *rs.LastContact
+	}
 	return ret
 }
 
@@ -119,5 +127,6 @@ func (t ClusterStatusTable) Schema(ctx *sql.Context) sql.Schema {
 		{Name: "replication_lag_millis", Type: types.Int64, Source: StatusTableName, PrimaryKey: false, Nullable: true},
 		{Name: "last_update", Type: types.Datetime, Source: StatusTableName, PrimaryKey: false, Nullable: true},
 		{Name: "current_error", Type: types.Text, Source: StatusTableName, PrimaryKey: false, Nullable: true},
+		{Name: "last_contact", Type: types.Datetime, Source: StatusTableName, PrimaryKey: false, Nullable: true},
 	}
 }

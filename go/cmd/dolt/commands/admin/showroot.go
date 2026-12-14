@@ -70,7 +70,7 @@ func (cmd ShowRootCmd) Exec(ctx context.Context, commandStr string, args []strin
 	dss, err := db.Datasets(ctx)
 	if err != nil {
 		verr := errhand.BuildDError("failed to get database datasets").AddCause(err).Build()
-		commands.HandleVErrAndExitCode(verr, func() {})
+		return commands.HandleVErrAndExitCode(verr, func() {})
 	}
 	err = dss.IterAll(ctx, func(key string, addr hash.Hash) error {
 		cli.Printf("%-60s%60s\n", key, addr.String())
@@ -78,7 +78,7 @@ func (cmd ShowRootCmd) Exec(ctx context.Context, commandStr string, args []strin
 	})
 	if err != nil {
 		verr := errhand.BuildDError("failed to iterate all ref entries").AddCause(err).Build()
-		commands.HandleVErrAndExitCode(verr, func() {})
+		return commands.HandleVErrAndExitCode(verr, func() {})
 	}
 	return 0
 }

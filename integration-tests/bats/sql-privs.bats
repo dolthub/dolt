@@ -347,7 +347,8 @@ teardown() {
 
     run start_sql_server inner_db
     [ "$status" -eq 1 ]
-    [[ "$output" =~ "multiple .doltcfg directories detected: ".*"inner_db/.doltcfg' and '".*"test_db/.doltcfg'" ]] || false
+    sep='[/\\]'
+    [[ "$output" =~ "multiple .doltcfg directories detected: ".*"inner_db"$sep".doltcfg' and '".*"test_db"$sep".doltcfg'" ]] || false
     [[ "$output" =~ "specify which directory to use with --doltcfg-dir or remove the redundant directory" ]] || false
 
     cd ..
@@ -367,7 +368,8 @@ teardown() {
 
     run dolt sql -q "show databases;"
     [ "$status" -eq 1 ]
-    [[ "$output" =~ "multiple .doltcfg directories detected: ".*"inner_db/.doltcfg' and '".*"test_db/.doltcfg'" ]] || false
+    sep='[/\\]'
+    [[ "$output" =~ "multiple .doltcfg directories detected: ".*"inner_db"$sep".doltcfg' and '".*"test_db"$sep".doltcfg'" ]] || false
     [[ "$output" =~ "specify which directory to use with --doltcfg-dir or remove the redundant directory" ]] || false
 
     cd ..
@@ -820,7 +822,11 @@ teardown() {
      dolt sql -q "FLUSH PRIVILEGES"
 
      PORT=$( definePORT )
-     dolt sql-server --host 0.0.0.0 --port=$PORT --socket "dolt.$PORT.sock" &
+     if [ "$IS_WINDOWS" == true ]; then
+       dolt sql-server --host 0.0.0.0 --port=$PORT &
+     else
+       dolt sql-server --host 0.0.0.0 --port=$PORT --socket "dolt.$PORT.sock" &
+     fi
      SERVER_PID=$!
      sleep 1
 

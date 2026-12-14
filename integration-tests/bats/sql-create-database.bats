@@ -345,6 +345,7 @@ SQL
 }
 
 @test "sql-create-database: creating database with hyphen and space characters allowed" {
+    skiponwindows "Windows drops trailing spaces from directory names"
     mkdir ' test- db _  '
     cd ' test- db _  '
     dolt init

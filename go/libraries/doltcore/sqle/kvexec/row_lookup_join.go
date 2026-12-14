@@ -292,7 +292,7 @@ func convertLookupKeyValue(ctx *sql.Context, srcTyp, colTyp sql.Type, v interfac
 	}
 
 	v, inRange, err := colTyp.Convert(ctx, v)
-	if types.ErrLengthBeyondLimit.Is(err) || types.ErrConvertToDecimalLimit.Is(err) {
+	if sql.ErrLengthBeyondLimit.Is(err) || types.ErrConvertToDecimalLimit.Is(err) {
 		return nil, sql.Overflow, nil
 	}
 

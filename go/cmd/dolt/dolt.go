@@ -584,8 +584,8 @@ or check the docs for questions about usage.`)
 }
 
 // resolveDataDirDeeply goes through three levels of resolution for the data directory. The simple case is to look at
-// the --data-dir flag which was provide before the sub-command. When runing sql-server, the data directory can also
-// be specificed in the arguments after the sub-command, and the config file. This method will ensure there is only
+// the --data-dir flag which was provide before the sub-command. When running sql-server, the data directory can also
+// be specified in the arguments after the sub-command, and the config file. This method will ensure there is only
 // one of these three options specified, and return it as an absolute path. If there is an error, or if there are multiple
 // options specified, an error is returned.
 func resolveDataDirDeeply(gArgs *argparser.ArgParseResults, subCmd string, remainingArgs []string, cwdFs filesys.Filesys) (dataDir string, err error) {
@@ -663,7 +663,7 @@ If you're interested in running this command against a remote host, hit us up on
 		}
 		doltConfigName := rootEnv.Config.GetStringOrDefault(config.UserNameKey, env.DefaultName)
 		doltConfigEmail := rootEnv.Config.GetStringOrDefault(config.UserEmailKey, env.DefaultEmail)
-		return sqlserver.BuildConnectionStringQueryist(ctx, cwdFS, creds, apr, host, port, tlsMode, useDb, doltConfigName, doltConfigEmail)
+		return sqlserver.BuildConnectionStringQueryist(ctx, cwdFS, creds, apr, host, port, tlsMode, useDb, doltConfigName, doltConfigEmail, nil)
 	} else {
 		_, hasPort := apr.GetInt(cli.PortFlag)
 		if hasPort {
@@ -788,12 +788,7 @@ If you're interested in running this command against a remote host, hit us up on
 				cli.Println("verbose: starting remote mode")
 			}
 
-			if !creds.Specified {
-				creds = &cli.UserPassword{Username: sqlserver.LocalConnectionUser, Password: localCreds.Secret, Specified: false}
-			}
-			doltConfigName := targetEnv.Config.GetStringOrDefault(config.UserNameKey, env.DefaultName)
-			doltConfigEmail := targetEnv.Config.GetStringOrDefault(config.UserEmailKey, env.DefaultEmail)
-			lateBind, err := sqlserver.BuildConnectionStringQueryist(ctx, cwdFS, creds, apr, "localhost", localCreds.Port, sqlserver.QueryistTLSMode_NoVerify_FallbackToPlaintext, useDb, doltConfigName, doltConfigEmail)
+			lateBind, err := localServerQueryist(ctx, cwdFS, targetEnv, apr, useDb, localCreds, creds, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -813,6 +808,16 @@ If you're interested in running this command against a remote host, hit us up on
 		cli.Println("verbose: starting local mode")
 	}
 	return commands.BuildSqlEngineQueryistForEnv(ctx, cwdFS, mrEnv, rootEnv, creds, apr)
+}
+
+// localServerQueryist connects to the discovered server using its local credentials unless the caller supplies a user.
+func localServerQueryist(ctx context.Context, cwdFS filesys.Filesys, targetEnv *env.DoltEnv, apr *argparser.ArgParseResults, db string, local *sqlserver.LocalCreds, creds *cli.UserPassword, sessionParams map[string]string) (cli.LateBindQueryist, error) {
+	if creds == nil || !creds.Specified {
+		creds = &cli.UserPassword{Username: sqlserver.LocalConnectionUser, Password: local.Secret}
+	}
+	name := targetEnv.Config.GetStringOrDefault(config.UserNameKey, env.DefaultName)
+	email := targetEnv.Config.GetStringOrDefault(config.UserEmailKey, env.DefaultEmail)
+	return sqlserver.BuildConnectionStringQueryist(ctx, cwdFS, creds, apr, "localhost", local.Port, sqlserver.QueryistTLSMode_NoVerify_FallbackToPlaintext, db, name, email, sessionParams)
 }
 
 // doc is currently used only when a `initCliContext` command is specified. This will include all commands in time,

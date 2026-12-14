@@ -1104,6 +1104,7 @@ func newWorkspaceDiffIter(ctx *sql.Context, wp WorkspacePartition) (workspaceDif
 	}
 
 	go func() {
+		defer sendRecoveredPanic(child, iter.errChan)
 		iter.queueWorkspaceRows(child)
 	}()
 

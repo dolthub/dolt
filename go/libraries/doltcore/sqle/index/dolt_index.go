@@ -212,7 +212,11 @@ func DoltDiffIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Tab
 	return indexes, nil
 }
 
-func MakeDiffTableIndex(tableName string, prefix string, sch schema.Schema, includeCommitColumns bool, vs val.ValueStore) *doltIndex {
+// MakeDiffTableIndex creates a *doltIndex over the primary key columns of |sch|, with each column name prefixed by
+// |prefix| (e.g. "to_pk"). |ns| must be the NodeStore of the rows the index will be used to range over: it serves as
+// the ValueStore for comparing and building key tuples, which is required for adaptively-encoded key columns (such as
+// Doltgres text keys).
+func MakeDiffTableIndex(tableName string, prefix string, sch schema.Schema, includeCommitColumns bool, ns tree.NodeStore) *doltIndex {
 	cols := make([]schema.Column, 0, len(sch.GetAllCols().GetColumns())+2)
 	if includeCommitColumns {
 		cols = append(cols,
@@ -233,19 +237,18 @@ func MakeDiffTableIndex(tableName string, prefix string, sch schema.Schema, incl
 		comment:                       "",
 		order:                         sql.IndexOrderNone,
 		constrainedToLookupExpression: false,
-		// We pass a nil ValueStore into the key builder, because we don't have one. This would cause an issue
-		// if any of the columns use Adaptive encoding, but that shouldn't be possible in the primary key.
-		keyBld: val.NewTupleBuilder(sch.GetKeyDescriptor(nil), vs),
+		ns:                            ns,
+		keyBld:                        val.NewTupleBuilder(sch.GetKeyDescriptor(ns), ns),
 	}
 }
 
-func MakeDiffTableIndexes(tbl string, toSchema, fromSchema schema.Schema, vs val.ValueStore, includeCommits bool) (indexes []sql.Index) {
+func MakeDiffTableIndexes(tbl string, toSchema, fromSchema schema.Schema, ns tree.NodeStore, includeCommits bool) (indexes []sql.Index) {
 	indexes = make([]sql.Index, 0)
 	if toSchema != nil {
-		indexes = append(indexes, MakeDiffTableIndex(tbl, "to", toSchema, includeCommits, vs))
+		indexes = append(indexes, MakeDiffTableIndex(tbl, "to", toSchema, includeCommits, ns))
 	}
 	if fromSchema != nil {
-		indexes = append(indexes, MakeDiffTableIndex(tbl, "from", fromSchema, includeCommits, vs))
+		indexes = append(indexes, MakeDiffTableIndex(tbl, "from", fromSchema, includeCommits, ns))
 	}
 	return indexes
 }
@@ -1228,29 +1231,37 @@ func pruneEmptyRanges(ctx context.Context, sqlRanges []sql.MySQLRange) (pruned [
 }
 
 // trimRangeCutValue will trim the key value retrieved, depending on its type and prefix length. Returns the
-// (possibly) trimmed value and whether trimming shortened it.
+// (possibly) trimmed value, whether it fills the prefix, in which case longer values share its index key, and
+// whether trimming shortened it.
 // TODO: this is just the trimKeyPart in the SecondaryIndexWriters, maybe find a different place
-func (di *doltIndex) trimRangeCutValue(to int, keyPart interface{}) (interface{}, bool) {
+func (di *doltIndex) trimRangeCutValue(to int, keyPart interface{}) (trimmed interface{}, fillsPrefix, shortened bool) {
 	var prefixLength uint16
 	if len(di.prefixLengths) > to {
 		prefixLength = di.prefixLengths[to]
 	}
 	if prefixLength == 0 {
-		return keyPart, false
+		return keyPart, false, false
 	}
 
 	switch kp := keyPart.(type) {
 	case string:
-		if int(prefixLength) < len(kp) {
-			return kp[:prefixLength], true
+		if int(prefixLength) <= len(kp) {
+			return kp[:prefixLength], true, int(prefixLength) < len(kp)
 		}
 	case []uint8:
-		if int(prefixLength) < len(kp) {
-			return kp[:prefixLength], true
+		if int(prefixLength) <= len(kp) {
+			return kp[:prefixLength], true, int(prefixLength) < len(kp)
 		}
 	}
 
-	return keyPart, false
+	return keyPart, false, false
+}
+
+// isBytewiseField returns whether the |i|th key field compares by byte order, so that no value sorts before its own
+// prefix. Collated strings make no such guarantee.
+func (di *doltIndex) isBytewiseField(i int) bool {
+	enc := di.keyBld.Desc.Types[i].Enc
+	return enc == val.ByteStringEnc || enc == val.BytesAdaptiveEnc
 }
 
 func (di *doltIndex) valueReadWriter() types.ValueReadWriter {
@@ -1351,14 +1362,15 @@ func (di *doltIndex) prollyRangesFromSqlRanges(ctx context.Context, ns tree.Node
 				if err != nil {
 					return nil, err
 				}
-				nv, _ := di.trimRangeCutValue(j, v)
+				// a bound that fills the prefix must be inclusive, since longer values share its index key
+				nv, fillsPrefix, _ := di.trimRangeCutValue(j, v)
 				if err = tree.PutField(ctx, ns, tb, j, nv); err != nil {
 					return nil, err
 				}
 				bound := expr.LowerBound.TypeAsLowerBound()
 				fields[j].Lo = prolly.Bound{
 					Binding:   true,
-					Inclusive: bound == sql.Closed,
+					Inclusive: bound == sql.Closed || fillsPrefix,
 				}
 			} else {
 				fields[j].Lo = prolly.Bound{}
@@ -1381,15 +1393,16 @@ func (di *doltIndex) prollyRangesFromSqlRanges(ctx context.Context, ns tree.Node
 				if err != nil {
 					return nil, err
 				}
-				// a trimmed upper bound must be inclusive, since the full value may sort after its prefix
-				nv, trimmed := di.trimRangeCutValue(i, v)
+				// a bound that fills the prefix must be inclusive, since longer values share its index key, unless it was
+				// not shortened and longer values can only sort after it
+				nv, fillsPrefix, shortened := di.trimRangeCutValue(i, v)
 				if err = tree.PutField(ctx, ns, tb, i, nv); err != nil {
 					return nil, err
 				}
 
 				fields[i].Hi = prolly.Bound{
 					Binding:   true,
-					Inclusive: bound == sql.Closed || trimmed,
+					Inclusive: bound == sql.Closed || shortened || (fillsPrefix && !di.isBytewiseField(i)),
 				}
 			} else {
 				fields[i].Hi = prolly.Bound{}
@@ -1440,6 +1453,13 @@ func (di *doltIndex) prollyRangesFromSqlRanges(ctx context.Context, ns tree.Node
 			Tup:                    tup,
 			SkipRangeMatchCallback: skipRangeMatchCallback,
 			IsContiguous:           isContiguous,
+		}
+	}
+	if (len(di.prefixLengths) > 0 || di.hasCellEncodedField()) && len(pranges) > 1 {
+		// Ranges that GMS made disjoint can share keys once their bounds are cut to prefixes or spatial cells.
+		pranges, err = prolly.MergeIntersectingRanges(ctx, pranges)
+		if err != nil {
+			return nil, err
 		}
 	}
 	// GMS orders ranges by value, which is not the physical order of an index with descending or NULLS LAST columns

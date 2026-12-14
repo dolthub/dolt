@@ -280,7 +280,8 @@ func (gcc *rotatingGCCopier) finalizeChildWriter(ctx context.Context, copier gcC
 }
 
 // rotate replaces the table file writer with a new one, and creates an async goroutine to
-// finalize the original writer.
+// finalize the original writer. The goroutine runs on |ctx|, so |ctx| must stay
+// live until finalize, waitForPendingChunkFiles or cancel waits for it.
 func (gcc *rotatingGCCopier) rotate(ctx context.Context) error {
 	// Copy the state of gcc.gcCopier so that the child goroutine will use the current writer,
 	// even after gcc.gcCopier.writer gets reassigned below.

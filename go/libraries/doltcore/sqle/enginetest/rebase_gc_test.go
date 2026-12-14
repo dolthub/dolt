@@ -155,10 +155,11 @@ func TestRebaseConflictStateSurvivesGC(t *testing.T) {
 	preMergeHead, err := ws.MergeState().PreMergeHeadCommit().HashOf()
 	require.NoError(t, err)
 
-	// With conflicts disallowed, this reset moves the branch but fails to commit its working set, leaving the merge state.
-	run(rebasing, "SET @@dolt_allow_commit_conflicts = 0;")
-	_, err = queryRows(e, rebasing, "CALL DOLT_RESET('--soft', 'HEAD~1');")
-	require.ErrorContains(t, err, "Merge conflict detected")
+	// Move the rebase branch off of the pre-merge head while leaving the working set's merge state intact.
+	mainCommit, err := ddb.ResolveCommitRef(rebasing, ref.NewBranchRef("main"))
+	require.NoError(t, err)
+	err = ddb.SetHeadToCommit(rebasing, ref.NewBranchRef("dolt_rebase_feat"), mainCommit)
+	require.NoError(t, err)
 	head, err := ddb.ResolveCommitRef(rebasing, ref.NewBranchRef("dolt_rebase_feat"))
 	require.NoError(t, err)
 	moved, err := head.HashOf()

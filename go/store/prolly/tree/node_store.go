@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"fmt"
 	"io"
 	"sync"
 	"unicode/utf8"
@@ -149,12 +150,12 @@ func (ns *nodeStore) ReadMany(ctx context.Context, addrs hash.HashSlice) ([]*Nod
 	mu := new(sync.Mutex)
 	err := ns.store.GetMany(ctx, gets, func(ctx context.Context, chunk *chunks.Chunk) {
 		n, _, err := NodeFromChunk(chunk)
+		mu.Lock()
+		defer mu.Unlock()
 		if err != nil {
 			nerr = err
 		}
-		mu.Lock()
 		found[chunk.Hash()] = n
-		mu.Unlock()
 	})
 	if err == nil {
 		err = nerr
@@ -168,7 +169,7 @@ func (ns *nodeStore) ReadMany(ctx context.Context, addrs hash.HashSlice) ([]*Nod
 	for i, addr := range addrs {
 		nodes[i], ok = found[addr]
 		if !ok {
-			continue
+			return nil, fmt.Errorf("NodeStore.ReadMany: chunk %s not found in ChunkStore", addr.String())
 		}
 		// Anything not in |keys| came out of the cache already.
 		if key, fetched := keys[addr]; fetched {

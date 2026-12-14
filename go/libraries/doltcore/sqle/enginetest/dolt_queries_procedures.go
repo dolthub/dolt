@@ -1065,6 +1065,63 @@ END
 		},
 	},
 	{
+		Name: "dolt_commit and dolt_add with --branch flag from revision-qualified database",
+		SetUpScript: []string{
+			"create table t(a int primary key, b int);",
+			"insert into t values (1, 100);",
+			"call dolt_commit('-Am', 'initial commit');",
+			"call dolt_branch('br1');",
+			"insert into `mydb/br1`.t values (2, 200);",
+			"insert into t values (3, 300);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "use `mydb/main`;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "call dolt_add('--branch', 'br1', 't');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:       "call dolt_commit('--branch', 'br1', '-m', 'commit on br1 from mydb/main');",
+				ExpectedErr: nil,
+			},
+			{
+				Query:    "select * from `mydb/br1`.t as of 'HEAD' order by a;",
+				Expected: []sql.Row{{1, 100}, {2, 200}},
+			},
+			{
+				Query:    "select message from `mydb/br1`.dolt_log limit 1;",
+				Expected: []sql.Row{{"commit on br1 from mydb/main"}},
+			},
+			{
+				Query:    "select * from t order by a;",
+				Expected: []sql.Row{{1, 100}, {3, 300}},
+			},
+			{
+				Query:    "use `mydb@main`;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:            "insert into `mydb/br1`.t values (4, 400);",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:       "call dolt_commit('--branch', 'br1', '-am', 'commit on br1 from mydb@main');",
+				ExpectedErr: nil,
+			},
+			{
+				Query:    "select * from `mydb/br1`.t as of 'HEAD' order by a;",
+				Expected: []sql.Row{{1, 100}, {2, 200}, {4, 400}},
+			},
+			{
+				Query:    "select message from `mydb/br1`.dolt_log limit 1;",
+				Expected: []sql.Row{{"commit on br1 from mydb@main"}},
+			},
+		},
+	},
+	{
 		Name: "dolt_add with --branch flag",
 		SetUpScript: []string{
 			"create table t(a int primary key, b int);",

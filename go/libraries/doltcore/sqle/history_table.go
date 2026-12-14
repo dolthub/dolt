@@ -20,8 +20,6 @@ import (
 	"strings"
 
 	"github.com/dolthub/go-mysql-server/sql"
-	"github.com/dolthub/go-mysql-server/sql/expression"
-	"github.com/dolthub/go-mysql-server/sql/transform"
 	"github.com/dolthub/go-mysql-server/sql/types"
 	"github.com/dolthub/vitess/go/sqltypes"
 
@@ -63,7 +61,6 @@ type HistoryTable struct {
 	commitCheck                doltdb.CommitFilter[*sql.Context]
 	conversionWarningsByColumn map[string]struct{}
 	indexLookup                sql.IndexLookup
-	commitFilters              []sql.Expression
 	projectedCols              []uint64
 }
 
@@ -154,10 +151,7 @@ func (ht *HistoryTable) LookupPartitions(ctx *sql.Context, lookup sql.IndexLooku
 			return sql.PartitionsToPartitionIter(), nil
 		}
 
-		iter, err := ht.filterIter(ctx, doltdb.NewCommitSliceIter[*sql.Context](commits, hashes))
-		if err != nil {
-			return nil, err
-		}
+		iter := doltdb.NewCommitSliceIter[*sql.Context](commits, hashes)
 		return &commitPartitioner{cmItr: iter}, nil
 
 	}
@@ -213,100 +207,6 @@ func historyTableSchema(ctx *sql.Context, tableName string, table *DoltTable) sq
 		},
 	)
 	return newSch
-}
-
-func (ht *HistoryTable) filterIter(ctx *sql.Context, iter doltdb.CommitItr[*sql.Context]) (doltdb.CommitItr[*sql.Context], error) {
-	if len(ht.commitFilters) > 0 {
-		r, err := ht.doltTable.db.GetRoot(ctx)
-		if err != nil {
-			return doltdb.FilteringCommitItr[*sql.Context]{}, err
-		}
-		h, err := r.HashOf()
-		if err != nil {
-			return doltdb.FilteringCommitItr[*sql.Context]{}, err
-		}
-		filters := substituteWorkingHash(ctx, h, ht.commitFilters)
-		check, err := commitFilterForExprs(ctx, filters)
-		if err != nil {
-			return doltdb.FilteringCommitItr[*sql.Context]{}, err
-		}
-
-		return doltdb.NewFilteringCommitItr(iter, check), nil
-	}
-	return iter, nil
-}
-
-func substituteWorkingHash(ctx *sql.Context, h hash.Hash, f []sql.Expression) []sql.Expression {
-	ret := make([]sql.Expression, len(f))
-	for i, e := range f {
-		ret[i], _, _ = transform.Expr(ctx, e, func(ctx *sql.Context, e sql.Expression) (sql.Expression, transform.TreeIdentity, error) {
-			switch e := e.(type) {
-			case *expression.Literal:
-				if str, isStr := e.Value().(string); isStr {
-					if strings.EqualFold(str, doltdb.Working) || strings.EqualFold(str, doltdb.Staged) {
-						return expression.NewLiteral(h.String(), e.Type(ctx)), transform.NewTree, nil
-					}
-				}
-			default:
-			}
-			return e, transform.SameTree, nil
-		})
-	}
-	return ret
-}
-
-func commitFilterForExprs(ctx *sql.Context, filters []sql.Expression) (doltdb.CommitFilter[*sql.Context], error) {
-	filters = transformFilters(ctx, filters...)
-
-	return func(ctx *sql.Context, h hash.Hash, optCmt *doltdb.OptionalCommit) (filterOut bool, err error) {
-		cm, ok := optCmt.ToCommit()
-		if !ok {
-			return false, nil // NM4 TEST.
-		}
-
-		meta, err := cm.GetCommitMeta(ctx)
-
-		if err != nil {
-			return false, err
-		}
-
-		row := sql.Row{h.String(), meta.Committer.Name, meta.Committer.Date.Time()}
-
-		for _, filter := range filters {
-			res, err := filter.Eval(ctx, row)
-			if err != nil {
-				return false, err
-			}
-			b, ok := res.(bool)
-			if ok && !b {
-				return true, nil
-			}
-		}
-
-		return false, err
-	}, nil
-}
-
-func transformFilters(ctx *sql.Context, filters ...sql.Expression) []sql.Expression {
-	for i := range filters {
-		filters[i], _, _ = transform.Expr(ctx, filters[i], func(ctx *sql.Context, e sql.Expression) (sql.Expression, transform.TreeIdentity, error) {
-			gf, ok := e.(*expression.GetField)
-			if !ok {
-				return e, transform.SameTree, nil
-			}
-			switch gf.Name() {
-			case CommitHashCol:
-				return gf.WithIndex(0), transform.NewTree, nil
-			case CommitterCol:
-				return gf.WithIndex(1), transform.NewTree, nil
-			case CommitDateCol:
-				return gf.WithIndex(2), transform.NewTree, nil
-			default:
-				return gf, transform.SameTree, nil
-			}
-		})
-	}
-	return filters
 }
 
 func (ht *HistoryTable) WithProjections(ctx *sql.Context, colNames []string) (sql.Table, error) {
@@ -428,11 +328,7 @@ func (ht *HistoryTable) Collation() sql.CollationID {
 
 // Partitions returns a PartitionIter which will be used in getting partitions each of which is used to create RowIter.
 func (ht *HistoryTable) Partitions(ctx *sql.Context) (sql.PartitionIter, error) {
-	iter, err := ht.filterIter(ctx, ht.cmItr)
-	if err != nil {
-		return nil, err
-	}
-	return &commitPartitioner{cmItr: iter}, nil
+	return &commitPartitioner{cmItr: ht.cmItr}, nil
 }
 
 // PartitionRows takes a partition and returns a row iterator for that partition

@@ -332,3 +332,52 @@ func newForeignKey() ForeignKey {
 		OnDelete:               ForeignKeyReferentialAction_NoAction,
 	}
 }
+
+func TestForeignKeyCollectionReplaceColumnTags(t *testing.T) {
+	// https://github.com/dolthub/dolt/pull/11152
+	selfRef := ForeignKey{
+		Name:                   "fk_self",
+		TableName:              TableName{Name: "node"},
+		TableIndex:             "parent_idx",
+		TableColumns:           []uint64{10},
+		ReferencedTableName:    TableName{Name: "node"},
+		ReferencedTableIndex:   "pk_idx",
+		ReferencedTableColumns: []uint64{20},
+	}
+	unresolved := ForeignKey{
+		Name:                "fk_unresolved",
+		TableName:           TableName{Name: "node"},
+		ReferencedTableName: TableName{Name: "other"},
+		UnresolvedFKDetails: UnresolvedFKDetails{
+			TableColumns:           []string{"other_id"},
+			ReferencedTableColumns: []string{"id"},
+		},
+	}
+	fkc, err := NewForeignKeyCollection(selfRef, unresolved)
+	assert.NoError(t, err)
+
+	// No-op returns the original pointer and changed=false.
+	same, changed := fkc.ReplaceColumnTags(TableName{Name: "node"}, map[uint64]uint64{999: 1000})
+	assert.False(t, changed)
+	assert.Same(t, fkc, same)
+
+	// Swap tags on a self-referential key. The original collection and the
+	// unresolved key must stay untouched.
+	updated, changed := fkc.ReplaceColumnTags(TableName{Name: "NODE"}, map[uint64]uint64{10: 20, 20: 10})
+	assert.True(t, changed)
+	assert.NotSame(t, fkc, updated)
+
+	origSelf, ok := fkc.GetByNameCaseInsensitive("fk_self", TableName{Name: "node"})
+	assert.True(t, ok)
+	assert.Equal(t, []uint64{10}, origSelf.TableColumns)
+	assert.Equal(t, []uint64{20}, origSelf.ReferencedTableColumns)
+
+	newSelf, ok := updated.GetByNameCaseInsensitive("fk_self", TableName{Name: "node"})
+	assert.True(t, ok)
+	assert.Equal(t, []uint64{20}, newSelf.TableColumns)
+	assert.Equal(t, []uint64{10}, newSelf.ReferencedTableColumns)
+
+	newUnresolved, ok := updated.GetByNameCaseInsensitive("fk_unresolved", TableName{Name: "node"})
+	assert.True(t, ok)
+	assert.Equal(t, unresolved, newUnresolved)
+}

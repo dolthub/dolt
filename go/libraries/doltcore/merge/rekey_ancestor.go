@@ -33,7 +33,6 @@ import (
 	"github.com/dolthub/dolt/go/store/prolly"
 	"github.com/dolthub/dolt/go/store/prolly/tree"
 	"github.com/dolthub/dolt/go/store/types"
-	"github.com/dolthub/dolt/go/store/val"
 )
 
 var ErrRekeyedAncestorCollision = errorkinds.NewKind("error: cannot merge table %s: both sides changed its primary key, and two rows of the common ancestor have the same new primary key")
@@ -142,7 +141,7 @@ func rekeyAncestorTables(ctx *sql.Context, ourRoot, theirRoot, ancRoot doltdb.Ro
 		if err != nil {
 			return nil, false, err
 		}
-		rekeyed, ok, err := RekeyTable(ctx, name, ancTbl, ancSch, ourSch)
+		rekeyed, ok, err := rekeyTable(ctx, name, ancTbl, ancSch, ourSch)
 		if (skipUnrekeyable || sameOnBothSides) && (ErrRekeyedAncestorCollision.Is(err) || ErrRekeyedAncestorNullKey.Is(err)) {
 			continue
 		} else if err != nil {
@@ -195,7 +194,7 @@ func rekeyToOtherSide(ctx *sql.Context, root, otherRoot, ancRoot doltdb.RootValu
 			schema.ComparePrimaryKeys(sch, otherSch) == schema.PrimaryKeysSameTags {
 			continue
 		}
-		rekeyed, ok, err := RekeyTable(ctx, name, tbl, sch, otherSch)
+		rekeyed, ok, err := rekeyTable(ctx, name, tbl, sch, otherSch)
 		if ErrRekeyedAncestorCollision.Is(err) || ErrRekeyedAncestorNullKey.Is(err) {
 			continue
 		} else if err != nil {
@@ -282,11 +281,31 @@ func needsRekeyedAncestor(ourSch, theirSch, ancSch schema.Schema) bool {
 		schema.ComparePrimaryKeys(ourSch, ancSch) != schema.PrimaryKeysSameTags
 }
 
-// RekeyTable returns |tbl|, whose schema is |sch|, rewritten to the primary key of |target|: the same columns and
-// rows, keyed and indexed by the columns of |target|'s primary key. It returns false when |sch| lacks one of those
-// columns, or holds it with another type or encoding.
-func RekeyTable(ctx *sql.Context, name doltdb.TableName, tbl *doltdb.Table, sch, target schema.Schema) (*doltdb.Table, bool, error) {
-	newSch, ok, err := schema.RekeyedSchema(sch, target)
+// ConflictBaseSchema returns the base schema a merge uses for conflicts given
+// the merge-base schema |src| and their schema |target|.
+//
+// When both sides change a table's primary key the same way, merge diffs
+// against the ancestor rekeyed to |target|'s key, so conflict base rows use
+// that rekeyed schema.
+func ConflictBaseSchema(src, target schema.Schema) (schema.Schema, error) {
+	if schema.IsKeyless(src) || schema.IsKeyless(target) ||
+		schema.ComparePrimaryKeys(target, src) == schema.PrimaryKeysSameTags {
+		return src, nil
+	}
+	plan, ok, err := rekeyPlan(src, target)
+	if err != nil || !ok {
+		return src, err
+	}
+	return plan.Target(), nil
+}
+
+// rekeyTable returns |tbl|, whose schema is |src|, rewritten to the primary
+// key of |target|, or false if |tbl| cannot be rekeyed.
+//
+// Three-way merge diffs each branch against the common ancestor by primary
+// key, so the ancestor must share the branches' new primary key.
+func rekeyTable(ctx *sql.Context, name doltdb.TableName, tbl *doltdb.Table, src, target schema.Schema) (*doltdb.Table, bool, error) {
+	plan, ok, err := rekeyPlan(src, target)
 	if err != nil || !ok {
 		return nil, false, err
 	}
@@ -295,76 +314,20 @@ func RekeyTable(ctx *sql.Context, name doltdb.TableName, tbl *doltdb.Table, sch,
 	}
 
 	vrw, ns := tbl.ValueReadWriter(), tbl.NodeStore()
-	oldKD, oldVD := sch.GetMapDescriptors(ns)
-	newKD, newVD := newSch.GetMapDescriptors(ns)
-	keySrc, ok := fieldSources(sch, newSch.GetPKCols().GetColumns(), oldKD, oldVD, newKD)
+	rrk, ok := durable.NewRowRekeyer(ns, plan)
 	if !ok {
 		return nil, false, nil
 	}
-	valSrc, ok := fieldSources(sch, storedCols(newSch.GetNonPKCols()), oldKD, oldVD, newVD)
-	if !ok {
-		return nil, false, nil
-	}
-
+	rekeyedSch := plan.Target()
 	rd, err := tbl.GetRowData(ctx)
 	if err != nil {
 		return nil, false, err
 	}
-	oldRows, err := durable.ProllyMapFromIndex(rd)
+	srcMap, err := durable.ProllyMapFromIndex(rd)
 	if err != nil {
 		return nil, false, err
 	}
-	empty, err := durable.NewEmptyPrimaryIndex(ctx, vrw, ns, newSch)
-	if err != nil {
-		return nil, false, err
-	}
-	emptyRows, err := durable.ProllyMapFromIndex(empty)
-	if err != nil {
-		return nil, false, err
-	}
-	mut := emptyRows.Mutate()
-
-	pool := oldRows.Pool()
-	kb, vb := val.NewTupleBuilder(newKD, ns), val.NewTupleBuilder(newVD, ns)
-	iter, err := oldRows.IterAll(ctx)
-	if err != nil {
-		return nil, false, err
-	}
-	for {
-		k, v, err := iter.Next(ctx)
-		if errors.Is(err, io.EOF) {
-			break
-		} else if err != nil {
-			return nil, false, err
-		}
-		for i, src := range keySrc {
-			field := src.get(k, v)
-			if field == nil {
-				return nil, false, ErrRekeyedAncestorNullKey.New(name)
-			}
-			kb.PutRaw(i, field)
-		}
-		for i, src := range valSrc {
-			vb.PutRaw(i, src.get(k, v))
-		}
-		nk, err := kb.Build(ctx, pool)
-		if err != nil {
-			return nil, false, err
-		}
-		nv, err := vb.Build(ctx, pool)
-		if err != nil {
-			return nil, false, err
-		}
-		if dup, err := mut.Has(ctx, nk); err != nil {
-			return nil, false, err
-		} else if dup {
-			return nil, false, ErrRekeyedAncestorCollision.New(name)
-		}
-		if err = mut.Put(ctx, nk, nv); err != nil {
-			return nil, false, err
-		}
-	}
-	newRows, err := mut.Map(ctx)
+	targetMap, err := rekeyMap(ctx, name, ns, rrk, srcMap, rekeyedSch)
 	if err != nil {
 		return nil, false, err
 	}
@@ -373,13 +336,13 @@ func RekeyTable(ctx *sql.Context, name doltdb.TableName, tbl *doltdb.Table, sch,
 	if err != nil {
 		return nil, false, err
 	}
-	for _, index := range newSch.Indexes().AllIndexes() {
-		predicate, err := expranalysis.ResolveIndexPredicate(ctx, name.Name, newSch, index)
+	for _, index := range rekeyedSch.Indexes().AllIndexes() {
+		predicate, err := expranalysis.ResolveIndexPredicate(ctx, name.Name, rekeyedSch, index)
 		if err != nil {
 			return nil, false, err
 		}
 
-		built, err := creation.BuildProllyIndexExternal(ctx, vrw, ns, newSch, name.Name, index, newRows, nil, predicate)
+		built, err := creation.BuildProllyIndexExternal(ctx, vrw, ns, rekeyedSch, name.Name, index, targetMap, nil, predicate)
 		if err != nil {
 			return nil, false, err
 		}
@@ -389,71 +352,77 @@ func RekeyTable(ctx *sql.Context, name doltdb.TableName, tbl *doltdb.Table, sch,
 	}
 
 	var autoInc types.Value
-	if schema.HasAutoIncrement(newSch) {
+	if schema.HasAutoIncrement(rekeyedSch) {
 		v, err := tbl.GetAutoIncrementValue(ctx)
 		if err != nil {
 			return nil, false, err
 		}
 		autoInc = types.Uint(v)
 	}
-	rekeyed, err := doltdb.NewTable(ctx, vrw, ns, newSch, durable.IndexFromProllyMap(newRows), indexes, autoInc)
+	rekeyed, err := doltdb.NewTable(ctx, vrw, ns, rekeyedSch, durable.IndexFromProllyMap(targetMap), indexes, autoInc)
 	if err != nil {
 		return nil, false, err
 	}
 	return rekeyed, true, nil
 }
 
-// fieldSource is where a field of a rekeyed tuple comes from: a field of the old key or of the old value.
-type fieldSource struct {
-	fromKey bool
-	idx     int
-	desc    *val.TupleDesc
+// rekeyPlan returns a RekeyPlan for |src| and |target| in merge.
+//
+// TODO(#12741, #12742): allow virtual columns once merge handles them.
+func rekeyPlan(src, target schema.Schema) (schema.RekeyPlan, bool, error) {
+	if src.GetAllCols().StoredSize() != src.GetAllCols().Size() {
+		return schema.RekeyPlan{}, false, nil
+	}
+	return schema.NewRekeyPlan(src, target)
 }
 
-func (s fieldSource) get(k, v val.Tuple) []byte {
-	if s.fromKey {
-		return s.desc.GetField(s.idx, k)
+// rekeyMap rebuilds |srcMap| under |targetSch|'s primary key using |rrk|.
+//
+// A primary-key map cannot store a NULL key or two rows under the same key, so
+// every ancestor row must have a unique, non-NULL key for three-way merge to
+// diff against it.
+func rekeyMap(ctx context.Context, name doltdb.TableName, ns tree.NodeStore, rrk *durable.RowRekeyer, srcMap prolly.Map, targetSch schema.Schema) (prolly.Map, error) {
+	targetKD, targetVD := targetSch.GetMapDescriptors(ns)
+	m, err := prolly.NewMapFromTuples(ctx, ns, targetKD, targetVD)
+	if err != nil {
+		return prolly.Map{}, err
 	}
-	return s.desc.GetField(s.idx, v)
-}
-
-// fieldSources returns, for each column of |cols|, the field of |sch|'s tuples that holds it. It returns false when a
-// column is stored with a different encoding than |dest| needs.
-func fieldSources(sch schema.Schema, cols []schema.Column, oldKD, oldVD, dest *val.TupleDesc) ([]fieldSource, bool) {
-	oldVals := storedCols(sch.GetNonPKCols())
-	srcs := make([]fieldSource, len(cols))
-	for i, col := range cols {
-		var src fieldSource
-		if j, ok := sch.GetPKCols().TagToIdx[col.Tag]; ok {
-			src = fieldSource{fromKey: true, idx: j, desc: oldKD}
-		} else {
-			j := -1
-			for n, c := range oldVals {
-				if c.Tag == col.Tag {
-					j = n
-				}
-			}
-			if j < 0 {
-				return nil, false
-			}
-			src = fieldSource{idx: j, desc: oldVD}
-		}
-		if src.desc.Types[src.idx].Enc != dest.Types[i].Enc {
-			return nil, false
-		}
-		srcs[i] = src
+	mutMap := m.Mutate()
+	iter, err := srcMap.IterAll(ctx)
+	if err != nil {
+		return prolly.Map{}, err
 	}
-	return srcs, true
-}
-
-func storedCols(cc *schema.ColCollection) []schema.Column {
-	var cols []schema.Column
-	for _, col := range cc.GetColumns() {
-		if !col.Virtual {
-			cols = append(cols, col)
+	for {
+		srcKeyTuple, srcValTuple, err := iter.Next(ctx)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return prolly.Map{}, err
+		}
+		targetKeyTuple, err := rrk.KeyTuple(ctx, srcKeyTuple, srcValTuple)
+		if err != nil {
+			return prolly.Map{}, err
+		}
+		status, err := rrk.TargetKeyStatus(ctx, mutMap, targetKeyTuple)
+		if err != nil {
+			return prolly.Map{}, err
+		}
+		switch status {
+		case durable.RekeyStatusNullKey:
+			return prolly.Map{}, ErrRekeyedAncestorNullKey.New(name)
+		case durable.RekeyStatusDuplicateKey:
+			return prolly.Map{}, ErrRekeyedAncestorCollision.New(name)
+		}
+		targetValTuple, err := rrk.ValTuple(ctx, srcKeyTuple, srcValTuple)
+		if err != nil {
+			return prolly.Map{}, err
+		}
+		if err = mutMap.Put(ctx, targetKeyTuple, targetValTuple); err != nil {
+			return prolly.Map{}, err
 		}
 	}
-	return cols
+	return mutMap.Map(ctx)
 }
 
 func tableHasArtifacts(ctx context.Context, tbl *doltdb.Table) (bool, error) {

@@ -127,35 +127,45 @@ func writeFbCommitParentClosure(ctx context.Context, cs chunks.ChunkStore, vrw t
 		// We write an empty hash for parent-less commits of height 1.
 		return hash.Hash{}, nil
 	}
-	// Fetch the parent closures of our parents.
+	// Fetch the parent closures of our parents. A parent of height 1 has an
+	// empty closure address; any other closure must be present.
 	addrs := make([]hash.Hash, len(parents))
+	var fetch hash.HashSlice
 	for i := range parents {
 		addrs[i] = hash.New(parents[i].ParentClosureBytes())
+		if !addrs[i].IsEmpty() {
+			fetch = append(fetch, addrs[i])
+		}
 	}
-	vs, err := vrw.ReadManyValues(ctx, addrs)
+	vs, err := vrw.ReadManyValues(ctx, fetch)
 	if err != nil {
 		return hash.Hash{}, fmt.Errorf("writeCommitParentClosure: ReadManyValues: %w", err)
 	}
 	// Load them as ProllyTrees.
 	closures := make([]prolly.CommitClosure, len(parents))
 	for i := range addrs {
-		if !types.IsNull(vs[i]) {
-			node, fileId, err := tree.NodeFromBytesWithHash(vs[i].(types.SerialMessage), addrs[i])
-			if err != nil {
-				return hash.Hash{}, err
-			}
-			if fileId != serial.CommitClosureFileID {
-				return hash.Hash{}, fmt.Errorf("unexpected file ID for commit closure, expected %s, found %s", serial.CommitClosureFileID, fileId)
-			}
-			closures[i], err = prolly.NewCommitClosure(node, ns)
-			if err != nil {
-				return hash.Hash{}, err
-			}
-		} else {
+		if addrs[i].IsEmpty() {
 			closures[i], err = prolly.NewEmptyCommitClosure(ns)
 			if err != nil {
 				return hash.Hash{}, err
 			}
+			continue
+		}
+		v := vs[0]
+		vs = vs[1:]
+		if types.IsNull(v) {
+			return hash.Hash{}, fmt.Errorf("internal error or data loss: dangling commit parent closure for addr %s for parent commit %s", addrs[i].String(), parentAddrs[i].String())
+		}
+		node, fileId, err := tree.NodeFromBytesWithHash(v.(types.SerialMessage), addrs[i])
+		if err != nil {
+			return hash.Hash{}, err
+		}
+		if fileId != serial.CommitClosureFileID {
+			return hash.Hash{}, fmt.Errorf("unexpected file ID for commit closure, expected %s, found %s", serial.CommitClosureFileID, fileId)
+		}
+		closures[i], err = prolly.NewCommitClosure(node, ns)
+		if err != nil {
+			return hash.Hash{}, err
 		}
 	}
 	// Add all the missing entries from [1, ...) maps to the 0th map.

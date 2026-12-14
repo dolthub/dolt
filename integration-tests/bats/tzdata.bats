@@ -10,6 +10,7 @@ TEST_IMAGE="$TEST_NAME:bookworm-slim"
 
 setup_file() {
     skip_if_remote
+    skiponwindows "GitHub's Windows runners cannot run the Linux containers these tests build"
 
     # Docker isn't available on GitHub's macOS runners
     if [ "$IS_MAC" = true ]; then

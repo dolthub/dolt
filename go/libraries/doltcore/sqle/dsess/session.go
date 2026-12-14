@@ -101,6 +101,9 @@ type DoltSession struct {
 	username              string
 	notices               []any // This is used by Doltgres to store notices. This is not used by Dolt.
 	branchActivityTracker *doltdb.BranchActivityTracker
+
+	// writePrivilegeChecker is consulted by CheckWritePrivilege. Nil allows every caller.
+	writePrivilegeChecker WritePrivilegeChecker
 }
 
 // GetSessionVariable consults DoltgreSQL's scoped PostgreSQL settings when
@@ -224,7 +227,8 @@ func NewDetachedSession(
 }
 
 // NewDetachedSessionWithVariables constructs a detached session against the
-// supplied engine bundle before Dolt session initialization runs.
+// supplied engine bundle before Dolt session initialization runs. It has no
+// WritePrivilegeChecker.
 func NewDetachedSessionWithVariables(
 	pro DoltDatabaseProvider,
 	conf config.ReadWriteConfig,
@@ -244,11 +248,13 @@ func NewDetachedSessionWithVariables(
 		writeSessProv,
 		gcSafepointController,
 		branchActivityTracker,
+		nil,
 	)
 }
 
 // NewDoltSession creates a DoltSession object from a standard sql.Session and 0 or more Database objects.
 // sqlSess may be any *sql.BaseSession; callers with no per-connection session should use NewDetachedSessionWithVariables.
+// writePrivilegeChecker is consulted by CheckWritePrivilege; nil allows every caller.
 func NewDoltSession(
 	sqlSess *sql.BaseSession,
 	pro DoltDatabaseProvider,
@@ -258,6 +264,7 @@ func NewDoltSession(
 	writeSessProv WriteSessFunc,
 	gcSafepointController *gcctx.GCSafepointController,
 	branchActivityTracker *doltdb.BranchActivityTracker,
+	writePrivilegeChecker WritePrivilegeChecker,
 ) (*DoltSession, error) {
 	if sqlSess == nil || sqlSess.EngineVariables() == nil {
 		return nil, errors.New("Dolt session requires an engine variable bundle")
@@ -283,6 +290,7 @@ func NewDoltSession(
 		writeSessProv:         writeSessProv,
 		gcSafepointController: gcSafepointController,
 		branchActivityTracker: branchActivityTracker,
+		writePrivilegeChecker: writePrivilegeChecker,
 	}
 
 	return sess, nil
@@ -291,6 +299,11 @@ func NewDoltSession(
 // Provider returns the RevisionDatabaseProvider for this session.
 func (d *DoltSession) Provider() DoltDatabaseProvider {
 	return d.provider
+}
+
+// BranchOps returns the BranchOps through which this session creates and deletes branches.
+func (d *DoltSession) BranchOps() *BranchOps {
+	return d.provider.BranchOps()
 }
 
 // GenericProvider returns the sql.MutableDatabaseProvider for this session. This allows access to the provider without
@@ -557,12 +570,6 @@ func (d *DoltSession) ClearNotices() {
 
 // StartTransaction refreshes the state of this session and starts a new transaction.
 func (d *DoltSession) StartTransaction(ctx *sql.Context, tCharacteristic sql.TransactionCharacteristic) (sql.Transaction, error) {
-	// TODO: this is only necessary to support filter-branch, which needs to set a root directly and not have the
-	//  session state altered when a transaction begins
-	if TransactionsDisabled(ctx) {
-		return DisabledTransaction{}, nil
-	}
-
 	// The new transaction replaces the current branch states, so it can't start while any has open table writers.
 	if err := d.checkNoOpenWriters(); err != nil {
 		return nil, err
@@ -695,7 +702,7 @@ func (d *DoltSession) CommitTransaction(ctx *sql.Context, tx sql.Transaction) er
 	}
 	dirties := d.dirtyWorkingSets()
 
-	if TransactionsDisabled(ctx) || len(dirties) == 0 {
+	if len(dirties) == 0 {
 		// Even without a batch to publish, a successful COMMIT ends the transaction.
 		// The engine clears transaction state only on COMMIT statements, but other kinds of statements that implicitly
 		// deal with transactions (e.g. merge) need this state clear here, so that they get a new transaction
@@ -788,7 +795,7 @@ func (d *DoltSession) doltCommitBranchStates(
 			return err
 		}
 
-		if err := branch_control.CheckAccessForBranch(ctx, branch.dbState.dbName, branch.head, branch_control.Permissions_Merge); err != nil {
+		if err := CheckMergeAccessForBranch(ctx, branch.dbState.dbName, branch.head); err != nil {
 			return err
 		}
 		var err error
@@ -806,6 +813,7 @@ func (d *DoltSession) doltCommitBranchStates(
 // A nil pending slice requests working-set-only updates. Otherwise, the |pending| slice must be the same length as
 // |states|. Each index in |pending| contains a pending commit corresponding to the branch state at the same index in
 // |states|, or nil if that branch state is a working-set only update.
+// Returns ErrDirtyWorkingSets if any branch state not in |states| has uncommitted changes.
 func (d *DoltSession) commitBranchStates(
 	ctx *sql.Context,
 	states []*branchState,
@@ -815,6 +823,7 @@ func (d *DoltSession) commitBranchStates(
 	if ctx.IsSubStatement() {
 		return nil, sql.ErrCommitNotAllowedInSubStatement.New()
 	}
+
 	dtx, ok := tx.(*DoltTransaction)
 	if !ok {
 		return nil, fmt.Errorf("expected a DoltTransaction")
@@ -822,6 +831,10 @@ func (d *DoltSession) commitBranchStates(
 
 	if len(states) != len(pending) && pending != nil {
 		return nil, fmt.Errorf("pending commits must be the same length as states")
+	}
+
+	if err := checkNoOtherDirtyBranches(d.DirtyBranches(), states); err != nil {
+		return nil, err
 	}
 
 	changes := make([]workingSetAndHead, len(states))
@@ -855,6 +868,25 @@ func (d *DoltSession) commitBranchStates(
 	ctx.SetTransaction(nil)
 	d.notifyDoltgresTransactionCommitted()
 	return commits, nil
+}
+
+// checkNoOtherDirtyBranches returns ErrDirtyWorkingSets if |dirty| contains any branch not represented in |states|.
+func checkNoOtherDirtyBranches(dirty []DirtyBranch, states []*branchState) error {
+	for _, d := range dirty {
+		found := false
+		for _, bs := range states {
+			if strings.EqualFold(bs.dbState.dbName, d.DbName) && strings.EqualFold(bs.head, d.Branch) {
+				found = true
+				break
+			}
+		}
+
+		if !found {
+			return ErrDirtyWorkingSets
+		}
+	}
+
+	return nil
 }
 
 func (d *DoltSession) validateDoltCommit(currDb string, dirtyBranchState *branchState) error {
@@ -986,19 +1018,13 @@ func (d *DoltSession) CommitWorkingSet(ctx *sql.Context, dbName string, tx sql.T
 		return err
 	}
 
-	for _, dirty := range d.dirtyWorkingSets() {
-		if dirty != state {
-			return ErrDirtyWorkingSets
-		}
-	}
-
 	_, err = d.commitBranchStates(ctx, []*branchState{state}, tx, nil)
 	return err
 }
 
 // DoltCommit commits the currently checked out working set, creating a new dolt commit with the properties given.
 // Clients should typically use CommitTransaction, which performs additional checks, instead of this method.
-// If there are multiple dirty working sets, this method returns ErrDirtyWorkingSets.
+// Only |dbName| may have pending changes, or ErrDirtyWorkingSets is returned.
 // Use DoltCommitMulti to commit multiple across multiple branches in one transaction.
 func (d *DoltSession) DoltCommit(
 	ctx *sql.Context,
@@ -1006,10 +1032,6 @@ func (d *DoltSession) DoltCommit(
 	tx sql.Transaction,
 	commit *doltdb.PendingCommit,
 ) (*doltdb.Commit, error) {
-	if len(d.dirtyWorkingSets()) > 1 {
-		return nil, ErrDirtyWorkingSets
-	}
-
 	commits, err := d.DoltCommitMulti(ctx, tx, []string{dbName}, []*doltdb.PendingCommit{commit})
 	if err != nil {
 		return nil, err
@@ -1022,9 +1044,7 @@ func (d *DoltSession) DoltCommit(
 // |dbNames| name the revision database names to commit (e.g. `mydb@branch1`)
 // |pending| contains the pending commit for each branch named, in the same order. A nil entry commits no dolt commit
 // for that branch, only a working set update.
-// This method does not enforce that all the branches named are dirty, or that no other dirty working sets exist.
-// Callers must choose the semantics of which branches they wish to commit, which of them will have corresponding
-// HEAD updates, and enforce their own business logic checks.
+// If any branch not named in |dbNames| has uncommitted changes, ErrDirtyWorkingSets is returned.
 func (d *DoltSession) DoltCommitMulti(
 	ctx *sql.Context,
 	tx sql.Transaction,
@@ -1295,10 +1315,6 @@ func (d *DoltSession) visitTempTableGCRoots(ctx context.Context, dbState *Databa
 // CreateSavepoint creates a new savepoint for this transaction with the name given. A previously created savepoint
 // with the same name will be overwritten.
 func (d *DoltSession) CreateSavepoint(ctx *sql.Context, tx sql.Transaction, savepointName string) error {
-	if TransactionsDisabled(ctx) {
-		return nil
-	}
-
 	dtx, ok := tx.(*DoltTransaction)
 	if !ok {
 		return fmt.Errorf("expected a DoltTransaction")
@@ -1356,10 +1372,6 @@ func (d *DoltSession) CreateSavepoint(ctx *sql.Context, tx sql.Transaction, save
 // RollbackToSavepoint sets this session's root to the one saved in the savepoint name. It's an error if no savepoint
 // with that name exists.
 func (d *DoltSession) RollbackToSavepoint(ctx *sql.Context, tx sql.Transaction, savepointName string) error {
-	if TransactionsDisabled(ctx) {
-		return nil
-	}
-
 	dtx, ok := tx.(*DoltTransaction)
 	if !ok {
 		return fmt.Errorf("expected a DoltTransaction")
@@ -1414,10 +1426,6 @@ func (d *DoltSession) RollbackToSavepoint(ctx *sql.Context, tx sql.Transaction, 
 // ReleaseSavepoint removes the savepoint name from the transaction. It's an error if no savepoint with that name
 // exists.
 func (d *DoltSession) ReleaseSavepoint(ctx *sql.Context, tx sql.Transaction, savepointName string) error {
-	if TransactionsDisabled(ctx) {
-		return nil
-	}
-
 	dtx, ok := tx.(*DoltTransaction)
 	if !ok {
 		return fmt.Errorf("expected a DoltTransaction")

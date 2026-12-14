@@ -216,6 +216,42 @@ teardown() {
     [[ ! "$output" =~ "feature" ]] || false
 }
 
+@test "replication: pulled branch deletions remove the entries for their names" {
+    cd repo1
+    dolt push remote1 feature
+    dolt sql -q "insert into dolt_branch_control values ('repo1', 'feature', 'olduser', '%', 'admin')"
+    dolt sql -q "insert into dolt_branch_control values ('repo1', 'feature', 'reader', '%', 'read')"
+    # Entries for patterns do not refer to any one branch, so they are kept
+    dolt sql -q "insert into dolt_branch_control values ('%', 'feature', 'anydb', '%', 'admin')"
+    # An entry for exactly one branch requires the branch to exist
+    run dolt sql -q "insert into dolt_branch_control values ('repo1', 'new\\_feature', 'olduser', '%', 'admin')"
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "has no branch" ]] || false
+
+    cd ..
+    dolt clone file://./rem1 repo2
+    cd repo2
+    dolt branch new_feature
+    dolt push origin new_feature
+    dolt push origin :feature
+
+    cd ../repo1
+    dolt config --local --add sqlserver.global.dolt_read_replica_remote remote1
+    dolt config --local --add sqlserver.global.dolt_replicate_all_heads 1
+    run dolt sql -q "select name from dolt_branches order by name" -r csv
+    [ "$status" -eq 0 ]
+    [ "${lines[1]}" = "main" ]
+    [ "${lines[2]}" = "new_feature" ]
+    [ "${#lines[@]}" -eq 3 ]
+
+    run dolt sql -q "select * from dolt_branch_control where branch like '%feature' order by user" -r csv
+    [ "$status" -eq 0 ]
+    [ "${lines[1]}" = "%,feature,anydb,%,admin" ]
+    [ "${#lines[@]}" -eq 2 ]
+
+    dolt sql -q "insert into dolt_branch_control values ('repo1', 'new\\_feature', 'olduser', '%', 'admin')"
+}
+
 # Asserts that when a branch is deleted and a tag is created and they have the same name,
 # the replica is able to correctly apply both changes.
 @test "replication: pull branch delete and tag create with same name on read" {

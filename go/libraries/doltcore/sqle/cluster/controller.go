@@ -766,7 +766,7 @@ func (c *Controller) GetClusterStatus() []clusterdb.ReplicaStatus {
 	c.mu.Unlock()
 	ret := make([]clusterdb.ReplicaStatus, len(commithooks))
 	for i, c := range commithooks {
-		lag, lastUpdate, currentErrorStr := c.status()
+		lag, lastUpdate, lastContact, currentErrorStr := c.status()
 		ret[i] = clusterdb.ReplicaStatus{
 			Database:       c.dbname,
 			Remote:         c.remotename,
@@ -774,6 +774,7 @@ func (c *Controller) GetClusterStatus() []clusterdb.ReplicaStatus {
 			Epoch:          epoch,
 			ReplicationLag: lag,
 			LastUpdate:     lastUpdate,
+			LastContact:    lastContact,
 			CurrentError:   currentErrorStr,
 		}
 	}
@@ -1415,8 +1416,11 @@ func (c *Controller) replicationServiceDialOptions() []grpc.DialOption {
 
 	ret = append(ret, grpc.WithPerRPCCredentials(c.grpcCreds))
 
-	// Use the failure-driven re-resolving load-balancing policy.
+	// Use the failure-driven re-resolving load-balancing policy. Do not
+	// look up a service config in DNS: one found there would replace this
+	// default, and the lookup slows every name resolution.
 	ret = append(ret, grpc.WithDefaultServiceConfig(grpcreresolve.ServiceConfigJSON))
+	ret = append(ret, grpc.WithDisableServiceConfig())
 
 	return ret
 }

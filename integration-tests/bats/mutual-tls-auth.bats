@@ -419,7 +419,7 @@ EOF
 
   run mysql --ssl-mode DISABLED -uuser1 --protocol TCP --port $PORT -e "SELECT 123;"
   [ "$status" -ne 0 ]
-  [[ "$output" =~ "UNAVAILABLE" ]] || false
+  [[ "$output" =~ "ERROR 3159 (HY000): Connections using insecure transport are prohibited" ]] || false
 }
 
 # bats test_tags=no_lambda

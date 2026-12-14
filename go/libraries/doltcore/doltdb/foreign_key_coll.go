@@ -992,3 +992,63 @@ func (fkc *ForeignKeyCollection) ColumnHasFkRelationship(tag uint64) (ForeignKey
 
 	return ForeignKey{}, false
 }
+
+// ReplaceColumnTags returns a copy of this collection with foreign key column
+// tags on |tableName| replaced according to |mapping| (old tag to new tag),
+// and reports whether any key changed.
+//
+// Foreign keys store column tags for both the child table and the referenced
+// parent table, so both sides must be updated (including self-referential keys)
+// to prevent commit-time schema validation failures.
+//
+// Unresolved foreign keys are skipped because they lack resolved column tags.
+func (fkc *ForeignKeyCollection) ReplaceColumnTags(tableName TableName, mapping map[uint64]uint64) (*ForeignKeyCollection, bool) {
+	if len(mapping) == 0 {
+		return fkc, false
+	}
+
+	target := tableName.FoldCase()
+	declared, referenced := fkc.KeysForTable(tableName)
+	seen := make(map[foreignKeyID]struct{}, len(declared)+len(referenced))
+	var cloned *ForeignKeyCollection
+
+	for _, fk := range slices.Concat(declared, referenced) {
+		if !fk.IsResolved() {
+			continue
+		}
+		id := idOf(fk)
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+
+		updated := fk
+		var changed bool
+		if fk.TableName.FoldCase() == target {
+			replaced := schema.ReplaceTags(fk.TableColumns, mapping)
+			if !slices.Equal(replaced, fk.TableColumns) {
+				updated.TableColumns = replaced
+				changed = true
+			}
+		}
+		if fk.ReferencedTableName.FoldCase() == target {
+			replaced := schema.ReplaceTags(fk.ReferencedTableColumns, mapping)
+			if !slices.Equal(replaced, fk.ReferencedTableColumns) {
+				updated.ReferencedTableColumns = replaced
+				changed = true
+			}
+		}
+		if !changed {
+			continue
+		}
+		if cloned == nil {
+			cloned = fkc.clone()
+		}
+		cloned.put(id, updated)
+	}
+
+	if cloned == nil {
+		return fkc, false
+	}
+	return cloned, true
+}
