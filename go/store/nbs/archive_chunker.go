@@ -21,17 +21,15 @@ import (
 	"github.com/dolthub/dolt/go/store/hash"
 )
 
-// DecompBundle pairs a zstd decompression dictionary with its raw bytes and
-// content hash. Readers use it to decompress chunks and copy dictionaries
-// between archives without decompressing them again.
+// DecompBundle pairs a [gozstd.DDict] with its uncompressed dictionary bytes
+// and content hash. Keeping rawDictionary avoids re-decompressing the
+// dictionary when copying it to another archive.
 type DecompBundle struct {
-	// dDict is the compiled zstd decompression dictionary.
+	// dDict is the compiled decompression dictionary.
 	dDict *gozstd.DDict
-	// rawDictionary holds the uncompressed dictionary bytes for copying into
-	// another archive.
+	// rawDictionary holds the uncompressed dictionary bytes.
 	rawDictionary *[]byte
-	// contentKey is the content hash of rawDictionary used to deduplicate
-	// dictionaries across archives.
+	// contentKey is the [hash.Hash] of rawDictionary.
 	contentKey hash.Hash
 }
 

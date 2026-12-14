@@ -62,8 +62,8 @@ type CompressedChunk struct {
 	ghost bool
 }
 
-// clone returns a copy of |cmp| backed by a right-sized byte slice so retaining
-// the chunk does not pin a larger read buffer in memory.
+// clone returns a CompressedChunk whose FullCompressedChunk and CompressedData
+// reside in a newly allocated slice of exact length.
 func (cmp CompressedChunk) clone() CompressedChunk {
 	if len(cmp.FullCompressedChunk) == 0 {
 		return cmp
