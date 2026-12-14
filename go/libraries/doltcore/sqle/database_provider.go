@@ -945,12 +945,7 @@ func (p *DoltDatabaseProvider) createDatabase(ctx *sql.Context, name string, col
 }
 
 func validateDBName(dbName string) error {
-	for _, delimiter := range doltdb.DBRevisionDelimiters {
-		if strings.Contains(dbName, delimiter) {
-			return sql.ErrWrongDBName.New(dbName)
-		}
-	}
-	return nil
+	return doltdb.ValidateNewDatabaseName(dbName)
 }
 
 type InitDatabaseHook func(ctx *sql.Context, pro *DoltDatabaseProvider, name string, env *env.DoltEnv, db dsess.SqlDatabase) error
@@ -1036,6 +1031,10 @@ func (p *DoltDatabaseProvider) CloneDatabaseFromRemote(
 	depth int,
 	remoteParams map[string]string,
 ) (err error) {
+	// |dbName| is the directory the clone is written to, so it must be a valid name before anything touches disk.
+	if err := validateDBName(dbName); err != nil {
+		return err
+	}
 	if err := p.reserveCreatingDatabase(dbName); err != nil {
 		return err
 	}

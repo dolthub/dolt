@@ -367,6 +367,52 @@ var DoltBackupProcedureScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		// A database name is also a directory, so these must fail before anything touches disk. --force is only used
+		// with names that do not exist, so that a regression cannot delete anything.
+		Name: "dolt_clone and dolt_backup restore reject invalid database names",
+		SetUpScript: []string{
+			fmt.Sprintf("call dolt_backup('sync-url', '%s');", fileUrl("dolt_backup_names")),
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          fmt.Sprintf(`call dolt_clone('%s', 'my\\db');`, fileUrl("dolt_clone_names_src")),
+				ExpectedErrStr: `Incorrect database name 'my\db'`,
+			},
+			{
+				Query:       fmt.Sprintf("call dolt_clone('%s', '..');", fileUrl("dolt_clone_names_src")),
+				ExpectedErr: sql.ErrWrongDBName,
+			},
+			{
+				Query:       fmt.Sprintf("call dolt_clone('%s', '.');", fileUrl("dolt_clone_names_src")),
+				ExpectedErr: sql.ErrWrongDBName,
+			},
+			{
+				Query:       fmt.Sprintf("call dolt_clone('%s', '../dolt_clone_names_dest');", fileUrl("dolt_clone_names_src")),
+				ExpectedErr: sql.ErrWrongDBName,
+			},
+			{
+				Query:       fmt.Sprintf("call dolt_clone('%s', '%s');", fileUrl("dolt_clone_names_src"), filepath.ToSlash(filepath.Join(os.TempDir(), "dolt_clone_names_dest"))),
+				ExpectedErr: sql.ErrWrongDBName,
+			},
+			{
+				Query:       fmt.Sprintf("call dolt_backup('restore', '%s', '..');", fileUrl("dolt_backup_names")),
+				ExpectedErr: sql.ErrWrongDBName,
+			},
+			{
+				Query:       fmt.Sprintf(`call dolt_backup('restore', '%s', '..\\dolt_restore_names_dest', '--force');`, fileUrl("dolt_backup_names")),
+				ExpectedErr: sql.ErrWrongDBName,
+			},
+			{
+				Query:       fmt.Sprintf("call dolt_backup('restore', '%s', '%s', '--force');", fileUrl("dolt_backup_names"), filepath.ToSlash(filepath.Join(os.TempDir(), "dolt_restore_names_dest"))),
+				ExpectedErr: sql.ErrWrongDBName,
+			},
+			{
+				Query:    fmt.Sprintf("call dolt_backup('restore', '%s', 'restored_ok');", fileUrl("dolt_backup_names")),
+				Expected: []sql.Row{{0}},
+			},
+		},
+	},
+	{
 		Name: "dolt_backup error",
 		Assertions: []queries.ScriptTestAssertion{
 			{
