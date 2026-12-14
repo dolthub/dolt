@@ -16,6 +16,7 @@ package sqlfmt
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/dolthub/go-mysql-server/sql"
@@ -134,7 +135,9 @@ func generateNonCreateNonDropTableSqlSchemaDiff(ctx *sql.Context, formatter sql.
 			if cd.Old.Name != cd.New.Name {
 				ddlStatements = append(ddlStatements, AlterTableRenameColStmt(formatter, td.ToName.Name, cd.Old.Name, cd.New.Name))
 			}
-			if !cd.Old.TypeInfo.Equals(cd.New.TypeInfo) {
+			if !cd.Old.TypeInfo.Equals(cd.New.TypeInfo) ||
+				cd.Old.AutoIncrement != cd.New.AutoIncrement ||
+				cd.Old.Comment != cd.New.Comment {
 				ddlStatements = append(ddlStatements, AlterTableModifyColStmt(formatter, td.ToName.Name,
 					GenerateCreateTableColumnDefinition(ctx, formatter, *cd.New, sql.CollationID(td.ToSch.GetCollation()))))
 			}
@@ -142,7 +145,7 @@ func generateNonCreateNonDropTableSqlSchemaDiff(ctx *sql.Context, formatter sql.
 	}
 
 	// Print changes between a primary key set change. It contains an ALTER TABLE DROP and an ALTER TABLE ADD
-	if !schema.ColCollsAreEqual(fromSch.GetPKCols(), toSch.GetPKCols()) {
+	if !slices.Equal(fromSch.GetPKCols().GetColumnNames(), toSch.GetPKCols().GetColumnNames()) {
 		ddlStatements = append(ddlStatements, AlterTableDropPks(formatter, td.ToName.Name))
 		if toSch.GetPKCols().Size() > 0 {
 			ddlStatements = append(ddlStatements, AlterTableAddPrimaryKeys(formatter, td.ToName.Name, toSch.GetPKCols().GetColumnNames()))
