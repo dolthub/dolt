@@ -21,15 +21,13 @@ import (
 	"github.com/dolthub/dolt/go/store/hash"
 )
 
-// DecompBundle pairs a [gozstd.DDict] with its uncompressed dictionary bytes
-// and [hash.Hash], because [gozstd.DDict] does not expose its underlying bytes.
+// DecompBundle is a bundle of a dictionary and its raw bytes. This is necessary because we sometimes need to copy
+// the raw dictionary from one archive to another. The C interface around zStd objects doesn't give us a way to
+// get the raw dictionary bytes, so we'll use this struct as the primary interface to pass around dictionaries.
 type DecompBundle struct {
-	// dDict is the compiled decompression dictionary.
-	dDict *gozstd.DDict
-	// rawDictionary holds the uncompressed dictionary bytes.
+	dDict         *gozstd.DDict
 	rawDictionary *[]byte
-	// contentKey is the [hash.Hash] of rawDictionary.
-	contentKey hash.Hash
+	contentKey    hash.Hash
 }
 
 // NewDecompBundle creates a new DecompBundle from a zStd compressed dictionary. The input should be the same
