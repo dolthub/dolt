@@ -194,3 +194,44 @@ func TestAdaptiveValue_OutOfBandAddr(t *testing.T) {
 		assert.False(t, addr.IsEmpty())
 	})
 }
+
+type bufferedMockValueStore struct {
+	mockValueStore
+	data              []byte
+	readBytesIntoCall int
+}
+
+func (m *bufferedMockValueStore) ReadBytesInto(_ context.Context, _ hash.Hash, buf *sql.ByteBuffer) ([]byte, error) {
+	m.readBytesIntoCall++
+	dst := buf.Reserve(len(m.data))
+	copy(dst, m.data)
+	return dst, nil
+}
+
+func TestWrappersUnwrapBytesIntoDoesNotCacheTemporaryBuffer(t *testing.T) {
+	ctx := context.Background()
+	payload := []byte("large out-of-band payload")
+	addr := hash.Of(payload)
+	vs := &bufferedMockValueStore{data: payload}
+
+	buf := sql.NewByteBuffer(1024)
+	ts := NewTextStorage(addr, vs)
+	got, err := ts.UnwrapBytesInto(ctx, buf)
+	require.NoError(t, err)
+	require.Equal(t, payload, got)
+	require.Equal(t, 1, vs.readBytesIntoCall)
+	require.Nil(t, ts.Buf, "UnwrapBytesInto must not cache temporary ByteBuffer slices on ImmutableValue.Buf")
+
+	// When Buf is already populated, UnwrapBytesInto returns it without re-reading storage.
+	ts.Buf = []byte("cached")
+	gotCached, err := ts.UnwrapBytesInto(ctx, buf)
+	require.NoError(t, err)
+	require.Equal(t, []byte("cached"), gotCached)
+	require.Equal(t, 1, vs.readBytesIntoCall)
+
+	ba := NewByteArray(addr, vs)
+	gotBytes, err := ba.UnwrapBytesInto(ctx, buf)
+	require.NoError(t, err)
+	require.Equal(t, payload, gotBytes)
+	require.Nil(t, ba.Buf)
+}

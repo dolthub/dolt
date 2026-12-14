@@ -51,6 +51,12 @@ type PriorBytesWriter interface {
 	WriteBytesReusing(ctx context.Context, val []byte, prior hash.Hash) (hash.Hash, error)
 }
 
+// BufferedValueReader is an optional interface implemented by ValueStores that
+// can materialize multi-chunk values into a reusable sql.ByteBuffer.
+type BufferedValueReader interface {
+	ReadBytesInto(ctx context.Context, h hash.Hash, buf *sql.ByteBuffer) ([]byte, error)
+}
+
 // ImmutableValue represents a content-addressed value stored in a ValueStore.
 // The contents are loaded lazily and stored in |Buf|
 type ImmutableValue struct {
@@ -78,6 +84,26 @@ func (t *ImmutableValue) GetBytes(ctx context.Context) ([]byte, error) {
 	return t.Buf, nil
 }
 
+// getBytesInto returns the value's bytes, reading multi-chunk values into |buf|
+// when supported without caching the temporary slice on |t.Buf|.
+func (t *ImmutableValue) getBytesInto(ctx context.Context, buf *sql.ByteBuffer) ([]byte, error) {
+	if t.Buf != nil {
+		return t.Buf, nil
+	}
+
+	if t.Addr.IsEmpty() {
+		return []byte{}, nil
+	}
+
+	if buf != nil {
+		if br, ok := t.vs.(BufferedValueReader); ok {
+			return br.ReadBytesInto(ctx, t.Addr, buf)
+		}
+	}
+
+	return t.GetBytes(ctx)
+}
+
 // TextStorage is a sql.AnyWrapper to wrap large string values stored out of band.
 type TextStorage struct {
 	ImmutableValue
@@ -85,6 +111,7 @@ type TextStorage struct {
 }
 
 var _ sql.StringWrapper = &TextStorage{}
+var _ sql.BufferedBytesUnwrapper = &TextStorage{}
 
 // NewTextStorage creates a new TextStorage with the given content address and ValueStore.
 func NewTextStorage(addr hash.Hash, vs ValueStore) *TextStorage {
@@ -111,6 +138,11 @@ func (t *TextStorage) Unwrap(ctx context.Context) (string, error) {
 		return "", err
 	}
 	return *(*string)(unsafe.Pointer(&buf)), nil
+}
+
+// UnwrapBytesInto implements sql.BufferedBytesUnwrapper.
+func (t *TextStorage) UnwrapBytesInto(ctx context.Context, buf *sql.ByteBuffer) ([]byte, error) {
+	return t.getBytesInto(ctx, buf)
 }
 
 // UnwrapAny implements sql.AnyWrapper by unwrapping to a string.
@@ -165,6 +197,7 @@ type ByteArray struct {
 }
 
 var _ sql.BytesWrapper = &ByteArray{}
+var _ sql.BufferedBytesUnwrapper = &ByteArray{}
 
 // NewByteArray creates a new ByteArray with the given content address and ValueStore.
 func NewByteArray(addr hash.Hash, vs ValueStore) *ByteArray {
@@ -209,6 +242,11 @@ func (b *ByteArray) UnwrapAny(ctx context.Context) (interface{}, error) {
 // Unwrap implements sql.BytesWrapper
 func (b *ByteArray) Unwrap(ctx context.Context) ([]byte, error) {
 	return b.GetBytes(ctx)
+}
+
+// UnwrapBytesInto implements sql.BufferedBytesUnwrapper.
+func (b *ByteArray) UnwrapBytesInto(ctx context.Context, buf *sql.ByteBuffer) ([]byte, error) {
+	return b.getBytesInto(ctx, buf)
 }
 
 // ToString implements sql.AnyWrapper by loading the bytes from storage and converting to a string.
@@ -256,6 +294,7 @@ type GeometryStorage struct {
 }
 
 var _ sql.AnyWrapper = &GeometryStorage{}
+var _ sql.BufferedBytesUnwrapper = &GeometryStorage{}
 
 // NewGeometryStorageOutOfBand creates a GeometryStorage that lazily loads bytes from a content-addressed store.
 func NewGeometryStorageOutOfBand(addr hash.Hash, vs ValueStore, maxByteLength int64) *GeometryStorage {
@@ -268,6 +307,11 @@ func NewGeometryStorageOutOfBand(addr hash.Hash, vs ValueStore, maxByteLength in
 // Unwrap implements sql.Wrapper by loading the bytes from storage and returning them.
 func (g *GeometryStorage) Unwrap(ctx context.Context) (result []byte, err error) {
 	return g.GetSerializedBytes(ctx)
+}
+
+// UnwrapBytesInto implements sql.BufferedBytesUnwrapper.
+func (g *GeometryStorage) UnwrapBytesInto(ctx context.Context, buf *sql.ByteBuffer) ([]byte, error) {
+	return g.outOfBand.getBytesInto(ctx, buf)
 }
 
 // GetSerializedBytes returns the raw serialized geometry bytes, loading from storage if necessary.
@@ -334,6 +378,7 @@ type JsonAdaptiveStorage struct {
 var _ sql.JSONWrapper = &JsonAdaptiveStorage{}
 var _ sql.AnyWrapper = &JsonAdaptiveStorage{}
 var _ types.JSONBytes = &JsonAdaptiveStorage{}
+var _ sql.BufferedBytesUnwrapper = &JsonAdaptiveStorage{}
 
 // NewJsonStorageOutOfBand creates a JsonAdaptiveStorage that lazily loads bytes from a content-addressed store.
 func NewJsonStorageOutOfBand(addr hash.Hash, vs ValueStore, maxByteLength int64) *JsonAdaptiveStorage {
@@ -416,6 +461,11 @@ func (j *JsonAdaptiveStorage) SameContentAddress(other interface{}) bool {
 // Unwrap implements sql.JSONWrapper by loading the bytes and returning them.
 func (j *JsonAdaptiveStorage) Unwrap(ctx context.Context) (result []byte, err error) {
 	return j.GetBytes(ctx)
+}
+
+// UnwrapBytesInto implements sql.BufferedBytesUnwrapper.
+func (j *JsonAdaptiveStorage) UnwrapBytesInto(ctx context.Context, buf *sql.ByteBuffer) ([]byte, error) {
+	return j.outOfBand.getBytesInto(ctx, buf)
 }
 
 // deserializeGeometryBytes converts raw serialized bytes into a types.GeometryValue.

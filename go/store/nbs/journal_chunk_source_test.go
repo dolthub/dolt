@@ -150,3 +150,37 @@ func TestJournalGetManyCompressedAfterClose(t *testing.T) {
 	require.ErrorIs(t, err, errJournalWriterClosed)
 	require.NoError(t, eg.Wait())
 }
+
+func TestJournalChunkSourceGetPooled(t *testing.T) {
+	ctx := context.Background()
+	j := newTestJournalWriter(t, newTestFilePath(t))
+	defer func() {
+		require.NoError(t, j.Close())
+	}()
+
+	data := randomCompressedChunks(32)
+	for _, cc := range data {
+		require.NoError(t, j.writeCompressedChunk(ctx, dherrors.FatalBehaviorError, cc))
+	}
+
+	source := journalChunkSource{journal: j}
+	var eg errgroup.Group
+	for g := 0; g < 4; g++ {
+		eg.Go(func() error {
+			for h, cc := range data {
+				expected, err := cc.ToChunk()
+				if err != nil {
+					return err
+				}
+				got, gcb, err := source.get(ctx, h, nil, &Stats{})
+				if err != nil {
+					return err
+				}
+				require.Equal(t, gcBehavior_Continue, gcb)
+				require.Equal(t, expected.Data(), got)
+			}
+			return nil
+		})
+	}
+	require.NoError(t, eg.Wait())
+}

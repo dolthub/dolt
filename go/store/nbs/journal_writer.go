@@ -471,6 +471,33 @@ func (wr *journalWriter) getCompressedChunk(h hash.Hash) (CompressedChunk, error
 	return NewCompressedChunk(hash.Hash(h), buf)
 }
 
+// getCompressedChunkPooled reads the CompressedChunk with addr |h| into a
+// pooled temporary buffer. The caller must release |pooledBuf| via
+// putCompressedReadBuf after decompressing and must not retain |CompressedChunk|
+// beyond that point.
+func (wr *journalWriter) getCompressedChunkPooled(h hash.Hash) (CompressedChunk, *[]byte, error) {
+	wr.lock.RLock()
+	defer wr.lock.RUnlock()
+	r, ok := wr.ranges.get(h)
+	if !ok {
+		return CompressedChunk{}, nil, nil
+	}
+
+	buf, pooledBuf := getCompressedReadBuf(int(r.Length))
+	if _, err := wr.readAt(buf, int64(r.Offset)); err != nil {
+		putCompressedReadBuf(pooledBuf)
+		return CompressedChunk{}, nil, err
+	}
+
+	cc, err := NewCompressedChunk(h, buf)
+	if err != nil {
+		putCompressedReadBuf(pooledBuf)
+		return CompressedChunk{}, nil, err
+	}
+
+	return cc, pooledBuf, nil
+}
+
 // getCompressedChunk reads the CompressedChunks with addr |h|.
 func (wr *journalWriter) getCompressedChunkAtRange(r Range, h hash.Hash) (CompressedChunk, error) {
 	buf := make([]byte, r.Length)

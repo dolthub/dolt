@@ -202,7 +202,10 @@ func (v AdaptiveValue) convertToByteArray(ctx context.Context, vs ValueStore, bu
 	if err != nil {
 		return nil, err
 	}
-	return NewByteArray(addr, vs).WithMaxByteLength(length), nil
+	return &ByteArray{
+		ImmutableValue: NewImmutableValue(addr, vs),
+		maxByteLength:  length,
+	}, nil
 }
 
 func (v AdaptiveValue) convertToTextStorage(ctx context.Context, vs ValueStore, buf []byte) (*TextStorage, error) {
@@ -215,7 +218,10 @@ func (v AdaptiveValue) convertToTextStorage(ctx context.Context, vs ValueStore, 
 	if err != nil {
 		return nil, err
 	}
-	return NewTextStorage(addr, vs).WithMaxByteLength(length), nil
+	return &TextStorage{
+		ImmutableValue: NewImmutableValue(addr, vs),
+		maxByteLength:  length,
+	}, nil
 }
 
 func (v AdaptiveValue) convertToGeometryStorage(ctx context.Context, vs ValueStore) (*GeometryStorage, error) {

@@ -347,18 +347,14 @@ func (v *nodeStoreValidator) ChunkFileID(ctx context.Context, ref hash.Hash) (st
 }
 
 func (v *nodeStoreValidator) ReadBytes(ctx context.Context, h hash.Hash) (result []byte, err error) {
-	n, err := v.ns.Read(ctx, h)
-	if err != nil {
-		return nil, err
-	}
+	return v.ReadBytesInto(ctx, h, nil)
+}
 
-	err = WalkNodes(ctx, n, v, func(ctx context.Context, n *Node) error {
-		if n.IsLeaf() {
-			result = append(result, n.GetValue(0)...)
-		}
-		return nil
-	})
-	return result, err
+func (v *nodeStoreValidator) ReadBytesInto(ctx context.Context, h hash.Hash, buf *sql.ByteBuffer) ([]byte, error) {
+	if br, ok := v.ns.(val.BufferedValueReader); ok {
+		return br.ReadBytesInto(ctx, h, buf)
+	}
+	return v.ns.ReadBytes(ctx, h)
 }
 
 func (v *nodeStoreValidator) WriteBytes(ctx context.Context, val []byte) (hash.Hash, error) {
