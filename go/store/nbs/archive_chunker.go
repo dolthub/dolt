@@ -22,8 +22,7 @@ import (
 )
 
 // DecompBundle pairs a [gozstd.DDict] with its uncompressed dictionary bytes
-// and content hash. Keeping rawDictionary avoids re-decompressing the
-// dictionary when copying it to another archive.
+// and [hash.Hash], because [gozstd.DDict] does not expose its underlying bytes.
 type DecompBundle struct {
 	// dDict is the compiled decompression dictionary.
 	dDict *gozstd.DDict
