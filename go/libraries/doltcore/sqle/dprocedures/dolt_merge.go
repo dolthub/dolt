@@ -421,6 +421,9 @@ func executeFFMerge(ctx *sql.Context, dbName string, squash bool, ws *doltdb.Wor
 	if err != nil {
 		return ws, err
 	}
+	if err = sess.MergeGlobals(ctx, dbName, workingRoot); err != nil {
+		return ws, err
+	}
 
 	// We only fully commit our transaction when we are not squashing.
 	if !squash {
@@ -616,6 +619,9 @@ func mergeRootToWorking(
 
 	err = dSess.SetWorkingSet(ctx, dbName, ws)
 	if err != nil {
+		return nil, err
+	}
+	if err = dSess.MergeGlobals(ctx, dbName, working); err != nil {
 		return nil, err
 	}
 
