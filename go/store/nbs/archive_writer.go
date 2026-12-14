@@ -511,14 +511,19 @@ func (aw *archiveWriter) getChunkDataLength() (uint64, error) {
 }
 
 type ArchiveStreamWriter struct {
-	writer  *archiveWriter
+	// writer writes byte spans, index, metadata, and footer to the output sink.
+	writer *archiveWriter
+	// dictMap maps each written dictionary's content hash to its byte-span ID.
 	dictMap map[hash.Hash]uint32
-	// snappyQueue is a queue of CompressedChunk that have been written, but not flushed to the archive.
-	// These are kept in memory until we have enough to create a compression dictionary for them (and subsequent
-	// snappy chunks). When this value is nil, the snappyDict must be set (they are exclusive)
+	// snappyQueue holds incoming snappy chunks until maxSamples arrive to train
+	// a compression dictionary. When nil, snappyDict and snappyDictID are set.
 	snappyQueue *[]CompressedChunk
-	snappyDict  *DecompBundle
-	chunkCount  int32
+	// snappyDict is the zstd compression dictionary trained from snappyQueue.
+	snappyDict *gozstd.CDict
+	// snappyDictID is the byte-span ID of snappyDict in writer.
+	snappyDictID uint32
+	// chunkCount is the number of chunks staged in writer.
+	chunkCount int32
 }
 
 // NewArchiveStreamWriter returns a writer that builds an archive table file
@@ -546,8 +551,11 @@ func (asw *ArchiveStreamWriter) Reader() (io.ReadCloser, error) {
 	return asw.writer.output.Reader()
 }
 
+// Finish flushes any queued snappy chunks, finalizes the archive index and
+// footer, and releases temporary dictionary and queue state.
 func (asw *ArchiveStreamWriter) Finish() (uint32, string, error) {
 	alreadyWritten := asw.writer.bytesWritten
+	defer asw.releaseSnappyDict()
 
 	if asw.snappyQueue != nil {
 		// There may be snappy chunks queued up because we didn't get enough to build a dictionary.
@@ -563,6 +571,7 @@ func (asw *ArchiveStreamWriter) Finish() (uint32, string, error) {
 				return 0, "", err
 			}
 		}
+		asw.snappyQueue = nil
 	}
 
 	// This will perform all the steps to construct an archive file.
@@ -612,13 +621,16 @@ func (asw *ArchiveStreamWriter) GetMD5() []byte {
 	return asw.writer.fullMD5[:]
 }
 
-// Cancel the inprogress write and remove the temp file backing it.
+// Cancel shuts down the in-progress write, releases temporary dictionary state,
+// and removes the backing temp file.
 //
 // The temp file is always removed, even if shutting down the sink fails. The
 // sink records the first error its background writer saw and returns it from
 // every subsequent call, so bailing out early here would leak the temp file
 // forever once any write had failed --- exactly when we can least afford it.
 func (asw *ArchiveStreamWriter) Cancel() error {
+	asw.snappyQueue = nil
+	asw.releaseSnappyDict()
 	return errors.Join(asw.writer.output.finish(), asw.Remove())
 }
 
@@ -665,22 +677,19 @@ func (asw *ArchiveStreamWriter) writeArchiveToChunker(chunker *ArchiveToChunker)
 		asw.dictMap[dictHash] = dictId
 	}
 
-	dataId, err := asw.writer.writeByteSpan(chunker.chunkData)
-	if err != nil {
-		return bytesWritten, err
-	}
-	bytesWritten += uint32(len(chunker.chunkData))
-	asw.chunkCount += 1
-	return bytesWritten, asw.writer.stageZStdChunk(chunker.Hash(), dictId, dataId)
+	written, err := asw.stageZStdBytes(chunker.Hash(), dictId, chunker.chunkData)
+	bytesWritten += written
+	return bytesWritten, err
 }
 
-// writeCompressedChunk converts a snappy-compressed chunk to zstd and stages
-// it, batching chunks until a shared dictionary can be built.
+// writeCompressedChunk converts a snappy-compressed |chunker| to zstd and
+// stages it, queuing cloned chunks until maxSamples arrive to train a shared
+// compression dictionary.
 func (asw *ArchiveStreamWriter) writeCompressedChunk(chunker CompressedChunk) (bytesWritten uint32, err error) {
 	if asw.snappyQueue != nil {
-		// We have a queue of compressed chunks that we are waiting to flush.
-		// Add this chunk to the queue.
-		*asw.snappyQueue = append(*asw.snappyQueue, chunker)
+		// Clone the chunk bytes before queuing so snappyQueue never pins a
+		// multi-megabyte readBatch buffer in memory.
+		*asw.snappyQueue = append(*asw.snappyQueue, chunker.clone())
 		if len(*asw.snappyQueue) < maxSamples {
 			// Not enough to build a dictionary yet, so we return the snappy compressed size.
 			return uint32(len(chunker.FullCompressedChunk)), nil
@@ -699,66 +708,66 @@ func (asw *ArchiveStreamWriter) writeCompressedChunk(chunker CompressedChunk) (b
 			samples[i] = &chk
 		}
 		rawDictionary := buildDictionary(samples)
-		compressedDict := gozstd.Compress(nil, rawDictionary)
-		bytesWritten += uint32(len(compressedDict))
-		asw.snappyDict, err = NewDecompBundle(compressedDict)
+		asw.snappyDict, err = gozstd.NewCDict(rawDictionary)
 		if err != nil {
 			return 0, err
 		}
+		compressedDict := gozstd.Compress(nil, rawDictionary)
+		bytesWritten += uint32(len(compressedDict))
 
-		// New dictionary. Write it out, and add id to the map.
+		// New dictionary. Write it out, and record its byte-span ID.
 		dictId, err := asw.writer.writeByteSpan(compressedDict)
 		if err != nil {
 			return 0, err
 		}
-		asw.dictMap[asw.snappyDict.contentKey] = dictId
+		asw.snappyDictID = dictId
+		asw.dictMap[hash.Of(rawDictionary)] = dictId
 
-		// Now stage all the
-		for _, cc := range *asw.snappyQueue {
-			_, err = asw.convertSnappyAndStage(cc)
+		// Stage all already-decompressed sample chunks using the new dictionary.
+		for _, chk := range samples {
+			_, err = asw.compressAndStageChunk(*chk)
 			if err != nil {
 				return 0, err
 			}
-			asw.chunkCount += 1
 		}
 		// drop the queue to ensure we immediately convert any future snappy chunks to archives since we have the dictionary now.
 		asw.snappyQueue = nil
-		return bytesWritten, err
-	} else {
-		// Convert this chunk from snappy to zstd, and write it out.
-		bw, err := asw.convertSnappyAndStage(chunker)
-		if err != nil {
-			return 0, err
-		}
-		asw.chunkCount += 1
-		return bw, nil
+		return bytesWritten, nil
 	}
+
+	// Convert this chunk from snappy to zstd, and write it out.
+	chk, err := chunker.ToChunk()
+	if err != nil {
+		return 0, err
+	}
+	return asw.compressAndStageChunk(chk)
 }
 
-// convertSnappyAndStage converts a snappy compressed chunk to zstd compression and stages it for writing.
-// It returns the number of bytes written and an error if any occurred during the process. This method
-// assumes that the snappyDict is already created and available in the ArchiveStreamWriter.
-func (asw *ArchiveStreamWriter) convertSnappyAndStage(cc CompressedChunk) (uint32, error) {
-	dictId, ok := asw.dictMap[asw.snappyDict.contentKey]
-	if !ok {
-		return 0, errors.New("runtime error: snappyDict not found in dictMap")
-	}
+// compressAndStageChunk compresses |chk| with snappyDict and stages it for
+// writing under snappyDictID.
+func (asw *ArchiveStreamWriter) compressAndStageChunk(chk chunks.Chunk) (uint32, error) {
+	compressedData := gozstd.CompressDict(nil, chk.Data(), asw.snappyDict)
+	return asw.stageZStdBytes(chk.Hash(), asw.snappyDictID, compressedData)
+}
 
-	h := cc.Hash()
-	chk, err := cc.ToChunk()
+// stageZStdBytes writes |compressedData| as a byte span, increments
+// chunkCount, and stages |h| under |dictID|.
+func (asw *ArchiveStreamWriter) stageZStdBytes(h hash.Hash, dictID uint32, compressedData []byte) (uint32, error) {
+	dataID, err := asw.writer.writeByteSpan(compressedData)
 	if err != nil {
 		return 0, err
 	}
+	asw.chunkCount += 1
+	return uint32(len(compressedData)), asw.writer.stageZStdChunk(h, dictID, dataID)
+}
 
-	compressedData := gozstd.CompressDict(nil, chk.Data(), asw.snappyDict.cDict)
-
-	dataId, err := asw.writer.writeByteSpan(compressedData)
-	if err != nil {
-		return 0, err
+// releaseSnappyDict frees the C-allocated zstd compression dictionary if one
+// was trained for this writer.
+func (asw *ArchiveStreamWriter) releaseSnappyDict() {
+	if asw.snappyDict != nil {
+		asw.snappyDict.Release()
+		asw.snappyDict = nil
 	}
-	bytesWritten := uint32(len(compressedData))
-
-	return bytesWritten, asw.writer.stageZStdChunk(h, dictId, dataId)
 }
 
 // SeenChunk returns whether this writer has already written a certain chunk.

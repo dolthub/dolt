@@ -21,16 +21,18 @@ import (
 	"github.com/dolthub/dolt/go/store/hash"
 )
 
-// DecompBundle is a bundle of a dictionary and its raw bytes. This is necessary because we sometimes need to copy
-// the raw dictionary from one archive to another. The C interface around zStd objects doesn't give us a way to
-// get the raw dictionary bytes, so we'll use this struct as the primary interface to pass around dictionaries.
-//
-// We also track the compression dictionary (CDict) because we sometimes need it too.
+// DecompBundle pairs a zstd decompression dictionary with its raw bytes and
+// content hash. Readers use it to decompress chunks and copy dictionaries
+// between archives without decompressing them again.
 type DecompBundle struct {
-	dDict         *gozstd.DDict
-	cDict         *gozstd.CDict
+	// dDict is the compiled zstd decompression dictionary.
+	dDict *gozstd.DDict
+	// rawDictionary holds the uncompressed dictionary bytes for copying into
+	// another archive.
 	rawDictionary *[]byte
-	contentKey    hash.Hash
+	// contentKey is the content hash of rawDictionary used to deduplicate
+	// dictionaries across archives.
+	contentKey hash.Hash
 }
 
 // NewDecompBundle creates a new DecompBundle from a zStd compressed dictionary. The input should be the same
@@ -41,17 +43,13 @@ func NewDecompBundle(compressedDict []byte) (*DecompBundle, error) {
 	if err != nil {
 		return nil, err
 	}
-	cDict, err := gozstd.NewCDict(rawDict)
-	if err != nil {
-		return nil, err
-	}
 
 	dict, err := gozstd.NewDDict(rawDict)
 	if err != nil {
 		return nil, err
 	}
 
-	return &DecompBundle{dDict: dict, rawDictionary: &rawDict, cDict: cDict, contentKey: hash.Of(rawDict)}, nil
+	return &DecompBundle{dDict: dict, rawDictionary: &rawDict, contentKey: hash.Of(rawDict)}, nil
 }
 
 type ArchiveToChunker struct {

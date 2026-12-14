@@ -62,6 +62,22 @@ type CompressedChunk struct {
 	ghost bool
 }
 
+// clone returns a copy of |cmp| backed by a right-sized byte slice so retaining
+// the chunk does not pin a larger read buffer in memory.
+func (cmp CompressedChunk) clone() CompressedChunk {
+	if len(cmp.FullCompressedChunk) == 0 {
+		return cmp
+	}
+	copied := make([]byte, len(cmp.FullCompressedChunk))
+	copy(copied, cmp.FullCompressedChunk)
+	return CompressedChunk{
+		FullCompressedChunk: copied,
+		CompressedData:      copied[:len(cmp.CompressedData)],
+		H:                   cmp.H,
+		ghost:               cmp.ghost,
+	}
+}
+
 var _ ToChunker = CompressedChunk{}
 
 // NewCompressedChunk creates a CompressedChunk
