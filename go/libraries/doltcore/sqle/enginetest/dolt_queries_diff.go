@@ -4305,6 +4305,23 @@ var PatchTableFunctionScriptTests = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "patch column comment and auto_increment changes without dropping primary key",
+		SetUpScript: []string{
+			"create table t (pk int primary key, a int);",
+			"CALL dolt_commit('-Am', 'base');",
+			"alter table t modify column pk int auto_increment, modify column a int comment 'note';",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: "SELECT statement FROM dolt_patch('HEAD', 'WORKING', 't') ORDER BY statement_order;",
+				Expected: []sql.Row{
+					{"ALTER TABLE `t` MODIFY COLUMN `pk` int NOT NULL AUTO_INCREMENT;"},
+					{"ALTER TABLE `t` MODIFY COLUMN `a` int COMMENT 'note';"},
+				},
+			},
+		},
+	},
+	{
 		Name: "tag collision",
 		SetUpScript: []string{
 			"CALL dolt_checkout('-b', 'other')",
