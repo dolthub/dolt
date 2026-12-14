@@ -9690,16 +9690,16 @@ var DoltSystemVariables = []queries.ScriptTest{
 			},
 		},
 	},
-	globalBoolSystemVariableScriptTest("innodb_adaptive_hash_index", false),
+	newGlobalBooleanSystemVariableTest("innodb_adaptive_hash_index", false),
 }
 
-// globalBoolSystemVariableScriptTest builds a ScriptTest covering default value,
-// global-only scope enforcement, invalid-value rejection, and SET GLOBAL toggles
-// for a dynamic global boolean system variable.
-func globalBoolSystemVariableScriptTest(name string, defaultOn bool) queries.ScriptTest {
+// newGlobalBooleanSystemVariableTest builds a script test covering the default
+// value, global-only scope enforcement, invalid-value rejection, and SET GLOBAL
+// updates for a dynamic global boolean system variable.
+func newGlobalBooleanSystemVariableTest(name string, defaultValue bool) queries.ScriptTest {
 	defaultInt, toggledInt := 0, 1
 	defaultStr, toggledStr := "OFF", "ON"
-	if defaultOn {
+	if defaultValue {
 		defaultInt, toggledInt = 1, 0
 		defaultStr, toggledStr = "ON", "OFF"
 	}
