@@ -47,7 +47,7 @@ var DoltUserFunctionTests = []queries.ScriptTest{
 				},
 			},
 			{
-				Query:       `UPDATE dolt_user_functions SET create_stmt = 'bad' WHERE name = 'with_tax'`,
+				Query:          `UPDATE dolt_user_functions SET create_stmt = 'bad' WHERE name = 'with_tax'`,
 				ExpectedErrStr: "the dolt_user_functions table cannot be modified directly",
 			},
 			{
