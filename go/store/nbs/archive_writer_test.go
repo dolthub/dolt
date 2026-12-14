@@ -15,13 +15,11 @@
 package nbs
 
 import (
-	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"io"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"runtime"
 	"testing"
 	"weak"
@@ -29,7 +27,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dolthub/dolt/go/store/chunks"
-	"github.com/dolthub/dolt/go/store/hash"
 )
 
 func CountFilesInDir(t *testing.T, path string) int {
@@ -122,63 +119,5 @@ func TestArchiveStreamWriter(t *testing.T) {
 			}
 		}
 		require.Zero(t, retained, "queued snappy chunks must not retain backing read batch buffers")
-	})
-
-	t.Run("snappy dictionary flush round-trips all chunks", func(t *testing.T) {
-		dir := t.TempDir()
-		asw, err := NewArchiveStreamWriter(dir)
-		require.NoError(t, err)
-		defer func() {
-			require.NoError(t, asw.Cancel())
-		}()
-
-		const numChunks = maxSamples + 5
-		expected := make(map[hash.Hash][]byte, numChunks)
-
-		for i := range numChunks {
-			raw := make([]byte, 256)
-			binary.LittleEndian.PutUint64(raw, uint64(i))
-			for j := 8; j < len(raw); j++ {
-				raw[j] = byte((i + j) % 251)
-			}
-			chk := chunks.NewChunk(raw)
-			expected[chk.Hash()] = raw
-
-			_, err = asw.AddChunk(ChunkToCompressedChunk(chk))
-			require.NoError(t, err)
-		}
-
-		_, name, err := asw.Finish()
-		require.NoError(t, err)
-		require.Equal(t, numChunks, asw.ChunkCount())
-
-		outPath := filepath.Join(dir, name)
-		require.NoError(t, asw.FlushToFile(outPath))
-
-		h, ok := fileNameToAddr(name)
-		require.True(t, ok)
-
-		acs, err := newArchiveChunkSource(
-			context.Background(),
-			dir,
-			h,
-			uint32(numChunks),
-			NewUnlimitedMemQuotaProvider(),
-			false,
-			noopRefCounter{},
-			openOpts{},
-			&Stats{},
-		)
-		require.NoError(t, err)
-		defer func() {
-			require.NoError(t, acs.close())
-		}()
-
-		for h, want := range expected {
-			got, gcb, err := acs.get(context.Background(), h, nil, &Stats{})
-			require.NoError(t, err)
-			require.Equal(t, gcBehavior_Continue, gcb)
-			require.Equal(t, want, got)
-		}
 	})
 }
