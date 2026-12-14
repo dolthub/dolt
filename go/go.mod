@@ -30,12 +30,12 @@ require (
 	github.com/dolthub/eventsapi_schema v0.0.0-20261119125135-6b30707d614f
 	github.com/dolthub/file-locks v0.1.2
 	github.com/dolthub/flatbuffers/v23 v23.3.3-dh.2
-	github.com/dolthub/go-mysql-server v0.20.1-0.20261211213822-c9878141ff36
+	github.com/dolthub/go-mysql-server v0.20.1-0.20261214205153-f04d35c6e399
 	github.com/dolthub/gozstd v0.0.0-20240423170813-23a2903bca63
 	github.com/dolthub/ishell v0.0.0-20261208214942-d94729eb6af0
 	github.com/dolthub/readline v0.0.0-20261202004059-b917598eddea
 	github.com/dolthub/sqllogictest/go v0.0.0-20240618184124-ca47f9354216
-	github.com/dolthub/vitess v0.0.0-20261214185803-11b62ee5f459
+	github.com/dolthub/vitess v0.0.0-20261214195608-9fde45c406ea
 	github.com/dustin/go-humanize v1.0.1
 	github.com/edsrzf/mmap-go v1.2.0
 	github.com/esote/minmaxheap v1.0.0
@@ -205,8 +205,3 @@ require (
 )
 
 go 1.27.3
-
-replace (
-	github.com/dolthub/go-mysql-server => ../../../../go-mysql-server/zachmu/user-defined-functions
-	github.com/dolthub/vitess => ../../../../vitess/zachmu/user-defined-functions
-)
