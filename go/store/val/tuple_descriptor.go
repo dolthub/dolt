@@ -656,6 +656,7 @@ func (td *TupleDesc) GetAddr(i int, tup Tuple) (hash.Hash, bool) {
 	return hash.New(b), true
 }
 
+// expectEncoding ensures that the tuple type encodings align with expectations
 func (td *TupleDesc) expectEncoding(i int, enc Encoding) {
 	if td.Types[i].Enc != enc {
 		panic("incorrect value encoding")
