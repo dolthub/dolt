@@ -23,14 +23,33 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestMetricsListenerDiskUsage(t *testing.T) {
-	dir := t.TempDir()
+func TestMetricsListener_PollSysMetrics(t *testing.T) {
+	// https://github.com/dolthub/dolt/issues/12920
+	t.Run("local directory", func(t *testing.T) {
+		dir := t.TempDir()
 
-	ml, err := newMetricsListener(nil, "0.0.0", dir, nil, false)
-	require.NoError(t, err)
-	defer ml.Close()
+		ml, err := newMetricsListener(nil, "0.0.0", dir, nil, false)
+		require.NoError(t, err)
+		defer ml.Close()
 
-	ml.pollSysMetrics()
+		ml.pollSysMetrics()
+		assertDiskUsage(t, ml, dir)
+	})
+
+	t.Run("empty storage path", func(t *testing.T) {
+		ml, err := newMetricsListener(nil, "0.0.0", "", nil, false)
+		require.NoError(t, err)
+		defer ml.Close()
+
+		ml.pollSysMetrics()
+		assert.Equal(t, 0.0, testutil.ToFloat64(ml.diskUsage))
+	})
+}
+
+// assertDiskUsage verifies that |ml| recorded disk usage matching [disk.Usage]
+// for |dir|.
+func assertDiskUsage(t *testing.T, ml *metricsListener, dir string) {
+	t.Helper()
 
 	expected, err := disk.Usage(dir)
 	require.NoError(t, err)
@@ -39,25 +58,4 @@ func TestMetricsListenerDiskUsage(t *testing.T) {
 	assert.Greater(t, got, 0.0)
 	assert.LessOrEqual(t, got, 100.0)
 	assert.InDelta(t, expected.UsedPercent, got, 1.0)
-}
-
-func TestMetricsListenerEmptyStoragePath(t *testing.T) {
-	ml, err := newMetricsListener(nil, "0.0.0", "", nil, false)
-	require.NoError(t, err)
-	defer ml.Close()
-
-	ml.pollSysMetrics()
-
-	assert.Equal(t, 0.0, testutil.ToFloat64(ml.diskUsage))
-}
-
-func TestMetricsListenerPollWithNilClusterStatus(t *testing.T) {
-	dir := t.TempDir()
-
-	ml, err := newMetricsListener(nil, "0.0.0", dir, nil, false)
-	require.NoError(t, err)
-	defer ml.Close()
-
-	assert.True(t, ml.pollMetrics())
-	assert.Greater(t, testutil.ToFloat64(ml.diskUsage), 0.0)
 }

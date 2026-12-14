@@ -16,9 +16,6 @@ package sqlserver
 
 import (
 	"fmt"
-	"path/filepath"
-	"runtime"
-	"strings"
 	"sync"
 	"time"
 
@@ -63,6 +60,7 @@ type metricsListener struct {
 	diskUsage prometheus.Gauge
 	memUsage  prometheus.Gauge
 
+	// storagePath is the directory queried for disk usage metrics.
 	storagePath string
 
 	// used in updating cluster metrics
@@ -72,22 +70,11 @@ type metricsListener struct {
 	clusterSeenDbs map[string]struct{}
 }
 
-// diskUsagePath normalizes storagePath for gopsutil's disk.Usage.
-// On Windows, GetDiskFreeSpaceExW requires UNC paths to include a trailing backslash.
-func diskUsagePath(storagePath string) string {
-	if storagePath == "" {
-		return ""
-	}
-	if runtime.GOOS == "windows" {
-		p := filepath.FromSlash(storagePath)
-		if strings.HasPrefix(p, `\\`) && !strings.HasSuffix(p, `\`) {
-			return p + `\`
-		}
-		return p
-	}
-	return storagePath
-}
-
+// newMetricsListener creates and registers Prometheus metrics for the SQL
+// server using |labels|, |versionStr|, |storagePath|, and |clusterStatus|.
+//
+// When |metricsExposed| is true, it starts a background goroutine that polls
+// replication and system metrics until Close is called.
 func newMetricsListener(labels prometheus.Labels, versionStr, storagePath string, clusterStatus clusterdb.ClusterStatusProvider, metricsExposed bool) (*metricsListener, error) {
 	ml := &metricsListener{
 		labels: labels,
@@ -203,10 +190,6 @@ func (ml *metricsListener) pollMetrics() bool {
 }
 
 func (ml *metricsListener) pollReplicationMetrics() {
-	if ml.clusterStatus == nil {
-		return
-	}
-
 	perDbStatus := ml.clusterStatus.GetClusterStatus()
 	if perDbStatus == nil {
 		return
@@ -241,6 +224,7 @@ func (ml *metricsListener) pollReplicationMetrics() {
 	ml.clusterSeenDbs = dbNames
 }
 
+// pollSysMetrics samples CPU, memory, and [disk.Usage] gauges for the host.
 func (ml *metricsListener) pollSysMetrics() {
 	percentages, err := cpu.Percent(0, false)
 
