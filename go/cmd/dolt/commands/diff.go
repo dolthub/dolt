@@ -500,6 +500,7 @@ var doltSystemTables = []string{
 	"dolt_procedures",
 	"dolt_schemas",
 	"dolt_tests",
+	"dolt_user_functions",
 }
 
 func getTableNamesAtRef(queryist cli.Queryist, sqlCtx *sql.Context, ref string) (map[string]bool, error) {

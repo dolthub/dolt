@@ -562,6 +562,21 @@ func RunStoredProceduresTest(t *testing.T, h DoltEnginetestHarness) {
 	enginetest.TestStoredProcedures(t, h)
 }
 
+func RunStoredFunctionsTest(t *testing.T, h DoltEnginetestHarness) {
+	defer h.Close()
+	enginetest.TestStoredFunctions(t, h)
+}
+
+func RunDoltUserFunctionsTest(t *testing.T, h DoltEnginetestHarness) {
+	for _, script := range DoltUserFunctionTests {
+		func() {
+			h := h.NewHarness(t)
+			defer h.Close()
+			enginetest.TestScript(t, h, script)
+		}()
+	}
+}
+
 func RunDoltStoredProceduresTest(t *testing.T, h DoltEnginetestHarness) {
 	scripts := append(DoltProcedureTests, DoltCleanProcedureScripts...)
 	scripts = append(scripts, DoltBackupProcedureScripts...)

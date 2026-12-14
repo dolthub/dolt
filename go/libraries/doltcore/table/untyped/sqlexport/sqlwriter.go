@@ -100,6 +100,15 @@ func (w *SqlExportWriter) WriteSqlRow(ctx *sql.Context, r sql.Row) error {
 		return iohelp.WriteLine(w.wr, stmt)
 	}
 
+	// Special case for user functions table
+	if w.tableName == doltdb.UserFunctionsTableName {
+		stmt, err := sqlfmt.SqlRowAsCreateFuncStmt(ctx, r)
+		if err != nil {
+			return err
+		}
+		return iohelp.WriteLine(w.wr, stmt)
+	}
+
 	if err := w.maybeWriteDropCreate(ctx); err != nil {
 		return err
 	}
@@ -117,8 +126,8 @@ func (w *SqlExportWriter) WriteSqlRow(ctx *sql.Context, r sql.Row) error {
 }
 
 func (w *SqlExportWriter) maybeWriteDropCreate(ctx context.Context) error {
-	// Never write create table for DoltSchemasTable
-	if w.tableName == doltdb.SchemasTableName || w.tableName == doltdb.ProceduresTableName {
+	// Never write create table for DoltSchemasTable, DoltProceduresTable, or DoltUserFunctionsTable
+	if w.tableName == doltdb.SchemasTableName || w.tableName == doltdb.ProceduresTableName || w.tableName == doltdb.UserFunctionsTableName {
 		return nil
 	}
 

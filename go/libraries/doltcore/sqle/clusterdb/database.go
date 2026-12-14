@@ -88,6 +88,25 @@ func (database) DropStoredProcedure(ctx *sql.Context, name string) error {
 	return errors.New("unimplemented")
 }
 
+// Implement StoredFunctionDatabase as no-ops for the cluster database.
+var _ sql.StoredFunctionDatabase = database{}
+
+func (database) GetStoredFunction(ctx *sql.Context, name string) (sql.StoredFunctionDetails, bool, error) {
+	return sql.StoredFunctionDetails{}, false, nil
+}
+
+func (database) GetStoredFunctions(ctx *sql.Context) ([]sql.StoredFunctionDetails, error) {
+	return nil, nil
+}
+
+func (database) SaveStoredFunction(ctx *sql.Context, sfd sql.StoredFunctionDetails) error {
+	return errors.New("unimplemented")
+}
+
+func (database) DropStoredFunction(ctx *sql.Context, name string) error {
+	return errors.New("unimplemented")
+}
+
 // Implement EventDatabase (and QuiescableEventDatabase) as no-ops. The cluster database never has
 // events, but the event scheduler wraps every catalog database in a mysql_db.PrivilegedDatabase,
 // which exposes the sql.EventDatabase interface unconditionally and returns

@@ -35,7 +35,7 @@ require (
 	github.com/dolthub/ishell v0.0.0-20261208214942-d94729eb6af0
 	github.com/dolthub/readline v0.0.0-20261202004059-b917598eddea
 	github.com/dolthub/sqllogictest/go v0.0.0-20240618184124-ca47f9354216
-	github.com/dolthub/vitess v0.0.0-20261211202940-f829b3e221cc
+	github.com/dolthub/vitess v0.0.0-20261214185803-11b62ee5f459
 	github.com/dustin/go-humanize v1.0.1
 	github.com/edsrzf/mmap-go v1.2.0
 	github.com/esote/minmaxheap v1.0.0
@@ -205,3 +205,8 @@ require (
 )
 
 go 1.27.3
+
+replace (
+	github.com/dolthub/go-mysql-server => ../../../../go-mysql-server/zachmu/user-defined-functions
+	github.com/dolthub/vitess => ../../../../vitess/zachmu/user-defined-functions
+)

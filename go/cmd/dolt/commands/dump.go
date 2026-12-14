@@ -225,6 +225,11 @@ func dumpSchemaElements(ctx *sql.Context, eng *engine.SqlEngine, root doltdb.Roo
 		return errhand.VerboseErrorFromError(err)
 	}
 
+	err = dumpUserFunctions(ctx, eng, root, writer)
+	if err != nil {
+		return errhand.VerboseErrorFromError(err)
+	}
+
 	err = dumpViews(ctx, eng, root, writer)
 	if err != nil {
 		return errhand.VerboseErrorFromError(err)
@@ -311,6 +316,74 @@ func dumpProcedures(sqlCtx *sql.Context, engine *engine.SqlEngine, root doltdb.R
 		}
 
 		err = writeWithDelimiter(writer, "END_PROCEDURE", fmt.Sprintf("%s", row[stmtColIdx]))
+		if err != nil {
+			return err
+		}
+
+		if modeChanged {
+			if err := resetSqlMode(writer); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+func dumpUserFunctions(sqlCtx *sql.Context, engine *engine.SqlEngine, root doltdb.RootValue, writer io.WriteCloser) (rerr error) {
+	_, _, ok, err := doltdb.GetTableInsensitive(sqlCtx, root, doltdb.TableName{Name: doltdb.UserFunctionsTableName})
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+
+	sch, iter, _, err := engine.Query(sqlCtx, "select * from "+doltdb.UserFunctionsTableName)
+	if err != nil {
+		return err
+	}
+
+	stmtColIdx := sch.IndexOfColName(doltdb.UserFunctionsTableCreateStmtCol)
+	sqlModeIdx := sch.IndexOfColName(doltdb.UserFunctionsTableSqlModeCol)
+
+	defer func(iter sql.RowIter, context *sql.Context) {
+		err := iter.Close(context)
+		if rerr == nil && err != nil {
+			rerr = err
+		}
+	}(iter, sqlCtx)
+
+	for {
+		row, err := iter.Next(sqlCtx)
+		if err == io.EOF {
+			break
+		} else if err != nil {
+			return err
+		}
+
+		sqlMode := ""
+		if sqlModeIdx >= 0 {
+			s, ok, err := sql.Unwrap[string](sqlCtx, row[sqlModeIdx])
+			if err != nil {
+				return err
+			}
+			if ok {
+				sqlMode = s
+			}
+		}
+
+		modeChanged, err := changeSqlMode(sqlCtx, writer, sqlMode)
+		if err != nil {
+			return err
+		}
+
+		stmtVal, err := sql.UnwrapAny(sqlCtx, row[stmtColIdx])
+		if err != nil {
+			return err
+		}
+
+		err = writeWithDelimiter(writer, "END_FUNCTION", fmt.Sprintf("%s", stmtVal))
 		if err != nil {
 			return err
 		}

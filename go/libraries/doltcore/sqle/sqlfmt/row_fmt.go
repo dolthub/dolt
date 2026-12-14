@@ -116,6 +116,19 @@ func SqlRowAsCreateProcStmt(ctx *sql.Context, r sql.Row) (string, error) {
 	return b.String(), nil
 }
 
+// SqlRowAsCreateFuncStmt converts a row from the dolt_user_functions table into a CREATE FUNCTION statement.
+func SqlRowAsCreateFuncStmt(ctx *sql.Context, r sql.Row) (string, error) {
+	stmtVal, err := sql.UnwrapAny(ctx, r[1])
+	if err != nil {
+		return "", err
+	}
+	stmtStr, ok := stmtVal.(string)
+	if !ok {
+		return "", fmt.Errorf("unexpected create_stmt type %T in dolt_user_functions", stmtVal)
+	}
+	return strings.TrimSuffix(strings.TrimSpace(stmtStr), ";") + ";", nil
+}
+
 // SqlRowAsCreateFragStmt Converts a Row into either a CREATE TRIGGER or CREATE VIEW statement
 // This function expects a row from the dolt_schemas table
 func SqlRowAsCreateFragStmt(ctx *sql.Context, r sql.Row) (string, error) {
