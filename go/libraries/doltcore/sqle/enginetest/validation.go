@@ -20,7 +20,6 @@ import (
 	"io"
 
 	"github.com/dolthub/go-mysql-server/sql"
-	"github.com/dolthub/go-mysql-server/sql/mysql_db"
 	sqltypes "github.com/dolthub/go-mysql-server/sql/types"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
@@ -37,8 +36,6 @@ func ValidateDatabase(ctx context.Context, db sql.Database) (err error) {
 	switch tdb := db.(type) {
 	case sqle.Database:
 		return ValidateDoltDatabase(ctx, tdb)
-	case mysql_db.PrivilegedDatabase:
-		return ValidateDatabase(ctx, tdb.Unwrap())
 	default:
 		return nil
 	}
