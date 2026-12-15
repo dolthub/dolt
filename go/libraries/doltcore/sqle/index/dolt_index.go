@@ -344,13 +344,9 @@ func DoltCommitIndexes(dbName, tab string, db *doltdb.DoltDB, unique bool) (inde
 	}, nil
 }
 
-func DoltIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Table) (indexes []sql.Index, err error) {
-	return DoltIndexesForTable(ctx, db, tbl, t, nil)
-}
-
-// DoltIndexesForTable returns the SQL indexes for |t|, attaching |dt| so
-// ordinal index methods can read the table's live durable state.
-func DoltIndexesForTable(ctx context.Context, db, tbl string, t *doltdb.Table, dt DoltTableable) (indexes []sql.Index, err error) {
+// DoltIndexesFromTable returns the SQL indexes for |t|, attaching |dt| when
+// non-nil so ordinal index methods can read the table's live durable state.
+func DoltIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Table, dt DoltTableable) (indexes []sql.Index, err error) {
 	sch, err := t.GetSchema(ctx)
 	if err != nil {
 		return nil, err
@@ -431,7 +427,7 @@ func indexesMatch(a sql.Index, b sql.Index) bool {
 }
 
 func DoltHistoryIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Table, ddb *doltdb.DoltDB) ([]sql.Index, error) {
-	indexes, err := DoltIndexesFromTable(ctx, db, tbl, t)
+	indexes, err := DoltIndexesFromTable(ctx, db, tbl, t, nil)
 	if err != nil {
 		return nil, err
 	}

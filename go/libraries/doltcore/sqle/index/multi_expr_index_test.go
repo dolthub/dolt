@@ -68,7 +68,7 @@ INSERT INTO multiexpr VALUES
 	require.NoError(t, err)
 	require.True(t, ok)
 
-	indexes, err := index.DoltIndexesFromTable(ctx, "dolt", "multiexpr", tbl)
+	indexes, err := index.DoltIndexesFromTable(ctx, "dolt", "multiexpr", tbl, nil)
 	require.NoError(t, err)
 
 	idx := findDoltIndex(indexes, "idx1")
@@ -184,7 +184,7 @@ INSERT INTO multiexpr2 VALUES (1, 10, 20, 30);
 	require.NoError(t, err)
 	require.Len(t, hiddenColNames, 1, "expected only idx2's hidden column to remain: %v", hiddenColNames)
 
-	indexes, err := index.DoltIndexesFromTable(ctx, "dolt", "multiexpr2", tbl)
+	indexes, err := index.DoltIndexesFromTable(ctx, "dolt", "multiexpr2", tbl, nil)
 	require.NoError(t, err)
 
 	idx2 := findDoltIndex(indexes, "idx2")
