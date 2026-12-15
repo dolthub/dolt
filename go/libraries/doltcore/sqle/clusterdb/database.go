@@ -248,6 +248,10 @@ func (n noopRepoStateWriter) UpdateBranch(name string, new env.BranchConfig) err
 	return nil
 }
 
+func (n noopRepoStateWriter) RemoveBranchConfig(name string) error {
+	return nil
+}
+
 func (db database) GetSchema(ctx *sql.Context, schemaName string) (sql.DatabaseSchema, bool, error) {
 	panic(fmt.Sprintf("GetSchema is not implemented for database %T", db))
 }

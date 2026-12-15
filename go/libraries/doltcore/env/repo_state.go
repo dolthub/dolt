@@ -45,6 +45,8 @@ type RepoStateWriter interface {
 	RemoveBackup(ctx context.Context, name string) error
 	TempTableFilesDir() (string, error)
 	UpdateBranch(name string, new BranchConfig) error
+	// RemoveBranchConfig removes the upstream tracking configuration of the branch |name|, if it has any.
+	RemoveBranchConfig(name string) error
 }
 
 type RepoStateReadWriter[C doltdb.Context] interface {

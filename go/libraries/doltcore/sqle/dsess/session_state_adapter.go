@@ -116,6 +116,26 @@ func (s SessionStateAdapter) UpdateBranch(name string, new env.BranchConfig) err
 	return repoState.Save(fs)
 }
 
+func (s SessionStateAdapter) RemoveBranchConfig(name string) error {
+	if _, ok := s.branches.Get(name); !ok {
+		return nil
+	}
+	s.branches.Delete(name)
+
+	fs, err := s.session.Provider().FileSystemForDatabase(s.dbName)
+	if err != nil {
+		return err
+	}
+
+	repoState, err := env.LoadRepoState(fs)
+	if err != nil {
+		return err
+	}
+	repoState.Branches.Delete(name)
+
+	return repoState.Save(fs)
+}
+
 func (s SessionStateAdapter) AddRemote(remote env.Remote) error {
 	if _, ok := s.remotes.Get(remote.Name); ok {
 		return env.ErrRemoteAlreadyExists

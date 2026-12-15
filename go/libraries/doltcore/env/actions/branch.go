@@ -77,7 +77,22 @@ func RenameBranch[C doltdb.Context](ctx C, dbData env.DbData[C], oldBranch, newB
 
 	// todo: update default branch variable
 
-	return DeleteBranch(ctx, dbData, oldBranch, DeleteOptions{Force: true, AllowDeletingCurrentBranch: true}, rsc)
+	branches, err := dbData.Rsr.GetBranches()
+	if err != nil {
+		return err
+	}
+	upstream, hasUpstream := branches.Get(oldBranch)
+
+	err = DeleteBranch(ctx, dbData, oldBranch, DeleteOptions{Force: true, AllowDeletingCurrentBranch: true}, rsc)
+	if err != nil {
+		return err
+	}
+
+	// Like git, the upstream moves with the branch, replacing any upstream of an overwritten |newBranch|.
+	if hasUpstream {
+		return dbData.Rsw.UpdateBranch(newBranch, upstream)
+	}
+	return dbData.Rsw.RemoveBranchConfig(newBranch)
 }
 
 func CopyBranch(ctx context.Context, dEnv *env.DoltEnv, oldBranch, newBranch string, force bool) error {
@@ -192,7 +207,16 @@ func DeleteBranchOnDB[C doltdb.Context](ctx C, dbdata env.DbData[C], branchRef r
 		}
 	}
 
-	return ddb.DeleteBranch(ctx, branchRef, rsc)
+	err = ddb.DeleteBranch(ctx, branchRef, rsc)
+	if err != nil {
+		return err
+	}
+
+	if opts.Remote {
+		return nil
+	}
+	// Like git, a later branch with the same name does not inherit the upstream.
+	return dbdata.Rsw.RemoveBranchConfig(branchRef.GetPath())
 }
 
 // validateBranchMerged checks that |branch|'s commits are contained
