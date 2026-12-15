@@ -174,6 +174,8 @@ type gitSharedChunkStore struct {
 	*nbs.NomsBlockStore
 }
 
+// Close is a no-op because the store is shared through gitRemoteCache. Uncached opens return
+// the underlying NomsBlockStore directly, so their Close releases it.
 func (gitSharedChunkStore) Close() error { return nil }
 
 func (cs gitSharedChunkStore) ForceClose() error {
@@ -208,12 +210,18 @@ func (fact GitRemoteFactory) CreateDB(ctx context.Context, nbf *types.NomsBinFor
 		return nil, nil, nil, err
 	}
 
-	gitRemoteCacheMu.Lock()
-	if entry, ok := gitRemoteCache[cacheRepo]; ok {
+	// An open with DisableSingletonCacheParam owns its store instead of sharing it through
+	// gitRemoteCache, so closing the database releases the store and its spool directory.
+	_, uncached := params[DisableSingletonCacheParam]
+
+	if !uncached {
+		gitRemoteCacheMu.Lock()
+		if entry, ok := gitRemoteCache[cacheRepo]; ok {
+			gitRemoteCacheMu.Unlock()
+			return rebaseCachedEntry(ctx, entry)
+		}
 		gitRemoteCacheMu.Unlock()
-		return rebaseCachedEntry(ctx, entry)
 	}
-	gitRemoteCacheMu.Unlock()
 
 	remoteName := resolveGitRemoteName(params)
 
@@ -268,6 +276,12 @@ func (fact GitRemoteFactory) CreateDB(ctx context.Context, nbf *types.NomsBinFor
 	nbsCS, err := nbs.NewGitStore(ctx, nbf.VersionString(), cacheRepo, ref, bsOpts, memlimit.MemtableSize(), q)
 	if err != nil {
 		return nil, nil, nil, errors.Join(err, bsOpts.SpoolDir.Close())
+	}
+
+	if uncached {
+		vrw := types.NewValueStore(nbsCS)
+		ns := tree.NewNodeStore(nbsCS)
+		return datas.NewTypesDatabase(vrw, ns), vrw, ns, nil
 	}
 
 	cs := gitSharedChunkStore{NomsBlockStore: nbsCS}

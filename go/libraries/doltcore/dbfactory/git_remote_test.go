@@ -616,3 +616,62 @@ func newSHA256Remote(t *testing.T, ctx context.Context, dir string) *gitrepo.Rep
 	require.NoError(t, err)
 	return repo
 }
+
+// An open that disables the singleton cache owns its store, so closing it gives up the
+// store's spool directory and files right away, and the next open builds a usable store.
+func TestGitRemoteFactory_UncachedCloseReleasesSpools(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found on PATH")
+	}
+
+	ctx := context.Background()
+	remoteRepo, err := gitrepo.InitBare(ctx, filepath.Join(shortTempDir(t), "remote.git"))
+	require.NoError(t, err)
+	_, err = remoteRepo.SetRefToTree(ctx, "refs/heads/main", map[string][]byte{"README": []byte("seed\n")}, "seed")
+	require.NoError(t, err)
+
+	root := shortTempDir(t)
+	cacheBase := filepath.Join(root, DoltDir, GitRemoteCacheDirName)
+	spoolDir := filepath.Join(cacheBase, GitRemoteSpoolDirName)
+	urlStr := "git+file://" + filepath.ToSlash(remoteRepo.GitDir)
+	params := map[string]interface{}{
+		GitCacheRootParam:          cacheBase,
+		DisableSingletonCacheParam: true,
+	}
+
+	db, vrw, _, err := CreateDB(ctx, types.Format_DOLT, urlStr, params)
+	require.NoError(t, err)
+	commitOneChunk(t, ctx, vrw.(*types.ValueStore).ChunkStore())
+
+	spools, err := filepath.Glob(filepath.Join(spoolDir, "*", "nbs-spool-*"))
+	require.NoError(t, err)
+	require.NotEmpty(t, spools)
+	locks, err := filepath.Glob(filepath.Join(spoolDir, "*.lock"))
+	require.NoError(t, err)
+	require.Len(t, locks, 1)
+	lock, err := filelocks.New(locks[0])
+	require.NoError(t, err)
+	require.ErrorIs(t, lock.TryLock(), filelocks.ErrLocked, "an open store holds its spool directory lock")
+	require.NoError(t, lock.Close())
+
+	require.NoError(t, db.Close())
+
+	entries, err := os.ReadDir(spoolDir)
+	require.NoError(t, err)
+	require.Empty(t, entries, "closing an uncached store must remove its spools and lock")
+	for _, p := range append(spools, locks...) {
+		_, err = os.Stat(p)
+		require.True(t, os.IsNotExist(err), "%s must be removed on close", p)
+	}
+
+	// The close evicted the store: opening again builds a new store that still sees the push.
+	db2, vrw2, _, err := CreateDB(ctx, types.Format_DOLT, urlStr, params)
+	require.NoError(t, err)
+	rootHash, err := vrw2.(*types.ValueStore).ChunkStore().Root(ctx)
+	require.NoError(t, err)
+	require.False(t, rootHash.IsEmpty(), "a new store opened after close must see the pushed root")
+	require.NoError(t, db2.Close())
+	entries, err = os.ReadDir(spoolDir)
+	require.NoError(t, err)
+	require.Empty(t, entries, "closing the reopened store must remove its spools and lock")
+}

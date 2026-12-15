@@ -17,6 +17,9 @@ package sqle
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -36,6 +39,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/table/editor"
 	"github.com/dolthub/dolt/go/libraries/utils/filesys"
 	"github.com/dolthub/dolt/go/store/datas"
+	"github.com/dolthub/dolt/go/store/testutils/gitrepo"
 )
 
 func setGlobalSqlVariable(t *testing.T, ctx *sql.Context, name string, val interface{}) {
@@ -503,4 +507,59 @@ func TestRevisionDbCacheMixedCase(t *testing.T) {
 			require.True(t, ok)
 		})
 	}
+}
+
+// DOLT_FETCH, DOLT_PULL and DOLT_PUSH on a git remote must release their spool files when the
+// statement returns, including across repeated calls on the same provider.
+func TestProviderGitRemoteReleasesSpoolsAfterRemoteOps(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found on PATH")
+	}
+	ctx := context.Background()
+	remoteRepo, err := gitrepo.InitBare(ctx, filepath.Join(t.TempDir(), "remote.git"))
+	require.NoError(t, err)
+	_, err = remoteRepo.SetRefToTree(ctx, "refs/heads/main", map[string][]byte{"README": []byte("seed\n")}, "seed")
+	require.NoError(t, err)
+
+	dEnv := dtestutils.CreateTestEnvForLocalFilesystem()
+	db, err := NewDatabase(ctx, "test", dEnv.DbData(ctx), editor.Options{})
+	require.NoError(t, err)
+	engine, sqlCtx, err := NewTestEngine(dEnv, ctx, db)
+	require.NoError(t, err)
+	pro := dsess.DSessFromSess(sqlCtx.Session).Provider().(*DoltDatabaseProvider)
+	pro.SetRemoteDialer(dEnv)
+	t.Cleanup(func() { pro.Teardown(ctx) })
+
+	root, err := dEnv.FS.Abs(".")
+	require.NoError(t, err)
+	spoolDir := filepath.Join(root, dbfactory.DoltDir, dbfactory.GitRemoteCacheDirName, dbfactory.GitRemoteSpoolDirName)
+	requireNoSpools := func(after string) {
+		t.Helper()
+		entries, err := os.ReadDir(spoolDir)
+		if os.IsNotExist(err) {
+			return
+		}
+		require.NoError(t, err)
+		require.Empty(t, entries, "%s must release the git remote spool files", after)
+	}
+
+	mustQuery := func(q string) {
+		t.Helper()
+		_, err := QueryRows(sqlCtx, engine, q)
+		require.NoError(t, err, q)
+	}
+	mustQuery("create table t (pk int primary key)")
+	mustQuery("insert into t values (1)")
+	mustQuery("call dolt_commit('-Am', 'init')")
+	remoteURL := "git+file://" + filepath.ToSlash(remoteRepo.GitDir)
+	mustQuery(fmt.Sprintf("call dolt_remote('add', 'origin', '%s')", remoteURL))
+
+	mustQuery("call dolt_push('origin', 'main')")
+	requireNoSpools("DOLT_PUSH")
+	mustQuery("call dolt_fetch('origin')")
+	requireNoSpools("DOLT_FETCH")
+	mustQuery("call dolt_pull('origin', 'main')")
+	requireNoSpools("DOLT_PULL")
+	mustQuery("call dolt_push('origin', 'main')")
+	requireNoSpools("a repeated DOLT_PUSH")
 }
