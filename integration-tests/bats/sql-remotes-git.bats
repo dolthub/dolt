@@ -380,3 +380,71 @@ SQL
     run git --git-dir ../remote.git show-ref refs/dolt/data
     [ "$status" -ne 0 ]
 }
+
+assert_no_git_spools() {
+    local srv_dir="$1"
+    run find "$srv_dir" -name 'nbs-spool-*'
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    if [ -d "/proc/$SERVER_PID/fd" ]; then
+        run sh -c "ls -l /proc/$SERVER_PID/fd 2>/dev/null | grep 'nbs-spool-' || true"
+        [ "$status" -eq 0 ]
+        [ -z "$output" ]
+    elif command -v lsof >/dev/null 2>&1; then
+        run sh -c "lsof -p $SERVER_PID 2>/dev/null | grep 'nbs-spool-' || true"
+        [ "$status" -eq 0 ]
+        [ -z "$output" ]
+    fi
+}
+
+@test "sql-remotes-git: sql-server releases spool files after fetch, pull, and push" {
+    # Regression for https://github.com/dolthub/dolt/issues/12946.
+    git init --bare remote.git
+    seed_git_remote_branch remote.git main
+    local remote_url="git+file://$PWD/remote.git"
+    dolt sql -q "create table t(id int primary key);
+        insert into t values (1);
+        call dolt_commit('-Am', 'initial');
+        call dolt_remote('add', 'origin', '$remote_url');
+        call dolt_push('origin', 'main');"
+
+    local srv_dir="$PWD/srv"
+    mkdir "$srv_dir" client
+    dolt clone "$remote_url" "$srv_dir/db1"
+    dolt clone "$remote_url" "$srv_dir/db2"
+
+    cd "$srv_dir"
+    start_sql_server db1 server.log
+    cd ../client
+    local client_args=(--host 127.0.0.1 --port "$PORT" --user root --password "" --no-tls)
+
+    dolt "${client_args[@]}" --use-db db1 sql -q "
+        insert into t values (2);
+        call dolt_commit('-am', 'second');
+        call dolt_push('origin', 'main');"
+    assert_no_git_spools "$srv_dir"
+
+    dolt "${client_args[@]}" --use-db db1 sql -q "
+        insert into t values (3);
+        call dolt_commit('-am', 'third');
+        call dolt_push('origin', 'main');"
+    assert_no_git_spools "$srv_dir"
+
+    dolt "${client_args[@]}" --use-db db2 sql -q "call dolt_fetch('origin');"
+    assert_no_git_spools "$srv_dir"
+
+    dolt "${client_args[@]}" --use-db db2 sql -q "call dolt_pull('origin', 'main');"
+    assert_no_git_spools "$srv_dir"
+    run dolt "${client_args[@]}" --use-db db2 sql -r csv -q 'select id from t order by id;'
+    [ "$status" -eq 0 ]
+    [ "$output" = $'id\n1\n2\n3' ]
+
+    dolt "${client_args[@]}" --use-db db1 sql -q "
+        insert into t values (4);
+        call dolt_commit('-am', 'fourth');
+        call dolt_push('origin', 'main');"
+    assert_no_git_spools "$srv_dir"
+
+    pull_until_rows db2 t $'id\n1\n2\n3\n4'
+    assert_no_git_spools "$srv_dir"
+}
