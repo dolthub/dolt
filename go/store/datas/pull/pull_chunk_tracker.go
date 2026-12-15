@@ -162,8 +162,10 @@ func (t *PullChunkTracker) reqRespThread(ctx context.Context, initial hash.HashS
 
 			var thisHasManyReqCh chan trackerHasManyReq
 			var hasManyReq trackerHasManyReq
+			var uncheckedIdx int
 			if len(unchecked) > 0 {
-				hasManyReq.hs = unchecked[0]
+				uncheckedIdx = nextBatchIndex(unchecked, t.cfg.BatchSize)
+				hasManyReq.hs = unchecked[uncheckedIdx]
 				thisHasManyReqCh = hasManyReqCh
 			}
 
@@ -196,7 +198,7 @@ func (t *PullChunkTracker) reqRespThread(ctx context.Context, initial hash.HashS
 				// We delivered a hasMany request to a hasManyThread.
 				// Remove it here. We do not need to update |outstanding|, since
 				// it was updated when we created the new batch in |unchecked|.
-				_, unchecked = pop(unchecked)
+				_, unchecked = popAt(unchecked, uncheckedIdx)
 			case <-t.processedCh:
 				// TickProcessed helps us keep track of chunks which we returned from GetChunksToFetch
 				// and which are still being processed by WalkAddrs. This only gets called after all
@@ -218,9 +220,10 @@ func (t *PullChunkTracker) reqRespThread(ctx context.Context, initial hash.HashS
 					req.ok = false
 					close(req.ready)
 				} else {
-					// |absent[0]| is as full a batch as we have.
+					// Pop the newest full batch (depth-first) so pending queues stay
+					// bounded to the tree depth rather than accumulating all leaves.
 					req.ok = true
-					req.hs, absent = pop(absent)
+					req.hs, absent = popAt(absent, nextBatchIndex(absent, t.cfg.BatchSize))
 					unprocessed += len(req.hs)
 					close(req.ready)
 				}
@@ -233,13 +236,22 @@ func (t *PullChunkTracker) reqRespThread(ctx context.Context, initial hash.HashS
 	return eg.Wait()
 }
 
-// pop returns the first element of s and the remaining elements of
-// s. It copies any suffix to the front of |s| and nils the last
-// element of |s| so that memory doesn't leak through |s[1:]| retaining
-// s[0].
-func pop[T any](s []T) (T, []T) {
-	ret := s[0]
-	copy(s[:], s[1:])
+// nextBatchIndex returns the index of the newest full batch in |s|. When no
+// earlier batch exists or the last batch reaches |batchSize|, it returns the
+// last element.
+func nextBatchIndex(s []hash.HashSet, batchSize int) int {
+	last := len(s) - 1
+	if last > 0 && len(s[last]) < batchSize {
+		return last - 1
+	}
+	return last
+}
+
+// popAt removes and returns element |idx| from |s|, compacting the tail and
+// zeroing the vacated slot so the backing array does not retain references.
+func popAt[T any](s []T, idx int) (T, []T) {
+	ret := s[idx]
+	copy(s[idx:], s[idx+1:])
 	var empty T
 	s[len(s)-1] = empty
 	return ret, s[:len(s)-1]

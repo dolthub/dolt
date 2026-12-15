@@ -62,6 +62,22 @@ type CompressedChunk struct {
 	ghost bool
 }
 
+// clone returns a CompressedChunk whose FullCompressedChunk and CompressedData
+// reside in a newly allocated slice of exact length.
+func (cmp CompressedChunk) clone() CompressedChunk {
+	if len(cmp.FullCompressedChunk) == 0 {
+		return cmp
+	}
+	copied := make([]byte, len(cmp.FullCompressedChunk))
+	copy(copied, cmp.FullCompressedChunk)
+	return CompressedChunk{
+		FullCompressedChunk: copied,
+		CompressedData:      copied[:len(cmp.CompressedData)],
+		H:                   cmp.H,
+		ghost:               cmp.ghost,
+	}
+}
+
 var _ ToChunker = CompressedChunk{}
 
 // NewCompressedChunk creates a CompressedChunk
