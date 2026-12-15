@@ -77,7 +77,10 @@ func (v AdaptiveValue) outOfBandSize() int64 {
 	if v.IsOutOfBand() {
 		return int64(len(v))
 	}
-	_, lengthSize := uvarint.Uvarint(v)
+	// An inline value is a 0x00 marker followed by the payload; out of band it
+	// is stored as varint(len(payload)) followed by the address.
+	var buf [9]byte
+	lengthSize := uvarint.Encode(buf[:], uint64(len(v)-1))
 	return int64(lengthSize) + hash.ByteLen // variable length + address
 }
 
