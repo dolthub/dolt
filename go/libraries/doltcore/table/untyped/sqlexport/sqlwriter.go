@@ -16,6 +16,7 @@ package sqlexport
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"strings"
 
@@ -102,11 +103,17 @@ func (w *SqlExportWriter) WriteSqlRow(ctx *sql.Context, r sql.Row) error {
 
 	// Special case for user functions table
 	if w.tableName == doltdb.UserFunctionsTableName {
-		stmt, err := sqlfmt.SqlRowAsCreateFuncStmt(ctx, r)
+		stmtVal, err := sql.UnwrapAny(ctx, r[1])
 		if err != nil {
 			return err
 		}
-		return iohelp.WriteLine(w.wr, stmt)
+
+		stmtStr, ok := stmtVal.(string)
+		if !ok {
+			return fmt.Errorf("unexpected create_stmt type %T in dolt_user_functions", stmtVal)
+		}
+
+		return iohelp.WriteLine(w.wr, sqlfmt.NormalizeCreateFuncStmt(stmtStr))
 	}
 
 	if err := w.maybeWriteDropCreate(ctx); err != nil {

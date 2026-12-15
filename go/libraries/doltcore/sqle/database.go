@@ -3063,19 +3063,12 @@ func (db Database) DropStoredProcedure(ctx *sql.Context, name string) error {
 
 // GetStoredFunction implements sql.StoredFunctionDatabase.
 func (db Database) GetStoredFunction(ctx *sql.Context, name string) (sql.StoredFunctionDetails, bool, error) {
-	functions, err := DoltUserFunctionsGetAll(ctx, db, strings.ToLower(name))
-	if err != nil {
-		return sql.StoredFunctionDetails{}, false, err
-	}
-	if len(functions) == 1 {
-		return functions[0], true, nil
-	}
-	return sql.StoredFunctionDetails{}, false, nil
+	return DoltUserFunctionsGet(ctx, db, name)
 }
 
 // GetStoredFunctions implements sql.StoredFunctionDatabase.
 func (db Database) GetStoredFunctions(ctx *sql.Context) ([]sql.StoredFunctionDetails, error) {
-	return DoltUserFunctionsGetAll(ctx, db, "")
+	return DoltUserFunctionsGetAll(ctx, db)
 }
 
 // SaveStoredFunction implements sql.StoredFunctionDatabase.

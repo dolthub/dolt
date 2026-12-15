@@ -265,8 +265,8 @@ func writeWithDelimiter(writer io.Writer, base, stmt string) error {
 	return iohelp.WriteLine(writer, fmt.Sprintf("delimiter %s\n%s;\n%s\ndelimiter ;", delim, stmt, delim))
 }
 
-func dumpProcedures(sqlCtx *sql.Context, engine *engine.SqlEngine, root doltdb.RootValue, writer io.WriteCloser) (rerr error) {
-	_, _, ok, err := doltdb.GetTableInsensitive(sqlCtx, root, doltdb.TableName{Name: doltdb.ProceduresTableName})
+func dumpProcedures(ctx *sql.Context, engine *engine.SqlEngine, root doltdb.RootValue, writer io.WriteCloser) (rerr error) {
+	_, _, ok, err := doltdb.GetTableInsensitive(ctx, root, doltdb.TableName{Name: doltdb.ProceduresTableName})
 	if err != nil {
 		return err
 	}
@@ -275,7 +275,7 @@ func dumpProcedures(sqlCtx *sql.Context, engine *engine.SqlEngine, root doltdb.R
 		return nil
 	}
 
-	sch, iter, _, err := engine.Query(sqlCtx, "select * from "+doltdb.ProceduresTableName)
+	sch, iter, _, err := engine.Query(ctx, "select * from "+doltdb.ProceduresTableName)
 	if err != nil {
 		return err
 	}
@@ -284,15 +284,15 @@ func dumpProcedures(sqlCtx *sql.Context, engine *engine.SqlEngine, root doltdb.R
 	// Note: 'sql_mode' column of `dolt_procedures` table is not present in databases that were created before this column got added
 	sqlModeIdx := sch.IndexOfColName(doltdb.ProceduresTableSqlModeCol)
 
-	defer func(iter sql.RowIter, context *sql.Context) {
-		err := iter.Close(context)
+	defer func(iter sql.RowIter, ctx *sql.Context) {
+		err := iter.Close(ctx)
 		if rerr == nil && err != nil {
 			rerr = err
 		}
-	}(iter, sqlCtx)
+	}(iter, ctx)
 
 	for {
-		row, err := iter.Next(sqlCtx)
+		row, err := iter.Next(ctx)
 		if err == io.EOF {
 			break
 		} else if err != nil {
@@ -301,7 +301,7 @@ func dumpProcedures(sqlCtx *sql.Context, engine *engine.SqlEngine, root doltdb.R
 
 		sqlMode := ""
 		if sqlModeIdx >= 0 {
-			s, ok, err := sql.Unwrap[string](sqlCtx, row[sqlModeIdx])
+			s, ok, err := sql.Unwrap[string](ctx, row[sqlModeIdx])
 			if err != nil {
 				return err
 			}
@@ -310,7 +310,7 @@ func dumpProcedures(sqlCtx *sql.Context, engine *engine.SqlEngine, root doltdb.R
 			}
 		}
 
-		modeChanged, err := changeSqlMode(sqlCtx, writer, sqlMode)
+		modeChanged, err := changeSqlMode(ctx, writer, sqlMode)
 		if err != nil {
 			return err
 		}
@@ -330,8 +330,8 @@ func dumpProcedures(sqlCtx *sql.Context, engine *engine.SqlEngine, root doltdb.R
 	return nil
 }
 
-func dumpUserFunctions(sqlCtx *sql.Context, engine *engine.SqlEngine, root doltdb.RootValue, writer io.WriteCloser) (rerr error) {
-	_, _, ok, err := doltdb.GetTableInsensitive(sqlCtx, root, doltdb.TableName{Name: doltdb.UserFunctionsTableName})
+func dumpUserFunctions(ctx *sql.Context, engine *engine.SqlEngine, root doltdb.RootValue, writer io.WriteCloser) (rerr error) {
+	_, _, ok, err := doltdb.GetTableInsensitive(ctx, root, doltdb.TableName{Name: doltdb.UserFunctionsTableName})
 	if err != nil {
 		return err
 	}
@@ -339,7 +339,7 @@ func dumpUserFunctions(sqlCtx *sql.Context, engine *engine.SqlEngine, root doltd
 		return nil
 	}
 
-	sch, iter, _, err := engine.Query(sqlCtx, "select * from "+doltdb.UserFunctionsTableName)
+	sch, iter, _, err := engine.Query(ctx, "select * from "+doltdb.UserFunctionsTableName)
 	if err != nil {
 		return err
 	}
@@ -347,15 +347,15 @@ func dumpUserFunctions(sqlCtx *sql.Context, engine *engine.SqlEngine, root doltd
 	stmtColIdx := sch.IndexOfColName(doltdb.UserFunctionsTableCreateStmtCol)
 	sqlModeIdx := sch.IndexOfColName(doltdb.UserFunctionsTableSqlModeCol)
 
-	defer func(iter sql.RowIter, context *sql.Context) {
-		err := iter.Close(context)
+	defer func(iter sql.RowIter, ctx *sql.Context) {
+		err := iter.Close(ctx)
 		if rerr == nil && err != nil {
 			rerr = err
 		}
-	}(iter, sqlCtx)
+	}(iter, ctx)
 
 	for {
-		row, err := iter.Next(sqlCtx)
+		row, err := iter.Next(ctx)
 		if err == io.EOF {
 			break
 		} else if err != nil {
@@ -364,7 +364,7 @@ func dumpUserFunctions(sqlCtx *sql.Context, engine *engine.SqlEngine, root doltd
 
 		sqlMode := ""
 		if sqlModeIdx >= 0 {
-			s, ok, err := sql.Unwrap[string](sqlCtx, row[sqlModeIdx])
+			s, ok, err := sql.Unwrap[string](ctx, row[sqlModeIdx])
 			if err != nil {
 				return err
 			}
@@ -373,12 +373,12 @@ func dumpUserFunctions(sqlCtx *sql.Context, engine *engine.SqlEngine, root doltd
 			}
 		}
 
-		modeChanged, err := changeSqlMode(sqlCtx, writer, sqlMode)
+		modeChanged, err := changeSqlMode(ctx, writer, sqlMode)
 		if err != nil {
 			return err
 		}
 
-		stmtVal, err := sql.UnwrapAny(sqlCtx, row[stmtColIdx])
+		stmtVal, err := sql.UnwrapAny(ctx, row[stmtColIdx])
 		if err != nil {
 			return err
 		}

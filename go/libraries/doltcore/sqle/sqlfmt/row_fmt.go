@@ -116,17 +116,9 @@ func SqlRowAsCreateProcStmt(ctx *sql.Context, r sql.Row) (string, error) {
 	return b.String(), nil
 }
 
-// SqlRowAsCreateFuncStmt converts a row from the dolt_user_functions table into a CREATE FUNCTION statement.
-func SqlRowAsCreateFuncStmt(ctx *sql.Context, r sql.Row) (string, error) {
-	stmtVal, err := sql.UnwrapAny(ctx, r[1])
-	if err != nil {
-		return "", err
-	}
-	stmtStr, ok := stmtVal.(string)
-	if !ok {
-		return "", fmt.Errorf("unexpected create_stmt type %T in dolt_user_functions", stmtVal)
-	}
-	return strings.TrimSuffix(strings.TrimSpace(stmtStr), ";") + ";", nil
+// NormalizeCreateFuncStmt normalizes a CREATE FUNCTION statement to end with a single semicolon.
+func NormalizeCreateFuncStmt(stmt string) string {
+	return strings.TrimSuffix(strings.TrimSpace(stmt), ";") + ";"
 }
 
 // SqlRowAsCreateFragStmt Converts a Row into either a CREATE TRIGGER or CREATE VIEW statement

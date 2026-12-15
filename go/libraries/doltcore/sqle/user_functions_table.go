@@ -22,7 +22,6 @@ import (
 
 	"github.com/dolthub/go-mysql-server/sql"
 	gmstypes "github.com/dolthub/go-mysql-server/sql/types"
-	"gopkg.in/src-d/go-errors.v1"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
@@ -200,9 +199,106 @@ func DoltUserFunctionsGetTable(ctx *sql.Context, db Database) (*WritableDoltTabl
 	return wrapper.backingTable, nil
 }
 
-// DoltUserFunctionsGetAll returns all stored functions if functionName is empty, or the single matching function
-// (case-insensitive) otherwise.
-func DoltUserFunctionsGetAll(ctx *sql.Context, db Database, functionName string) ([]sql.StoredFunctionDetails, error) {
+func functionDetailsFromStorageRow(ctx *sql.Context, sqlRow sql.Row) (sql.StoredFunctionDetails, error) {
+	var d sql.StoredFunctionDetails
+	var ok bool
+
+	if d.Name, ok = sqlRow[0].(string); !ok {
+		return sql.StoredFunctionDetails{}, fmt.Errorf("missing `%s` value for user function row: (%v)", doltdb.UserFunctionsTableNameCol, sqlRow)
+	}
+
+	stmtVal, err := sql.UnwrapAny(ctx, sqlRow[1])
+	if err != nil {
+		return sql.StoredFunctionDetails{}, err
+	}
+	if d.CreateStatement, ok = stmtVal.(string); !ok {
+		return sql.StoredFunctionDetails{}, fmt.Errorf("missing `%s` value for user function row: (%v)", doltdb.UserFunctionsTableCreateStmtCol, sqlRow)
+	}
+
+	if d.CreatedAt, ok = sqlRow[2].(time.Time); !ok {
+		return sql.StoredFunctionDetails{}, fmt.Errorf("missing `%s` value for user function row: (%v)", doltdb.UserFunctionsTableCreatedAtCol, sqlRow)
+	}
+
+	if d.ModifiedAt, ok = sqlRow[3].(time.Time); !ok {
+		return sql.StoredFunctionDetails{}, fmt.Errorf("missing `%s` value for user function row: (%v)", doltdb.UserFunctionsTableModifiedAtCol, sqlRow)
+	}
+
+	if s, ok := sqlRow[4].(string); ok {
+		d.SqlMode = s
+	} else {
+		defaultSqlMode, err := loadDefaultSqlMode(ctx)
+		if err != nil {
+			return sql.StoredFunctionDetails{}, err
+		}
+		d.SqlMode = defaultSqlMode
+	}
+
+	return d, nil
+}
+
+// DoltUserFunctionsGet returns the stored function matching functionName (case-insensitive) via a primary key lookup.
+func DoltUserFunctionsGet(ctx *sql.Context, db Database, functionName string) (sfd sql.StoredFunctionDetails, found bool, retErr error) {
+	tbl, err := DoltUserFunctionsGetTable(ctx, db)
+	if err != nil {
+		return sql.StoredFunctionDetails{}, false, err
+	} else if tbl == nil {
+		return sql.StoredFunctionDetails{}, false, nil
+	}
+
+	indexes, err := tbl.GetIndexes(ctx)
+	if err != nil {
+		return sql.StoredFunctionDetails{}, false, err
+	}
+
+	var pkIdx sql.Index
+	for _, idx := range indexes {
+		if strings.EqualFold(idx.ID(), PRIMARY) {
+			pkIdx = idx
+			break
+		}
+	}
+
+	if pkIdx == nil {
+		return sql.StoredFunctionDetails{}, false, fmt.Errorf("missing PRIMARY index for %s", doltdb.UserFunctionsTableName)
+	}
+
+	if len(pkIdx.Expressions()) == 0 {
+		return sql.StoredFunctionDetails{}, false, fmt.Errorf("missing PRIMARY index expression for %s", doltdb.UserFunctionsTableName)
+	}
+
+	lookup, err := sql.NewMySQLIndexBuilder(ctx, pkIdx).Equals(ctx, pkIdx.Expressions()[0], gmstypes.Text, strings.ToLower(functionName)).Build(ctx)
+	if err != nil {
+		return sql.StoredFunctionDetails{}, false, err
+	}
+
+	iter, err := index.RowIterForIndexLookup(ctx, tbl.DoltTable, lookup, tbl.sqlSch, nil, sql.ColSet{})
+	if err != nil {
+		return sql.StoredFunctionDetails{}, false, err
+	}
+	defer func() {
+		if cerr := iter.Close(ctx); cerr != nil && retErr == nil {
+			retErr = cerr
+		}
+	}()
+
+	sqlRow, err := iter.Next(ctx)
+	if err == io.EOF {
+		return sql.StoredFunctionDetails{}, false, nil
+	}
+	if err != nil {
+		return sql.StoredFunctionDetails{}, false, err
+	}
+
+	sfd, err = functionDetailsFromStorageRow(ctx, sqlRow)
+	if err != nil {
+		return sql.StoredFunctionDetails{}, false, err
+	}
+
+	return sfd, true, nil
+}
+
+// DoltUserFunctionsGetAll scans `dolt_user_functions` and returns all stored functions.
+func DoltUserFunctionsGetAll(ctx *sql.Context, db Database) (details []sql.StoredFunctionDetails, retErr error) {
 	tbl, err := DoltUserFunctionsGetTable(ctx, db)
 	if err != nil {
 		return nil, err
@@ -210,42 +306,15 @@ func DoltUserFunctionsGetAll(ctx *sql.Context, db Database, functionName string)
 		return nil, nil
 	}
 
-	indexes, err := tbl.GetIndexes(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if len(indexes) == 0 {
-		return nil, fmt.Errorf("missing index for user functions")
-	}
-	idx := indexes[0]
-
-	if len(idx.Expressions()) == 0 {
-		return nil, fmt.Errorf("missing index expression for user functions")
-	}
-	nameExpr := idx.Expressions()[0]
-
-	var lookup sql.IndexLookup
-	if functionName == "" {
-		lookup, err = sql.NewMySQLIndexBuilder(ctx, idx).IsNotNull(ctx, nameExpr).Build(ctx)
-	} else {
-		lookup, err = sql.NewMySQLIndexBuilder(ctx, idx).Equals(ctx, nameExpr, gmstypes.Text, strings.ToLower(functionName)).Build(ctx)
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	iter, err := index.RowIterForIndexLookup(ctx, tbl.DoltTable, lookup, tbl.sqlSch, nil, sql.ColSet{})
+	iter, err := SqlTableToRowIter(ctx, tbl.DoltTable, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
-		if cerr := iter.Close(ctx); cerr != nil {
-			err = cerr
+		if cerr := iter.Close(ctx); cerr != nil && retErr == nil {
+			retErr = cerr
 		}
 	}()
-
-	var details []sql.StoredFunctionDetails
-	missingValue := errors.NewKind("missing `%s` value for user function row: (%s)")
 
 	for {
 		sqlRow, err := iter.Next(ctx)
@@ -256,36 +325,9 @@ func DoltUserFunctionsGetAll(ctx *sql.Context, db Database, functionName string)
 			return nil, err
 		}
 
-		var d sql.StoredFunctionDetails
-		var ok bool
-
-		if d.Name, ok = sqlRow[0].(string); !ok {
-			return nil, missingValue.New(doltdb.UserFunctionsTableNameCol, sqlRow)
-		}
-
-		stmtVal, err := sql.UnwrapAny(ctx, sqlRow[1])
+		d, err := functionDetailsFromStorageRow(ctx, sqlRow)
 		if err != nil {
 			return nil, err
-		}
-		if d.CreateStatement, ok = stmtVal.(string); !ok {
-			return nil, missingValue.New(doltdb.UserFunctionsTableCreateStmtCol, sqlRow)
-		}
-
-		if d.CreatedAt, ok = sqlRow[2].(time.Time); !ok {
-			return nil, missingValue.New(doltdb.UserFunctionsTableCreatedAtCol, sqlRow)
-		}
-		if d.ModifiedAt, ok = sqlRow[3].(time.Time); !ok {
-			return nil, missingValue.New(doltdb.UserFunctionsTableModifiedAtCol, sqlRow)
-		}
-
-		if s, ok := sqlRow[4].(string); ok {
-			d.SqlMode = s
-		} else {
-			defaultSqlMode, err := loadDefaultSqlMode(ctx)
-			if err != nil {
-				return nil, err
-			}
-			d.SqlMode = defaultSqlMode
 		}
 
 		details = append(details, d)
@@ -301,14 +343,6 @@ func DoltUserFunctionsAdd(ctx *sql.Context, db Database, sfd sql.StoredFunctionD
 		return err
 	}
 
-	existing, err := DoltUserFunctionsGetAll(ctx, db, sfd.Name)
-	if err != nil {
-		return err
-	}
-	if len(existing) > 0 {
-		return sql.ErrStoredFunctionAlreadyExists.New(sfd.Name)
-	}
-
 	inserter := tbl.Inserter(ctx)
 	defer func() {
 		err := inserter.Close(ctx)
@@ -317,13 +351,18 @@ func DoltUserFunctionsAdd(ctx *sql.Context, db Database, sfd sql.StoredFunctionD
 		}
 	}()
 
-	return inserter.Insert(ctx, sql.Row{
+	err = inserter.Insert(ctx, sql.Row{
 		strings.ToLower(sfd.Name),
 		sfd.CreateStatement,
 		sfd.CreatedAt.UTC(),
 		sfd.ModifiedAt.UTC(),
 		sfd.SqlMode,
 	})
+	if sql.ErrPrimaryKeyViolation.Is(err) {
+		return sql.ErrStoredFunctionAlreadyExists.New(sfd.Name)
+	}
+
+	return err
 }
 
 // DoltUserFunctionsDrop removes a stored function from `dolt_user_functions`.
@@ -336,11 +375,11 @@ func DoltUserFunctionsDrop(ctx *sql.Context, db Database, name string) (retErr e
 		return sql.ErrStoredFunctionDoesNotExist.New(fmt.Sprintf("%s.%s", db.Name(), name))
 	}
 
-	existing, err := DoltUserFunctionsGetAll(ctx, db, lowerName)
+	_, found, err := DoltUserFunctionsGet(ctx, db, lowerName)
 	if err != nil {
 		return err
 	}
-	if len(existing) == 0 {
+	if !found {
 		return sql.ErrStoredFunctionDoesNotExist.New(fmt.Sprintf("%s.%s", db.Name(), name))
 	}
 
