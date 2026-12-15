@@ -20,7 +20,13 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestMinRowsPerPartitionInTests(t *testing.T) {
-	// If this fails then the method for determining if we are running in a test doesn't work all the time.
-	assert.Equal(t, uint64(2), MinRowsPerPartition)
+func TestPartitionBounds(t *testing.T) {
+	assert.Equal(t, [][2]uint64{{0, 0}}, partitionBounds(0, 1024))
+	assert.Equal(t, [][2]uint64{{0, 1}}, partitionBounds(1, 1024))
+	assert.Equal(t, [][2]uint64{{0, 1024}}, partitionBounds(1024, 1024))
+	assert.Equal(t, [][2]uint64{{0, 1024}, {1024, 1025}}, partitionBounds(1025, 1024))
+	assert.Equal(t, [][2]uint64{{0, 8}, {8, 16}, {16, 20}}, partitionBounds(20, 8))
+	// A table of up to MaxRowsPerPartition rows is one partition, whatever the number of CPUs.
+	assert.Len(t, partitionBounds(10_000, 32*1024), 1)
+	assert.Len(t, partitionBounds(100_000, 32*1024), 4)
 }

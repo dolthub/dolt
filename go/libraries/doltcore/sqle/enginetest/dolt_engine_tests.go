@@ -52,8 +52,8 @@ const skipPreparedFlag = "DOLT_SKIP_PREPARED_ENGINETESTS"
 var skipPrepared bool
 
 func init() {
-	sqle.MinRowsPerPartition = 8
-	sqle.MaxRowsPerPartition = 1024
+	// Scan tables in partitions of a few rows, to cover scans of several partitions.
+	sqle.MaxRowsPerPartition = 8
 
 	if v := os.Getenv(skipPreparedFlag); v != "" {
 		skipPrepared = true
