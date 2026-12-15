@@ -16,7 +16,6 @@ package sqlserver
 
 import (
 	"context"
-	"net"
 	"strconv"
 	"testing"
 
@@ -30,17 +29,8 @@ import (
 	"github.com/dolthub/dolt/go/libraries/utils/svcs"
 )
 
-func getRefusedPort(t *testing.T) int {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	port := l.Addr().(*net.TCPAddr).Port
-	require.NoError(t, l.Close())
-	return port
-}
-
 func TestBuildConnectionStringQueryistNamesTargetOnConnectFailure(t *testing.T) {
-	port := getRefusedPort(t)
+	port := newLocalPort(t)
 
 	tests := []struct {
 		name string
