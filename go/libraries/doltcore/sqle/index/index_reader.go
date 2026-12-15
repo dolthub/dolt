@@ -247,14 +247,14 @@ func NewVectorPartitionIter(lookup sql.IndexLookup) (sql.PartitionIter, error) {
 	}, nil
 }
 
-// NewOrdinalPartition returns a [sql.Partition] containing the discrete
-// 0-based |ordinals| for ordinal row reads.
-func NewOrdinalPartition(ordinals []uint64) sql.Partition {
-	return ordinalPartition{ordinals: ordinals}
+// NewOrdinalPartition returns a [sql.Partition] for reading the single row at
+// the 0-based |ordinal| position.
+func NewOrdinalPartition(ordinal uint64) sql.Partition {
+	return ordinalPartition{ordinal: ordinal}
 }
 
 type ordinalPartition struct {
-	ordinals []uint64
+	ordinal uint64
 }
 
 var _ sql.Partition = ordinalPartition{}
@@ -471,7 +471,7 @@ func (ib *baseIndexImplBuilder) rangeIter(ctx *sql.Context, part sql.Partition) 
 		if !ok {
 			return nil, fmt.Errorf("ordinal lookup requires prolly.Map, got %T", ib.sec)
 		}
-		return &ordinalProbesIter{ordinals: p.ordinals, m: m}, nil
+		return m.IterOrdinalRange(ctx, p.ordinal, p.ordinal+1)
 	case pointPartition:
 		return ib.newPointLookup(ctx, p.r)
 	case rangePartition:
@@ -507,34 +507,6 @@ func (ib *baseIndexImplBuilder) proximityIter(ctx *sql.Context, part vectorParti
 		return nil, fmt.Errorf("vector index lookups must have a non-null limit")
 	}
 	return ib.proximitySecondary.GetClosest(ctx, candidateVector, int(limitVal.(int64)))
-}
-
-// ordinalProbesIter seeks discrete 0-based ordinal positions in |m|
-// using [prolly.Map.IterOrdinalRange].
-type ordinalProbesIter struct {
-	ordinals []uint64
-	m        prolly.Map
-	idx      int
-}
-
-var _ prolly.MapIter = (*ordinalProbesIter)(nil)
-
-// Next implements [prolly.MapIter].
-func (it *ordinalProbesIter) Next(ctx context.Context) (val.Tuple, val.Tuple, error) {
-	for it.idx < len(it.ordinals) {
-		ord := it.ordinals[it.idx]
-		it.idx++
-		subIter, err := it.m.IterOrdinalRange(ctx, ord, ord+1)
-		if err != nil {
-			return nil, nil, err
-		}
-		k, v, err := subIter.Next(ctx)
-		if err == io.EOF {
-			continue
-		}
-		return k, v, err
-	}
-	return nil, nil, io.EOF
 }
 
 // coveringIndexImplBuilder constructs row iters for covering lookups,

@@ -85,7 +85,6 @@ func init() {
 }
 
 var _ dtables.VersionableTable = (*DoltTable)(nil)
-var _ sql.OrdinalRowReader = (*DoltTable)(nil)
 
 // DoltTable implements the sql.Table interface and gives access to dolt table rows and schema.
 type DoltTable struct {
@@ -561,7 +560,7 @@ func (t *DoltTable) GetIndexes(ctx *sql.Context) ([]sql.Index, error) {
 		if err != nil {
 			return nil, err
 		}
-		return index.DoltIndexesFromTable(ctx, t.db.Name(), t.tableName, tbl)
+		return index.DoltIndexesForTable(ctx, t.db.Name(), t.tableName, tbl, t)
 	}
 
 	sess := dsess.DSessFromSess(ctx.Session)
@@ -584,7 +583,7 @@ func (t *DoltTable) GetIndexes(ctx *sql.Context) ([]sql.Index, error) {
 		return nil, err
 	}
 
-	indexes, err = index.DoltIndexesFromTable(ctx, t.db.Name(), t.tableName, tbl)
+	indexes, err = index.DoltIndexesForTable(ctx, t.db.Name(), t.tableName, tbl, t)
 	if err != nil {
 		return nil, err
 	}
@@ -795,36 +794,6 @@ func (t *DoltTable) PrimaryKeySchema(ctx *sql.Context) sql.PrimaryKeySchema {
 // PartitionRows returns the table rows for the partition given
 func (t *DoltTable) PartitionRows(ctx *sql.Context, partition sql.Partition) (sql.RowIter, error) {
 	return t.PartitionValueRowWriter(ctx, partition, sql.ColSet{})
-}
-
-// OrdinalCount implements [sql.OrdinalRowReader].
-func (t *DoltTable) OrdinalCount(ctx *sql.Context, idx sql.Index) (uint64, bool, error) {
-	doltIdx, ok := idx.(index.DoltIndex)
-	if !ok || !doltIdx.IsPrimaryKey() || schema.IsKeyless(t.sch) {
-		return 0, false, nil
-	}
-	cnt, exact, err := t.numRows(ctx)
-	if err != nil || !exact {
-		return 0, false, err
-	}
-	return cnt, true, nil
-}
-
-// ReadOrdinalRows implements [sql.OrdinalRowReader].
-func (t *DoltTable) ReadOrdinalRows(ctx *sql.Context, idx sql.Index, ordinals []uint64) (sql.RowIter, error) {
-	doltIdx, ok := idx.(index.DoltIndex)
-	if !ok {
-		return nil, fmt.Errorf("expected index.DoltIndex, got %T", idx)
-	}
-	key, _, err := t.DataCacheKey(ctx)
-	if err != nil {
-		return nil, err
-	}
-	lb, err := index.NewIndexReaderBuilder(ctx, t, doltIdx, key, t.projectedCols, t.sqlSch)
-	if err != nil {
-		return nil, err
-	}
-	return lb.NewPartitionRowIter(ctx, index.NewOrdinalPartition(ordinals), sql.ColSet{})
 }
 
 func (t *DoltTable) PartitionValueRowWriter(ctx *sql.Context, partition sql.Partition, columnIds sql.ColSet) (sql.ValueRowWriter, error) {
