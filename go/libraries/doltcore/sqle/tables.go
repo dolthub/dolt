@@ -560,7 +560,7 @@ func (t *DoltTable) GetIndexes(ctx *sql.Context) ([]sql.Index, error) {
 		if err != nil {
 			return nil, err
 		}
-		return index.DoltIndexesFromTable(ctx, t.db.Name(), t.tableName, tbl, t)
+		return index.DoltIndexesFromTable(ctx, t.db.Name(), t.tableName, tbl, index.WithTable(t))
 	}
 
 	sess := dsess.DSessFromSess(ctx.Session)
@@ -583,7 +583,7 @@ func (t *DoltTable) GetIndexes(ctx *sql.Context) ([]sql.Index, error) {
 		return nil, err
 	}
 
-	indexes, err = index.DoltIndexesFromTable(ctx, t.db.Name(), t.tableName, tbl, t)
+	indexes, err = index.DoltIndexesFromTable(ctx, t.db.Name(), t.tableName, tbl, index.WithTable(t))
 	if err != nil {
 		return nil, err
 	}

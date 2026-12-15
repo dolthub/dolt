@@ -344,9 +344,20 @@ func DoltCommitIndexes(dbName, tab string, db *doltdb.DoltDB, unique bool) (inde
 	}, nil
 }
 
-// DoltIndexesFromTable returns the SQL indexes for |t|, attaching |dt| when
-// non-nil so ordinal index methods can read the table's live durable state.
-func DoltIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Table, dt DoltTableable) (indexes []sql.Index, err error) {
+// IndexOption configures optional behavior on indexes returned by
+// [DoltIndexesFromTable].
+type IndexOption func(*doltIndex)
+
+// WithTable attaches |dt| to each constructed index so ordinal index methods
+// can read the table's live durable and pending state.
+func WithTable(dt DoltTableable) IndexOption {
+	return func(di *doltIndex) {
+		di.table = dt
+	}
+}
+
+// DoltIndexesFromTable returns the SQL indexes for |t|.
+func DoltIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Table, opts ...IndexOption) (indexes []sql.Index, err error) {
 	sch, err := t.GetSchema(ctx)
 	if err != nil {
 		return nil, err
@@ -358,7 +369,9 @@ func DoltIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Table, 
 			return nil, err
 		}
 		if di, ok := idx.(*doltIndex); ok {
-			di.table = dt
+			for _, opt := range opts {
+				opt(di)
+			}
 		}
 		indexes = append(indexes, idx)
 	}
@@ -369,7 +382,9 @@ func DoltIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Table, 
 			return nil, err
 		}
 		if di, ok := idx.(*doltIndex); ok {
-			di.table = dt
+			for _, opt := range opts {
+				opt(di)
+			}
 		}
 		indexes = append(indexes, idx)
 	}
@@ -427,7 +442,7 @@ func indexesMatch(a sql.Index, b sql.Index) bool {
 }
 
 func DoltHistoryIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Table, ddb *doltdb.DoltDB) ([]sql.Index, error) {
-	indexes, err := DoltIndexesFromTable(ctx, db, tbl, t, nil)
+	indexes, err := DoltIndexesFromTable(ctx, db, tbl, t)
 	if err != nil {
 		return nil, err
 	}

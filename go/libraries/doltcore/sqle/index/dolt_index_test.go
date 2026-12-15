@@ -1400,7 +1400,7 @@ INSERT INTO types VALUES (1, 4, '2020-05-14 12:00:03', 1.1, 'd', 1.1, 'a,c', '00
 		require.NoError(t, err)
 		require.True(t, ok)
 
-		indexes, err := index.DoltIndexesFromTable(ctx, dbname, name, tbl, nil)
+		indexes, err := index.DoltIndexesFromTable(ctx, dbname, name, tbl)
 		require.NoError(t, err)
 
 		pkName := name + ":" + "primaryKey"
@@ -1573,7 +1573,7 @@ INSERT INTO keyless VALUES (1), (1), (1), (1), (1), (1), (1), (1), (1), (1);
 	tbl, ok, err := root.GetTable(ctx, doltdb.TableName{Name: "keyless"})
 	require.NoError(t, err)
 	require.True(t, ok)
-	indexes, err := index.DoltIndexesFromTable(ctx, "dolt", "keyless", tbl, nil)
+	indexes, err := index.DoltIndexesFromTable(ctx, "dolt", "keyless", tbl)
 	require.NoError(t, err)
 	idx := indexes[0].(index.DoltIndex)
 
