@@ -196,3 +196,86 @@ SQL
     [ "$status" -eq 1 ]
     [[ "$output" =~ "cannot create NBS store for directory containing chunk journal" ]] || false
 }
+setup_tracking_clone() {
+    mkdir remote src
+    cd src
+    dolt init -b main
+    dolt sql -q "
+create table t(id int primary key);
+call dolt_commit('-Am','c1');
+call dolt_checkout('-b','feature');
+insert into t values(1);
+call dolt_commit('-am','c2');
+call dolt_checkout('main');"
+    dolt remote add origin file://../remote
+    dolt push origin main
+    dolt push origin feature
+    cd ..
+    dolt clone file://./remote clone
+    cd clone
+    dolt checkout feature
+    dolt checkout main
+}
+
+@test "remotes-file-system: dolt_branch -D removes the branch upstream" {
+    setup_tracking_clone
+
+    dolt sql -q "call dolt_branch('-D','feature'); call dolt_branch('feature');"
+    run dolt sql -r csv -q "select name, remote, branch from dolt_branches order by name"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ 'feature,"",""' ]] || false
+    [[ "$output" =~ "main,origin,main" ]] || false
+}
+
+@test "remotes-file-system: dolt branch -D removes the branch upstream" {
+    setup_tracking_clone
+
+    dolt branch -D feature
+    dolt branch feature
+    run dolt sql -r csv -q "select name, remote, branch from dolt_branches order by name"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ 'feature,"",""' ]] || false
+    [[ "$output" =~ "main,origin,main" ]] || false
+}
+
+@test "remotes-file-system: dolt_branch -m moves the branch upstream" {
+    setup_tracking_clone
+
+    dolt sql -q "call dolt_branch('-m','feature','renamed');"
+    run dolt sql -r csv -q "select name, remote, branch from dolt_branches order by name"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "renamed,origin,feature" ]] || false
+
+    dolt sql -q "call dolt_branch('feature');"
+    run dolt sql -r csv -q "select name, remote, branch from dolt_branches order by name"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ 'feature,"",""' ]] || false
+    [[ "$output" =~ "renamed,origin,feature" ]] || false
+}
+
+@test "remotes-file-system: dolt branch -m moves the branch upstream" {
+    setup_tracking_clone
+
+    dolt branch -m feature renamed
+    dolt branch feature
+    run dolt sql -r csv -q "select name, remote, branch from dolt_branches order by name"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ 'feature,"",""' ]] || false
+    [[ "$output" =~ "renamed,origin,feature" ]] || false
+}
+
+@test "remotes-file-system: dolt_branch -m -f replaces the upstream of the overwritten branch" {
+    setup_tracking_clone
+
+    dolt branch other
+    dolt sql -q "call dolt_branch('-f','-m','other','feature');"
+    run dolt sql -r csv -q "select name, remote, branch from dolt_branches order by name"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ 'feature,"",""' ]] || false
+    [[ ! "$output" =~ "other" ]] || false
+
+    dolt sql -q "call dolt_branch('-f','-m','main','feature');"
+    run dolt sql -r csv -q "select name, remote, branch from dolt_branches order by name"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "feature,origin,main" ]] || false
+}
