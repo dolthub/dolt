@@ -175,9 +175,9 @@ func (f FileFlusher) Flush(ctx context.Context) error {
 }
 
 func (f FileFlusher) flush(ctx context.Context, path string) error {
-	fsys := f.fbp.GetFileSys()
+	fs := f.fbp.GetFileSys()
 
-	data, err := fsys.ReadFile(path)
+	data, err := fs.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
@@ -187,13 +187,13 @@ func (f FileFlusher) flush(ctx context.Context, path string) error {
 
 	isFileValid, err := f.fbp.CheckingFunc(data, path)
 	if !isFileValid || err != nil {
-		_ = fsys.DeleteFile(path)
+		_ = fs.DeleteFile(path)
 		return errInvalidFile
 	}
 
 	req := &eventsapi.LogEventsRequest{}
 	if err := proto.Unmarshal(data, req); err != nil {
-		_ = fsys.DeleteFile(path)
+		_ = fs.DeleteFile(path)
 		return errInvalidFile
 	}
 
@@ -201,7 +201,7 @@ func (f FileFlusher) flush(ctx context.Context, path string) error {
 		return err
 	}
 
-	if err := fsys.DeleteFile(path); err != nil && !os.IsNotExist(err) {
+	if err := fs.DeleteFile(path); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 
