@@ -181,7 +181,7 @@ teardown() {
 
   run dolt init --name tester --email tester@example.com
   [ "$status" -eq 1 ]
-  [[ "$output" == *".dolt directory already exists"* ]]
+  [[ "$output" == *".dolt directory already exists"* ]] || false
   [ "$(cat target/tmp/testfile)" = original ]
 }
 
@@ -191,7 +191,7 @@ teardown() {
     mkdir -p "$existing"
     run dolt init --name tester --email tester@example.com -b bad..branch
     [ "$status" -eq 1 ]
-    [[ "$output" == *"Invalid dataset ID"* ]]
+    [[ "$output" == *"Invalid dataset ID"* ]] || false
     [ -d "$existing" ]
     [ -z "$(ls -A "$existing")" ]
   done
