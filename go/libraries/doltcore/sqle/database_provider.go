@@ -748,7 +748,7 @@ func (p *DoltDatabaseProvider) createDatabase(ctx *sql.Context, name string, col
 	// registerNewDatabase errors out a directory with the exact name will be leftover due to a process lock. This then
 	// tricks GMS' call to HasDatabase on CREATE to believe a database already exists with |name|. We validate the name
 	// here to return the correct error, and avoid leftovers.
-	err = validateDBName(name)
+	err = doltdb.ValidateDatabaseName(name)
 	if err != nil {
 		return err
 	}
@@ -944,15 +944,6 @@ func (p *DoltDatabaseProvider) createDatabase(ctx *sql.Context, name string, col
 	return nil
 }
 
-func validateDBName(dbName string) error {
-	for _, delimiter := range doltdb.DBRevisionDelimiters {
-		if strings.Contains(dbName, delimiter) {
-			return sql.ErrWrongDBName.New(dbName)
-		}
-	}
-	return nil
-}
-
 type InitDatabaseHook func(ctx *sql.Context, pro *DoltDatabaseProvider, name string, env *env.DoltEnv, db dsess.SqlDatabase) error
 type DropDatabaseHook func(ctx *sql.Context, name string)
 
@@ -1036,6 +1027,10 @@ func (p *DoltDatabaseProvider) CloneDatabaseFromRemote(
 	depth int,
 	remoteParams map[string]string,
 ) (err error) {
+	// |dbName| is the directory the clone is written to, so it must be a valid name before anything touches disk.
+	if err := doltdb.ValidateDatabaseName(dbName); err != nil {
+		return err
+	}
 	if err := p.reserveCreatingDatabase(dbName); err != nil {
 		return err
 	}
@@ -1372,7 +1367,7 @@ func (p *DoltDatabaseProvider) PurgeDroppedDatabases(ctx *sql.Context) error {
 func (p *DoltDatabaseProvider) registerNewDatabase(ctx *sql.Context, name string, newEnv *env.DoltEnv) (err error) {
 	// Creating normal database names with revision delimiters can create ambiguity in methods that do not have access
 	// to some sort database table (e.g., client-side evaluations through server queries).
-	err = validateDBName(name)
+	err = doltdb.ValidateDatabaseName(name)
 	if err != nil {
 		return err
 	}

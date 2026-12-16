@@ -23,6 +23,7 @@ import (
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
 	"github.com/dolthub/dolt/go/cmd/dolt/errhand"
 	"github.com/dolthub/dolt/go/libraries/doltcore/dbfactory"
+	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
 	"github.com/dolthub/dolt/go/libraries/utils/argparser"
@@ -42,6 +43,10 @@ func doltClone(ctx *sql.Context, args ...string) (sql.RowIter, error) {
 	branch := apr.GetValueOrDefault(cli.BranchParam, "")
 	dir, urlStr, err := getDirectoryAndUrlString(apr)
 	if err != nil {
+		return nil, err
+	}
+	// Reject a bad name before resolving the URL, which creates a missing file:// directory.
+	if err = doltdb.ValidateDatabaseName(dir); err != nil {
 		return nil, err
 	}
 
