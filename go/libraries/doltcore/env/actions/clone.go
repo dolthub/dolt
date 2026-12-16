@@ -109,6 +109,9 @@ func envForClone(ctx context.Context, nbf *types.NomsBinFormat, r env.Remote, di
 			}
 			return nil, fmt.Errorf("%w: %s", ErrRepositoryExists, dir)
 		}
+		if !errors.Is(err, env.ErrCannotCreateDirDoesNotExist) {
+			return nil, err
+		}
 	}
 
 	dirExisted, _ := fs.Exists(dir)
