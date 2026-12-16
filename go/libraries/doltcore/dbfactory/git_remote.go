@@ -58,8 +58,11 @@ const (
 	GitRemoteSpoolDirName = "spools"
 	GitRefParam           = "git_ref"
 	GitRemoteNameParam    = "git_remote_name"
-	defaultGitRef         = "refs/dolt/data"
-	defaultGitRemoteName  = "origin"
+	// LongLivedHandleParam opens a git remote for a holder which keeps it open between
+	// operations. The database returned is a [LongLivedHandle]. Other remotes ignore it.
+	LongLivedHandleParam = "long_lived_handle"
+	defaultGitRef        = "refs/dolt/data"
+	defaultGitRemoteName = "origin"
 )
 
 var ErrGitRemoteHasNoBranches = errors.New("git remote has no branches")
@@ -221,13 +224,34 @@ func (d *gitLeasedDatabase) Close() error {
 	return err
 }
 
+// A LongLivedHandle is a database which can stay open without keeping the temporary files of its
+// remote on disk. Reads work at any time, but files made outside of a use stay until the next
+// use of the same remote ends.
+type LongLivedHandle interface {
+	// BeginUse keeps the remote's temporary files until |end| is called.
+	BeginUse() (end func() error)
+}
+
+// gitLongLivedDatabase is a view of a cached git remote which holds a lease only during a use.
+type gitLongLivedDatabase struct {
+	datas.Database
+	cs *gitSharedChunkStore
+}
+
+var _ LongLivedHandle = (*gitLongLivedDatabase)(nil)
+
+func (d *gitLongLivedDatabase) BeginUse() (end func() error) {
+	d.cs.acquire()
+	return sync.OnceValue(d.cs.release)
+}
+
 var gitBlobstoreSyncForReadTTLOverride time.Duration
 
 // rebaseCachedLease returns a leased view of a cached store as if it had been newly opened. The
 // store is shared process-wide, so it can be holding a root read before another holder pushed to
 // the remote; the rebase reads the manifest again, which fetches from the git remote. Callers
 // must not hold [gitRemoteCacheMu] across this, since the fetch can be slow.
-func rebaseCachedLease(ctx context.Context, entry *gitRemoteCacheEntry, lease *gitLeasedDatabase) (datas.Database, types.ValueReadWriter, tree.NodeStore, error) {
+func rebaseCachedLease(ctx context.Context, entry *gitRemoteCacheEntry, lease *gitLeasedDatabase) (*gitLeasedDatabase, types.ValueReadWriter, tree.NodeStore, error) {
 	if err := entry.cs.Rebase(ctx); err != nil {
 		_ = lease.Close()
 		return nil, nil, nil, err
@@ -236,6 +260,20 @@ func rebaseCachedLease(ctx context.Context, entry *gitRemoteCacheEntry, lease *g
 }
 
 func (fact GitRemoteFactory) CreateDB(ctx context.Context, nbf *types.NomsBinFormat, urlObj *url.URL, params map[string]interface{}) (datas.Database, types.ValueReadWriter, tree.NodeStore, error) {
+	lease, vrw, ns, err := fact.createLeasedDB(ctx, nbf, urlObj, params)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if _, ok := params[LongLivedHandleParam]; !ok {
+		return lease, vrw, ns, nil
+	}
+	if err := lease.Close(); err != nil {
+		return nil, nil, nil, err
+	}
+	return &gitLongLivedDatabase{Database: lease.Database, cs: lease.cs}, vrw, ns, nil
+}
+
+func (fact GitRemoteFactory) createLeasedDB(ctx context.Context, nbf *types.NomsBinFormat, urlObj *url.URL, params map[string]interface{}) (*gitLeasedDatabase, types.ValueReadWriter, tree.NodeStore, error) {
 	bsOpts, err := gitRemoteHistoryOptions(params)
 	if err != nil {
 		return nil, nil, nil, err

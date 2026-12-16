@@ -479,6 +479,61 @@ func TestGitRemoteFactory_ReleasesSpoolsWhenLastLeaseCloses(t *testing.T) {
 	_ = vrw2
 }
 
+func TestGitRemoteFactory_LongLivedHandleHoldsSpoolsOnlyDuringUse(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found on PATH")
+	}
+
+	ctx := context.Background()
+	t.Cleanup(func() { TeardownGitRemotes(ctx) })
+
+	remoteRepo, err := gitrepo.InitBare(ctx, filepath.Join(shortTempDir(t), "remote.git"))
+	require.NoError(t, err)
+	_, err = remoteRepo.SetRefToTree(ctx, "refs/heads/main", map[string][]byte{"README": []byte("seed\n")}, "seed")
+	require.NoError(t, err)
+
+	cacheBase := filepath.Join(shortTempDir(t), DoltDir, GitRemoteCacheDirName)
+	urlStr := "git+file://" + filepath.ToSlash(remoteRepo.GitDir)
+	requireSpools := func(n int) {
+		t.Helper()
+		matches, err := filepath.Glob(filepath.Join(cacheBase, GitRemoteSpoolDirName, "*", "nbs-spool-*"))
+		require.NoError(t, err)
+		require.Len(t, matches, n)
+	}
+
+	longLived, _, _, err := CreateDB(ctx, types.Format_DOLT, urlStr, map[string]interface{}{GitCacheRootParam: cacheBase, LongLivedHandleParam: "true"})
+	require.NoError(t, err)
+	op, vrw, _, err := CreateDB(ctx, types.Format_DOLT, urlStr, map[string]interface{}{GitCacheRootParam: cacheBase})
+	require.NoError(t, err)
+
+	cs := vrw.(*types.ValueStore).ChunkStore()
+	c := chunks.NewChunk([]byte("long lived handle chunk\n"))
+	require.NoError(t, cs.Put(ctx, c, func(chunks.Chunk) chunks.InsertAddrsCb {
+		return func(context.Context, hash.HashSet, chunks.PendingRefExists) error { return nil }
+	}))
+	last, err := cs.Root(ctx)
+	require.NoError(t, err)
+	ok, err := cs.Commit(ctx, c.Hash(), last)
+	require.NoError(t, err)
+	require.True(t, ok)
+	requireSpools(1)
+
+	end := longLived.(LongLivedHandle).BeginUse()
+	require.NoError(t, op.Close())
+	requireSpools(1)
+	require.NoError(t, end())
+	require.NoError(t, end())
+	requireSpools(0)
+
+	// The handle still works outside of a use.
+	got, err := datas.ChunkStoreFromDatabase(longLived).Get(ctx, c.Hash())
+	require.NoError(t, err)
+	require.Equal(t, c.Data(), got.Data())
+	require.NoError(t, longLived.(LongLivedHandle).BeginUse()())
+	requireSpools(0)
+	require.NoError(t, longLived.Close())
+}
+
 // sql-server does not load its databases in runMain, so opening a git remote is what must
 // clean up the spools of a server that was killed.
 func TestGitRemoteFactory_CleansDeadSpoolDirs(t *testing.T) {

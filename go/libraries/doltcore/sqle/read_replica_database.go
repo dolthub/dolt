@@ -121,6 +121,7 @@ func (rrd ReadReplicaDatabase) DoltDatabases() []*doltdb.DoltDB {
 
 func (rrd ReadReplicaDatabase) PullFromRemote(ctx *sql.Context) error {
 	ctx.GetLogger().Tracef("pulling from remote %s for database %s", rrd.remote.Name, rrd.Name())
+	defer rrd.srcDB.BeginUse()()
 
 	_, headsArg, ok := ctx.SystemVariables().GetGlobal(dsess.ReplicateHeads)
 	if !ok {
@@ -232,6 +233,8 @@ func (rrd ReadReplicaDatabase) PullFromRemote(ctx *sql.Context) error {
 // it. This is only used for initializing a new local branch being pulled from a remote during connection
 // initialization, and doesn't do the full work of remote synchronization that happens on transaction start.
 func (rrd ReadReplicaDatabase) CreateLocalBranchFromRemote(ctx *sql.Context, branchRef ref.BranchRef) error {
+	defer rrd.srcDB.BeginUse()()
+
 	_, err := rrd.limiter.Run(ctx, "pullNewBranch", func() (any, error) {
 		// because several clients can queue up waiting to create the same local branch, double check to see if this
 		// work was already done and bail early if so
