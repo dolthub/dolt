@@ -20,7 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,7 +27,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/utils/dynassert"
 	"github.com/dolthub/dolt/go/store/blobstore"
 	"github.com/dolthub/dolt/go/store/hash"
-	"github.com/dolthub/dolt/go/store/util/tempfiles"
+	"github.com/dolthub/dolt/go/store/util/spool"
 )
 
 var errNoSpoolDir = errors.New("cannot spool table file: blobstore has no spool directory")
@@ -40,57 +39,29 @@ func shouldSpool(bs blobstore.Blobstore) bool {
 }
 
 // spoolDir returns the directory for the spool files of |bs|, or nil if it does not have one.
-func spoolDir(bs blobstore.Blobstore) *tempfiles.LockedDir {
-	if s, ok := bs.(interface{ SpoolDir() *tempfiles.LockedDir }); ok {
+func spoolDir(bs blobstore.Blobstore) *spool.Dir {
+	if s, ok := bs.(interface{ SpoolDir() *spool.Dir }); ok {
 		return s.SpoolDir()
 	}
 	return nil
 }
 
-// spoolFile holds an open local spool file and reference-counts active users
-// (the owning spoolingTableReaderAt plus any in-flight reads or sequential
-// readers) so the file is closed and removed only when the last user finishes.
-type spoolFile struct {
-	f   *os.File
-	dir *tempfiles.LockedDir
-	// refs starts at 1 for the owning spoolingTableReaderAt and is incremented
-	// for each active read or sequential reader.
-	refs atomic.Int32
-}
-
-func (sf *spoolFile) decRef() error {
-	cnt := sf.refs.Add(-1)
-	dynassert.Assert(cnt >= 0, "invalid refs on spoolFile")
-	if cnt != 0 {
-		return nil
-	}
-	return sf.dir.RemoveFile(sf.f)
-}
-
 // spoolingTableReaderAt serves random ReadAt over a blob that cannot do cheap ranged reads.
 // The whole blob is spooled into a local file by the first read that needs its chunks, and
-// every later read is served from that file. The file's lifetime is bound to the open chunk
-// source, and may also be released early with releaseSpool (subsequent reads lazily re-spool).
-// Clones share this struct, whose fields are immutable or safe for concurrent use.
+// every later read is served from that file, or from a new one if the owner of the spool
+// directory has evicted it. The file is evicted when the chunk source closes. Clones share
+// this struct, whose fields are immutable or safe for concurrent use.
 type spoolingTableReaderAt struct {
 	bs  blobstore.Blobstore
 	key string
 	sz  int64
 	// pinned reads the blob, if the blobstore can read it after |key| is removed.
 	pinned func(context.Context) (io.ReadCloser, error)
-	// fileMu guards f, closed, and releaseGen. It is never held across I/O.
-	fileMu sync.Mutex
-	// f is the current spool file, or nil if none is open.
-	f *spoolFile
-	// closed is set when cnt reaches zero so concurrent spools are discarded.
-	closed bool
-	// releaseGen increments on each releaseSpool so an in-flight spool does not
-	// re-attach itself after a concurrent releaseSpool has already returned.
-	releaseGen uint64
+	// current is the last spool made, which may have been evicted, or nil if there is none yet.
+	current atomic.Pointer[spool.File]
 	// spooling is a semaphore held while a file is written, so a blob is spooled only once.
 	spooling chan struct{}
-	// cnt is incremented by clone() and decremented by Close(). The spool file is removed at zero.
-	cnt atomic.Int32
+	cnt      atomic.Int32 // clone() increments and Close() decrements it. The spool is evicted at zero.
 }
 
 // newSpoolingTableReaderAt returns a reader of the |sz| byte blob |key| in |bs|. Nothing is
@@ -128,67 +99,57 @@ func (s *spoolingTableReaderAt) openBlob(ctx context.Context) (io.ReadCloser, er
 }
 
 // newPersistedSpoolingTableReaderAt returns a reader of the blob |key| in |bs|, whose
-// contents are |data|. They are spooled right away, avoiding a read of the blob, and
-// pinned so the blob can be re-spooled if its local spool is released later.
+// contents are |data|. They are spooled right away, avoiding a read of the blob, and the blob
+// is pinned in case that spool is evicted.
 func newPersistedSpoolingTableReaderAt(bs blobstore.Blobstore, key string, data []byte) (*spoolingTableReaderAt, error) {
 	s, err := newPinnedSpoolingTableReaderAt(bs, key, int64(len(data)))
 	if err != nil {
 		return nil, err
 	}
-	dir := spoolDir(bs)
-	f, sz, err := createSpoolFile(dir, bytes.NewReader(data))
+	sp, err := s.createSpool(bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
-	s.sz = sz
-	sf := &spoolFile{f: f, dir: dir}
-	sf.refs.Store(1)
-	s.f = sf
+	s.current.Store(sp)
+	if err := sp.Release(); err != nil {
+		return nil, err
+	}
 	return s, nil
 }
 
-// createSpoolFile copies |r| into a file in |dir|. Spools never go to the temp directory, so
-// |dir| is required.
-func createSpoolFile(dir *tempfiles.LockedDir, r io.Reader) (*os.File, int64, error) {
+// createSpool copies |r|, which must hold the whole blob, into a new spool. The caller must
+// Release it.
+func (s *spoolingTableReaderAt) createSpool(r io.Reader) (*spool.File, error) {
+	dir := spoolDir(s.bs)
 	if dir == nil {
-		return nil, 0, errNoSpoolDir
+		return nil, errNoSpoolDir
 	}
-	f, err := dir.NewFile("nbs-spool-")
+	sp, sz, err := dir.Create(r)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
-	sz, err := io.Copy(f, r)
-	if err != nil {
-		return nil, 0, errors.Join(err, dir.RemoveFile(f))
+	if sz != s.sz {
+		err = fmt.Errorf("spooling %s: expected %d bytes, got %d", s.key, s.sz, sz)
+		return nil, errors.Join(err, sp.Evict(), sp.Release())
 	}
-	return f, sz, nil
+	return sp, nil
 }
 
-// spooledFile returns the currently open spool file, or nil if none is open.
-func (s *spoolingTableReaderAt) spooledFile() *os.File {
-	s.fileMu.Lock()
-	defer s.fileMu.Unlock()
-	if s.f == nil {
-		return nil
+// acquireCurrent returns the current spool, or nil if there is none or it was evicted. The
+// caller must Release it.
+func (s *spoolingTableReaderAt) acquireCurrent() *spool.File {
+	if sp := s.current.Load(); sp != nil && sp.Acquire() {
+		return sp
 	}
-	return s.f.f
+	return nil
 }
 
-// acquireSpool returns a referenced spoolFile, creating it from the blob if needed.
-// The caller must call decRef on the returned spoolFile when done reading.
-func (s *spoolingTableReaderAt) acquireSpool(ctx context.Context) (*spoolFile, error) {
-	s.fileMu.Lock()
-	if s.f != nil {
-		sf := s.f
-		sf.refs.Add(1)
-		s.fileMu.Unlock()
-		return sf, nil
+// acquireSpool returns the current spool, making it from the blob if needed. The caller must
+// Release it.
+func (s *spoolingTableReaderAt) acquireSpool(ctx context.Context) (*spool.File, error) {
+	if sp := s.acquireCurrent(); sp != nil {
+		return sp, nil
 	}
-	if s.closed {
-		s.fileMu.Unlock()
-		return nil, tempfiles.ErrLockedDirClosed
-	}
-	s.fileMu.Unlock()
 
 	select {
 	case s.spooling <- struct{}{}:
@@ -196,87 +157,33 @@ func (s *spoolingTableReaderAt) acquireSpool(ctx context.Context) (*spoolFile, e
 	case <-ctx.Done():
 		return nil, context.Cause(ctx)
 	}
-
-	s.fileMu.Lock()
-	if s.f != nil {
-		sf := s.f
-		sf.refs.Add(1)
-		s.fileMu.Unlock()
-		return sf, nil
+	if sp := s.acquireCurrent(); sp != nil {
+		return sp, nil
 	}
-	if s.closed {
-		s.fileMu.Unlock()
-		return nil, tempfiles.ErrLockedDirClosed
-	}
-	gen := s.releaseGen
-	s.fileMu.Unlock()
 
-	dir := spoolDir(s.bs)
 	rc, err := s.openBlob(ctx)
 	if err != nil {
 		return nil, err
 	}
-	f, sz, err := createSpoolFile(dir, rc)
+	sp, err := s.createSpool(rc)
 	// Closing is what reports that a git process streaming the blob failed.
-	err = errors.Join(err, rc.Close())
-	if err == nil && sz != s.sz {
-		err = fmt.Errorf("spooling %s: expected %d bytes, got %d", s.key, s.sz, sz)
-	}
-	if err != nil {
-		if f != nil {
-			err = errors.Join(err, dir.RemoveFile(f))
+	if closeErr := rc.Close(); closeErr != nil {
+		err = errors.Join(err, closeErr)
+		if sp != nil {
+			err = errors.Join(err, sp.Evict(), sp.Release())
 		}
-		return nil, err
 	}
-
-	sf := &spoolFile{f: f, dir: dir}
-
-	s.fileMu.Lock()
-	if s.closed {
-		s.fileMu.Unlock()
-		_ = dir.RemoveFile(f)
-		return nil, tempfiles.ErrLockedDirClosed
-	}
-	if s.releaseGen != gen {
-		// releaseSpool ran while we were streaming; hand the caller an unattached
-		// spoolFile so this read finishes and removes the temp file right away.
-		sf.refs.Store(1)
-		s.fileMu.Unlock()
-		return sf, nil
-	}
-	// One ref for s.f and one ref for the caller.
-	sf.refs.Store(2)
-	s.f = sf
-	s.fileMu.Unlock()
-	return sf, nil
-}
-
-// spool returns the spool file, making it from the blob if there is none.
-// Used by single-threaded unit tests where no concurrent releaseSpool runs.
-func (s *spoolingTableReaderAt) spool(ctx context.Context) (*os.File, error) {
-	sf, err := s.acquireSpool(ctx)
 	if err != nil {
 		return nil, err
 	}
-	f := sf.f
-	if err := sf.decRef(); err != nil {
-		return nil, err
+	s.current.Store(sp)
+	if s.cnt.Load() == 0 {
+		// Close may have run before this spool was current, and so not have evicted it.
+		if err := sp.Evict(); err != nil {
+			return nil, errors.Join(err, sp.Release())
+		}
 	}
-	return f, nil
-}
-
-// releaseSpool detaches and releases the current spool file, if any. Active reads
-// finish safely and remove the file when they complete; future reads re-spool on demand.
-func (s *spoolingTableReaderAt) releaseSpool() error {
-	s.fileMu.Lock()
-	s.releaseGen++
-	sf := s.f
-	s.f = nil
-	s.fileMu.Unlock()
-	if sf == nil {
-		return nil
-	}
-	return sf.decRef()
+	return sp, nil
 }
 
 func (s *spoolingTableReaderAt) ReadAtWithStats(ctx context.Context, p []byte, off int64, stats *Stats) (n int, err error) {
@@ -285,48 +192,44 @@ func (s *spoolingTableReaderAt) ReadAtWithStats(ctx context.Context, p []byte, o
 		stats.FileBytesPerRead.Sample(uint64(len(p)))
 		stats.FileReadLatency.SampleTimeSince(t1)
 	}()
-	sf, err := s.acquireSpool(ctx)
+	sp, err := s.acquireSpool(ctx)
 	if err != nil {
 		return 0, err
 	}
 	defer func() {
-		if decErr := sf.decRef(); decErr != nil {
-			err = errors.Join(err, decErr)
+		// Joined only on failure, because callers compare |err| to io.EOF.
+		if releaseErr := sp.Release(); releaseErr != nil {
+			err = errors.Join(err, releaseErr)
 		}
 	}()
-	return sf.f.ReadAt(p, off)
+	return sp.ReadAt(p, off)
 }
 
 // Reader returns an independent reader over the whole blob. A sequential read does not need
 // a spool, so with none it streams the blob. Otherwise it reads the spool and holds its own
 // reference, so the reader stays valid until the caller closes it, even after the owning
-// chunk source is closed or its spool is released. [os.File.ReadAt] does not move the file
+// chunk source is closed or the spool is evicted. [os.File.ReadAt] does not move the file
 // offset, so the reader is safe alongside concurrent ReadAt calls.
 func (s *spoolingTableReaderAt) Reader(ctx context.Context) (io.ReadCloser, error) {
-	s.fileMu.Lock()
-	sf := s.f
-	if sf != nil {
-		sf.refs.Add(1)
-	}
-	s.fileMu.Unlock()
-	if sf == nil {
+	sp := s.acquireCurrent()
+	if sp == nil {
 		return s.openBlob(ctx)
 	}
-	return &spoolFileReader{Reader: io.NewSectionReader(sf.f, 0, s.sz), sf: sf}, nil
+	return &spoolReader{Reader: io.NewSectionReader(sp, 0, s.sz), sp: sp}, nil
 }
 
-// spoolFileReader streams a spooled file while holding a reference to it, so the temp
-// file is not removed until the reader is closed.
-type spoolFileReader struct {
+// spoolReader streams a spool while holding a reference to it, so the file is not removed
+// until the reader is closed.
+type spoolReader struct {
 	io.Reader
-	sf        *spoolFile
+	sp        *spool.File
 	closeOnce sync.Once
 }
 
-func (r *spoolFileReader) Close() error {
+func (r *spoolReader) Close() error {
 	var err error
 	r.closeOnce.Do(func() {
-		err = r.sf.decRef()
+		err = r.sp.Release()
 	})
 	return err
 }
@@ -347,31 +250,10 @@ func (s *spoolingTableReaderAt) Close() error {
 	if cnt != 0 {
 		return nil
 	}
-	s.fileMu.Lock()
-	s.closed = true
-	sf := s.f
-	s.f = nil
-	s.fileMu.Unlock()
-	if sf != nil {
-		return sf.decRef()
+	if sp := s.current.Load(); sp != nil {
+		return sp.Evict()
 	}
 	return nil
-}
-
-// spoolingReaderFromChunkSource returns the underlying spoolingTableReaderAt for |cs|,
-// or nil if |cs| does not use one.
-func spoolingReaderFromChunkSource(cs chunkSource) *spoolingTableReaderAt {
-	var rdr tableReaderAt
-	switch src := cs.(type) {
-	case *chunkSourceAdapter:
-		rdr = src.r
-	case *archiveChunkSource:
-		rdr = src.aRdr.reader
-	default:
-		return nil
-	}
-	s, _ := rdr.(*spoolingTableReaderAt)
-	return s
 }
 
 // readBlobRangeInto fills |p| from the range |br| of the blob |key|.

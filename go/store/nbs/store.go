@@ -1887,33 +1887,6 @@ func (nbs *NomsBlockStore) Teardown(ctx context.Context) error {
 	return nbs.persister.Teardown(ctx)
 }
 
-// ReleaseSpools closes and deletes any local spool files currently held by this
-// store's open table sources. Future chunk reads lazily re-spool tables on demand.
-func (nbs *NomsBlockStore) ReleaseSpools() error {
-	nbs.mu.RLock()
-	if nbs.closed || nbs.tables == nil {
-		nbs.mu.RUnlock()
-		return nil
-	}
-	var readers []*spoolingTableReaderAt
-	collect := func(css chunkSourceSet) {
-		for _, cs := range css {
-			if r := spoolingReaderFromChunkSource(cs); r != nil {
-				readers = append(readers, r)
-			}
-		}
-	}
-	collect(nbs.tables.upstream)
-	collect(nbs.tables.novel)
-	nbs.mu.RUnlock()
-
-	var errs []error
-	for _, r := range readers {
-		errs = append(errs, r.releaseSpool())
-	}
-	return errors.Join(errs...)
-}
-
 func (nbs *NomsBlockStore) Stats() interface{} {
 	return nbs.stats.Clone()
 }

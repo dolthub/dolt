@@ -38,6 +38,7 @@ import (
 	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/testutils/gitrepo"
 	"github.com/dolthub/dolt/go/store/types"
+	"github.com/dolthub/dolt/go/store/util/spool"
 	"github.com/dolthub/dolt/go/store/util/tempfiles"
 )
 
@@ -49,7 +50,7 @@ type wholeBlobBlobstore struct {
 
 func (w wholeBlobBlobstore) RangeReadsWholeBlob() bool { return w.spool }
 
-func (w wholeBlobBlobstore) SpoolDir() *tempfiles.LockedDir { return testSpoolDir() }
+func (w wholeBlobBlobstore) SpoolDir() *spool.Dir { return testSpoolDir() }
 
 // testSpoolParent holds the spool directory of the fake blobstores in this file.
 var testSpoolParent = sync.OnceValue(func() string {
@@ -61,8 +62,8 @@ var testSpoolParent = sync.OnceValue(func() string {
 })
 
 // testSpoolDir is the spool directory of the fake blobstores in this file.
-var testSpoolDir = sync.OnceValue(func() *tempfiles.LockedDir {
-	dir, err := tempfiles.NewLockedDir(testSpoolParent())
+var testSpoolDir = sync.OnceValue(func() *spool.Dir {
+	dir, err := spool.NewDir(testSpoolParent())
 	if err != nil {
 		panic(err)
 	}
@@ -80,7 +81,7 @@ func (f fakeGetBlobstore) Get(context.Context, string, blobstore.BlobRange) (io.
 	return f.rc, 0, "", f.err
 }
 
-func (f fakeGetBlobstore) SpoolDir() *tempfiles.LockedDir { return testSpoolDir() }
+func (f fakeGetBlobstore) SpoolDir() *spool.Dir { return testSpoolDir() }
 
 // countSpoolFiles counts leftover spool files in the fake blobstores' spool directory.
 func countSpoolFiles(t *testing.T) int {
@@ -88,6 +89,28 @@ func countSpoolFiles(t *testing.T) int {
 	matches, err := filepath.Glob(filepath.Join(testSpoolParent(), "*", "nbs-spool-*"))
 	require.NoError(t, err)
 	return len(matches)
+}
+
+// spool makes sure there is a current spool, and returns it without a reference.
+func (s *spoolingTableReaderAt) spool(ctx context.Context) (*spool.File, error) {
+	sp, err := s.acquireSpool(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return sp, sp.Release()
+}
+
+// currentSpool returns the current spool without a reference, or nil if there is none or it
+// was evicted.
+func (s *spoolingTableReaderAt) currentSpool() *spool.File {
+	sp := s.acquireCurrent()
+	if sp == nil {
+		return nil
+	}
+	if err := sp.Release(); err != nil {
+		panic(err)
+	}
+	return sp
 }
 
 // spoolBytes stores |data| under key "table" in an in-memory blobstore, spools it, and
@@ -113,15 +136,15 @@ func TestShouldSpool(t *testing.T) {
 // spoolDirBlobstore is a blobstore with its own directory for spool files.
 type spoolDirBlobstore struct {
 	*blobstore.InMemoryBlobstore
-	dir *tempfiles.LockedDir
+	dir *spool.Dir
 }
 
-func (s spoolDirBlobstore) SpoolDir() *tempfiles.LockedDir { return s.dir }
+func (s spoolDirBlobstore) SpoolDir() *spool.Dir { return s.dir }
 
 func TestSpoolingTableReaderAt_SpoolDir(t *testing.T) {
 	ctx := context.Background()
 	parent := t.TempDir()
-	dir, err := tempfiles.NewLockedDir(parent)
+	dir, err := spool.NewDir(parent)
 	require.NoError(t, err)
 	defer dir.Close()
 	bs := spoolDirBlobstore{blobstore.NewInMemoryBlobstore(""), dir}
@@ -253,7 +276,7 @@ func TestNBS_GitStore_OpenReadsOnlyIndexes(t *testing.T) {
 	remote, err := gitrepo.InitBare(ctx, t.TempDir()+"/remote.git")
 	require.NoError(t, err)
 	open := func(spoolParent string) *NomsBlockStore {
-		spoolDir, err := tempfiles.NewLockedDir(spoolParent)
+		spoolDir, err := spool.NewDir(spoolParent)
 		require.NoError(t, err)
 		cache, err := gitrepo.InitBare(ctx, t.TempDir()+"/cache.git")
 		require.NoError(t, err)
@@ -352,7 +375,7 @@ func TestNBS_GitStore_ReadsTableConjoinedAway(t *testing.T) {
 	remote, err := gitrepo.InitBare(ctx, t.TempDir()+"/remote.git")
 	require.NoError(t, err)
 	open := func() *NomsBlockStore {
-		spoolDir, err := tempfiles.NewLockedDir(t.TempDir())
+		spoolDir, err := spool.NewDir(t.TempDir())
 		require.NoError(t, err)
 		cache, err := gitrepo.InitBare(ctx, t.TempDir()+"/cache.git")
 		require.NoError(t, err)
@@ -424,7 +447,7 @@ func TestNBS_GitStore_ReadsTableConjoinedAway(t *testing.T) {
 	// So can a sequential read of a table which has not been spooled.
 	var streamed int
 	for _, source := range old.upstream {
-		if spoolingReaderOf(t, source).spooledFile() != nil {
+		if spoolingReaderOf(t, source).currentSpool() != nil {
 			continue
 		}
 		rc, _, err := source.reader(ctx, dherrors.FatalBehaviorError)
@@ -443,7 +466,7 @@ func TestNBS_GitStore_ReadsTableConjoinedAway(t *testing.T) {
 // A closed store's directory takes no new spools, but a spool made before it closed stays usable.
 func TestSpoolingTableReaderAt_ClosedSpoolDir(t *testing.T) {
 	ctx := context.Background()
-	dir, err := tempfiles.NewLockedDir(t.TempDir())
+	dir, err := spool.NewDir(t.TempDir())
 	require.NoError(t, err)
 	bs := spoolDirBlobstore{blobstore.NewInMemoryBlobstore(""), dir}
 	_, err = bs.Put(ctx, "spooled", 5, bytes.NewReader([]byte("bytes")))
@@ -644,18 +667,18 @@ func TestSpoolingTableReaderAt(t *testing.T) {
 	require.True(t, os.IsNotExist(err), "temp file must be removed once the last reference closes")
 }
 
-func TestSpoolingTableReaderAt_ReleaseSpoolAndRespool(t *testing.T) {
+func TestSpoolingTableReaderAt_EvictAndRespool(t *testing.T) {
 	ctx := context.Background()
-	data := []byte("spool release and lazy re-spool data")
+	data := []byte("spool eviction and lazy re-spool data")
 
 	ra, path := spoolBytes(t, ctx, data)
 	defer func() { require.NoError(t, ra.Close()) }()
 
-	// Releasing while idle deletes the spool file right away.
-	require.NoError(t, ra.releaseSpool())
-	require.Nil(t, ra.spooledFile())
+	// Evicting while idle deletes the spool file right away.
+	require.NoError(t, testSpoolDir().EvictAll())
+	require.Nil(t, ra.currentSpool())
 	_, err := os.Stat(path)
-	require.True(t, os.IsNotExist(err), "releaseSpool must remove an idle spool file")
+	require.True(t, os.IsNotExist(err), "EvictAll must remove an idle spool file")
 
 	// A later read lazily creates a new spool file and returns the same bytes.
 	got := make([]byte, len(data))
@@ -663,15 +686,15 @@ func TestSpoolingTableReaderAt_ReleaseSpoolAndRespool(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, len(data), n)
 	require.Equal(t, data, got)
-	respooled := ra.spooledFile()
+	respooled := ra.currentSpool()
 	require.NotNil(t, respooled)
 	respooledPath := respooled.Name()
 
-	// An open sequential reader keeps its spool file alive across releaseSpool.
+	// An open sequential reader keeps its spool file alive across EvictAll.
 	rdr, err := ra.Reader(ctx)
 	require.NoError(t, err)
-	require.NoError(t, ra.releaseSpool())
-	require.Nil(t, ra.spooledFile())
+	require.NoError(t, testSpoolDir().EvictAll())
+	require.Nil(t, ra.currentSpool())
 	_, err = os.Stat(respooledPath)
 	require.NoError(t, err, "spool file must stay alive until the active reader closes")
 
@@ -683,7 +706,17 @@ func TestSpoolingTableReaderAt_ReleaseSpoolAndRespool(t *testing.T) {
 	require.True(t, os.IsNotExist(err), "spool file must be removed once the active reader closes")
 }
 
-func TestNomsBlockStore_ReleaseSpools(t *testing.T) {
+func TestSpoolingTableReaderAt_ReadPastEnd(t *testing.T) {
+	ctx := context.Background()
+	ra, _ := spoolBytes(t, ctx, []byte("short"))
+	defer func() { require.NoError(t, ra.Close()) }()
+
+	n, err := ra.ReadAtWithStats(ctx, make([]byte, 10), 0, &Stats{})
+	require.Equal(t, 5, n)
+	require.True(t, err == io.EOF, "io.EOF must not be wrapped, got %v", err)
+}
+
+func TestNBS_GitStore_EvictSpools(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not found on PATH")
 	}
@@ -698,7 +731,7 @@ func TestNomsBlockStore_ReleaseSpools(t *testing.T) {
 	require.NoError(t, err, string(out))
 
 	spoolParent := t.TempDir()
-	spoolDir, err := tempfiles.NewLockedDir(spoolParent)
+	spoolDir, err := spool.NewDir(spoolParent)
 	require.NoError(t, err)
 	st, err := NewGitStore(ctx, types.Format_DOLT.VersionString(), cache.GitDir, blobstore.DoltDataRef, blobstore.GitBlobstoreOptions{MaxPartSize: 8 * 1024, SpoolDir: spoolDir}, 0, NewUnlimitedMemQuotaProvider())
 	require.NoError(t, err)
@@ -724,16 +757,16 @@ func TestNomsBlockStore_ReleaseSpools(t *testing.T) {
 	require.True(t, ok)
 	require.Len(t, spools(), 1, "committing a persisted table creates a spool file")
 
-	require.NoError(t, st.ReleaseSpools())
-	require.Empty(t, spools(), "ReleaseSpools must remove all spool files")
+	require.NoError(t, spoolDir.EvictAll())
+	require.Empty(t, spools(), "EvictAll must remove all spool files")
 
-	// Reading the committed chunk after ReleaseSpools re-spools via the pinned git blob.
+	// Reading the committed chunk after EvictAll re-spools via the pinned git blob.
 	got, err := st.Get(ctx, c1.Hash())
 	require.NoError(t, err)
 	require.Equal(t, c1.Data(), got.Data())
 	require.Len(t, spools(), 1, "subsequent read re-spools the table on demand")
 
-	// Stress concurrent reads and ReleaseSpools to verify race freedom.
+	// Stress concurrent reads and EvictAll to verify race freedom.
 	var eg errgroup.Group
 	for i := 0; i < 4; i++ {
 		eg.Go(func() error {
@@ -750,12 +783,12 @@ func TestNomsBlockStore_ReleaseSpools(t *testing.T) {
 		})
 	}
 	for i := 0; i < 10; i++ {
-		require.NoError(t, st.ReleaseSpools())
+		require.NoError(t, spoolDir.EvictAll())
 	}
 	require.NoError(t, eg.Wait())
 
-	require.NoError(t, st.ReleaseSpools())
-	require.Empty(t, spools(), "ReleaseSpools after reads leaves no spool files behind")
+	require.NoError(t, spoolDir.EvictAll())
+	require.Empty(t, spools(), "EvictAll after reads leaves no spool files behind")
 }
 
 // spoolingReaderOf returns the spooling reader under the table or archive |cs|.
@@ -817,7 +850,7 @@ func TestBlobstorePersistersPersistSpooling(t *testing.T) {
 					var path string
 					if spool {
 						ra := spoolingReaderOf(t, cs)
-						path = ra.spooledFile().Name()
+						path = ra.currentSpool().Name()
 					}
 					clone, err := cs.clone()
 					require.NoError(t, err)
@@ -883,7 +916,7 @@ func TestSingleBlobBSPersisterConjoinReusesSpools(t *testing.T) {
 					require.NoError(t, err)
 				}
 				sources = append(sources, cs)
-				if f := spoolingReaderOf(t, cs).spooledFile(); f != nil {
+				if f := spoolingReaderOf(t, cs).currentSpool(); f != nil {
 					paths = append(paths, f.Name())
 				}
 				t.Cleanup(func() { require.NoError(t, cs.close()) })
@@ -909,7 +942,7 @@ func TestSingleBlobBSPersisterConjoinReusesSpools(t *testing.T) {
 			for _, src := range sources {
 				ra := spoolingReaderOf(t, src)
 				require.Equal(t, int32(1), ra.cnt.Load(), "conjoin closes its readers without closing the source")
-				require.Equal(t, !reopen, ra.spooledFile() != nil, "conjoin does not spool its sources")
+				require.Equal(t, !reopen, ra.currentSpool() != nil, "conjoin does not spool its sources")
 			}
 			// Input spools must remain usable until their owning sources close.
 			t.Cleanup(func() {

@@ -40,6 +40,7 @@ import (
 	"github.com/dolthub/dolt/go/store/nbs"
 	"github.com/dolthub/dolt/go/store/prolly/tree"
 	"github.com/dolthub/dolt/go/store/types"
+	"github.com/dolthub/dolt/go/store/util/spool"
 	"github.com/dolthub/dolt/go/store/util/tempfiles"
 )
 
@@ -174,9 +175,9 @@ func CloseGitRemotesUnderRoot(root string) error {
 
 type gitSharedChunkStore struct {
 	*nbs.NomsBlockStore
+	spools       *spool.Dir
 	leaseMu      sync.Mutex
 	activeLeases int
-	closed       bool
 }
 
 func (*gitSharedChunkStore) Close() error { return nil }
@@ -191,18 +192,15 @@ func (cs *gitSharedChunkStore) release() error {
 	cs.leaseMu.Lock()
 	cs.activeLeases--
 	dynassert.Assert(cs.activeLeases >= 0, "invalid activeLeases on gitSharedChunkStore")
-	shouldRelease := cs.activeLeases == 0 && !cs.closed
+	unused := cs.activeLeases == 0
 	cs.leaseMu.Unlock()
-	if shouldRelease {
-		return cs.NomsBlockStore.ReleaseSpools()
+	if unused {
+		return cs.spools.EvictAll()
 	}
 	return nil
 }
 
 func (cs *gitSharedChunkStore) ForceClose() error {
-	cs.leaseMu.Lock()
-	cs.closed = true
-	cs.leaseMu.Unlock()
 	return cs.NomsBlockStore.Close()
 }
 
@@ -306,7 +304,7 @@ func (fact GitRemoteFactory) CreateDB(ctx context.Context, nbf *types.NomsBinFor
 	// next process to try.
 	spoolParent := filepath.Join(filepath.Dir(hashDir), GitRemoteSpoolDirName)
 	_ = tempfiles.CleanDir(spoolParent)
-	bsOpts.SpoolDir, err = tempfiles.NewLockedDir(spoolParent)
+	bsOpts.SpoolDir, err = spool.NewDir(spoolParent)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -315,7 +313,7 @@ func (fact GitRemoteFactory) CreateDB(ctx context.Context, nbf *types.NomsBinFor
 		return nil, nil, nil, errors.Join(err, bsOpts.SpoolDir.Close())
 	}
 
-	cs := &gitSharedChunkStore{NomsBlockStore: nbsCS}
+	cs := &gitSharedChunkStore{NomsBlockStore: nbsCS, spools: bsOpts.SpoolDir}
 	vrw := types.NewValueStore(cs)
 	ns := tree.NewNodeStore(cs)
 	db := datas.NewTypesDatabase(vrw, ns)
