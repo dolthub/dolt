@@ -36,7 +36,7 @@ var DoltUserFunctionTests = []queries.ScriptTest{
 				Query: `SELECT name, create_stmt FROM dolt_user_functions`,
 				Expected: []sql.Row{{
 					"with_tax",
-					"CREATE FUNCTION with_tax(p INT) RETURNS INT DETERMINISTIC RETURN p * 2",
+					"CREATE DEFINER=`root`@`localhost` FUNCTION with_tax(p INT) RETURNS INT DETERMINISTIC RETURN p * 2",
 				}},
 			},
 			{
@@ -254,6 +254,124 @@ var DoltUserFunctionTests = []queries.ScriptTest{
 			{
 				Query:    `SELECT ref_fn(5)`,
 				Expected: []sql.Row{{int32(35)}},
+			},
+		},
+	},
+	{
+		Name: "Branch-qualified view resolves unqualified UDF against the view's branch",
+		SetUpScript: []string{
+			`CREATE FUNCTION price() RETURNS INT DETERMINISTIC RETURN 1`,
+			`CREATE VIEW v_price AS SELECT price() AS p`,
+			`CALL DOLT_ADD('-A')`,
+			`CALL DOLT_COMMIT('-m', 'add price=1 and view on main')`,
+			`CALL DOLT_CHECKOUT('-b', 'feature')`,
+			`DROP FUNCTION price`,
+			`CREATE FUNCTION price() RETURNS INT DETERMINISTIC RETURN 2`,
+			`CALL DOLT_COMMIT('-am', 'update price=2 on feature')`,
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    `SELECT price()`,
+				Expected: []sql.Row{{int32(2)}},
+			},
+			{
+				Query:    "SELECT `mydb/main`.price()",
+				Expected: []sql.Row{{int32(1)}},
+			},
+			{
+				Query:    "SELECT * FROM `mydb/main`.v_price",
+				Expected: []sql.Row{{int32(1)}},
+			},
+			{
+				Query:    `SELECT * FROM v_price`,
+				Expected: []sql.Row{{int32(2)}},
+			},
+		},
+	},
+	{
+		Name: "Explicit transaction rolls back failed stored function writes while keeping prior work",
+		SetUpScript: []string{
+			`CREATE TABLE tx_items (id INT PRIMARY KEY)`,
+			`CREATE TABLE tx_seeds (id INT PRIMARY KEY)`,
+			`INSERT INTO tx_seeds VALUES (1), (2)`,
+			`CREATE FUNCTION insert_then_fail(v INT) RETURNS INT MODIFIES SQL DATA
+BEGIN
+	INSERT INTO tx_items VALUES (v);
+	SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'fn_fail';
+	RETURN v;
+END`,
+			`CREATE FUNCTION insert_or_fail_on_two(v INT) RETURNS INT MODIFIES SQL DATA
+BEGIN
+	INSERT INTO tx_items VALUES (v + 100);
+	IF v = 2 THEN
+		SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'second_row_fail';
+	END IF;
+	RETURN v;
+END`,
+			`CALL DOLT_ADD('-A')`,
+			`CALL DOLT_COMMIT('-m', 'setup tx rollback test')`,
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    `START TRANSACTION`,
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    `INSERT INTO tx_items VALUES (7)`,
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:          `SELECT insert_then_fail(1)`,
+				ExpectedErrStr: "fn_fail (errno 1644) (sqlstate 45000)",
+			},
+			{
+				Query:          `SELECT insert_or_fail_on_two(id) FROM tx_seeds ORDER BY id`,
+				ExpectedErrStr: "second_row_fail (errno 1644) (sqlstate 45000)",
+			},
+			{
+				Query:    `COMMIT`,
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    `SELECT id FROM tx_items ORDER BY id`,
+				Expected: []sql.Row{{7}},
+			},
+		},
+	},
+	{
+		Name: "dolt_patch emits replayable CREATE FUNCTION and DROP FUNCTION DDL",
+		SetUpScript: []string{
+			`CREATE TABLE t_base (id INT PRIMARY KEY)`,
+			`CALL DOLT_ADD('-A')`,
+			`CALL DOLT_COMMIT('-m', 'base')`,
+			`CREATE FUNCTION patch_fn(x INT) RETURNS INT DETERMINISTIC RETURN x + 1`,
+			`CALL DOLT_ADD('-A')`,
+			`CALL DOLT_COMMIT('-m', 'add patch_fn')`,
+			`DROP FUNCTION patch_fn`,
+			`CREATE FUNCTION patch_fn(x INT) RETURNS INT DETERMINISTIC RETURN x + 2`,
+			`CALL DOLT_COMMIT('-am', 'modify patch_fn')`,
+			`DROP FUNCTION patch_fn`,
+			`CALL DOLT_COMMIT('-am', 'drop patch_fn')`,
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: `SELECT table_name, diff_type, statement FROM dolt_patch('HEAD~3', 'HEAD~2')`,
+				Expected: []sql.Row{
+					{"dolt_user_functions", "schema", "CREATE DEFINER=`root`@`localhost` FUNCTION patch_fn(x INT) RETURNS INT DETERMINISTIC RETURN x + 1;"},
+				},
+			},
+			{
+				Query: `SELECT table_name, diff_type, statement FROM dolt_patch('HEAD~2', 'HEAD~1')`,
+				Expected: []sql.Row{
+					{"dolt_user_functions", "schema", "DROP FUNCTION `patch_fn`;"},
+					{"dolt_user_functions", "schema", "CREATE DEFINER=`root`@`localhost` FUNCTION patch_fn(x INT) RETURNS INT DETERMINISTIC RETURN x + 2;"},
+				},
+			},
+			{
+				Query: `SELECT table_name, diff_type, statement FROM dolt_patch('HEAD~1', 'HEAD')`,
+				Expected: []sql.Row{
+					{"dolt_user_functions", "schema", "DROP FUNCTION `patch_fn`;"},
+				},
 			},
 		},
 	},

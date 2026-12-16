@@ -113,7 +113,16 @@ func (w *SqlExportWriter) WriteSqlRow(ctx *sql.Context, r sql.Row) error {
 			return fmt.Errorf("unexpected create_stmt type %T in dolt_user_functions", stmtVal)
 		}
 
-		return iohelp.WriteLine(w.wr, sqlfmt.NormalizeCreateFuncStmt(stmtStr))
+		var sqlMode string
+		if len(r) > 4 && r[4] != nil {
+			if s, ok, err := sql.Unwrap[string](ctx, r[4]); err != nil {
+				return err
+			} else if ok {
+				sqlMode = s
+			}
+		}
+
+		return sqlfmt.WriteFormattedUserFunction(ctx, w.wr, stmtStr, sqlMode)
 	}
 
 	if err := w.maybeWriteDropCreate(ctx); err != nil {

@@ -522,6 +522,17 @@ func getPatchNodes(ctx *sql.Context, dbData env.DbData[*sql.Context], tableDelta
 			tblName = td.FromName
 		}
 
+		if tblName.Name == doltdb.UserFunctionsTableName {
+			if includeSchemaDiff || includeDataDiff {
+				fnStmts, err := getUserFunctionsSqlPatch(ctx, dbData, td, fromRefDetails, toRefDetails)
+				if err != nil {
+					return nil, err
+				}
+				patches = append(patches, &patchNode{tblName: tblName, schemaPatchStmts: fnStmts})
+			}
+			continue
+		}
+
 		// Get SCHEMA DIFF
 		var schemaStmts []string
 		if includeSchemaDiff {
@@ -544,6 +555,99 @@ func getPatchNodes(ctx *sql.Context, dbData env.DbData[*sql.Context], tableDelta
 	}
 
 	return patches, nil
+}
+
+func getUserFunctionsSqlPatch(ctx *sql.Context, dbData env.DbData[*sql.Context], td diff.TableDelta, fromRefDetails, toRefDetails *refDetails) ([]string, error) {
+	diffSch, projections, ri, err := getDiffQuery(ctx, dbData, td, fromRefDetails, toRefDetails)
+	if err != nil {
+		return nil, err
+	}
+	defer ri.Close(ctx)
+
+	fromNameIdx := diffSch.IndexOfColName("from_" + doltdb.UserFunctionsTableNameCol)
+	toNameIdx := diffSch.IndexOfColName("to_" + doltdb.UserFunctionsTableNameCol)
+	fromStmtIdx := diffSch.IndexOfColName("from_" + doltdb.UserFunctionsTableCreateStmtCol)
+	toStmtIdx := diffSch.IndexOfColName("to_" + doltdb.UserFunctionsTableCreateStmtCol)
+	toSqlModeIdx := diffSch.IndexOfColName("to_" + doltdb.UserFunctionsTableSqlModeCol)
+
+	var currentSqlMode string
+	if ctx != nil && ctx.Session != nil {
+		if variable, err := ctx.Session.GetSessionVariable(ctx, "SQL_MODE"); err == nil {
+			currentSqlMode, _ = variable.(string)
+		}
+	}
+
+	formatter := overrides.SchemaFormatterFromContext(ctx)
+	unwrapCol := func(row sql.Row, idx int) (string, error) {
+		if idx < 0 || idx >= len(row) || row[idx] == nil {
+			return "", nil
+		}
+		s, ok, err := sql.Unwrap[string](ctx, row[idx])
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			return "", fmt.Errorf("expected string in dolt_user_functions diff, got %T", row[idx])
+		}
+		return s, nil
+	}
+
+	var stmts []string
+	for {
+		r, err := ri.Next(ctx)
+		if err == io.EOF {
+			return stmts, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+
+		r, err = rowexec.ProjectRow(ctx, projections, r)
+		if err != nil {
+			return nil, err
+		}
+
+		fromName, err := unwrapCol(r, fromNameIdx)
+		if err != nil {
+			return nil, err
+		}
+		toName, err := unwrapCol(r, toNameIdx)
+		if err != nil {
+			return nil, err
+		}
+		fromStmt, err := unwrapCol(r, fromStmtIdx)
+		if err != nil {
+			return nil, err
+		}
+		toStmt, err := unwrapCol(r, toStmtIdx)
+		if err != nil {
+			return nil, err
+		}
+		toSqlMode, err := unwrapCol(r, toSqlModeIdx)
+		if err != nil {
+			return nil, err
+		}
+
+		fnName := toName
+		if fnName == "" {
+			fnName = fromName
+		}
+
+		if fromStmt != "" {
+			stmts = append(stmts, fmt.Sprintf("DROP FUNCTION %s;", formatter.QuoteIdentifier(fnName)))
+		}
+		if toStmt != "" {
+			modeChanged := toSqlMode != "" && toSqlMode != currentSqlMode
+			if modeChanged {
+				stmts = append(stmts, "SET @previousSqlMode=@@SQL_MODE;")
+				stmts = append(stmts, fmt.Sprintf("SET @@SQL_MODE='%s';", toSqlMode))
+			}
+			stmts = append(stmts, sqlfmt.NormalizeCreateFuncStmt(toStmt))
+			if modeChanged {
+				stmts = append(stmts, "SET @@SQL_MODE=@previousSqlMode;")
+			}
+		}
+	}
 }
 
 func canGetDataDiff(ctx *sql.Context, td diff.TableDelta) bool {

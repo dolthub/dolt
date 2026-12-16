@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/dolthub/go-mysql-server/sql"
@@ -30,6 +31,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema/typeinfo"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/overrides"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/sqlutil"
+	"github.com/dolthub/dolt/go/libraries/utils/iohelp"
 	"github.com/dolthub/dolt/go/libraries/utils/set"
 	"github.com/dolthub/dolt/go/store/types"
 )
@@ -119,6 +121,81 @@ func SqlRowAsCreateProcStmt(ctx *sql.Context, r sql.Row) (string, error) {
 // NormalizeCreateFuncStmt normalizes a CREATE FUNCTION statement to end with a single semicolon.
 func NormalizeCreateFuncStmt(stmt string) string {
 	return strings.TrimSuffix(strings.TrimSpace(stmt), ";") + ";"
+}
+
+// WriteRoutineWithDelimiter writes stmt wrapped in a custom delimiter block so internal semicolons in
+// compound BEGIN ... END bodies do not split the statement when replayed.
+func WriteRoutineWithDelimiter(writer io.Writer, base, stmt string) error {
+	trimmed := strings.TrimSuffix(strings.TrimSpace(stmt), ";")
+	upper := strings.ToUpper(trimmed)
+	delim := base
+	for i := 1; strings.Contains(upper, delim); i++ {
+		delim = fmt.Sprintf("%s_%d", base, i)
+	}
+	return iohelp.WriteLine(writer, fmt.Sprintf("delimiter %s\n%s;\n%s\ndelimiter ;", delim, trimmed, delim))
+}
+
+// WriteSqlModeChange emits SET statements to switch @@SQL_MODE to newSqlMode when it differs from the
+// current session's SQL_MODE, returning true if the mode was changed and WriteSqlModeReset should be called.
+func WriteSqlModeChange(ctx *sql.Context, writer io.Writer, newSqlMode string) (bool, error) {
+	if newSqlMode == "" {
+		return false, nil
+	}
+
+	var currentSqlMode string
+	if ctx != nil && ctx.Session != nil {
+		variable, err := ctx.Session.GetSessionVariable(ctx, "SQL_MODE")
+		if err != nil {
+			if !sql.ErrUnknownSystemVariable.Is(err) {
+				return false, err
+			}
+		} else {
+			s, ok := variable.(string)
+			if !ok {
+				return false, fmt.Errorf("unable to read @@SQL_MODE system variable from value '%v'", variable)
+			}
+			currentSqlMode = s
+		}
+	}
+
+	if currentSqlMode == newSqlMode {
+		return false, nil
+	}
+
+	if err := iohelp.WriteLine(writer, "SET @previousSqlMode=@@SQL_MODE;"); err != nil {
+		return false, err
+	}
+	if err := iohelp.WriteLine(writer, fmt.Sprintf("SET @@SQL_MODE='%s';", newSqlMode)); err != nil {
+		return false, err
+	}
+
+	return true, nil
+}
+
+// WriteSqlModeReset emits a SET statement restoring @@SQL_MODE from @previousSqlMode.
+func WriteSqlModeReset(writer io.Writer) error {
+	return iohelp.WriteLine(writer, "SET @@SQL_MODE=@previousSqlMode;")
+}
+
+// WriteFormattedUserFunction writes a CREATE FUNCTION statement to writer with SQL_MODE preservation and a
+// custom delimiter wrapper so both compound bodies and non-default SQL modes replay cleanly.
+func WriteFormattedUserFunction(ctx *sql.Context, writer io.Writer, stmt, sqlMode string) error {
+	modeChanged, err := WriteSqlModeChange(ctx, writer, sqlMode)
+	if err != nil {
+		return err
+	}
+
+	if err := WriteRoutineWithDelimiter(writer, "END_FUNCTION", stmt); err != nil {
+		return err
+	}
+
+	if modeChanged {
+		if err := WriteSqlModeReset(writer); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // SqlRowAsCreateFragStmt Converts a Row into either a CREATE TRIGGER or CREATE VIEW statement
