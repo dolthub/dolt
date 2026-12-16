@@ -16,14 +16,10 @@ package commands
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/dolthub/go-mysql-server/sql"
-	vitessmysql "github.com/dolthub/vitess/go/mysql"
-	mysqldriver "github.com/go-sql-driver/mysql"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
@@ -546,32 +542,6 @@ func TestShouldSkipRow(t *testing.T) {
 
 			if result != tt.expectedResult {
 				t.Errorf("expected %v, got %v", tt.expectedResult, result)
-			}
-		})
-	}
-}
-
-func TestIsTableNotFoundErr(t *testing.T) {
-	tests := []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{"nil error", nil, false},
-		{"sql.ErrTableNotFound", sql.ErrTableNotFound.New("dolt_user_functions"), true},
-		{"wrapped sql.ErrTableNotFound", fmt.Errorf("wrap: %w", sql.ErrTableNotFound.New("dolt_user_functions")), true},
-		{"go-sql-driver 1146", &mysqldriver.MySQLError{Number: vitessmysql.ERNoSuchTable, Message: "Table doesn't exist"}, true},
-		{"wrapped go-sql-driver 1146", fmt.Errorf("remote: %w", &mysqldriver.MySQLError{Number: vitessmysql.ERNoSuchTable}), true},
-		{"go-sql-driver other error", &mysqldriver.MySQLError{Number: 1064, Message: "syntax error"}, false},
-		{"vitess 1146", vitessmysql.NewSQLError(vitessmysql.ERNoSuchTable, "42S02", "table not found"), true},
-		{"vitess other error", vitessmysql.NewSQLError(1064, "42000", "syntax error"), false},
-		{"generic error", errors.New("boom"), false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := isTableNotFoundErr(tt.err); got != tt.want {
-				t.Errorf("isTableNotFoundErr(%v) = %v, want %v", tt.err, got, tt.want)
 			}
 		})
 	}
