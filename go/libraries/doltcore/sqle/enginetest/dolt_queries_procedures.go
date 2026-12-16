@@ -387,6 +387,10 @@ var DoltBackupProcedureScripts = []queries.ScriptTest{
 				ExpectedErr: sql.ErrWrongDBName,
 			},
 			{
+				Query:       fmt.Sprintf("call dolt_clone('%s', '');", fileUrl("dolt_clone_names_src")),
+				ExpectedErr: sql.ErrWrongDBName,
+			},
+			{
 				Query:       fmt.Sprintf("call dolt_clone('%s', '../dolt_clone_names_dest');", fileUrl("dolt_clone_names_src")),
 				ExpectedErr: sql.ErrWrongDBName,
 			},
@@ -396,6 +400,10 @@ var DoltBackupProcedureScripts = []queries.ScriptTest{
 			},
 			{
 				Query:       fmt.Sprintf("call dolt_backup('restore', '%s', '..');", fileUrl("dolt_backup_names")),
+				ExpectedErr: sql.ErrWrongDBName,
+			},
+			{
+				Query:       fmt.Sprintf("call dolt_backup('restore', '%s', '');", fileUrl("dolt_backup_names")),
 				ExpectedErr: sql.ErrWrongDBName,
 			},
 			{

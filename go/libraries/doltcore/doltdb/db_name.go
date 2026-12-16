@@ -96,11 +96,11 @@ func (k QualifiedDbKey) String() string {
 	return QualifiedDbName{Base: string(k.Db), Revision: string(k.Revision)}.String()
 }
 
-// ValidateNewDatabaseName returns [sql.ErrWrongDBName] if |name| cannot name a new database. A database's name is also
-// its directory in the data directory, so a name may not contain a revision delimiter or a path separator, and may
-// not be a "." or ".." path component.
-func ValidateNewDatabaseName(name string) error {
-	if name == "." || name == ".." || strings.ContainsAny(name, DbRevisionDelimiter+DbRevisionDelimiterAlias+`\`) {
+// ValidateDatabaseName returns [sql.ErrWrongDBName] if |name| cannot name a new database. A database's name is also
+// its directory in the data directory, so a name may not be empty, contain a revision delimiter or a path separator,
+// or be a "." or ".." path component.
+func ValidateDatabaseName(name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, DbRevisionDelimiter+DbRevisionDelimiterAlias+`\`) {
 		return sql.ErrWrongDBName.New(name)
 	}
 	return nil

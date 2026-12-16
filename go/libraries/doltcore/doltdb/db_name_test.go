@@ -21,12 +21,12 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestValidateNewDatabaseName(t *testing.T) {
+func TestValidateDatabaseName(t *testing.T) {
 	for _, name := range []string{"mydb", "my_db", "my-db", "my.db", "...", ".mydb", "mydb..", "My Db"} {
-		assert.NoError(t, ValidateNewDatabaseName(name), name)
+		assert.NoError(t, ValidateDatabaseName(name), name)
 	}
-	for _, name := range []string{".", "..", "mydb/main", "mydb@main", `my\db`, "/tmp/x", "../x", `..\x`, `C:\x`} {
-		err := ValidateNewDatabaseName(name)
+	for _, name := range []string{"", ".", "..", "mydb/main", "mydb@main", `my\db`, "/tmp/x", "../x", `..\x`, `C:\x`} {
+		err := ValidateDatabaseName(name)
 		assert.True(t, sql.ErrWrongDBName.Is(err), "%s: %v", name, err)
 	}
 }

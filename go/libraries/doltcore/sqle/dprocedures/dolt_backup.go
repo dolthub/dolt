@@ -233,7 +233,7 @@ func doltBackupSyncUrl(ctx *sql.Context, dbData env.DbData[*sql.Context], dsess 
 func doltBackupRestore(ctx *sql.Context, dbData env.DbData[*sql.Context], dsess *dsess.DoltSession, apr *argparser.ArgParseResults) error {
 	// The name is also a path that --force deletes, so reject a bad one before anything touches disk.
 	lookupDbName := apr.Arg(2)
-	if err := doltdb.ValidateNewDatabaseName(lookupDbName); err != nil {
+	if err := doltdb.ValidateDatabaseName(lookupDbName); err != nil {
 		return err
 	}
 

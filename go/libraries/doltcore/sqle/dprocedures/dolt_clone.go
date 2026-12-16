@@ -46,7 +46,7 @@ func doltClone(ctx *sql.Context, args ...string) (sql.RowIter, error) {
 		return nil, err
 	}
 	// Reject a bad name before resolving the URL, which creates a missing file:// directory.
-	if err = doltdb.ValidateNewDatabaseName(dir); err != nil {
+	if err = doltdb.ValidateDatabaseName(dir); err != nil {
 		return nil, err
 	}
 

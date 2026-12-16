@@ -161,6 +161,10 @@ var DoltCreateDatabaseScripts = []queries.ScriptTest{
 				ExpectedErr: sql.ErrWrongDBName,
 			},
 			{
+				Query:       "CREATE DATABASE ``",
+				ExpectedErr: sql.ErrWrongDBName,
+			},
+			{
 				Query:    "CREATE DATABASE `my.db`",
 				Expected: []sql.Row{{types.NewOkResult(1)}},
 			},
