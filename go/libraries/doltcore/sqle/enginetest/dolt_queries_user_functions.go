@@ -36,7 +36,7 @@ var DoltUserFunctionTests = []queries.ScriptTest{
 				Query: `SELECT name, create_stmt FROM dolt_user_functions`,
 				Expected: []sql.Row{{
 					"with_tax",
-					"CREATE DEFINER=`root`@`localhost` FUNCTION with_tax(p INT) RETURNS INT DETERMINISTIC RETURN p * 2",
+					"CREATE FUNCTION with_tax(p INT) RETURNS INT DETERMINISTIC RETURN p * 2",
 				}},
 			},
 			{
@@ -357,14 +357,14 @@ END`,
 			{
 				Query: `SELECT table_name, diff_type, statement FROM dolt_patch('HEAD~3', 'HEAD~2')`,
 				Expected: []sql.Row{
-					{"dolt_user_functions", "schema", "CREATE DEFINER=`root`@`localhost` FUNCTION patch_fn(x INT) RETURNS INT DETERMINISTIC RETURN x + 1;"},
+					{"dolt_user_functions", "schema", "CREATE FUNCTION patch_fn(x INT) RETURNS INT DETERMINISTIC RETURN x + 1;"},
 				},
 			},
 			{
 				Query: `SELECT table_name, diff_type, statement FROM dolt_patch('HEAD~2', 'HEAD~1')`,
 				Expected: []sql.Row{
 					{"dolt_user_functions", "schema", "DROP FUNCTION `patch_fn`;"},
-					{"dolt_user_functions", "schema", "CREATE DEFINER=`root`@`localhost` FUNCTION patch_fn(x INT) RETURNS INT DETERMINISTIC RETURN x + 2;"},
+					{"dolt_user_functions", "schema", "CREATE FUNCTION patch_fn(x INT) RETURNS INT DETERMINISTIC RETURN x + 2;"},
 				},
 			},
 			{
