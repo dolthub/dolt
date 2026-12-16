@@ -193,3 +193,19 @@ teardown() {
     remaining=("$events_dir"/*.devts)
     [ "${#remaining[@]}" -eq 0 ]
 }
+
+@test "send-metrics: clears leftover event files when metrics are disabled" {
+    events_dir="$BATS_TMPDIR/config-$$/.dolt/eventsData"
+
+    DOLT_DISABLE_EVENT_FLUSH=true dolt status
+    dd if=/dev/zero of="$events_dir/oversized.devts" bs=1048576 count=2
+
+    dolt config --global --add metrics.disabled true
+    run dolt send-metrics
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "Sending metrics is currently disabled" ]] || false
+
+    shopt -s nullglob
+    remaining=("$events_dir"/*.devts)
+    [ "${#remaining[@]}" -eq 0 ]
+}

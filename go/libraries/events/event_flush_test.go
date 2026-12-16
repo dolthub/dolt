@@ -157,6 +157,7 @@ func listEventFiles(t *testing.T, fsys filesys.Filesys, dir string) []string {
 func TestFlushDeletesOversizedFiles(t *testing.T) {
 	tmpDir := t.TempDir()
 	fbp := NewFileBackedProc(filesys.LocalFS, tmpDir, ".dolt", MD5FileNamer, CheckFilenameMD5)
+	fbp.maxFileSize = 1024
 	evtsDir := fbp.GetEventsDirPath()
 
 	oversizedPath := filepath.Join(evtsDir, "oversized"+evtDataExt)
@@ -165,9 +166,8 @@ func TestFlushDeletesOversizedFiles(t *testing.T) {
 
 	client := NewTestClient()
 	flusher := &FileFlusher{
-		emitter:     &GrpcEmitter{client: client, application: Application},
-		fbp:         fbp,
-		maxFileSize: 1024,
+		emitter: &GrpcEmitter{client: client, application: Application},
+		fbp:     fbp,
 	}
 
 	require.NoError(t, flusher.Flush(context.Background()))
@@ -447,29 +447,136 @@ func (e *selectiveErrorEmitter) LogEventsRequest(ctx context.Context, req *event
 }
 
 func TestFlushDeletesFileOnPermanentGrpcError(t *testing.T) {
-	for _, code := range []codes.Code{codes.ResourceExhausted, codes.InvalidArgument} {
-		t.Run(code.String(), func(t *testing.T) {
-			tmpDir := t.TempDir()
-			fbp := NewFileBackedProc(filesys.LocalFS, tmpDir, ".dolt", MD5FileNamer, CheckFilenameMD5)
-			evtsDir := fbp.GetEventsDirPath()
+	tmpDir := t.TempDir()
+	fbp := NewFileBackedProc(filesys.LocalFS, tmpDir, ".dolt", MD5FileNamer, CheckFilenameMD5)
+	evtsDir := fbp.GetEventsDirPath()
 
-			require.NoError(t, fbp.WriteEvents(testVersion, []*eventsapi.ClientEvent{{Id: "bad-req"}}))
-			require.NoError(t, fbp.WriteEvents(testVersion, []*eventsapi.ClientEvent{{Id: "good-req"}}))
+	require.NoError(t, fbp.WriteEvents(testVersion, []*eventsapi.ClientEvent{{Id: "bad-req"}}))
+	require.NoError(t, fbp.WriteEvents(testVersion, []*eventsapi.ClientEvent{{Id: "good-req"}}))
 
-			em := &selectiveErrorEmitter{
-				failID:  "bad-req",
-				failErr: status.Error(code, "permanent failure"),
-			}
-			flusher := &FileFlusher{
-				emitter: em,
-				fbp:     fbp,
-			}
-
-			require.NoError(t, flusher.Flush(context.Background()))
-			assert.Equal(t, []string{"good-req"}, em.sent)
-			assert.Empty(t, listEventFiles(t, filesys.LocalFS, evtsDir))
-		})
+	em := &selectiveErrorEmitter{
+		failID:  "bad-req",
+		failErr: status.Error(codes.InvalidArgument, "invalid request"),
 	}
+	flusher := &FileFlusher{
+		emitter: em,
+		fbp:     fbp,
+	}
+
+	require.NoError(t, flusher.Flush(context.Background()))
+	assert.Equal(t, []string{"good-req"}, em.sent)
+	assert.Empty(t, listEventFiles(t, filesys.LocalFS, evtsDir))
+}
+
+type countingErrorEmitter struct {
+	attempts int
+	err      error
+}
+
+func (e *countingErrorEmitter) LogEvents(ctx context.Context, version string, evts []*eventsapi.ClientEvent) error {
+	e.attempts++
+	return e.err
+}
+
+func (e *countingErrorEmitter) LogEventsRequest(ctx context.Context, req *eventsapi.LogEventsRequest) error {
+	e.attempts++
+	return e.err
+}
+
+func TestFlushStopsOnResourceExhausted(t *testing.T) {
+	tmpDir := t.TempDir()
+	fbp := NewFileBackedProc(filesys.LocalFS, tmpDir, ".dolt", MD5FileNamer, CheckFilenameMD5)
+	evtsDir := fbp.GetEventsDirPath()
+
+	for i := 0; i < 10; i++ {
+		require.NoError(t, fbp.WriteEvents(testVersion, []*eventsapi.ClientEvent{{Id: fmt.Sprintf("evt-%d", i)}}))
+	}
+
+	em := &countingErrorEmitter{
+		err: fmt.Errorf("error sending events to test: %w", status.Error(codes.ResourceExhausted, "rate limited")),
+	}
+	flusher := &FileFlusher{
+		emitter:  em,
+		fbp:      fbp,
+		maxFiles: 10,
+	}
+
+	err := flusher.Flush(context.Background())
+	require.Error(t, err)
+	assert.Equal(t, 1, em.attempts)
+	assert.Len(t, listEventFiles(t, filesys.LocalFS, evtsDir), 10)
+}
+
+func TestFlushSendsAllFilesOverMaxFilesWhenEmitterSucceeds(t *testing.T) {
+	tmpDir := t.TempDir()
+	fbp := NewFileBackedProc(filesys.LocalFS, tmpDir, ".dolt", MD5FileNamer, CheckFilenameMD5)
+	evtsDir := fbp.GetEventsDirPath()
+
+	const totalFiles = 20
+	for i := 0; i < totalFiles; i++ {
+		require.NoError(t, fbp.WriteEvents(testVersion, []*eventsapi.ClientEvent{{Id: fmt.Sprintf("evt-%d", i)}}))
+	}
+
+	client := NewTestClient()
+	flusher := &FileFlusher{
+		emitter:  &GrpcEmitter{client: client, application: Application},
+		fbp:      fbp,
+		maxFiles: 5,
+	}
+
+	require.NoError(t, flusher.Flush(context.Background()))
+	assert.Len(t, client.CES, totalFiles)
+	assert.Empty(t, listEventFiles(t, filesys.LocalFS, evtsDir))
+}
+
+func TestClearEventsDir(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	origEventNow := EventNowFunc
+	t.Cleanup(func() {
+		EventNowFunc = origEventNow
+	})
+	EventNowFunc = func() time.Time { return now }
+
+	t.Run("missingDirIsNoOp", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		require.NoError(t, ClearEventsDir(filesys.LocalFS, tmpDir, ".dolt"))
+		exists, _ := filesys.LocalFS.Exists(filepath.Join(tmpDir, ".dolt", eventsDir))
+		assert.False(t, exists)
+	})
+
+	t.Run("deletesEventFilesAndStaleTemps", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		fbp := NewFileBackedProc(filesys.LocalFS, tmpDir, ".dolt", MD5FileNamer, CheckFilenameMD5)
+		evtsDir := fbp.GetEventsDirPath()
+
+		require.NoError(t, fbp.WriteEvents(testVersion, []*eventsapi.ClientEvent{{Id: "evt-1"}}))
+		oversizedPath := filepath.Join(evtsDir, "huge"+evtDataExt)
+		require.NoError(t, filesys.LocalFS.WriteFile(oversizedPath, make([]byte, 2048), 0644))
+
+		staleTemp := filepath.Join(evtsDir, localPath+"-stale")
+		freshTemp := filepath.Join(evtsDir, localPath+"-fresh")
+		unrelated := filepath.Join(evtsDir, "keep.txt")
+		require.NoError(t, filesys.LocalFS.WriteFile(staleTemp, []byte("stale"), 0644))
+		require.NoError(t, filesys.LocalFS.WriteFile(freshTemp, []byte("fresh"), 0644))
+		require.NoError(t, filesys.LocalFS.WriteFile(unrelated, []byte("keep"), 0644))
+
+		staleTime := now.Add(-2 * time.Hour)
+		freshTime := now.Add(-5 * time.Minute)
+		require.NoError(t, os.Chtimes(staleTemp, staleTime, staleTime))
+		require.NoError(t, os.Chtimes(freshTemp, freshTime, freshTime))
+
+		require.NoError(t, ClearEventsDir(filesys.LocalFS, tmpDir, ".dolt"))
+
+		assert.Empty(t, listEventFiles(t, filesys.LocalFS, evtsDir))
+		exists, _ := filesys.LocalFS.Exists(staleTemp)
+		assert.False(t, exists)
+		exists, _ = filesys.LocalFS.Exists(freshTemp)
+		assert.True(t, exists)
+		exists, _ = filesys.LocalFS.Exists(unrelated)
+		assert.True(t, exists)
+		exists, _ = filesys.LocalFS.Exists(fbp.LockPath)
+		assert.True(t, exists)
+	})
 }
 
 func TestFlushSucceedsWithOldFilesUnderLimits(t *testing.T) {

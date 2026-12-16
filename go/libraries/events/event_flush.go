@@ -60,18 +60,10 @@ type Flusher interface {
 type FileFlusher struct {
 	emitter      Emitter
 	fbp          *FileBackedProc
-	maxFileSize  int64
 	maxDirSize   int64
 	maxFiles     int
 	maxFileAge   time.Duration
 	staleTempAge time.Duration
-}
-
-func (f FileFlusher) getMaxFileSize() int64 {
-	if f.maxFileSize > 0 {
-		return f.maxFileSize
-	}
-	return defaultMaxEventFileSize
 }
 
 func (f FileFlusher) getMaxDirSize() int64 {
@@ -110,6 +102,63 @@ func NewFileFlusher(fs filesys.Filesys, userHomeDir string, doltDir string, emit
 	}
 
 	return &FileFlusher{emitter: emitter, fbp: fbp}
+}
+
+// ClearEventsDir deletes pending event files and stale temp files in the events data
+// directory under lock without sending them. It is a no-op if the directory does not exist.
+func ClearEventsDir(fsys filesys.Filesys, userHomeDir string, doltDir string) error {
+	ed := newEventsDataDir(fsys, userHomeDir, doltDir)
+	if exists, _ := fsys.Exists(ed.getPath()); !exists {
+		return nil
+	}
+
+	flusher := NewFileFlusher(fsys, userHomeDir, doltDir, NullEmitter{})
+	return flusher.Clear()
+}
+
+// Clear deletes all pending event files and stale temp files under lock without sending them.
+func (f FileFlusher) Clear() error {
+	fsys := f.fbp.GetFileSys()
+	dirPath := f.fbp.GetEventsDirPath()
+
+	fsLock := filesys.CreateFilesysLock(fsys, f.fbp.LockPath)
+	isUnlocked, err := fsLock.TryLock()
+	if err != nil {
+		if errors.Is(err, filelocks.ErrLocked) {
+			return ErrFileLocked
+		}
+		return err
+	}
+	if !isUnlocked {
+		return nil
+	}
+	defer func() {
+		_ = fsLock.Unlock()
+	}()
+
+	now := EventNowFunc()
+	staleTempAge := f.getStaleTempAge()
+
+	iterErr := fsys.Iter(dirPath, false, func(path string, size int64, isDir bool) (stop bool) {
+		if isDir || filepath.Base(path) == doltLockFile {
+			return false
+		}
+		if isTempEventFile(path) {
+			if modTime, exists := fsys.LastModified(path); exists && now.Sub(modTime) > staleTempAge {
+				_ = fsys.DeleteFile(path)
+			}
+			return false
+		}
+		if isEventDataFile(path) {
+			_ = fsys.DeleteFile(path)
+		}
+		return false
+	})
+
+	if errors.Is(iterErr, fs.ErrNotExist) {
+		return nil
+	}
+	return iterErr
 }
 
 func (f FileFlusher) Flush(ctx context.Context) error {
@@ -177,20 +226,15 @@ func isTempEventFile(path string) bool {
 }
 
 func isPermanentEmitterError(err error) bool {
-	switch status.Code(err) {
-	case codes.InvalidArgument, codes.ResourceExhausted:
-		return true
-	default:
-		return false
-	}
+	return status.Code(err) == codes.InvalidArgument
 }
 
-// collectAndPruneEventFiles scans dirPath, removes oversized and stale temp files,
-// optionally removes files older than maxFileAge, and trims the oldest files so the
-// remaining set stays within maxFiles and maxDirSize.
-func (f FileFlusher) collectAndPruneEventFiles(fsys filesys.Filesys, dirPath string, pruneExpired bool) ([]eventFileInfo, error) {
+// collectAndPruneEventFiles scans dirPath, removes oversized and stale temp files, and
+// when pruneRetention is true also removes files older than maxFileAge and trims the
+// oldest files exceeding maxFiles or maxDirSize.
+func (f FileFlusher) collectAndPruneEventFiles(fsys filesys.Filesys, dirPath string, pruneRetention bool) ([]eventFileInfo, error) {
 	now := EventNowFunc()
-	maxFileSize := f.getMaxFileSize()
+	maxFileSize := f.fbp.getMaxFileSize()
 	maxFileAge := f.getMaxFileAge()
 	staleTempAge := f.getStaleTempAge()
 
@@ -221,7 +265,7 @@ func (f FileFlusher) collectAndPruneEventFiles(fsys filesys.Filesys, dirPath str
 			return false
 		}
 
-		if pruneExpired && now.Sub(modTime) > maxFileAge {
+		if pruneRetention && now.Sub(modTime) > maxFileAge {
 			_ = fsys.DeleteFile(path)
 			return false
 		}
@@ -241,6 +285,10 @@ func (f FileFlusher) collectAndPruneEventFiles(fsys filesys.Filesys, dirPath str
 		return files[i].path < files[j].path
 	})
 
+	if !pruneRetention {
+		return files, iterErr
+	}
+
 	var kept []eventFileInfo
 	var totalSize int64
 	maxFiles := f.getMaxFiles()
@@ -259,8 +307,8 @@ func (f FileFlusher) collectAndPruneEventFiles(fsys filesys.Filesys, dirPath str
 	return kept, iterErr
 }
 
-// lockAndFlush locks lockPath, prunes oversized or excess event files, flushes remaining
-// event files to the emitter, and prunes expired or excess files if flushing fails.
+// lockAndFlush locks lockPath, prunes oversized and stale temp files, flushes pending
+// event files to the emitter, and enforces retention limits if flushing fails.
 func (f FileFlusher) lockAndFlush(ctx context.Context, fsys filesys.Filesys, dirPath string, lockPath string) error {
 	fsLock := filesys.CreateFilesysLock(fsys, lockPath)
 

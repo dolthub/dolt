@@ -94,6 +94,17 @@ func (cmd SendMetricsCmd) Exec(ctx context.Context, commandStr string, args []st
 	}
 
 	if disabled {
+		userHomeDir, err := dEnv.GetUserHomeDir()
+		if err != nil {
+			return HandleVErrAndExitCode(errhand.VerboseErrorFromError(err), usage)
+		}
+		if err := events.ClearEventsDir(dEnv.FS, userHomeDir, dbfactory.DoltDir); err != nil {
+			cli.PrintErrf("Error cleaning up events: %s\n", err.Error())
+			if err == events.ErrFileLocked {
+				return 2
+			}
+			return 1
+		}
 		cli.Println(color.CyanString("Sending metrics is currently disabled\n"))
 		return 0
 	}
