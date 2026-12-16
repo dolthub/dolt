@@ -98,8 +98,8 @@ type AutoGCTest struct {
 	PrimaryDB     *sql.DB
 
 	Replicate bool
-	// When true, the standby starts without the database and creates it
-	// when the primary first replicates to it.
+	// StandbyCreatesDatabase starts the standby without the database; it
+	// is created when the primary first replicates to it.
 	StandbyCreatesDatabase bool
 	StandbyDir             string
 	StandbyServer          *driver.SqlServer
