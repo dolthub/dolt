@@ -70,6 +70,14 @@ func TestAutoGC(t *testing.T) {
 							s.Archive = sa.archive
 							runAutoGCTestUntilGC(t, &s, autoGCTargetCount(), 16)
 						})
+						t.Run("NoDoltCommits", func(t *testing.T) {
+							t.Parallel()
+							var s AutoGCTest
+							s.Enable = true
+							s.Replicate = true
+							s.Archive = sa.archive
+							runAutoGCTestUntilGC(t, &s, autoGCTargetCount(), 0)
+						})
 					})
 				}
 				t.Run("PushToRemotesAPI", func(t *testing.T) {
@@ -385,6 +393,8 @@ func autoGCTargetCount() int {
 // completed targetGCCount times on every running server, or fails if
 // that doesn't happen within a reasonable number of iterations. It
 // fails immediately if any server logs a dangling references message.
+// It calls dolt_commit every commitEvery statements, or never if commitEvery
+// is 0.
 func runAutoGCTestUntilGC(t *testing.T, s *AutoGCTest, targetGCCount int, commitEvery int) {
 	const maxStatements = 1024
 	ctx := t.Context()
@@ -404,7 +414,7 @@ func runAutoGCTestUntilGC(t *testing.T, s *AutoGCTest, targetGCCount int, commit
 		require.NoError(t, err)
 		_, err = conn.ExecContext(ctx, stmt)
 		require.NoError(t, err)
-		if (i+1)%commitEvery == 0 {
+		if commitEvery > 0 && (i+1)%commitEvery == 0 {
 			_, err = conn.ExecContext(ctx, "call dolt_commit('-am', 'insert from "+strconv.Itoa(i*1024)+"')")
 			require.NoError(t, err)
 			if s.EnableRemotesAPI {
