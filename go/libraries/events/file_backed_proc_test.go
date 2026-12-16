@@ -17,9 +17,12 @@ package events
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/dolthub/dolt/go/libraries/utils/filesys"
@@ -119,4 +122,81 @@ func TestFBP(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFBPDropsOversizedEvents(t *testing.T) {
+	homeDir := "/home/"
+	doltDir := ".tempDolt"
+	eventsDataDir := filepath.Join(homeDir, doltDir, eventsDir)
+
+	fs := filesys.NewInMemFS([]string{eventsDataDir}, nil, eventsDataDir)
+	fbp := NewFileBackedProc(fs, homeDir, doltDir, MD5FileNamer, CheckFilenameMD5)
+	fbp.maxFileSize = 100
+
+	largeEvt := &eventsapi.ClientEvent{
+		Id: strings.Repeat("a", 200),
+	}
+	require.NoError(t, fbp.WriteEvents("1.0.0", []*eventsapi.ClientEvent{largeEvt}))
+
+	var devtsCount int
+	err := fs.Iter(eventsDataDir, false, func(path string, size int64, isDir bool) (stop bool) {
+		if filepath.Ext(path) == evtDataExt {
+			devtsCount++
+		}
+		return false
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 0, devtsCount)
+}
+
+func TestFBPConcurrentWrites(t *testing.T) {
+	tmpDir := t.TempDir()
+	fbp := NewFileBackedProc(filesys.LocalFS, tmpDir, ".dolt", MD5FileNamer, CheckFilenameMD5)
+
+	const numWriters = 20
+	var wg sync.WaitGroup
+	errs := make(chan error, numWriters)
+	for i := 0; i < numWriters; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			evt := &eventsapi.ClientEvent{
+				Id: fmt.Sprintf("event-%d", idx),
+			}
+			if err := fbp.WriteEvents("1.0.0", []*eventsapi.ClientEvent{evt}); err != nil {
+				errs <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		require.NoError(t, err)
+	}
+
+	var devtsCount int
+	var tempCount int
+	err := filesys.LocalFS.Iter(fbp.GetEventsDirPath(), false, func(path string, size int64, isDir bool) (stop bool) {
+		base := filepath.Base(path)
+		if base == doltLockFile {
+			return false
+		}
+		if isTempEventFile(path) {
+			tempCount++
+			return false
+		}
+		if filepath.Ext(base) == evtDataExt {
+			devtsCount++
+			data, readErr := filesys.LocalFS.ReadFile(path)
+			require.NoError(t, readErr)
+			valid, checkErr := CheckFilenameMD5(data, path)
+			require.NoError(t, checkErr)
+			assert.True(t, valid, "checksum mismatch for %s", base)
+		}
+		return false
+	})
+	require.NoError(t, err)
+	assert.Equal(t, numWriters, devtsCount)
+	assert.Equal(t, 0, tempCount)
 }

@@ -852,7 +852,7 @@ func emitUsageEvents(emitter events.Emitter, subCmd string) {
 	_ = emitter.LogEvents(ctx, doltversion.Version, collector.Close())
 
 	// flush events
-	if !eventFlushDisabled && shouldFlushEvents(subCmd) {
+	if _, isNull := emitter.(events.NullEmitter); !isNull && !eventFlushDisabled && shouldFlushEvents(subCmd) {
 		_ = flushEventsDir()
 	}
 }
