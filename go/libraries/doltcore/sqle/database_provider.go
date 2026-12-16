@@ -44,7 +44,6 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqlserver"
 	"github.com/dolthub/dolt/go/libraries/doltcore/table/editor"
 	"github.com/dolthub/dolt/go/libraries/utils/concurrentmap"
-	"github.com/dolthub/dolt/go/libraries/utils/earl"
 	"github.com/dolthub/dolt/go/libraries/utils/filesys"
 	"github.com/dolthub/dolt/go/libraries/utils/keymutex"
 	"github.com/dolthub/dolt/go/libraries/utils/lockutil"
@@ -103,8 +102,6 @@ type DoltDatabaseProvider struct {
 	dbFactoryUrl      string
 	DropDatabaseHooks []DropDatabaseHook
 	InitDatabaseHooks []InitDatabaseHook
-	gitRemotes        map[string]*doltdb.DoltDB
-	gitRemotesMu      *sync.Mutex
 }
 
 // ProviderFactory creates a sql.DatabaseProvider for use as the engine's analyzer catalog
@@ -242,8 +239,6 @@ func NewDoltDatabaseProviderWithDatabases(defaultBranch string, fs filesys.Files
 		overrides:              overrides,
 		txLocks:                keymutex.NewMapped(),
 		branchOps:              dsess.NewBranchOps(),
-		gitRemotes:             map[string]*doltdb.DoltDB{},
-		gitRemotesMu:           &sync.Mutex{},
 	}, nil
 }
 
@@ -378,9 +373,6 @@ func (p *DoltDatabaseProvider) Close() {
 
 func (p *DoltDatabaseProvider) Teardown(ctx context.Context) {
 	dbfactory.TeardownGitRemotes(ctx)
-	p.gitRemotesMu.Lock()
-	p.gitRemotes = map[string]*doltdb.DoltDB{}
-	p.gitRemotesMu.Unlock()
 }
 
 // Installs an InitDatabaseHook which configures new databases--those
@@ -642,51 +634,7 @@ func (p *DoltDatabaseProvider) getRemoteDB(ctx context.Context, format *types.No
 		}
 	}
 
-	isGit := strings.HasPrefix(strings.ToLower(r.Url), "git+")
-	var key string
-
-	if isGit {
-		params, err := r.DBFactoryParams(dialer)
-		if err != nil {
-			return nil, err
-		}
-		u, err := earl.Parse(r.Url)
-		if err != nil {
-			return nil, err
-		}
-		key, err = dbfactory.GitRemoteCacheKey(u, params)
-		if err != nil {
-			return nil, err
-		}
-
-		p.gitRemotesMu.Lock()
-		cached, ok := p.gitRemotes[key]
-		p.gitRemotesMu.Unlock()
-		if ok {
-			return cached, nil
-		}
-	}
-
-	ddb, err := r.GetRemoteDBWithoutCaching(ctx, format, dialer)
-	if err != nil {
-		return nil, err
-	}
-
-	if isGit {
-		ddb = func() *doltdb.DoltDB {
-			p.gitRemotesMu.Lock()
-			defer p.gitRemotesMu.Unlock()
-			if existing, ok := p.gitRemotes[key]; ok {
-				// Lost a race; both wrap the same underlying datas.Database, so
-				// dropping ours is safe.
-				_ = ddb.Close()
-				return existing
-			}
-			p.gitRemotes[key] = ddb
-			return ddb
-		}()
-	}
-	return ddb, nil
+	return r.GetRemoteDBWithoutCaching(ctx, format, dialer)
 }
 
 func (p *DoltDatabaseProvider) CreateDatabase(ctx *sql.Context, name string) error {

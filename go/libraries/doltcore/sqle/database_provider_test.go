@@ -17,6 +17,9 @@ package sqle
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -36,6 +39,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/table/editor"
 	"github.com/dolthub/dolt/go/libraries/utils/filesys"
 	"github.com/dolthub/dolt/go/store/datas"
+	"github.com/dolthub/dolt/go/store/testutils/gitrepo"
 )
 
 func setGlobalSqlVariable(t *testing.T, ctx *sql.Context, name string, val interface{}) {
@@ -503,4 +507,95 @@ func TestRevisionDbCacheMixedCase(t *testing.T) {
 			require.True(t, ok)
 		})
 	}
+}
+
+func TestGitRemoteSpoolsReleasedAfterRemoteOps(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found on PATH")
+	}
+
+	ctx := context.Background()
+	remoteRepo, err := gitrepo.InitBare(ctx, filepath.Join(t.TempDir(), "remote.git"))
+	require.NoError(t, err)
+	_, err = remoteRepo.SetRefToTree(ctx, "refs/heads/main", map[string][]byte{"README": []byte("seed\n")}, "seed")
+	require.NoError(t, err)
+	remoteURL := "git+file://" + filepath.ToSlash(remoteRepo.GitDir)
+
+	newLocalEngine := func() (*sqle.Engine, *sql.Context, *DoltDatabaseProvider, string) {
+		dEnv := dtestutils.CreateTestEnvForLocalFilesystem()
+		root, err := dEnv.FS.Abs(".")
+		require.NoError(t, err)
+		db, err := NewDatabase(ctx, "dolt", dEnv.DbData(ctx), editor.Options{})
+		require.NoError(t, err)
+		engine, sqlCtx, err := NewTestEngine(dEnv, ctx, db)
+		require.NoError(t, err)
+		pro := dsess.DSessFromSess(sqlCtx.Session).Provider().(*DoltDatabaseProvider)
+		t.Cleanup(func() {
+			pro.Teardown(ctx)
+			pro.Close()
+			_ = dEnv.Close()
+			_ = os.RemoveAll(filepath.Dir(root))
+		})
+		return engine, sqlCtx, pro, root
+	}
+
+	assertNoSpoolFiles := func(root, step string) {
+		t.Helper()
+		pattern := filepath.Join(root, dbfactory.DoltDir, dbfactory.GitRemoteCacheDirName, dbfactory.GitRemoteSpoolDirName, "*", "nbs-spool-*")
+		matches, err := filepath.Glob(pattern)
+		require.NoError(t, err)
+		require.Empty(t, matches, "expected no spool files after %s", step)
+	}
+
+	mustExec := func(sqlCtx *sql.Context, engine *sqle.Engine, q string) {
+		t.Helper()
+		_, err := QueryRows(sqlCtx, engine, q)
+		require.NoError(t, err, "query: %s", q)
+	}
+
+	// Engine A pushes the initial commit to the git remote.
+	engA, ctxA, _, rootA := newLocalEngine()
+	mustExec(ctxA, engA, fmt.Sprintf("CALL DOLT_REMOTE('add', 'origin', '%s')", remoteURL))
+	mustExec(ctxA, engA, "CREATE TABLE items (id INT PRIMARY KEY, val VARCHAR(64))")
+	mustExec(ctxA, engA, "INSERT INTO items VALUES (1, 'first')")
+	mustExec(ctxA, engA, "CALL DOLT_COMMIT('-Am', 'first commit')")
+	mustExec(ctxA, engA, "CALL DOLT_PUSH('origin', 'main')")
+	assertNoSpoolFiles(rootA, "first DOLT_PUSH")
+
+	// Engine B fetches the initial commit and resets to it so both engines share history.
+	engB, ctxB, _, rootB := newLocalEngine()
+	mustExec(ctxB, engB, fmt.Sprintf("CALL DOLT_REMOTE('add', 'origin', '%s')", remoteURL))
+	mustExec(ctxB, engB, "CALL DOLT_FETCH('origin')")
+	assertNoSpoolFiles(rootB, "first DOLT_FETCH")
+	mustExec(ctxB, engB, "CALL DOLT_RESET('--hard', 'origin/main')")
+
+	// Engine A pushes a second commit; wait past syncForReadTTL, then Engine B fetches and pulls it.
+	mustExec(ctxA, engA, "INSERT INTO items VALUES (2, 'second')")
+	mustExec(ctxA, engA, "CALL DOLT_COMMIT('-am', 'second commit')")
+	mustExec(ctxA, engA, "CALL DOLT_PUSH('origin', 'main')")
+	assertNoSpoolFiles(rootA, "second DOLT_PUSH")
+
+	time.Sleep(1100 * time.Millisecond)
+	mustExec(ctxB, engB, "CALL DOLT_FETCH('origin')")
+	assertNoSpoolFiles(rootB, "second DOLT_FETCH")
+	mustExec(ctxB, engB, "CALL DOLT_PULL('origin', 'main')")
+	assertNoSpoolFiles(rootB, "first DOLT_PULL")
+
+	rows, err := QueryRows(ctxB, engB, "SELECT id, val FROM items ORDER BY id")
+	require.NoError(t, err)
+	require.Equal(t, []sql.Row{{int32(1), "first"}, {int32(2), "second"}}, rows)
+
+	// Push a third commit from A, wait past syncForReadTTL, then pull directly on B's cached remote.
+	mustExec(ctxA, engA, "INSERT INTO items VALUES (3, 'third')")
+	mustExec(ctxA, engA, "CALL DOLT_COMMIT('-am', 'third commit')")
+	mustExec(ctxA, engA, "CALL DOLT_PUSH('origin', 'main')")
+	assertNoSpoolFiles(rootA, "third DOLT_PUSH")
+
+	time.Sleep(1100 * time.Millisecond)
+	mustExec(ctxB, engB, "CALL DOLT_PULL('origin', 'main')")
+	assertNoSpoolFiles(rootB, "second DOLT_PULL")
+
+	rows, err = QueryRows(ctxB, engB, "SELECT id, val FROM items ORDER BY id")
+	require.NoError(t, err)
+	require.Equal(t, []sql.Row{{int32(1), "first"}, {int32(2), "second"}, {int32(3), "third"}}, rows)
 }

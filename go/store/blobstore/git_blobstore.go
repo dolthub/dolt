@@ -35,7 +35,7 @@ import (
 	"github.com/google/uuid"
 
 	git "github.com/dolthub/dolt/go/store/blobstore/internal/git"
-	"github.com/dolthub/dolt/go/store/util/tempfiles"
+	"github.com/dolthub/dolt/go/store/util/spool"
 )
 
 const gitblobstorePartNameWidth = 4 // "0001"
@@ -356,7 +356,7 @@ type GitBlobstore struct {
 	infoBranch string
 
 	// spoolDir holds local copies of this store's blobs.
-	spoolDir *tempfiles.LockedDir
+	spoolDir *spool.Dir
 }
 
 var _ Blobstore = (*GitBlobstore)(nil)
@@ -422,7 +422,7 @@ type GitBlobstoreOptions struct {
 	SyncForReadTTL time.Duration
 	// SpoolDir holds local copies of this store's blobs. Opening a table file through a
 	// store with no SpoolDir fails.
-	SpoolDir *tempfiles.LockedDir
+	SpoolDir *spool.Dir
 }
 
 // NewGitBlobstoreWithOptions creates a GitBlobstore rooted at |gitDir| and |ref|.
@@ -1311,11 +1311,11 @@ func (gbs *GitBlobstore) RangeReadsWholeBlob() bool {
 var _ interface{ RangeReadsWholeBlob() bool } = (*GitBlobstore)(nil)
 
 // SpoolDir returns the directory holding local copies of this store's blobs.
-func (gbs *GitBlobstore) SpoolDir() *tempfiles.LockedDir {
+func (gbs *GitBlobstore) SpoolDir() *spool.Dir {
 	return gbs.spoolDir
 }
 
-var _ interface{ SpoolDir() *tempfiles.LockedDir } = (*GitBlobstore)(nil)
+var _ interface{ SpoolDir() *spool.Dir } = (*GitBlobstore)(nil)
 
 func (gbs *GitBlobstore) Get(ctx context.Context, key string, br BlobRange) (io.ReadCloser, uint64, string, error) {
 	key, err := normalizeGitTreePath(key)
