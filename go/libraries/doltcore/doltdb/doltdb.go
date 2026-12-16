@@ -2451,6 +2451,63 @@ func (ddb *DoltDB) ExecuteCommitHooks(ctx context.Context, datasetId string) err
 	return nil
 }
 
+// ExecuteCommitHooksForRootUpdate runs |update|, which replaces this database's root directly on its chunk store, as
+// CommitRoot and Clone do. It then runs the commit hooks for each dataset whose head |update| changed, as writing those
+// datasets through this database would have, adding the hooks' replication waits to |rsc| if it is non-nil. Hooks are
+// best-effort, so once |update| succeeds this returns nil.
+func (ddb *DoltDB) ExecuteCommitHooksForRootUpdate(ctx context.Context, rsc *ReplicationStatusController, update func() error) error {
+	if len(ddb.db.PostCommitHooks()) == 0 {
+		return update()
+	}
+	// Read before |update|, which can drop the chunks of the root it replaces.
+	before, err := ddb.datasetHeads(ctx)
+	if err != nil {
+		return err
+	}
+	if err := update(); err != nil {
+		return err
+	}
+	after, err := ddb.datasetHeads(ctx)
+	if err != nil {
+		return nil
+	}
+	db := ddb.db.withReplicationStatusController(rsc)
+	execute := func(id string) {
+		if ds, err := db.GetDataset(ctx, id); err == nil {
+			db.ExecuteCommitHooks(ctx, ds, false)
+		}
+	}
+	for id, addr := range after {
+		if prev, ok := before[id]; !ok || prev != addr {
+			execute(id)
+		}
+	}
+	for id := range before {
+		if _, ok := after[id]; !ok {
+			execute(id)
+		}
+	}
+	return nil
+}
+
+// datasetHeads returns the head address of each dataset at the current root.
+func (ddb *DoltDB) datasetHeads(ctx context.Context) (map[string]hash.Hash, error) {
+	root, err := ddb.NomsRoot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dss, err := ddb.db.DatasetsByRootHash(ctx, root)
+	if err != nil {
+		return nil, err
+	}
+	heads := make(map[string]hash.Hash)
+	err = dss.IterAll(ctx, func(id string, addr hash.Hash) error {
+		heads[id] = addr
+		return nil
+	})
+	return heads, err
+}
+
 // ExecuteReplicaCommitHooks is like ExecuteCommitHooks but only fires hooks
 // that return true from ExecuteForReplicaWrite(). This is used when the write
 // comes through the cluster replication endpoint on a standby replica, where
