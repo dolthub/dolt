@@ -513,10 +513,11 @@ func (dEnv *DoltEnv) InitRepoWithTime(ctx context.Context, nbf *types.NomsBinFor
 }
 
 func (dEnv *DoltEnv) InitRepoWithCommitMetaGenerator(ctx context.Context, nbf *types.NomsBinFormat, branchName string, commitMeta datas.CommitMetaGenerator) error {
-	cleanup, err := dEnv.prepareInitCleanup()
-	if err != nil {
-		return err
-	}
+	hadDoltDir, _ := dEnv.FS.Exists(dbfactory.DoltDir)
+	hadConfig, _ := dEnv.FS.Exists(getLocalConfigPath())
+	tmpDir := filepath.Join(dbfactory.DoltDir, TmpDirName)
+	hadTmpDir, _ := dEnv.FS.Exists(tmpDir)
+
 	doltDir, err := dEnv.createDirectories(".")
 	if err != nil {
 		return err
@@ -530,53 +531,20 @@ func (dEnv *DoltEnv) InitRepoWithCommitMetaGenerator(ctx context.Context, nbf *t
 		}
 	}
 	if err != nil {
-		cleanup()
-	}
-	return err
-}
-
-// prepareInitCleanup checks the destination and records which files predate init.
-// Call the returned cleanup only if init fails after directory creation succeeds.
-func (dEnv *DoltEnv) prepareInitCleanup() (func(), error) {
-	hadDoltDir, isDir := dEnv.FS.Exists(dbfactory.DoltDir)
-	hadConfig, configIsDir := dEnv.FS.Exists(getLocalConfigPath())
-	if isDir {
-		// A recursive walk skips the target of a .dolt symlink. Check its immediate entries before
-		// writing to it or registering any of its contents for cleanup.
-		var occupied bool
-		err := dEnv.FS.Iter(dbfactory.DoltDir, false, func(path string, _ int64, isDir bool) bool {
-			switch filepath.Base(path) {
-			case TmpDirName, dbfactory.GitRemoteCacheDirName:
-				if isDir {
-					return false
-				}
-			case configFile:
-				if hadConfig && !configIsDir {
-					return false
-				}
-			}
-			occupied = true
-			return true
-		})
-		if err != nil {
-			return nil, err
-		}
-		if occupied {
-			return nil, fmt.Errorf("%w: .dolt directory already exists at '.'", ErrCannotCreateDoltDirAlreadyExists)
-		}
-	}
-
-	return func() {
 		_ = dEnv.FS.Delete(dbfactory.DoltDataDir, true)
 		_ = dEnv.FS.Delete(filepath.Join(dbfactory.DoltDir, tempTablesDir), true)
 		_ = dEnv.FS.DeleteFile(getRepoStateFile())
 		if !hadConfig {
 			_ = dEnv.FS.DeleteFile(getLocalConfigPath())
 		}
+		if !hadTmpDir {
+			_ = dEnv.FS.Delete(tmpDir, false)
+		}
 		if !hadDoltDir {
 			_ = dEnv.FS.Delete(dbfactory.DoltDir, false)
 		}
-	}, nil
+	}
+	return err
 }
 
 func (dEnv *DoltEnv) InitRepoWithNoData(ctx context.Context, nbf *types.NomsBinFormat) error {
@@ -601,19 +569,8 @@ var ErrCannotCreateDirDoesNotExist = errors.New("dir does not exist")
 var ErrCannotCreateDirPathIsFile = errors.New("dir path is a file")
 var ErrCannotCreateDoltDirAlreadyExists = errors.New(".dolt dir already exists")
 
-// Returns |true, nil| if it is allowed to create a database at the given |dir|.
-// Returns |false| and potentially an error if it is not allowed.
-//
-// For the purposes of this function, it is allowed to create a
-// database at |dir| if:
-//
-// * |dir| itself already exists and is a directory.
-// * |dir|/.dolt does not exist, or
-// * |dir|/.dolt exists and is a directory and is empty, or
-// * |dir|/.dolt exists and is a directory and has only one other entry in it, a directory with name "tmp", or
-// * |dir|/.dolt exists and is a directory and has only one other entry in it, a file with name "config.json", or
-// * |dir|/.dolt exists and is a directory and contains both a |tmp| directory and a |config.json| file and nothing else, or
-// * |dir|/.dolt exists and is a directory and contains a |git-remote-cache| directory (and any contents under it) plus any of the above.
+// CanCreateDatabaseAtPath checks that dir exists and its .dolt directory, if present,
+// contains only a local config file, an empty tmp directory, or a git remote cache.
 func CanCreateDatabaseAtPath(fs filesys.Filesys, dir string) (bool, error) {
 	absPath, err := fs.Abs(dir)
 	if err != nil {
@@ -627,39 +584,46 @@ func CanCreateDatabaseAtPath(fs filesys.Filesys, dir string) (bool, error) {
 	}
 	doltDirPath := filepath.Join(absPath, dbfactory.DoltDir)
 	doltDirExists, doltDirIsDir := fs.Exists(doltDirPath)
-	if doltDirExists {
-		if !doltDirIsDir {
-			return false, fmt.Errorf("%w: '%s' exists but is a file, not a directory", ErrCannotCreateDirPathIsFile, doltDirPath)
-		}
-		tmpPath := filepath.Join(doltDirPath, TmpDirName)
-		configPath := filepath.Join(doltDirPath, configFile)
-		gitRemoteCachePath := filepath.Join(doltDirPath, dbfactory.GitRemoteCacheDirName)
-		isOK := true
-		err := fs.Iter(doltDirPath, true, func(path string, sz int64, isDir bool) (stop bool) {
-			if path == doltDirPath {
-				return false
-			} else if path == tmpPath && isDir {
-				return false
-			} else if path == configPath && !isDir {
-				return false
-			} else if path == gitRemoteCachePath && isDir {
-				// Allow git remote cache contents to exist under .dolt/ when cloning / creating a DB.
-				return false
-			} else if strings.HasPrefix(path, gitRemoteCachePath+string(filepath.Separator)) {
-				// Allow any children of .dolt/git-remote-cache.
-				return false
-			} else {
-				isOK = false
-				return true
-			}
-		})
-		if err != nil {
-			return false, err
-		}
-		if !isOK {
-			return false, fmt.Errorf("%w: .dolt directory already exists at '%s'", ErrCannotCreateDoltDirAlreadyExists, dir)
-		}
+	if !doltDirExists {
+		return true, nil
+	}
+	if !doltDirIsDir {
+		return false, fmt.Errorf("%w: '%s' exists but is a file, not a directory", ErrCannotCreateDirPathIsFile, doltDirPath)
+	}
 
+	// List immediate entries so a symlinked .dolt is checked and cache contents are skipped.
+	var occupied bool
+	var tmpDir string
+	err = fs.Iter(doltDirPath, false, func(path string, _ int64, isDir bool) bool {
+		switch filepath.Base(path) {
+		case TmpDirName:
+			if isDir {
+				tmpDir = path
+				return false
+			}
+		case dbfactory.GitRemoteCacheDirName:
+			if isDir {
+				return false
+			}
+		case configFile:
+			if exists, dir := fs.Exists(path); exists && !dir {
+				return false
+			}
+		}
+		occupied = true
+		return true
+	})
+	if err == nil && !occupied && tmpDir != "" {
+		err = fs.Iter(tmpDir, false, func(string, int64, bool) bool {
+			occupied = true
+			return true
+		})
+	}
+	if err != nil {
+		return false, err
+	}
+	if occupied {
+		return false, fmt.Errorf("%w: .dolt directory already exists at '%s'", ErrCannotCreateDoltDirAlreadyExists, dir)
 	}
 	return true, nil
 }
