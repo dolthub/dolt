@@ -122,13 +122,19 @@ func mergeProllyTable(
 	return mergeTbl, stats, nil
 }
 
-func mergeAutoIncrementValues(ctx context.Context, tbl, otherTbl, resultTbl *doltdb.Table) (*doltdb.Table, error) {
-	// only need to check one table, no PK changes yet
-	sch, err := tbl.GetSchema(ctx)
+func mergeAutoIncrementValues(ctx *sql.Context, tbl, otherTbl, resultTbl *doltdb.Table) (*doltdb.Table, error) {
+	resultSch, err := resultTbl.GetSchema(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if !schema.HasAutoIncrement(sch) {
+	if !schema.HasAutoIncrement(resultSch) {
+		autoVal, err := resultTbl.GetAutoIncrementValue(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if autoVal != 0 {
+			return resultTbl.SetAutoIncrementValue(ctx, 0)
+		}
 		return resultTbl, nil
 	}
 
@@ -140,10 +146,23 @@ func mergeAutoIncrementValues(ctx context.Context, tbl, otherTbl, resultTbl *dol
 	if err != nil {
 		return nil, err
 	}
-	if mergeAutoVal.GreaterThan(autoVal) {
-		return resultTbl.SetAutoIncrementValue(ctx, mergeAutoVal)
+
+	leftSch, err := tbl.GetSchema(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return resultTbl.SetAutoIncrementValue(ctx, autoVal)
+	rightSch, err := otherTbl.GetSchema(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// If either branch did not have AUTO_INCREMENT, rows inserted on that branch did not advance its sequence counter.
+	// Ensure the merged table's sequence value is greater than the highest existing value in the merged table.
+	if !schema.HasAutoIncrement(leftSch) || !schema.HasAutoIncrement(rightSch) {
+		return resultTbl.ResetAutoIncrementValue(ctx)
+	}
+
+	nextVal := autoVal.Merge(mergeAutoVal)
+	return resultTbl.SetAutoIncrementValue(ctx, nextVal)
 }
 
 func computeProllyTreePatches(
