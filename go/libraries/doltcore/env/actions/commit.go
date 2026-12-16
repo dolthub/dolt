@@ -76,9 +76,11 @@ func getCommitRunTestGroups(ctx *sql.Context) []string {
 }
 
 // GetCommitStaged returns a new pending commit with the roots and commit properties given. When props.Amend is
-// set, |amendedCommit| must be the address of the commit being amended.
+// set, |amendedCommit| must be the address of the commit being amended. |dbName| names the session database that
+// |roots| belong to.
 func GetCommitStaged(
 	ctx *sql.Context,
+	dbName string,
 	tableResolver doltdb.TableResolver,
 	roots doltdb.Roots,
 	ws *doltdb.WorkingSet,
@@ -179,7 +181,7 @@ func GetCommitStaged(
 	if !props.SkipVerification {
 		testGroups := getCommitRunTestGroups(ctx)
 		if len(testGroups) > 0 {
-			err := runCommitVerification(ctx, testGroups)
+			err := runCommitVerification(ctx, dbName, roots.Staged, testGroups)
 			if err != nil {
 				return nil, err
 			}
@@ -200,13 +202,15 @@ func GetCommitStaged(
 	return pending, nil
 }
 
-// runCommitVerification runs the commit verification tests for the given test groups.
+// runCommitVerification runs the commit verification tests for the given test groups against |staged|, the root to be
+// committed to |dbName|.
 // If any tests fail, it returns ErrCommitVerificationFailed wrapping the failure details.
 // Callers can use errors.Is(err, ErrCommitVerificationFailed) to detect this case.
-func runCommitVerification(ctx *sql.Context, testGroups []string) error {
+func runCommitVerification(ctx *sql.Context, dbName string, staged doltdb.RootValue, testGroups []string) error {
 	type sessionInterface interface {
 		sql.Session
 		GenericProvider() sql.MutableDatabaseProvider
+		WithTemporaryRoot(ctx *sql.Context, dbName string, root doltdb.RootValue, fn func() error) error
 	}
 
 	session, ok := ctx.Session.(sessionInterface)
@@ -222,10 +226,12 @@ func runCommitVerification(ctx *sql.Context, testGroups []string) error {
 	engine := gms.New(analyzer.NewDefault(provider), &gms.Config{EngineVariables: vars})
 	defer engine.Close()
 
-	return runTestsUsingDtablefunctions(ctx, engine, testGroups)
+	return session.WithTemporaryRoot(ctx, dbName, staged, func() error {
+		return runTestsUsingDtablefunctions(ctx, engine, testGroups)
+	})
 }
 
-// runTestsUsingDtablefunctions runs tests using the dtablefunctions package against the staged root
+// runTestsUsingDtablefunctions runs tests using the dtablefunctions package against the session's working root
 func runTestsUsingDtablefunctions(ctx *sql.Context, engine *gms.Engine, testGroups []string) error {
 	if len(testGroups) == 0 {
 		return nil

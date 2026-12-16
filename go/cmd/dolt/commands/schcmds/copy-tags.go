@@ -277,7 +277,7 @@ func doltCommitUpdatedTags(ctx *sql.Context, tableResolver doltdb.TableResolver,
 		return err
 	}
 
-	pendingCommit, err := actions.GetCommitStaged(ctx, tableResolver, roots, workingSet, nil, hash.Hash{}, doltDB, commitStagedProps)
+	pendingCommit, err := actions.GetCommitStaged(ctx, ctx.GetCurrentDatabase(), tableResolver, roots, workingSet, nil, hash.Hash{}, doltDB, commitStagedProps)
 	if err != nil {
 		return err
 	}
