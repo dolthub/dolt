@@ -736,7 +736,7 @@ var _ sql.OrdinalIndex = (*doltIndex)(nil)
 
 // OrdinalCount implements [sql.OrdinalIndex].
 func (di *doltIndex) OrdinalCount(ctx *sql.Context) (uint64, bool, error) {
-	if di.table == nil || !di.isPk || schema.IsKeyless(di.tableSch) {
+	if di.table == nil || schema.IsKeyless(di.tableSch) || di.spatial || di.fulltext || di.vector || di.predicate != "" {
 		return 0, false, nil
 	}
 	s, err := di.getDurableState(ctx, di.table)
