@@ -30,7 +30,10 @@ import (
 
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
+	remotesapi "github.com/dolthub/dolt/go/gen/proto/dolt/services/remotesapi/v1alpha1"
 	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/hash"
 	"github.com/dolthub/dolt/go/store/nbs"
@@ -55,6 +58,45 @@ func TestUploadRejectsTraversalPath(t *testing.T) {
 			require.Equal(t, http.StatusBadRequest, resp.Code)
 		})
 	}
+}
+
+func TestWriteCheckRejectsWrites(t *testing.T) {
+	writesAllowed := false
+	check := func() error {
+		if writesAllowed {
+			return nil
+		}
+		return status.Error(codes.FailedPrecondition, "writes not allowed")
+	}
+
+	handler := newFileHandler(logrus.NewEntry(logrus.New()), rejectingDBCache{}, nil, false, identitySealer{})
+	handler.writeCheck = check
+	upload := func() int {
+		req := httptest.NewRequest(http.MethodPut, "http://example.com/org/repo/"+hash.New(GoodHash).String()+"?num_chunks=1&content_length=3", strings.NewReader("abc"))
+		resp := httptest.NewRecorder()
+		handler.ServeHTTP(resp, req)
+		return resp.Code
+	}
+
+	// The wrapped store is unimplemented, so a write that gets past the check fails with Unimplemented.
+	cs := writeCheckingChunkStore{&remotesapi.UnimplementedChunkStoreServiceServer{}, check}
+	writeCodes := func() []codes.Code {
+		ctx := context.Background()
+		_, err1 := cs.GetUploadLocations(ctx, &remotesapi.GetUploadLocsRequest{})
+		_, err2 := cs.AddTableFiles(ctx, &remotesapi.AddTableFilesRequest{})
+		_, err3 := cs.Commit(ctx, &remotesapi.CommitRequest{})
+		return []codes.Code{status.Code(err1), status.Code(err2), status.Code(err3)}
+	}
+
+	require.Equal(t, http.StatusForbidden, upload())
+	require.Equal(t, []codes.Code{codes.FailedPrecondition, codes.FailedPrecondition, codes.FailedPrecondition}, writeCodes())
+	_, err := cs.Root(context.Background(), &remotesapi.RootRequest{})
+	require.Equal(t, codes.Unimplemented, status.Code(err), "reads are not checked")
+
+	writesAllowed = true
+	// Past the check, the upload fails at the store lookup.
+	require.Equal(t, http.StatusInternalServerError, upload())
+	require.Equal(t, []codes.Code{codes.Unimplemented, codes.Unimplemented, codes.Unimplemented}, writeCodes())
 }
 
 type singleStoreDBCache struct {
