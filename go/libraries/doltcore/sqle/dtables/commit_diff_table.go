@@ -53,6 +53,7 @@ type CommitDiffTable struct {
 	fromCommit string
 	dbName     string
 	sqlSch     sql.PrimaryKeySchema
+	rekeyCache *RekeyCache
 }
 
 var _ sql.Table = (*CommitDiffTable)(nil)
@@ -93,6 +94,7 @@ func NewCommitDiffTable(ctx *sql.Context, dbName string, tblName doltdb.TableNam
 		workingRoot:  wRoot,
 		stagedRoot:   sRoot,
 		headRef:      headRef,
+		rekeyCache:   &RekeyCache{},
 		sqlSch:       sqlSch,
 		targetSchema: sch,
 	}, nil
@@ -219,29 +221,24 @@ func (dt *CommitDiffTable) LookupPartitions(ctx *sql.Context, lookup sql.IndexLo
 		return nil, err
 	}
 
-	dp := DiffPartition{
-		to:       toTable,
-		from:     fromTable,
-		toName:   toHash,
-		fromName: fromHash,
-		toDate:   toDate,
-		fromDate: fromDate,
-		toSch:    dt.targetSchema,
-		fromSch:  dt.targetSchema,
-		ranges:   prollyRanges,
-	}
+	dp := NewDiffPartition(
+		toTable, fromTable,
+		toHash, fromHash,
+		toDate, fromDate,
+		dt.targetSchema, dt.targetSchema,
+		prollyRanges, dt.targetSchema,
+	).WithRekeyCache(dt.rekeyCache)
 
-	isDiffable, _, err := dp.isDiffablePartition(ctx)
+	isDiffable, err := dp.isDiffablePartition(ctx)
 	if err != nil {
 		return nil, err
 	}
 
 	if !isDiffable {
-		ctx.Warn(PrimaryKeyChangeWarningCode, PrimaryKeyChangeWarning, dp.fromName, dp.toName)
 		return NewSliceOfPartitionsItr([]sql.Partition{}), nil
 	}
 
-	return NewSliceOfPartitionsItr([]sql.Partition{dp}), nil
+	return NewSliceOfPartitionsItr([]sql.Partition{*dp}), nil
 }
 
 type SliceOfPartitionsItr struct {
