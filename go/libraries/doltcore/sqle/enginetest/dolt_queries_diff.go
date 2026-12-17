@@ -51,7 +51,7 @@ func dropAndRecreateScript(keyType string) []string {
 var DiffSystemTableScriptTests = []queries.ScriptTest{
 	{
 		// See https://github.com/dolthub/dolt/issues/11159
-		Name: "dolt_diff_ table indexes are non-unique",
+		Name: "dolt_diff_ table indexes",
 		SetUpScript: []string{
 			"create table foo (id int primary key, v int);",
 			"insert into foo values (1,1),(2,1),(3,1),(4,1);",
@@ -65,7 +65,8 @@ var DiffSystemTableScriptTests = []queries.ScriptTest{
 				Expected: []sql.Row{{5}},
 			},
 			{
-				// A primary key appears once for every commit that changed its row.
+				// A primary key appears once for every commit that changed its row. The to_pks and from_pks indexes are
+				// still declared unique, so that joins on the primary key use lookup joins.
 				Query:    "SELECT to_v FROM dolt_diff_foo WHERE to_id = 1 ORDER BY to_v;",
 				Expected: []sql.Row{{1}, {2}},
 			},
@@ -77,8 +78,12 @@ var DiffSystemTableScriptTests = []queries.ScriptTest{
 				// The harness skips assertions containing "show indexes from", so this uses the singular synonym.
 				Query: "SHOW INDEX FROM dolt_diff_foo;",
 				Expected: []sql.Row{
-					{"dolt_diff_foo", 1, "to_pks", 1, "to_id", "A", int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
-					{"dolt_diff_foo", 1, "from_pks", 1, "from_id", "A", int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
+					{"dolt_diff_foo", 0, "to_pks", 1, "to_id", "A", int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
+					{"dolt_diff_foo", 1, "to_commit_pks", 1, "to_commit", "A", int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
+					{"dolt_diff_foo", 1, "to_commit_pks", 2, "to_id", "A", int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
+					{"dolt_diff_foo", 0, "from_pks", 1, "from_id", "A", int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
+					{"dolt_diff_foo", 1, "from_commit_pks", 1, "from_commit", "A", int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
+					{"dolt_diff_foo", 1, "from_commit_pks", 2, "from_id", "A", int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
 					{"dolt_diff_foo", 1, "to_commit", 1, "to_commit", "A", int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
 					{"dolt_diff_foo", 1, "from_commit", 1, "from_commit", "A", int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
 				},

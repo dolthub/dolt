@@ -69,6 +69,7 @@ type DiffTable struct {
 	table            *doltdb.Table
 	tableName        doltdb.TableName
 	sqlSch           sql.PrimaryKeySchema
+	dbName           string
 	partitionFilters []sql.Expression
 	headHash         hash.Hash
 }
@@ -124,6 +125,7 @@ func NewDiffTable(ctx *sql.Context, dbName string, tblName doltdb.TableName, ddb
 		targetSch:        sch,
 		diffTableSch:     diffTableSchema,
 		sqlSch:           sqlSch,
+		dbName:           dbName,
 		partitionFilters: nil,
 		table:            table,
 	}, nil
@@ -216,7 +218,7 @@ func (dt *DiffTable) LookupPartitions(ctx *sql.Context, lookup sql.IndexLookup) 
 		if len(hashes) == 0 {
 			return sql.PartitionsToPartitionIter(), nil
 		}
-		return dt.partitionsForToCommits(ctx, hashes, commits)
+		return dt.partitionsForToCommits(ctx, hashes, commits, nil)
 	case index.FromCommitIndexId:
 		hs, ok := index.LookupToPointSelectStr(lookup)
 		if !ok {
@@ -226,7 +228,9 @@ func (dt *DiffTable) LookupPartitions(ctx *sql.Context, lookup sql.IndexLookup) 
 		if len(hashes) == 0 {
 			return sql.PartitionsToPartitionIter(), nil
 		}
-		return dt.partitionsForFromCommits(ctx, hashes, commits)
+		return dt.partitionsForFromCommits(ctx, hashes, commits, nil)
+	case index.ToCommitPksIndexId, index.FromCommitPksIndexId:
+		return dt.partitionsForCommitPksLookup(ctx, lookup)
 	default:
 		ranges, err := index.ProllyRangesFromIndexLookup(ctx, lookup)
 		if err != nil {
@@ -234,6 +238,74 @@ func (dt *DiffTable) LookupPartitions(ctx *sql.Context, lookup sql.IndexLookup) 
 		}
 		return dt.partitionsForRanges(ctx, ranges)
 	}
+}
+
+// partitionsForCommitPksLookup creates a [sql.PartitionIter] for a |lookup| on
+// the to_commit_pks or from_commit_pks index, whose first column is a commit
+// and whose remaining columns are the primary key.
+//
+// When every range names a single commit, only those commits are read, and
+// within each only the union of the ranges' primary key parts. Pairing every
+// listed commit with every key range can return rows outside |lookup|, which
+// is safe because DiffTable is not a precise match and its filters stay above
+// the lookup. When any range spans more than one commit, every commit is read,
+// limited to the primary key ranges.
+func (dt *DiffTable) partitionsForCommitPksLookup(ctx *sql.Context, lookup sql.IndexLookup) (sql.PartitionIter, error) {
+	mysqlRanges, ok := lookup.Ranges.(sql.MySQLRangeCollection)
+	if !ok {
+		return nil, fmt.Errorf("failed to parse commit lookup ranges: %s", sql.DebugString(ctx, lookup.Ranges))
+	}
+
+	allPoints := true
+	var commitHashes []string
+	seen := make(map[string]struct{})
+	keyRanges := make([]sql.MySQLRange, 0, len(mysqlRanges))
+	for _, r := range mysqlRanges {
+		if len(r) < 2 {
+			return nil, fmt.Errorf("failed to parse commit lookup ranges: %s", sql.DebugString(ctx, lookup.Ranges))
+		}
+		if allPoints {
+			if h, isNull, ok := index.RangeColumnPointStr(r[0]); !ok {
+				allPoints = false
+			} else if isNull {
+				continue
+			} else if _, ok := seen[h]; !ok {
+				seen[h] = struct{}{}
+				commitHashes = append(commitHashes, h)
+			}
+		}
+		keyRanges = append(keyRanges, r[1:])
+	}
+
+	// Each key range is diffed separately, so overlapping ranges would return a row more than once.
+	merged, err := sql.RemoveOverlappingRanges(ctx, keyRanges...)
+	if err != nil {
+		return nil, err
+	}
+	ranges, err := index.ProllyRangesFromIndexLookup(ctx, sql.NewIndexLookup(lookup.Index, merged, false, false, false, false))
+	if err != nil {
+		return nil, err
+	}
+	if len(ranges) == 0 {
+		return sql.PartitionsToPartitionIter(), nil
+	}
+
+	if !allPoints {
+		return dt.partitionsForRanges(ctx, ranges)
+	}
+
+	if lookup.Index.ID() == index.ToCommitPksIndexId {
+		hashes, commits, _ := index.HashesToCommits(ctx, dt.ddb, commitHashes, dt.head, false)
+		if len(hashes) == 0 {
+			return sql.PartitionsToPartitionIter(), nil
+		}
+		return dt.partitionsForToCommits(ctx, hashes, commits, ranges)
+	}
+	hashes, commits, _ := index.HashesToCommits(ctx, dt.ddb, commitHashes, nil, false)
+	if len(hashes) == 0 {
+		return sql.PartitionsToPartitionIter(), nil
+	}
+	return dt.partitionsForFromCommits(ctx, hashes, commits, ranges)
 }
 
 // partitionsForRanges creates a [sql.PartitionIter] across all commits
@@ -270,19 +342,19 @@ func (dt *DiffTable) partitionsForRanges(ctx *sql.Context, ranges []prolly.Range
 
 // partitionsForFromCommits creates a [sql.PartitionIter] that walks history
 // from HEAD to find every child of the parent entries in |hashes| and
-// |commits|.
+// |commits|, limiting rows to the primary key |ranges| when they are non-nil.
 //
 // The walk stops at the minimum height of the in-scope parents because no
 // descendant at or below that height can reference them. In-scope parent
 // |hashes| are stored in diffPartitionIter.parentHashFilter so only matching
 // children are loaded.
-func (dt *DiffTable) partitionsForFromCommits(ctx *sql.Context, hashes []hash.Hash, commits []*doltdb.Commit) (sql.PartitionIter, error) {
+func (dt *DiffTable) partitionsForFromCommits(ctx *sql.Context, hashes []hash.Hash, commits []*doltdb.Commit, ranges []prolly.Range) (sql.PartitionIter, error) {
 	headHash, err := dt.HeadHash()
 	if err != nil {
 		return nil, err
 	}
 
-	dpi, err := dt.newDiffPartitionIter(ctx, nil)
+	dpi, err := dt.newDiffPartitionIter(ctx, ranges)
 	if err != nil {
 		return nil, err
 	}
@@ -333,19 +405,20 @@ func (dt *DiffTable) partitionsForFromCommits(ctx *sql.Context, hashes []hash.Ha
 }
 
 // partitionsForToCommits creates a [sql.PartitionIter] that pairs each in-scope
-// entry in |hashes| and |commits| with its immediate parents.
+// entry in |hashes| and |commits| with its immediate parents, limiting rows to
+// the primary key |ranges| when they are non-nil.
 //
 // Each entry references its parents directly, so in-scope entries are wrapped
 // in a [doltdb.CommitSliceIter] and resolved lazily without walking the graph.
 // Commits where the table does not exist are skipped so unrelated entries in
 // the same lookup are still returned.
-func (dt *DiffTable) partitionsForToCommits(ctx *sql.Context, hashes []hash.Hash, commits []*doltdb.Commit) (sql.PartitionIter, error) {
+func (dt *DiffTable) partitionsForToCommits(ctx *sql.Context, hashes []hash.Hash, commits []*doltdb.Commit, ranges []prolly.Range) (sql.PartitionIter, error) {
 	headHash, err := dt.HeadHash()
 	if err != nil {
 		return nil, err
 	}
 
-	dpi, err := dt.newDiffPartitionIter(ctx, nil)
+	dpi, err := dt.newDiffPartitionIter(ctx, ranges)
 	if err != nil {
 		return nil, err
 	}

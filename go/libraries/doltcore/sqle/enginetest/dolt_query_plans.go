@@ -22,24 +22,22 @@ import (
 var DoltDiffPlanTests = []queries.QueryPlanTest{
 	{
 		// See https://github.com/dolthub/dolt/issues/11159 and https://github.com/dolthub/dolt/issues/12989
-		// Neither the to_commit nor the to_pks index is unique. A to_commit lookup reads only the listed commits, while
-		// a to_pks lookup walks every commit reachable from HEAD, so the planner should use the to_commit index.
+		// A lookup on to_commit and the primary key reads only the listed commits and only that key within each.
 		Query: `select * from dolt_diff_one_pk where to_commit='abc' and to_pk=1`,
 		ExpectedPlan: "Filter\n" +
 			" ├─ ((dolt_diff_one_pk.to_commit = 'abc') AND (dolt_diff_one_pk.to_pk = 1))\n" +
 			" └─ IndexedTableAccess(dolt_diff_one_pk)\n" +
-			"     ├─ index: [dolt_diff_one_pk.to_commit]\n" +
-			"     └─ filters: [{[abc, abc]}]\n" +
+			"     ├─ index: [dolt_diff_one_pk.to_commit,dolt_diff_one_pk.to_pk]\n" +
+			"     └─ filters: [{[abc, abc], [1, 1]}]\n" +
 			"",
 	},
 	{
-		// See https://github.com/dolthub/dolt/issues/12989
 		Query: `select * from dolt_diff_one_pk where to_commit in ('abc', 'def', 'ghi', 'jkl', 'mno') and to_pk=1`,
 		ExpectedPlan: "Filter\n" +
 			" ├─ ((dolt_diff_one_pk.to_commit HASH IN ('abc', 'def', 'ghi', 'jkl', 'mno')) AND (dolt_diff_one_pk.to_pk = 1))\n" +
 			" └─ IndexedTableAccess(dolt_diff_one_pk)\n" +
-			"     ├─ index: [dolt_diff_one_pk.to_commit]\n" +
-			"     └─ filters: [{[abc, abc]}, {[def, def]}, {[ghi, ghi]}, {[jkl, jkl]}, {[mno, mno]}]\n" +
+			"     ├─ index: [dolt_diff_one_pk.to_commit,dolt_diff_one_pk.to_pk]\n" +
+			"     └─ filters: [{[def, def], [1, 1]}, {[ghi, ghi], [1, 1]}, {[jkl, jkl], [1, 1]}, {[mno, mno], [1, 1]}, {[abc, abc], [1, 1]}]\n" +
 			"",
 	},
 	{
@@ -47,17 +45,66 @@ var DoltDiffPlanTests = []queries.QueryPlanTest{
 		ExpectedPlan: "Filter\n" +
 			" ├─ ((dolt_diff_one_pk.from_commit = 'abc') AND (dolt_diff_one_pk.from_pk = 1))\n" +
 			" └─ IndexedTableAccess(dolt_diff_one_pk)\n" +
-			"     ├─ index: [dolt_diff_one_pk.from_commit]\n" +
-			"     └─ filters: [{[abc, abc]}]\n" +
+			"     ├─ index: [dolt_diff_one_pk.from_commit,dolt_diff_one_pk.from_pk]\n" +
+			"     └─ filters: [{[abc, abc], [1, 1]}]\n" +
 			"",
 	},
 	{
+		// Every column of a composite primary key, or a prefix of them, can be used with the commit.
+		Query: `select * from dolt_diff_two_pk where to_commit in ('abc', 'def') and to_pk1=1 and to_pk2=2`,
+		ExpectedPlan: "Filter\n" +
+			" ├─ (((dolt_diff_two_pk.to_commit HASH IN ('abc', 'def')) AND (dolt_diff_two_pk.to_pk1 = 1)) AND (dolt_diff_two_pk.to_pk2 = 2))\n" +
+			" └─ IndexedTableAccess(dolt_diff_two_pk)\n" +
+			"     ├─ index: [dolt_diff_two_pk.to_commit,dolt_diff_two_pk.to_pk1,dolt_diff_two_pk.to_pk2]\n" +
+			"     └─ filters: [{[def, def], [1, 1], [2, 2]}, {[abc, abc], [1, 1], [2, 2]}]\n" +
+			"",
+	},
+	{
+		Query: `select * from dolt_diff_two_pk where to_commit='abc' and to_pk1 in (1, 2)`,
+		ExpectedPlan: "Filter\n" +
+			" ├─ ((dolt_diff_two_pk.to_commit = 'abc') AND (dolt_diff_two_pk.to_pk1 HASH IN (1, 2)))\n" +
+			" └─ IndexedTableAccess(dolt_diff_two_pk)\n" +
+			"     ├─ index: [dolt_diff_two_pk.to_commit,dolt_diff_two_pk.to_pk1,dolt_diff_two_pk.to_pk2]\n" +
+			"     └─ filters: [{[abc, abc], [2, 2], [NULL, ∞)}, {[abc, abc], [1, 1], [NULL, ∞)}]\n" +
+			"",
+	},
+	{
+		// The commit and the primary key are on different sides of the diff, so the commit and primary key index
+		// does not apply.
 		Query: `select * from dolt_diff_one_pk where from_commit in ('abc', 'def') and to_pk=1`,
 		ExpectedPlan: "Filter\n" +
 			" ├─ ((dolt_diff_one_pk.from_commit HASH IN ('abc', 'def')) AND (dolt_diff_one_pk.to_pk = 1))\n" +
 			" └─ IndexedTableAccess(dolt_diff_one_pk)\n" +
-			"     ├─ index: [dolt_diff_one_pk.from_commit]\n" +
-			"     └─ filters: [{[abc, abc]}, {[def, def]}]\n" +
+			"     ├─ index: [dolt_diff_one_pk.to_pk]\n" +
+			"     └─ filters: [{[1, 1]}]\n" +
+			"",
+	},
+	{
+		// The diff table does not know its alias, so filters through an alias are left to index costing.
+		Query: `select * from dolt_diff_one_pk d where d.to_commit='abc' and d.to_pk=1`,
+		ExpectedPlan: "Filter\n" +
+			" ├─ ((d.to_commit = 'abc') AND (d.to_pk = 1))\n" +
+			" └─ TableAlias(d)\n" +
+			"     └─ IndexedTableAccess(dolt_diff_one_pk)\n" +
+			"         ├─ index: [dolt_diff_one_pk.to_pk]\n" +
+			"         └─ filters: [{[1, 1]}]\n" +
+			"",
+	},
+	{
+		// The to_pks index is declared unique so that a join on the primary key uses a lookup join.
+		Query: `select o.pk, d.to_c1 from one_pk o join dolt_diff_one_pk d on d.to_pk = o.pk where o.pk in (1, 2)`,
+		ExpectedPlan: "Project\n" +
+			" ├─ columns: [o.pk, d.to_c1]\n" +
+			" └─ LookupJoin\n" +
+			"     ├─ TableAlias(o)\n" +
+			"     │   └─ IndexedTableAccess(one_pk)\n" +
+			"     │       ├─ index: [one_pk.pk]\n" +
+			"     │       ├─ filters: [{[1, 1]}, {[2, 2]}]\n" +
+			"     │       └─ columns: [pk]\n" +
+			"     └─ TableAlias(d)\n" +
+			"         └─ IndexedTableAccess(dolt_diff_one_pk)\n" +
+			"             ├─ index: [dolt_diff_one_pk.to_pk]\n" +
+			"             └─ keys: o.pk\n" +
 			"",
 	},
 	{

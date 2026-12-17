@@ -45,6 +45,10 @@ const (
 	CommitHashIndexId = "commit_hash"
 	ToCommitIndexId   = "to_commit"
 	FromCommitIndexId = "from_commit"
+	// ToCommitPksIndexId and FromCommitPksIndexId name the dolt_diff_<table> indexes on a commit column followed by
+	// the primary key columns of the same side of the diff.
+	ToCommitPksIndexId   = "to_commit_pks"
+	FromCommitPksIndexId = "from_commit_pks"
 )
 
 type DoltTableable interface {
@@ -162,21 +166,39 @@ func DoltDiffIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Tab
 			columns:  keyCols,
 			indexSch: sch,
 			tableSch: sch,
-			// A primary key appears once for every commit that changed its row, so the to_pks and from_pks indexes
-			// are not unique. Declaring them unique would also make the planner treat a primary key lookup as a single
-			// row read and prefer it over a commit index lookup, even though a primary key lookup walks every commit
-			// reachable from HEAD.
-			unique:  false,
-			comment: "",
-			vrw:     t.ValueReadWriter(),
-			ns:      t.NodeStore(),
-			keyBld:  keyBld,
+			unique:   true,
+			comment:  "",
+			vrw:      t.ValueReadWriter(),
+			ns:       t.NodeStore(),
+			keyBld:   keyBld,
 			// only ordered on PK within a diff partition
 			order:                         sql.IndexOrderNone,
 			constrainedToLookupExpression: false,
 		}
 
 		indexes = append(indexes, &keyIndex)
+
+		// A lookup on the commit column and primary key reads only the listed commits, and only the key ranges within
+		// each, so it is cheaper than a lookup on either the commit or the primary key alone. A commit can change a
+		// primary key's row once per parent, so this index is not unique either.
+		commitKeyCols := make([]schema.Column, 0, len(keyCols)+1)
+		commitKeyCols = append(commitKeyCols, schema.NewColumn(toFrom+"_commit", schema.DiffCommitTag, types.StringKind, false))
+		commitKeyCols = append(commitKeyCols, keyCols...)
+		indexes = append(indexes, &doltIndex{
+			id:                            toFrom + "_commit_pks",
+			tblName:                       doltdb.DoltDiffTablePrefix + tbl,
+			dbName:                        db,
+			columns:                       commitKeyCols,
+			indexSch:                      sch,
+			tableSch:                      sch,
+			unique:                        false,
+			comment:                       "",
+			vrw:                           t.ValueReadWriter(),
+			ns:                            t.NodeStore(),
+			keyBld:                        keyBld,
+			order:                         sql.IndexOrderNone,
+			constrainedToLookupExpression: false,
+		})
 	}
 
 	indexes = append(indexes, NewCommitIndex(&doltIndex{
@@ -1630,6 +1652,32 @@ func LookupToPointSelectStr(lookup sql.IndexLookup) ([]string, bool) {
 		selects = append(selects, uk)
 	}
 	return selects, true
+}
+
+// RangeColumnPointStr returns the string key of |rce| and true if |rce| is a
+// closed range over a single string value. |isNull| is true, with ok, if the
+// range's key is NULL, which no commit matches.
+func RangeColumnPointStr(rce sql.MySQLRangeColumnExpr) (key string, isNull bool, ok bool) {
+	lb, ok := rce.LowerBound.(sql.Below)
+	if !ok {
+		return "", false, false
+	}
+	ub, ok := rce.UpperBound.(sql.Above)
+	if !ok {
+		return "", false, false
+	}
+	if lb.Key == nil && ub.Key == nil {
+		return "", true, true
+	}
+	lk, ok := lb.Key.(string)
+	if !ok {
+		return "", false, false
+	}
+	uk, ok := ub.Key.(string)
+	if !ok || uk != lk {
+		return "", false, false
+	}
+	return lk, false, true
 }
 
 // HashesToCommits converts a set of strings into hashes, commits,
