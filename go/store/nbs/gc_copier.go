@@ -209,7 +209,7 @@ func (sl *newlyWrittenSources) hasMany(ctx context.Context, toVisit hash.HashSet
 //
 // Lifecycle: addChunk (with waitForPendingChunkFiles between batches), then
 // optionally finalize, then cancel. finalize and cancel each wait for every
-// rotate goroutine before returning, so |specs| is quiescent afterwards.
+// rotate goroutine, so nothing appends to |specs| after either one returns.
 // |specs| stays owned by the copier until cancel, which must always be
 // called, and which releases |specs.sourceSet|.
 type rotatingGCCopier struct {
@@ -363,7 +363,8 @@ func (gcc *rotatingGCCopier) cancel(ctx context.Context) error {
 			gcc.writer = nil
 		}
 		// Detached rotate goroutines own writers we cannot reach from here and
-		// append to |specs|, so wait for them before releasing |specs|.
+		// append to |specs|. This wait must come before the close of
+		// |specs.sourceSet| below, or they could add sources to a closed set.
 		err = errors.Join(err, gcc.eg.Wait())
 		gcc.done = true
 	}

@@ -71,7 +71,10 @@ func TestRotatingGCCopierFinalizeThenCancel(t *testing.T) {
 	require.Equal(t, uint64(0), q.Usage(), "leaked chunkSource references after cancel")
 }
 
-// newlyWrittenSources.append must not race with commits swapping nbs.tables.
+// Sessions can keep committing to a store while GC is copying its chunks. Each
+// rotate goroutine reads nbs.tables in newlyWrittenSources.append to open the
+// table file it just wrote, and each Commit replaces nbs.tables. This test
+// overlaps the two so that -race reports any unsynchronized access.
 func TestRotatingGCCopierFinalizeWithConcurrentCommits(t *testing.T) {
 	ctx := context.Background()
 	st, gcc, _ := newTestRotatingGCCopier(t)
@@ -79,6 +82,8 @@ func TestRotatingGCCopierFinalizeWithConcurrentCommits(t *testing.T) {
 	started := make(chan struct{})
 	stop := make(chan struct{})
 	commitErr := make(chan error, 1)
+	// The committing session: put a chunk and commit it as the new root, over
+	// and over, until |stop| is closed.
 	go func() {
 		commitErr <- func() error {
 			for i := 0; ; i++ {
@@ -105,13 +110,18 @@ func TestRotatingGCCopierFinalizeWithConcurrentCommits(t *testing.T) {
 		}()
 	}()
 
+	// Don't start copying until a commit has landed, so that commits are already
+	// in progress when the first rotate goroutine runs.
 	select {
 	case <-started:
 	case err := <-commitErr:
 		require.NoError(t, err)
 		t.Fatal("commit goroutine exited early")
 	}
+	// Every chunk rotates, so this spawns 16 goroutines which each call append.
 	addTestChunks(t, gcc, "rotate-append-chunk", 16)
+	// finalize waits for those goroutines. Stopping the commits only after it
+	// returns keeps them running for every append.
 	_, err := gcc.finalize(ctx)
 	close(stop)
 	require.NoError(t, <-commitErr)
