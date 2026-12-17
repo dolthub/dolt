@@ -33,12 +33,14 @@ import (
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/memlimit"
 	"github.com/dolthub/dolt/go/libraries/utils/config"
+	"github.com/dolthub/dolt/go/libraries/utils/dynassert"
 	"github.com/dolthub/dolt/go/libraries/utils/gitauth"
 	"github.com/dolthub/dolt/go/store/blobstore"
 	"github.com/dolthub/dolt/go/store/datas"
 	"github.com/dolthub/dolt/go/store/nbs"
 	"github.com/dolthub/dolt/go/store/prolly/tree"
 	"github.com/dolthub/dolt/go/store/types"
+	"github.com/dolthub/dolt/go/store/util/spool"
 	"github.com/dolthub/dolt/go/store/util/tempfiles"
 )
 
@@ -56,8 +58,11 @@ const (
 	GitRemoteSpoolDirName = "spools"
 	GitRefParam           = "git_ref"
 	GitRemoteNameParam    = "git_remote_name"
-	defaultGitRef         = "refs/dolt/data"
-	defaultGitRemoteName  = "origin"
+	// LongLivedHandleParam opens a git remote for a holder which keeps it open between
+	// operations. The database returned is a [LongLivedHandle]. Other remotes ignore it.
+	LongLivedHandleParam = "long_lived_handle"
+	defaultGitRef        = "refs/dolt/data"
+	defaultGitRemoteName = "origin"
 )
 
 var ErrGitRemoteHasNoBranches = errors.New("git remote has no branches")
@@ -110,25 +115,28 @@ type gitRemoteCacheEntry struct {
 	db  datas.Database
 	vrw types.ValueReadWriter
 	ns  tree.NodeStore
+	cs  *gitSharedChunkStore
+}
+
+func (e *gitRemoteCacheEntry) acquireLease() *gitLeasedDatabase {
+	e.cs.acquire()
+	return &gitLeasedDatabase{Database: e.db, cs: e.cs}
 }
 
 var (
 	gitRemoteCacheMu sync.Mutex
-	gitRemoteCache   = map[string]gitRemoteCacheEntry{}
+	gitRemoteCache   = map[string]*gitRemoteCacheEntry{}
 )
 
 func TeardownGitRemotes(ctx context.Context) {
 	gitRemoteCacheMu.Lock()
 	entries := gitRemoteCache
-	gitRemoteCache = map[string]gitRemoteCacheEntry{}
+	gitRemoteCache = map[string]*gitRemoteCacheEntry{}
 	gitRemoteCacheMu.Unlock()
 
 	for _, entry := range entries {
-		cs := datas.ChunkStoreFromDatabase(entry.db)
-		_ = cs.Teardown(ctx)
-		if g, ok := cs.(gitSharedChunkStore); ok {
-			_ = g.ForceClose()
-		}
+		_ = entry.cs.Teardown(ctx)
+		_ = entry.cs.ForceClose()
 	}
 }
 
@@ -149,7 +157,7 @@ func CloseGitRemotesUnderRoot(root string) error {
 	}
 	prefix := filepath.Join(abs, DoltDir, GitRemoteCacheDirName) + string(filepath.Separator)
 
-	var closing []gitRemoteCacheEntry
+	var closing []*gitRemoteCacheEntry
 	gitRemoteCacheMu.Lock()
 	for cacheRepo, entry := range gitRemoteCache {
 		if strings.HasPrefix(cacheRepo, prefix) {
@@ -163,37 +171,109 @@ func CloseGitRemotesUnderRoot(root string) error {
 	// refs in the cache repository, which is about to be deleted along with the rest of |root|.
 	var errs []error
 	for _, entry := range closing {
-		if g, ok := datas.ChunkStoreFromDatabase(entry.db).(gitSharedChunkStore); ok {
-			errs = append(errs, g.ForceClose())
-		}
+		errs = append(errs, entry.cs.ForceClose())
 	}
 	return errors.Join(errs...)
 }
 
 type gitSharedChunkStore struct {
 	*nbs.NomsBlockStore
+	spools       *spool.Dir
+	leaseMu      sync.Mutex
+	activeLeases int
 }
 
-func (gitSharedChunkStore) Close() error { return nil }
+func (*gitSharedChunkStore) Close() error { return nil }
 
-func (cs gitSharedChunkStore) ForceClose() error {
+func (cs *gitSharedChunkStore) acquire() {
+	cs.leaseMu.Lock()
+	cs.activeLeases++
+	cs.leaseMu.Unlock()
+}
+
+func (cs *gitSharedChunkStore) release() error {
+	cs.leaseMu.Lock()
+	cs.activeLeases--
+	dynassert.Assert(cs.activeLeases >= 0, "invalid activeLeases on gitSharedChunkStore")
+	unused := cs.activeLeases == 0
+	cs.leaseMu.Unlock()
+	if unused {
+		return cs.spools.EvictAll()
+	}
+	return nil
+}
+
+func (cs *gitSharedChunkStore) ForceClose() error {
 	return cs.NomsBlockStore.Close()
+}
+
+// gitLeasedDatabase wraps a cached git remote datas.Database so each caller owns
+// one lease on the shared store. When the last active lease closes, local spool
+// files are closed and removed while keeping the cached store alive.
+type gitLeasedDatabase struct {
+	datas.Database
+	cs        *gitSharedChunkStore
+	closeOnce sync.Once
+}
+
+func (d *gitLeasedDatabase) Close() error {
+	var err error
+	d.closeOnce.Do(func() {
+		err = d.cs.release()
+	})
+	return err
+}
+
+// A LongLivedHandle is a database which can stay open without keeping the temporary files of its
+// remote on disk. Reads work at any time, but files made outside of a use stay until the next
+// use of the same remote ends.
+type LongLivedHandle interface {
+	// BeginUse keeps the remote's temporary files until |end| is called.
+	BeginUse() (end func() error)
+}
+
+// gitLongLivedDatabase is a view of a cached git remote which holds a lease only during a use.
+type gitLongLivedDatabase struct {
+	datas.Database
+	cs *gitSharedChunkStore
+}
+
+var _ LongLivedHandle = (*gitLongLivedDatabase)(nil)
+
+func (d *gitLongLivedDatabase) BeginUse() (end func() error) {
+	d.cs.acquire()
+	return sync.OnceValue(d.cs.release)
 }
 
 var gitBlobstoreSyncForReadTTLOverride time.Duration
 
-// rebaseCachedEntry returns a cached store as if it had been newly opened. The store is shared
-// process-wide, so it can be holding a root read before another holder pushed to the remote; the
-// rebase reads the manifest again, which fetches from the git remote. Callers must not hold
-// [gitRemoteCacheMu] across this, since the fetch can be slow.
-func rebaseCachedEntry(ctx context.Context, entry gitRemoteCacheEntry) (datas.Database, types.ValueReadWriter, tree.NodeStore, error) {
-	if err := datas.ChunkStoreFromDatabase(entry.db).Rebase(ctx); err != nil {
+// rebaseCachedLease returns a leased view of a cached store as if it had been newly opened. The
+// store is shared process-wide, so it can be holding a root read before another holder pushed to
+// the remote; the rebase reads the manifest again, which fetches from the git remote. Callers
+// must not hold [gitRemoteCacheMu] across this, since the fetch can be slow.
+func rebaseCachedLease(ctx context.Context, entry *gitRemoteCacheEntry, lease *gitLeasedDatabase) (*gitLeasedDatabase, types.ValueReadWriter, tree.NodeStore, error) {
+	if err := entry.cs.Rebase(ctx); err != nil {
+		_ = lease.Close()
 		return nil, nil, nil, err
 	}
-	return entry.db, entry.vrw, entry.ns, nil
+	return lease, entry.vrw, entry.ns, nil
 }
 
 func (fact GitRemoteFactory) CreateDB(ctx context.Context, nbf *types.NomsBinFormat, urlObj *url.URL, params map[string]interface{}) (datas.Database, types.ValueReadWriter, tree.NodeStore, error) {
+	lease, vrw, ns, err := fact.createLeasedDB(ctx, nbf, urlObj, params)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if _, ok := params[LongLivedHandleParam]; !ok {
+		return lease, vrw, ns, nil
+	}
+	if err := lease.Close(); err != nil {
+		return nil, nil, nil, err
+	}
+	return &gitLongLivedDatabase{Database: lease.Database, cs: lease.cs}, vrw, ns, nil
+}
+
+func (fact GitRemoteFactory) createLeasedDB(ctx context.Context, nbf *types.NomsBinFormat, urlObj *url.URL, params map[string]interface{}) (*gitLeasedDatabase, types.ValueReadWriter, tree.NodeStore, error) {
 	bsOpts, err := gitRemoteHistoryOptions(params)
 	if err != nil {
 		return nil, nil, nil, err
@@ -210,8 +290,9 @@ func (fact GitRemoteFactory) CreateDB(ctx context.Context, nbf *types.NomsBinFor
 
 	gitRemoteCacheMu.Lock()
 	if entry, ok := gitRemoteCache[cacheRepo]; ok {
+		lease := entry.acquireLease()
 		gitRemoteCacheMu.Unlock()
-		return rebaseCachedEntry(ctx, entry)
+		return rebaseCachedLease(ctx, entry, lease)
 	}
 	gitRemoteCacheMu.Unlock()
 
@@ -261,7 +342,7 @@ func (fact GitRemoteFactory) CreateDB(ctx context.Context, nbf *types.NomsBinFor
 	// next process to try.
 	spoolParent := filepath.Join(filepath.Dir(hashDir), GitRemoteSpoolDirName)
 	_ = tempfiles.CleanDir(spoolParent)
-	bsOpts.SpoolDir, err = tempfiles.NewLockedDir(spoolParent)
+	bsOpts.SpoolDir, err = spool.NewDir(spoolParent)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -270,20 +351,23 @@ func (fact GitRemoteFactory) CreateDB(ctx context.Context, nbf *types.NomsBinFor
 		return nil, nil, nil, errors.Join(err, bsOpts.SpoolDir.Close())
 	}
 
-	cs := gitSharedChunkStore{NomsBlockStore: nbsCS}
+	cs := &gitSharedChunkStore{NomsBlockStore: nbsCS, spools: bsOpts.SpoolDir}
 	vrw := types.NewValueStore(cs)
 	ns := tree.NewNodeStore(cs)
 	db := datas.NewTypesDatabase(vrw, ns)
 
 	gitRemoteCacheMu.Lock()
 	if entry, ok := gitRemoteCache[cacheRepo]; ok {
+		lease := entry.acquireLease()
 		gitRemoteCacheMu.Unlock()
 		_ = nbsCS.Close()
-		return rebaseCachedEntry(ctx, entry)
+		return rebaseCachedLease(ctx, entry, lease)
 	}
-	gitRemoteCache[cacheRepo] = gitRemoteCacheEntry{db: db, vrw: vrw, ns: ns}
+	entry := &gitRemoteCacheEntry{db: db, vrw: vrw, ns: ns, cs: cs}
+	lease := entry.acquireLease()
+	gitRemoteCache[cacheRepo] = entry
 	gitRemoteCacheMu.Unlock()
-	return db, vrw, ns, nil
+	return lease, vrw, ns, nil
 }
 
 // Environment overrides repository/global configuration supplied by the caller.
@@ -453,9 +537,9 @@ func resolveGitCacheRoot(params map[string]interface{}) (root string, ok bool, e
 }
 
 // GitRemoteCacheKey returns the local bare repository path used as the cache key
-// by both GitRemoteFactory and the SQL database provider. It identifies a remote
-// by its local database cache root, underlying URL, and effective Git ref.
-// URL paths and refs retain their case; omitted or blank refs use the default.
+// by GitRemoteFactory. It identifies a remote by its local database cache root,
+// underlying URL, and effective Git ref. URL paths and refs retain their case;
+// omitted or blank refs use the default.
 func GitRemoteCacheKey(urlObj *url.URL, params map[string]interface{}) (string, error) {
 	remoteURL, ref, err := parseGitRemoteFactoryURL(urlObj, params)
 	if err != nil {

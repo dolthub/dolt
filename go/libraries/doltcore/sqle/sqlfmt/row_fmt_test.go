@@ -15,6 +15,7 @@
 package sqlfmt_test
 
 import (
+	"bytes"
 	"math"
 	"testing"
 
@@ -180,6 +181,43 @@ func TestSqlRowAsTupleStringEscapesGeometry(t *testing.T) {
 			assert.Equal(t, test.expected, tuple)
 		})
 	}
+}
+
+func TestWriteFormattedUserFunction(t *testing.T) {
+	t.Run("compound body with default sql mode", func(t *testing.T) {
+		ctx := sql.NewEmptyContext()
+		var buf bytes.Buffer
+		stmt := "CREATE FUNCTION f(x INT) RETURNS INT DETERMINISTIC BEGIN DECLARE y INT DEFAULT 1; RETURN x + y; END"
+		err := sqlfmt.WriteFormattedUserFunction(ctx, &buf, stmt, "")
+		require.NoError(t, err)
+
+		expected := "delimiter END_FUNCTION\n" + stmt + ";\nEND_FUNCTION\ndelimiter ;\n"
+		assert.Equal(t, expected, buf.String())
+	})
+
+	t.Run("delimiter collision avoids body token", func(t *testing.T) {
+		var buf bytes.Buffer
+		stmt := "CREATE FUNCTION f() RETURNS VARCHAR(32) DETERMINISTIC RETURN 'END_FUNCTION'"
+		err := sqlfmt.WriteRoutineWithDelimiter(&buf, "END_FUNCTION", stmt)
+		require.NoError(t, err)
+
+		expected := "delimiter END_FUNCTION_1\n" + stmt + ";\nEND_FUNCTION_1\ndelimiter ;\n"
+		assert.Equal(t, expected, buf.String())
+	})
+
+	t.Run("non-default sql mode wraps with save and restore", func(t *testing.T) {
+		ctx := sql.NewEmptyContext()
+		var buf bytes.Buffer
+		stmt := `CREATE FUNCTION "f"() RETURNS INT DETERMINISTIC RETURN 1`
+		err := sqlfmt.WriteFormattedUserFunction(ctx, &buf, stmt, "ANSI_QUOTES")
+		require.NoError(t, err)
+
+		expected := "SET @previousSqlMode=@@SQL_MODE;\n" +
+			"SET @@SQL_MODE='ANSI_QUOTES';\n" +
+			"delimiter END_FUNCTION\n" + stmt + ";\nEND_FUNCTION\ndelimiter ;\n" +
+			"SET @@SQL_MODE=@previousSqlMode;\n"
+		assert.Equal(t, expected, buf.String())
+	})
 }
 
 // newGeneratedColSchema returns the schema of a table whose last

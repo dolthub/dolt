@@ -174,7 +174,7 @@ func (s3p awsTablePersister) Persist(ctx context.Context, behavior dherrors.Fata
 
 func (s3p awsTablePersister) multipartUpload(ctx context.Context, r io.Reader, sz uint64, key string) error {
 	uploader := s3manager.NewUploader(s3p.s3, func(u *s3manager.Uploader) {
-		u.PartSize = int64(s3p.limits.partTarget)
+		u.PartSize = uploadPartSize(s3p.limits.partTarget, sz)
 	})
 	_, err := uploader.Upload(ctx, &s3.PutObjectInput{
 		Bucket: aws.String(s3p.bucket),
@@ -182,6 +182,17 @@ func (s3p awsTablePersister) multipartUpload(ctx context.Context, r io.Reader, s
 		Body:   r,
 	})
 	return err
+}
+
+func uploadPartSize(partTarget, sz uint64) int64 {
+	needed := sz / maxS3Parts
+	if sz%maxS3Parts > 0 {
+		needed++
+	}
+	if needed > partTarget {
+		return int64(needed)
+	}
+	return int64(partTarget)
 }
 
 func (s3p awsTablePersister) startMultipartUpload(ctx context.Context, key string) (string, error) {

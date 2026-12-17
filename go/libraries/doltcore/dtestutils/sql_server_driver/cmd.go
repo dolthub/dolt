@@ -20,6 +20,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -39,7 +40,9 @@ var DelvePath string
 const TestUserName = "Bats Tests"
 const TestEmailAddress = "bats@email.fake"
 
-const ConnectAttempts = 50
+// ConnectTimeout is how long OpenDB and ConnectDB wait for a server to accept connections. Slow CI machines can take
+// several seconds to start one.
+const ConnectTimeout = 30 * time.Second
 const RetrySleepDuration = 50 * time.Millisecond
 
 const EnvDoltBinPath = "DOLT_BIN_PATH"
@@ -508,16 +511,8 @@ func GetDSN(user, password, name, host string, port int, driverParams map[string
 
 func OpenDB(connector driver.Connector) (*sql.DB, error) {
 	db := sql.OpenDB(connector)
-	var err error
-	for i := 0; i < ConnectAttempts; i++ {
-		err = db.Ping()
-		if err == nil {
-			return db, nil
-		}
-		time.Sleep(RetrySleepDuration)
-	}
-	if err != nil {
-		return nil, err
+	if err := pingUntilReady(db); err != nil {
+		return nil, errors.Join(err, db.Close())
 	}
 	return db, nil
 }
@@ -528,17 +523,35 @@ func ConnectDB(user, password, name, host string, port int, params map[string]st
 	if err != nil {
 		return nil, err
 	}
-	for i := 0; i < ConnectAttempts; i++ {
-		err = db.Ping()
-		if err == nil {
-			return db, nil
-		}
-		time.Sleep(RetrySleepDuration)
-	}
-	if err != nil {
-		return nil, err
+	if err := pingUntilReady(db); err != nil {
+		return nil, errors.Join(err, db.Close())
 	}
 	return db, nil
+}
+
+// pingUntilReady pings db until it answers or ConnectTimeout passes. The timeout also bounds a ping that hangs in
+// the TCP dial or the MySQL handshake.
+func pingUntilReady(db *sql.DB) error {
+	ctx, cancel := context.WithTimeout(context.Background(), ConnectTimeout)
+	defer cancel()
+	ticker := time.NewTicker(RetrySleepDuration)
+	defer ticker.Stop()
+	var lastErr error
+	for {
+		err := db.PingContext(ctx)
+		if err == nil {
+			return nil
+		}
+		// A ping cut off by the timeout only reports the timeout; keep the error from before it.
+		if ctx.Err() == nil || lastErr == nil {
+			lastErr = err
+		}
+		select {
+		case <-ctx.Done():
+			return lastErr
+		case <-ticker.C:
+		}
+	}
 }
 
 type connectRetryAttemptKeyType int

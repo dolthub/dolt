@@ -24,18 +24,25 @@ import (
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/dconfig"
 	"github.com/dolthub/dolt/go/libraries/utils/earl"
+	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/datas"
 	"github.com/dolthub/dolt/go/store/nbs"
 	"github.com/dolthub/dolt/go/store/types"
 )
+
+func TestSingletonCacheKeyForWindowsDatabaseDir(t *testing.T) {
+	u, err := earl.Parse("file:///C:/My%20Projects/100%25/.dolt/noms")
+	require.NoError(t, err)
+	require.Equal(t, u.Path, SingletonCacheKeyForDatabaseDir("C:/My Projects/100%"))
+}
 
 func TestFileFactory_CreateDB_SingletonCacheAndBypass(t *testing.T) {
 	ctx := context.Background()
 	nbf := types.Format_DOLT
 
 	t.Run("default uses singleton cache", func(t *testing.T) {
-		root := t.TempDir()
-		nomsDir := filepath.Join(root, "noms")
+		root := filepath.Join(t.TempDir(), "repo with spaces")
+		nomsDir := filepath.Join(root, DoltDataDir)
 		require.NoError(t, os.MkdirAll(nomsDir, 0o755))
 
 		urlStr := earl.FileUrlFromPath(filepath.ToSlash(nomsDir), os.PathSeparator)
@@ -48,6 +55,8 @@ func TestFileFactory_CreateDB_SingletonCacheAndBypass(t *testing.T) {
 		require.NoError(t, err)
 
 		require.True(t, db1 == db2, "expected singleton cache to return same DB instance")
+		require.NoError(t, DeleteFromSingletonCache(SingletonCacheKeyForDatabaseDir(root), true))
+		require.ErrorIs(t, datas.ChunkStoreFromDatabase(db1).Rebase(ctx), chunks.ErrStoreClosed)
 	})
 
 	t.Run("closed cache entry is replaced", func(t *testing.T) {

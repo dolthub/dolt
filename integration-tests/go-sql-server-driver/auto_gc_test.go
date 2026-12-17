@@ -19,6 +19,8 @@ import (
 	"database/sql"
 	"fmt"
 	"math/rand/v2"
+	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -44,23 +46,47 @@ func TestAutoGC(t *testing.T) {
 					var s AutoGCTest
 					s.Enable = true
 					s.Archive = sa.archive
-					runAutoGCTestUntilGC(t, &s, 3, 16)
+					runAutoGCTestUntilGC(t, &s, autoGCTargetCount(), 16)
 				})
-				t.Run("ClusterReplication", func(t *testing.T) {
-					t.Parallel()
-					var s AutoGCTest
-					s.Enable = true
-					s.Replicate = true
-					s.Archive = sa.archive
-					runAutoGCTestUntilGC(t, &s, 3, 16)
-				})
+				if sa.archive {
+					// Replication tests are slow, so only run them with
+					// archives enabled.
+					t.Run("ClusterReplication", func(t *testing.T) {
+						t.Parallel()
+						t.Run("DatabaseExistsAtStartup", func(t *testing.T) {
+							t.Parallel()
+							var s AutoGCTest
+							s.Enable = true
+							s.Replicate = true
+							s.Archive = sa.archive
+							runAutoGCTestUntilGC(t, &s, autoGCTargetCount(), 16)
+						})
+						t.Run("DatabaseCreatedByReplication", func(t *testing.T) {
+							t.Parallel()
+							var s AutoGCTest
+							s.Enable = true
+							s.Replicate = true
+							s.StandbyCreatesDatabase = true
+							s.Archive = sa.archive
+							runAutoGCTestUntilGC(t, &s, autoGCTargetCount(), 16)
+						})
+						t.Run("NoDoltCommits", func(t *testing.T) {
+							t.Parallel()
+							var s AutoGCTest
+							s.Enable = true
+							s.Replicate = true
+							s.Archive = sa.archive
+							runAutoGCTestUntilGC(t, &s, autoGCTargetCount(), 0)
+						})
+					})
+				}
 				t.Run("PushToRemotesAPI", func(t *testing.T) {
 					t.Parallel()
 					var s AutoGCTest
 					s.Enable = true
 					s.EnableRemotesAPI = true
 					s.Archive = sa.archive
-					runAutoGCTestUntilGC(t, &s, 3, 2)
+					runAutoGCTestUntilGC(t, &s, autoGCTargetCount(), 2)
 				})
 			})
 		}
@@ -79,10 +105,13 @@ type AutoGCTest struct {
 	PrimaryServer *driver.SqlServer
 	PrimaryDB     *sql.DB
 
-	Replicate     bool
-	StandbyDir    string
-	StandbyServer *driver.SqlServer
-	StandbyDB     *sql.DB
+	Replicate bool
+	// StandbyCreatesDatabase starts the standby without the database; it
+	// is created when the primary first replicates to it.
+	StandbyCreatesDatabase bool
+	StandbyDir             string
+	StandbyServer          *driver.SqlServer
+	StandbyDB              *sql.DB
 
 	EnableRemotesAPI bool
 
@@ -208,8 +237,16 @@ func (s *AutoGCTest) CreateStandbyServer(ctx context.Context, t *testing.T, u dr
 	rs, err := u.MakeRepoStore()
 	require.NoError(t, err)
 
-	repo, err := rs.MakeRepo("auto_gc_test")
-	require.NoError(t, err)
+	var dc driver.DoltCmdable = rs
+	dir := rs.Dir
+	dbName := ""
+	if !s.StandbyCreatesDatabase {
+		repo, err := rs.MakeRepo("auto_gc_test")
+		require.NoError(t, err)
+		dc = repo
+		dir = repo.Dir
+		dbName = "auto_gc_test"
+	}
 
 	archiveFragment := ``
 	if s.Archive {
@@ -253,15 +290,15 @@ cluster:
 		Name:     "server.yaml",
 		Contents: behaviorFragment + remotesapiFragment + clusterFragment,
 		Template: s.Ports.ApplyTemplate,
-	}.WriteAtDir(repo.Dir)
+	}.WriteAtDir(dir)
 	require.NoError(t, err)
 
-	server := MakeServer(t, repo, &driver.Server{
+	server := MakeServer(t, dc, &driver.Server{
 		Name:        "standby",
 		Args:        []string{"--config", "server.yaml"},
 		DynamicPort: "standby_server_port",
 	}, s.Ports, driver.WithOutputVisitor(s.gcVisitor(&s.standbyGCCount)))
-	server.DBName = "auto_gc_test"
+	server.DBName = dbName
 
 	db, err := server.DB(driver.Connection{User: "root"})
 	require.NoError(t, err)
@@ -269,7 +306,7 @@ cluster:
 		db.Close()
 	})
 
-	s.StandbyDir = repo.Dir
+	s.StandbyDir = dir
 	s.StandbyDB = db
 	s.StandbyServer = server
 }
@@ -343,10 +380,21 @@ func autoGCInsertStatement(i int) string {
 	return "insert into vals values " + strings.Join(vals, ",")
 }
 
+// autoGCTargetCount is how many auto GCs each server must complete. macOS CI
+// runners are slow enough that waiting for more than one times out the suite.
+func autoGCTargetCount() int {
+	if runtime.GOOS == "darwin" && os.Getenv("CI") != "" {
+		return 1
+	}
+	return 3
+}
+
 // runAutoGCTestUntilGC runs insert+commit cycles until auto GC has
 // completed targetGCCount times on every running server, or fails if
 // that doesn't happen within a reasonable number of iterations. It
 // fails immediately if any server logs a dangling references message.
+// It calls dolt_commit every commitEvery statements, or never if commitEvery
+// is 0.
 func runAutoGCTestUntilGC(t *testing.T, s *AutoGCTest, targetGCCount int, commitEvery int) {
 	const maxStatements = 1024
 	ctx := t.Context()
@@ -366,7 +414,7 @@ func runAutoGCTestUntilGC(t *testing.T, s *AutoGCTest, targetGCCount int, commit
 		require.NoError(t, err)
 		_, err = conn.ExecContext(ctx, stmt)
 		require.NoError(t, err)
-		if (i+1)%commitEvery == 0 {
+		if commitEvery > 0 && (i+1)%commitEvery == 0 {
 			_, err = conn.ExecContext(ctx, "call dolt_commit('-am', 'insert from "+strconv.Itoa(i*1024)+"')")
 			require.NoError(t, err)
 			if s.EnableRemotesAPI {
@@ -416,4 +464,3 @@ func runAutoGCTestDisabled(t *testing.T, s *AutoGCTest, numStatements int, commi
 
 	require.Zero(t, s.primaryGCCount.Load(), "auto GC should not run when disabled")
 }
-

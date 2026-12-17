@@ -14,7 +14,11 @@
 
 package doltdb
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/dolthub/go-mysql-server/sql"
+)
 
 // QualifiedDbName is a database name, optionally qualified with a revision: `mydb`, `mydb/branch` or `mydb@branch`.
 // Fields retain the caller's case; use Key or DbKey for map lookups.
@@ -90,4 +94,14 @@ func NewQualifiedDbKey(name string) QualifiedDbKey {
 // String renders the key as a lower-cased name with the canonical [DbRevisionDelimiter].
 func (k QualifiedDbKey) String() string {
 	return QualifiedDbName{Base: string(k.Db), Revision: string(k.Revision)}.String()
+}
+
+// ValidateDatabaseName returns [sql.ErrWrongDBName] if |name| cannot name a new database. A database's name is also
+// its directory in the data directory, so a name may not be empty, contain a revision delimiter or a path separator,
+// or be a "." or ".." path component.
+func ValidateDatabaseName(name string) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, DbRevisionDelimiter+DbRevisionDelimiterAlias+`\`) {
+		return sql.ErrWrongDBName.New(name)
+	}
+	return nil
 }

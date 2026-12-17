@@ -24,8 +24,10 @@ import (
 
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/types"
+	vitessmysql "github.com/dolthub/vitess/go/mysql"
 	"github.com/dolthub/vitess/go/sqltypes"
 	ast "github.com/dolthub/vitess/go/vt/sqlparser"
+	"github.com/go-sql-driver/mysql"
 	"github.com/gocraft/dbr/v2"
 	"github.com/gocraft/dbr/v2/dialect"
 
@@ -37,6 +39,8 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema/typecompatibility"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema/typeinfo"
+	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/overrides"
+	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/sqlfmt"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/sqlutil"
 	"github.com/dolthub/dolt/go/libraries/doltcore/table/untyped/tabular"
 	"github.com/dolthub/dolt/go/libraries/utils/argparser"
@@ -500,6 +504,7 @@ var doltSystemTables = []string{
 	"dolt_procedures",
 	"dolt_schemas",
 	"dolt_tests",
+	"dolt_user_functions",
 }
 
 func getTableNamesAtRef(queryist cli.Queryist, sqlCtx *sql.Context, ref string) (map[string]bool, error) {
@@ -543,6 +548,9 @@ func getTableNamesAtRef(queryist cli.Queryist, sqlCtx *sql.Context, ref string) 
 		}
 		result, err := cli.GetRowsForSql(queryist, sqlCtx, interpolatedQuery)
 		if err != nil {
+			if isTableNotFoundErr(err) {
+				continue
+			}
 			return nil, fmt.Errorf("error getting system table %s: %w", sysTable, err)
 		}
 
@@ -552,6 +560,26 @@ func getTableNamesAtRef(queryist cli.Queryist, sqlCtx *sql.Context, ref string) 
 	}
 
 	return tableNames, nil
+}
+
+func isTableNotFoundErr(err error) bool {
+	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+		if sql.ErrTableNotFound.Is(cur) {
+			return true
+		}
+	}
+
+	var driverErr *mysql.MySQLError
+	if errors.As(err, &driverErr) && driverErr.Number == vitessmysql.ERNoSuchTable {
+		return true
+	}
+
+	var sqlErr *vitessmysql.SQLError
+	if errors.As(err, &sqlErr) && sqlErr.Num == vitessmysql.ERNoSuchTable {
+		return true
+	}
+
+	return false
 }
 
 // applyDiffRoots applies the appropriate |from| and |to| root values to the receiver and returns the table names
@@ -979,6 +1007,12 @@ func diffUserTables(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs)
 		if isDoltSchemasTable(delta.ToTableName.Name, delta.FromTableName.Name) {
 			// save dolt_schemas table diff for last in diff output
 			doltSchemasChanged = true
+		} else if dArgs.diffOutput == SQLDiffOutput && isDoltUserFunctionsTable(delta.ToTableName.Name, delta.FromTableName.Name) {
+			verr := diffDoltUserFunctionsSql(queryist, sqlCtx, dArgs)
+			if verr != nil {
+				cli.PrintErrln(verr.Verbose())
+				hasdiffErrors = true
+			}
 		} else {
 			verr := diffUserTable(queryist, sqlCtx, delta, dArgs, dw)
 			if verr != nil {
@@ -1018,6 +1052,95 @@ func shouldPrintTableDelta(tablesToPrint *set.StrSet, toTableName, fromTableName
 
 func isDoltSchemasTable(toTableName, fromTableName string) bool {
 	return fromTableName == doltdb.SchemasTableName || toTableName == doltdb.SchemasTableName
+}
+
+func isDoltUserFunctionsTable(toTableName, fromTableName string) bool {
+	return fromTableName == doltdb.UserFunctionsTableName || toTableName == doltdb.UserFunctionsTableName
+}
+
+func diffDoltUserFunctionsSql(
+	queryist cli.Queryist,
+	sqlCtx *sql.Context,
+	dArgs *diffArgs,
+) errhand.VerboseError {
+	query, err := dbr.InterpolateForDialect(
+		"select from_name, to_name, from_create_stmt, to_create_stmt, to_sql_mode "+
+			"from dolt_diff(?, ?, ?) "+
+			"order by coalesce(from_name, to_name)",
+		[]interface{}{dArgs.fromRef, dArgs.toRef, doltdb.UserFunctionsTableName},
+		dialect.MySQL,
+	)
+	if err != nil {
+		return errhand.BuildDError("Error building diff query").AddCause(err).Build()
+	}
+
+	_, rowIter, _, err := queryist.Query(sqlCtx, query)
+	if err != nil {
+		return errhand.BuildDError("Error running diff query:\n%s", query).AddCause(err).Build()
+	}
+	defer rowIter.Close(sqlCtx)
+
+	formatter := overrides.SchemaFormatterFromContext(sqlCtx)
+	for {
+		row, err := rowIter.Next(sqlCtx)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return errhand.VerboseErrorFromError(err)
+		}
+
+		unwrapOptString := func(val interface{}) (string, errhand.VerboseError) {
+			if val == nil {
+				return "", nil
+			}
+			s, ok, err := sql.Unwrap[string](sqlCtx, val)
+			if err != nil {
+				return "", errhand.VerboseErrorFromError(err)
+			}
+			if !ok {
+				return "", errhand.BuildDError("expected string, got %T", val).Build()
+			}
+			return s, nil
+		}
+
+		fromName, vErr := unwrapOptString(row[0])
+		if vErr != nil {
+			return vErr
+		}
+		toName, vErr := unwrapOptString(row[1])
+		if vErr != nil {
+			return vErr
+		}
+		fromStmt, vErr := unwrapOptString(row[2])
+		if vErr != nil {
+			return vErr
+		}
+		toStmt, vErr := unwrapOptString(row[3])
+		if vErr != nil {
+			return vErr
+		}
+		toSqlMode, vErr := unwrapOptString(row[4])
+		if vErr != nil {
+			return vErr
+		}
+
+		fnName := toName
+		if fnName == "" {
+			fnName = fromName
+		}
+
+		if fromStmt != "" {
+			cli.Println(fmt.Sprintf("DROP FUNCTION %s;", formatter.QuoteIdentifier(fnName)))
+		}
+		if toStmt != "" {
+			if err := sqlfmt.WriteFormattedUserFunction(sqlCtx, cli.CliOut, toStmt, toSqlMode); err != nil {
+				return errhand.VerboseErrorFromError(err)
+			}
+		}
+	}
+
+	return nil
 }
 
 func getTableInfoAtRef(queryist cli.Queryist, sqlCtx *sql.Context, tableName string, ref string) (diff.TableInfo, error) {

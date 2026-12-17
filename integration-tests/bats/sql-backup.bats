@@ -148,6 +148,21 @@ SQL
     [ "${#lines[@]}" -eq 0 ]
 }
 
+@test "sql-backup: dolt_backup restore rejects a path as the database name before deleting it" {
+    dolt sql -q "create table t (pk int primary key); call dolt_commit('-Am', 'create t');"
+    backup_url="$(fileurl "$BATS_TEST_TMPDIR/names-backup")"
+    dolt sql -q "call dolt_backup('sync-url', '$backup_url');"
+
+    target="$BATS_TEST_TMPDIR/outside"
+    mkdir -p "$target"
+    touch "$target/keep"
+
+    run dolt sql -q "call dolt_backup('restore', '$backup_url', '$target', '--force');"
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ "Incorrect database name" ]] || false
+    [ -f "$target/keep" ]
+}
+
 @test "sql-backup: dolt_backup restore --force on current database" {
     backupFileUrl="file://$BATS_TEST_TMPDIR/backups"
 
