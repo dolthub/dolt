@@ -131,6 +131,41 @@ func (p *CommitIndex) CanSupport(c *sql.Context, ranges ...sql.Range) bool {
 
 var _ DoltIndex = (*CommitIndex)(nil)
 
+// CommitPksIndex is a dolt_diff_<table> index on a commit column followed by the primary key columns. Like
+// CommitIndex, it supports only ranges on a single commit, since a lookup over a range of commits reads every commit
+// and is no cheaper than a table scan.
+type CommitPksIndex struct {
+	*doltIndex
+}
+
+// CanSupportOrderBy implements the interface sql.Index.
+func (p *CommitPksIndex) CanSupportOrderBy(_ sql.Expression) bool {
+	return false
+}
+
+// CanSupport implements the interface sql.Index.
+func (p *CommitPksIndex) CanSupport(ctx *sql.Context, ranges ...sql.Range) bool {
+	for _, r := range ranges {
+		mysqlRange, ok := r.(sql.MySQLRange)
+		if !ok || len(mysqlRange) == 0 {
+			return false
+		}
+
+		commitRange := mysqlRange[0]
+		if commitRange.Type() != sql.RangeType_ClosedClosed {
+			return false
+		}
+
+		lowerKey, isString := sql.GetMySQLRangeCutKey(commitRange.LowerBound).(string)
+		if !isString || lowerKey != sql.GetMySQLRangeCutKey(commitRange.UpperBound) {
+			return false
+		}
+	}
+	return true
+}
+
+var _ DoltIndex = (*CommitPksIndex)(nil)
+
 func DoltDiffIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Table) (indexes []sql.Index, err error) {
 	sch, err := t.GetSchema(ctx)
 	if err != nil {
@@ -184,7 +219,7 @@ func DoltDiffIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Tab
 		commitKeyCols := make([]schema.Column, 0, len(keyCols)+1)
 		commitKeyCols = append(commitKeyCols, schema.NewColumn(toFrom+"_commit", schema.DiffCommitTag, types.StringKind, false))
 		commitKeyCols = append(commitKeyCols, keyCols...)
-		indexes = append(indexes, &doltIndex{
+		indexes = append(indexes, &CommitPksIndex{doltIndex: &doltIndex{
 			id:                            toFrom + "_commit_pks",
 			tblName:                       doltdb.DoltDiffTablePrefix + tbl,
 			dbName:                        db,
@@ -198,7 +233,7 @@ func DoltDiffIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Tab
 			keyBld:                        keyBld,
 			order:                         sql.IndexOrderNone,
 			constrainedToLookupExpression: false,
-		})
+		}})
 	}
 
 	indexes = append(indexes, NewCommitIndex(&doltIndex{

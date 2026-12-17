@@ -126,6 +126,32 @@ var DoltDiffPlanTests = []queries.QueryPlanTest{
 			"",
 	},
 	{
+		// The commit and primary key indexes support only single commits, so a range of commits is a table scan.
+		Query: `select * from dolt_diff_one_pk where to_commit < 'abc'`,
+		ExpectedPlan: "Filter\n" +
+			" ├─ (dolt_diff_one_pk.to_commit < 'abc')\n" +
+			" └─ Table\n" +
+			"     └─ name: dolt_diff_one_pk\n" +
+			"",
+	},
+	{
+		Query: `select * from dolt_diff_one_pk where from_commit IS NULL`,
+		ExpectedPlan: "Filter\n" +
+			" ├─ dolt_diff_one_pk.from_commit IS NULL\n" +
+			" └─ Table\n" +
+			"     └─ name: dolt_diff_one_pk\n" +
+			"",
+	},
+	{
+		Query: `select * from dolt_diff_one_pk where to_commit >= 'abc' and to_pk=1`,
+		ExpectedPlan: "Filter\n" +
+			" ├─ ((dolt_diff_one_pk.to_commit >= 'abc') AND (dolt_diff_one_pk.to_pk = 1))\n" +
+			" └─ IndexedTableAccess(dolt_diff_one_pk)\n" +
+			"     ├─ index: [dolt_diff_one_pk.to_pk]\n" +
+			"     └─ filters: [{[1, 1]}]\n" +
+			"",
+	},
+	{
 		Query: `select * from dolt_diff_one_pk where to_pk=1`,
 		ExpectedPlan: "Filter\n" +
 			" ├─ (dolt_diff_one_pk.to_pk = 1)\n" +
