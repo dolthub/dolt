@@ -461,24 +461,16 @@ func (t StaticMap[K, V, O]) IterKeyRange(ctx context.Context, start, stop K) (*O
 	return &OrderedTreeIter[K, V]{curr: lo, stop: stopF, step: lo.advance}, nil
 }
 
+// GetKeyRangeCardinality returns the number of entries in the half-open key
+// range [|start|, |stop|).
 func (t StaticMap[K, V, O]) GetKeyRangeCardinality(ctx context.Context, start, stop K) (uint64, error) {
 	lo, hi, err := t.getKeyRangeCursors(ctx, start, stop)
 	if err != nil {
 		return 0, err
 	}
-
-	startOrd, err := getOrdinalOfCursor(lo)
+	startOrd, endOrd, err := cursorOrdinalRange(lo, hi)
 	if err != nil {
 		return 0, err
-	}
-
-	endOrd, err := getOrdinalOfCursor(hi)
-	if err != nil {
-		return 0, err
-	}
-
-	if startOrd > endOrd {
-		return 0, nil
 	}
 	return endOrd - startOrd, nil
 }
@@ -517,6 +509,37 @@ func (t StaticMap[K, V, O]) GetOrdinalForKey(ctx context.Context, query K) (uint
 		return 0, err
 	}
 	return getOrdinalOfCursor(cur)
+}
+
+// GetOrdinalRange returns the cursorOrdinalRange bounded by |findStart| and
+// |findStop|.
+func (t StaticMap[K, V, O]) GetOrdinalRange(ctx context.Context, findStart, findStop SearchFn) (start, stop uint64, err error) {
+	lo, err := newCursorFromSearchFn(ctx, t.NodeStore, t.Root, findStart)
+	if err != nil {
+		return 0, 0, err
+	}
+	hi, err := newCursorFromSearchFn(ctx, t.NodeStore, t.Root, findStop)
+	if err != nil {
+		return 0, 0, err
+	}
+	return cursorOrdinalRange(lo, hi)
+}
+
+// cursorOrdinalRange returns the half-open [start, stop) ordinal range between
+// |lo| and |hi|, clamping inverted ranges to (0, 0).
+func cursorOrdinalRange(lo, hi *cursor) (start, stop uint64, err error) {
+	start, err = getOrdinalOfCursor(lo)
+	if err != nil {
+		return 0, 0, err
+	}
+	stop, err = getOrdinalOfCursor(hi)
+	if err != nil {
+		return 0, 0, err
+	}
+	if start >= stop {
+		return 0, 0, nil
+	}
+	return start, stop, nil
 }
 
 type OrderedTreeIter[K, V ~[]byte] struct {
