@@ -150,12 +150,9 @@ func (acs *archiveChunkSource) get(ctx context.Context, h hash.Hash, keeper keep
 	return res, gcBehavior_Continue, nil
 }
 
+// getMany resolves and decompresses requested chunks present in the archive.
 func (acs *archiveChunkSource) getMany(ctx context.Context, eg *errgroup.Group, records []getRecord, found func(context.Context, *chunks.Chunk), keeper keeperF, stats *Stats) (bool, gcBehavior, error) {
-	return acs.getManyResolved(ctx, eg, records, keeper, stats, func(ctx context.Context, rc resolvedChunk, data []byte) error {
-		dict, err := acs.aRdr.dictFor(ctx, rc, stats)
-		if err != nil {
-			return err
-		}
+	return acs.getManyResolved(ctx, eg, records, keeper, stats, func(ctx context.Context, rc resolvedChunk, dict *DecompBundle, data []byte) error {
 		raw, err := acs.aRdr.decompress(rc.h, dict, data)
 		if err != nil {
 			return err
@@ -171,30 +168,31 @@ func (acs *archiveChunkSource) getMany(ctx context.Context, eg *errgroup.Group, 
 // |eg| so the requests run concurrently within the caller's io budget.
 //
 // |deliver| is where a chunk is finished. It is handed the bytes of one chunk's
-// data span and turns them into what the caller asked for, running on the
-// errgroup goroutine which read that batch. So it runs after this call has
-// returned, and concurrently with the other batches.
+// data span and its preloaded dictionary (nil when the chunk carries none), and
+// turns them into what the caller asked for, running on the errgroup goroutine
+// which read that batch. So it runs after this call has returned, and
+// concurrently with the other batches.
 func (acs *archiveChunkSource) getManyResolved(
 	ctx context.Context,
 	eg *errgroup.Group,
 	records []getRecord,
 	keeper keeperF,
 	stats *Stats,
-	deliver func(context.Context, resolvedChunk, []byte) error,
+	deliver func(context.Context, resolvedChunk, *DecompBundle, []byte) error,
 ) (bool, gcBehavior, error) {
 	resolved, remaining, gcb, err := acs.resolve(records, keeper)
 	if err != nil || gcb != gcBehavior_Continue {
 		return remaining, gcb, err
 	}
 
-	err = acs.loadDicts(ctx, resolved, stats)
+	dicts, err := acs.loadDicts(ctx, resolved, stats)
 	if err != nil {
 		return remaining, gcBehavior_Continue, err
 	}
 
 	for _, batch := range acs.planReads(resolved) {
 		eg.Go(func() error {
-			return acs.fetchBatch(ctx, batch, stats, deliver)
+			return acs.fetchBatch(ctx, batch, dicts, stats, deliver)
 		})
 	}
 	return remaining, gcBehavior_Continue, nil
@@ -253,8 +251,9 @@ func (acs *archiveChunkSource) planReads(resolved []resolvedChunk) []archiveRead
 func (acs *archiveChunkSource) fetchBatch(
 	ctx context.Context,
 	batch archiveReadBatch,
+	dicts map[uint32]*DecompBundle,
 	stats *Stats,
-	deliver func(context.Context, resolvedChunk, []byte) error,
+	deliver func(context.Context, resolvedChunk, *DecompBundle, []byte) error,
 ) error {
 	buf := make([]byte, batch.end-batch.start)
 	n, err := acs.aRdr.reader.ReadAtWithStats(ctx, buf, int64(batch.start), stats)
@@ -268,7 +267,7 @@ func (acs *archiveChunkSource) fetchBatch(
 	for _, rc := range batch.chunks {
 		span := acs.aRdr.getByteSpanByID(rc.dataId)
 		off := span.offset - batch.start
-		err = deliver(ctx, rc, buf[off:off+span.length])
+		err = deliver(ctx, rc, dicts[rc.dictId], buf[off:off+span.length])
 		if err != nil {
 			return err
 		}
@@ -316,28 +315,29 @@ func (acs *archiveChunkSource) resolve(records []getRecord, keeper keeperF) ([]r
 }
 
 // loadDicts reads each distinct dictionary the resolved chunks need, before their
-// reads fan out. Otherwise every concurrent reader sharing an uncached dictionary
-// fetches its own copy.
+// reads fan out, and returns a batch-local lookup table. Holding the loaded
+// bundles for the batch avoids re-reading and rebuilding dictionaries when a
+// batch spans more distinct dictionaries than the reader's LRU cache holds.
 //
 // Currently dicts are requested serially. Generally one dict per archive is the norm,
 // but that may not be true in the future. TODO: fan out.
-func (acs *archiveChunkSource) loadDicts(ctx context.Context, resolved []resolvedChunk, stats *Stats) error {
-	seen := make(map[uint32]struct{})
+func (acs *archiveChunkSource) loadDicts(ctx context.Context, resolved []resolvedChunk, stats *Stats) (map[uint32]*DecompBundle, error) {
+	dicts := make(map[uint32]*DecompBundle)
 	for _, rc := range resolved {
 		if rc.dictId == 0 {
 			continue
 		}
-		if _, ok := seen[rc.dictId]; ok {
+		if _, ok := dicts[rc.dictId]; ok {
 			continue
 		}
-		seen[rc.dictId] = struct{}{}
 
-		_, err := acs.aRdr.loadDict(ctx, rc.dictId, stats)
+		dict, err := acs.aRdr.loadDict(ctx, rc.dictId, stats)
 		if err != nil {
-			return err
+			return nil, err
 		}
+		dicts[rc.dictId] = dict
 	}
-	return nil
+	return dicts, nil
 }
 
 // iterate iterates over the archive chunks. The callback is called for each chunk in the archive. This is not optimized
@@ -419,6 +419,7 @@ func (acs *archiveChunkSource) getRecordRanges(ctx context.Context, _ dherrors.F
 	return result, gcBehavior_Continue, nil
 }
 
+// getManyCompressed resolves requested chunks and delivers them compressed.
 func (acs *archiveChunkSource) getManyCompressed(
 	ctx context.Context,
 	eg *errgroup.Group,
@@ -427,11 +428,7 @@ func (acs *archiveChunkSource) getManyCompressed(
 	keeper keeperF,
 	stats *Stats,
 ) (bool, gcBehavior, error) {
-	return acs.getManyResolved(ctx, eg, reqs, keeper, stats, func(ctx context.Context, rc resolvedChunk, data []byte) error {
-		dict, err := acs.aRdr.dictFor(ctx, rc, stats)
-		if err != nil {
-			return err
-		}
+	return acs.getManyResolved(ctx, eg, reqs, keeper, stats, func(ctx context.Context, rc resolvedChunk, dict *DecompBundle, data []byte) error {
 		toChk, err := acs.aRdr.toChunker(rc.h, dict, data)
 		if err != nil {
 			return err

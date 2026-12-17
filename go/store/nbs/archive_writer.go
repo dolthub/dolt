@@ -753,7 +753,12 @@ func (asw *ArchiveStreamWriter) convertSnappyAndStage(cc CompressedChunk) (uint3
 		return 0, err
 	}
 
-	compressedData := gozstd.CompressDict(nil, chk.Data(), asw.snappyDict.cDict)
+	cDict, err := asw.snappyDict.compressionDict()
+	if err != nil {
+		return 0, err
+	}
+
+	compressedData := gozstd.CompressDict(nil, chk.Data(), cDict)
 
 	dataId, err := asw.writer.writeByteSpan(compressedData)
 	if err != nil {
