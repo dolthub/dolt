@@ -15,10 +15,12 @@
 package dsess
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"sync"
@@ -32,10 +34,13 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/durable"
 	"github.com/dolthub/dolt/go/libraries/doltcore/merge"
+	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/libraries/doltcore/table/editor"
 	"github.com/dolthub/dolt/go/store/datas"
 	"github.com/dolthub/dolt/go/store/hash"
 	"github.com/dolthub/dolt/go/store/prolly"
+	"github.com/dolthub/dolt/go/store/prolly/tree"
+	"github.com/dolthub/dolt/go/store/val"
 )
 
 const (
@@ -534,6 +539,14 @@ func (tx *DoltTransaction) mergeRoots(
 	}
 
 	if TransactionRowMergePolicy != nil || !rootsEqual(existingWorkingSet.WorkingRoot(), workingSet.WorkingRoot()) {
+		conflicted, err := hasConvergentDeleteWithWrites(ctx, startState.WorkingRoot(), existingWorkingSet.WorkingRoot(), workingSet.WorkingRoot())
+		if err != nil {
+			return nil, err
+		}
+		if conflicted {
+			return nil, tx.rollbackAndErr(ctx, retryTransactionError(""))
+		}
+
 		result, err := merge.MergeRoots(ctx, tableResolver, existingWorkingSet.WorkingRoot(), workingSet.WorkingRoot(), startState.WorkingRoot(), workingSet, startState, mergeOpts, merge.MergeOpts{RowMergePolicy: TransactionRowMergePolicy})
 		if err != nil {
 			return nil, err
@@ -550,6 +563,115 @@ func (tx *DoltTransaction) mergeRoots(
 	}
 
 	return workingSet, nil
+}
+
+// hasConvergentDeleteWithWrites reports whether some table has a row that both the committed transaction (|committed|)
+// and the committing transaction (|committing|) deleted from |base|, while the committing transaction also added or
+// changed another row of that same table in a way the committed transaction did not.
+//
+// The row merge treats a row deleted on both sides as a convergent edit, which is right when each transaction only
+// deleted it. But a primary key update is stored as the delete of the old key plus a write of the new key, so when the
+// other transaction deleted the old row, merging would apply the new key on its own and resurrect a row that no serial
+// order of the two transactions produces. A row merge cannot tell a moved row from an unrelated delete and write, so
+// either is rejected and the committing transaction must retry. A transaction that only deletes rows still merges with
+// a concurrent delete of the same rows.
+func hasConvergentDeleteWithWrites(ctx *sql.Context, base, committed, committing doltdb.RootValue) (bool, error) {
+	names, err := committing.GetAllTableNames(ctx, false)
+	if err != nil {
+		return false, err
+	}
+	for _, name := range names {
+		rows, ok, err := keyedRowsChangedOnBothSides(ctx, name, base, committed, committing)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			continue
+		}
+		baseRows, committedRows, committingRows := rows[0], rows[1], rows[2]
+
+		var convergentDelete, wrote bool
+		err = prolly.DiffMaps(ctx, baseRows, committingRows, false, func(ctx context.Context, d tree.Diff) error {
+			if d.Type != tree.RemovedDiff {
+				if !wrote {
+					var committedVal val.Tuple
+					var found bool
+					err := committedRows.Get(ctx, val.Tuple(d.Key), func(k, v val.Tuple) error {
+						committedVal, found = v, k != nil
+						return nil
+					})
+					if err != nil {
+						return err
+					}
+					// The committed transaction wrote the same row, so applying it again changes nothing.
+					wrote = !found || !bytes.Equal(committedVal, d.To)
+				}
+			} else if !convergentDelete {
+				stillThere, err := committedRows.Has(ctx, val.Tuple(d.Key))
+				if err != nil {
+					return err
+				}
+				convergentDelete = !stillThere
+			}
+			if convergentDelete && wrote {
+				return io.EOF
+			}
+			return nil
+		})
+		if err != nil && !errors.Is(err, io.EOF) {
+			return false, err
+		}
+		if convergentDelete && wrote {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// keyedRowsChangedOnBothSides returns the row maps of table |name| in |base|, |committed| and |committing|, in that
+// order. It returns false when the table is missing from any of them, when either side left its rows unchanged from
+// |base|, when its schema differs between them, or when it is keyless.
+func keyedRowsChangedOnBothSides(ctx *sql.Context, name doltdb.TableName, base, committed, committing doltdb.RootValue) ([]prolly.Map, bool, error) {
+	roots := []doltdb.RootValue{base, committed, committing}
+	tables := make([]*doltdb.Table, len(roots))
+	rows := make([]prolly.Map, len(roots))
+	for i, root := range roots {
+		tbl, ok, err := root.GetTable(ctx, name)
+		if err != nil || !ok {
+			return nil, false, err
+		}
+		idx, err := tbl.GetRowData(ctx)
+		if err != nil {
+			return nil, false, err
+		}
+		if rows[i], err = durable.ProllyMapFromIndex(idx); err != nil {
+			return nil, false, err
+		}
+		tables[i] = tbl
+	}
+	if rows[0].HashOf() == rows[1].HashOf() || rows[0].HashOf() == rows[2].HashOf() {
+		return nil, false, nil
+	}
+
+	var schHash hash.Hash
+	for i, tbl := range tables {
+		h, err := tbl.GetSchemaHash(ctx)
+		if err != nil {
+			return nil, false, err
+		}
+		if i > 0 && h != schHash {
+			return nil, false, nil
+		}
+		schHash = h
+	}
+	sch, err := tables[0].GetSchema(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	if schema.IsKeyless(sch) {
+		return nil, false, nil
+	}
+	return rows, true, nil
 }
 
 // deletedBranchError returns the error for a commit that failed because a branch it changes no longer exists.

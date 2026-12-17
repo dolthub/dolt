@@ -496,6 +496,139 @@ var DoltTransactionTests = []queries.TransactionTest{
 		},
 	},
 	{
+		// https://github.com/dolthub/dolt/issues/12987
+		Name: "primary key update conflicts with a concurrent delete of the same row",
+		SetUpScript: []string{
+			"create table t (c1 int primary key)",
+			"insert into t values (3)",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "/* client a */ start transaction",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client a */ select c1 from t",
+				Expected: []sql.Row{{3}},
+			},
+			{
+				Query:    "/* client b */ start transaction",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client b */ delete from t",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "/* client a */ update t set c1 = 1 where c1 = 3",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, Info: plan.UpdateInfo{Matched: 1, Updated: 1}}}},
+			},
+			{
+				Query:    "/* client b */ commit",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:          "/* client a */ commit",
+				ExpectedErrStr: sql.ErrLockDeadlock.New(dsess.ErrRetryTransaction.Error()).Error(),
+			},
+			{
+				Query:    "/* client a */ select c1 from t",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client b */ select c1 from t",
+				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
+		Name: "identical primary key updates from two clients merge",
+		SetUpScript: []string{
+			"create table t (c1 int primary key, v int)",
+			"insert into t values (3, 30), (4, 40)",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "/* client a */ start transaction",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client b */ start transaction",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client a */ update t set c1 = 1 where c1 = 3",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, Info: plan.UpdateInfo{Matched: 1, Updated: 1}}}},
+			},
+			{
+				Query:    "/* client a */ update t set v = 41 where c1 = 4",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, Info: plan.UpdateInfo{Matched: 1, Updated: 1}}}},
+			},
+			{
+				Query:    "/* client b */ update t set c1 = 1 where c1 = 3",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, Info: plan.UpdateInfo{Matched: 1, Updated: 1}}}},
+			},
+			{
+				Query:    "/* client a */ commit",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client b */ commit",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client b */ select * from t order by c1",
+				Expected: []sql.Row{{1, 30}, {4, 41}},
+			},
+		},
+	},
+	{
+		Name: "duplicate deletes merge when one client also writes another table",
+		SetUpScript: []string{
+			"create table t (x int primary key)",
+			"create table u (x int primary key)",
+			"insert into t values (1), (2)",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "/* client a */ start transaction",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client b */ start transaction",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client a */ delete from t where x = 2",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "/* client b */ delete from t where x = 2",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "/* client b */ insert into u values (5)",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "/* client a */ commit",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client b */ commit",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client a */ select * from t",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "/* client a */ select * from u",
+				Expected: []sql.Row{{5}},
+			},
+		},
+	},
+	{
 		Name: "non overlapping deletes",
 		SetUpScript: []string{
 			"create table t (x int primary key, y int)",
@@ -749,16 +882,40 @@ var DoltTransactionTests = []queries.TransactionTest{
 				Expected: []sql.Row{},
 			},
 			{
+				// Both clients moved the same row to a different key. Merging them would keep both copies, which no
+				// serial order produces: https://github.com/dolthub/dolt/issues/12987
+				Query:          "/* client b */ commit",
+				ExpectedErrStr: sql.ErrLockDeadlock.New(dsess.ErrRetryTransaction.Error()).Error(),
+			},
+			{
+				Query:    "/* client b */ start transaction",
+				Expected: []sql.Row{},
+			},
+			{
+				Query: "/* client b */ update test set y = 5 where y = 1",
+				Expected: []sql.Row{{types.OkResult{
+					RowsAffected: uint64(1),
+					Info: plan.UpdateInfo{
+						Matched: 1,
+						Updated: 1,
+					},
+				}}},
+			},
+			{
+				Query:    "/* client a */ update test set x = 3 where y = 3",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, Info: plan.UpdateInfo{Matched: 1, Updated: 1}}}},
+			},
+			{
 				Query:    "/* client b */ commit",
 				Expected: []sql.Row{},
 			},
 			{
 				Query:    "/* client a */ select * from test order by x",
-				Expected: []sql.Row{{1, 1, 1}, {2, 3, 2}, {2, 5, 2}},
+				Expected: []sql.Row{{1, 5, 1}, {3, 3, 2}},
 			},
 			{
 				Query:    "/* client b */ select * from test order by x",
-				Expected: []sql.Row{{1, 1, 1}, {2, 3, 2}, {2, 5, 2}},
+				Expected: []sql.Row{{1, 5, 1}, {3, 3, 2}},
 			},
 			{
 				Query:       "/* client b */ insert into test values (4,3,2)",
