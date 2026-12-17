@@ -739,3 +739,19 @@ func TestTupleBuilder_BuildPermissive(t *testing.T) {
 		})
 	}
 }
+
+// TestTupleBuilderTargetAboveMaxTupleDataSize checks that a target row size above MaxTupleDataSize is capped, so a
+// value that fits under the target but not under MaxTupleDataSize is moved out of band instead of panicking.
+func TestTupleBuilderTargetAboveMaxTupleDataSize(t *testing.T) {
+	ctx := context.Background()
+	desc := NewTupleDescriptor(Type{Enc: StringAdaptiveEnc, Nullable: false})
+	tb := NewTupleBuilder(desc, &mockValueStore{}).WithMaxRowSize(math.MaxUint16)
+	require.NoError(t, tb.PutAdaptiveStringFromInline(ctx, 0, string(bytes.Repeat([]byte("a"), 65520))))
+	var tup Tuple
+	require.NotPanics(t, func() {
+		var err error
+		tup, err = tb.Build(ctx, testPool)
+		require.NoError(t, err)
+	})
+	require.True(t, AdaptiveValue(tup.GetField(0)).IsOutOfBand())
+}
