@@ -75,6 +75,8 @@ func (ti *decimalType) Equals(other TypeInfo) bool {
 	if ti2, ok := other.(*decimalType); ok {
 		return ti.sqlDecimalType.Precision() == ti2.sqlDecimalType.Precision() &&
 			ti.sqlDecimalType.Scale() == ti2.sqlDecimalType.Scale() &&
+			gmstypes.HasUnsignedAttribute(ti.sqlDecimalType) == gmstypes.HasUnsignedAttribute(ti2.sqlDecimalType) &&
+			gmstypes.IsZerofill(ti.sqlDecimalType) == gmstypes.IsZerofill(ti2.sqlDecimalType) &&
 			ti.Encoding() == ti2.Encoding()
 	}
 	return false

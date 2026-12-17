@@ -45,6 +45,8 @@ func (ti *floatType) Equals(other TypeInfo) bool {
 	}
 	if ti2, ok := other.(*floatType); ok {
 		return ti.sqlFloatType.Type() == ti2.sqlFloatType.Type() &&
+			gmstypes.HasUnsignedAttribute(ti.sqlFloatType) == gmstypes.HasUnsignedAttribute(ti2.sqlFloatType) &&
+			gmstypes.IsZerofill(ti.sqlFloatType) == gmstypes.IsZerofill(ti2.sqlFloatType) &&
 			ti.Encoding() == ti2.Encoding()
 	}
 	return false
