@@ -90,8 +90,8 @@ type hooksFiringRemoteSrvStore struct {
 }
 
 // Commit implements remotesrv.RemoteSrvStore. After a successful commit it
-// fires the DoltDB's registered CommitHooks for every ref-typed dataset whose
-// head address changed between |last| and |current|.
+// fires the DoltDB's registered CommitHooks for every ref or working set
+// dataset whose head address changed between |last| and |current|.
 func (s hooksFiringRemoteSrvStore) Commit(ctx context.Context, current, last hash.Hash) (bool, error) {
 	// Snapshot old dataset head addresses before the commit.
 	oldDatasets, _ := s.ddb.DatasetsByRootHash(ctx, last)
@@ -127,9 +127,9 @@ func (s hooksFiringRemoteSrvStore) Commit(ctx context.Context, current, last has
 		executeHooks = s.ddb.ExecuteReplicaCommitHooks
 	}
 
-	// Fire hooks for each ref-typed dataset that was added or changed.
+	// Fire hooks for each hookable dataset that was added or changed.
 	for id, newAddr := range newAddrs {
-		if !ref.IsRef(id) {
+		if !firesCommitHooks(id) {
 			continue
 		}
 		if oldAddr, existed := oldAddrs[id]; !existed || oldAddr != newAddr {
@@ -137,9 +137,9 @@ func (s hooksFiringRemoteSrvStore) Commit(ctx context.Context, current, last has
 		}
 	}
 
-	// Fire hooks for each ref-typed dataset that was deleted.
+	// Fire hooks for each hookable dataset that was deleted.
 	for id := range oldAddrs {
-		if !ref.IsRef(id) {
+		if !firesCommitHooks(id) {
 			continue
 		}
 		if _, exists := newAddrs[id]; !exists {
@@ -148,6 +148,13 @@ func (s hooksFiringRemoteSrvStore) Commit(ctx context.Context, current, last has
 	}
 
 	return true, nil
+}
+
+// firesCommitHooks returns true for the datasets whose updates fire commit hooks
+// through hooksDatabase: refs and working sets. Cluster replication writes
+// working sets, so a standby needs to see them to run auto GC and stats.
+func firesCommitHooks(id string) bool {
+	return ref.IsRef(id) || ref.IsWorkingSet(id)
 }
 
 // In the SQL context, the database provider that we use to expose the

@@ -50,3 +50,16 @@ teardown() {
   [ "$status" -ne 0 ]
   [[ "$output" =~ "incomplete database directory" ]] || false
 }
+
+@test "clone-drop: dolt_clone rejects a path as the database name before creating anything" {
+  mkdir repo
+  cd repo
+  dolt init
+  src="$BATS_TEST_TMPDIR/missing-src"
+  dest="$BATS_TEST_TMPDIR/outside"
+  run dolt sql -q "call dolt_clone('$(fileurl "$src")', '$dest');"
+  [ "$status" -eq 1 ]
+  [[ "$output" =~ "Incorrect database name" ]] || false
+  [ ! -e "$src" ]
+  [ ! -e "$dest" ]
+}
