@@ -516,10 +516,10 @@ var AdaptiveEncodingScripts = []queries.ScriptTest{
 					"  `b` text,\n" +
 					"  PRIMARY KEY (`pk`)\n" +
 					") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin TARGET_ROW_SIZE=65535"}},
-      },
-    },
-  },
-  {
+			},
+		},
+	},
+	{
 		// See https://github.com/dolthub/dolt/issues/12952
 		// Moving b1 out of band leaves an estimated row size of exactly 65504 bytes, the maximum tuple data size. If the
 		// size of b1's 3-byte length varint were undercounted, b2 would stay inline and the row would exceed the
