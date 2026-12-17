@@ -47,6 +47,7 @@ func (ti *uintType) Equals(other TypeInfo) bool {
 	if ti2, ok := other.(*uintType); ok {
 		return ti.sqlUintType.Type() == ti2.sqlUintType.Type() &&
 			ti.sqlUintType.DisplayWidth() == ti2.sqlUintType.DisplayWidth() &&
+			gmstypes.IsZerofill(ti.sqlUintType) == gmstypes.IsZerofill(ti2.sqlUintType) &&
 			ti.Encoding() == ti2.Encoding()
 	}
 	return false

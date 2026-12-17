@@ -1632,3 +1632,80 @@ SQL
   [ "$status" -eq 0 ]
   [[ "$output" =~ "18446744073709551615" ]] || false
 }
+# https://github.com/dolthub/dolt/issues/12664
+@test "types: ZEROFILL and UNSIGNED numeric columns" {
+    dolt sql <<SQL
+CREATE TABLE test (
+  pk INT PRIMARY KEY,
+  c INT(11) UNSIGNED ZEROFILL,
+  b BIGINT(20) ZEROFILL,
+  f FLOAT ZEROFILL,
+  d DOUBLE UNSIGNED,
+  n DECIMAL(8,2) ZEROFILL,
+  u DECIMAL(6,2) UNSIGNED
+);
+INSERT INTO test VALUES (1, 42, 7, 1.5, 2.5, 1.5, 3);
+SQL
+    dolt add -A
+    dolt commit -m "create test"
+
+    run dolt schema show test
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "\`c\` int(11) unsigned zerofill" ]] || false
+    [[ "$output" =~ "\`b\` bigint(20) unsigned zerofill" ]] || false
+    [[ "$output" =~ "\`f\` float unsigned zerofill" ]] || false
+    [[ "$output" =~ "\`d\` double unsigned" ]] || false
+    [[ "$output" =~ "\`n\` decimal(8,2) unsigned zerofill" ]] || false
+    [[ "$output" =~ "\`u\` decimal(6,2) unsigned" ]] || false
+
+    run dolt sql -q "SELECT * FROM test" -r csv
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "1,00000000042,00000000000000000007,0000000001.5,2.5,000001.50,3.00" ]] || false
+
+    run dolt sql -q "INSERT INTO test (pk, c) VALUES (2, -1)"
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ "Out of range value for column 'c'" ]] || false
+    run dolt sql -q "INSERT INTO test (pk, f) VALUES (2, -1)"
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ "Out of range value for column 'f'" ]] || false
+    run dolt sql -q "INSERT INTO test (pk, u) VALUES (2, -1)"
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ "Out of range value for column 'u'" ]] || false
+
+    # Changing only the attributes is a schema change.
+    dolt checkout -b other
+    dolt sql -q "ALTER TABLE test MODIFY c INT UNSIGNED, MODIFY u DECIMAL(6,2) UNSIGNED ZEROFILL"
+    run dolt diff --schema
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "-  \`c\` int(11) unsigned zerofill," ]] || false
+    [[ "$output" =~ "+  \`c\` int unsigned," ]] || false
+    [[ "$output" =~ "-  \`u\` decimal(6,2) unsigned," ]] || false
+    [[ "$output" =~ "+  \`u\` decimal(6,2) unsigned zerofill," ]] || false
+    dolt commit -am "change attributes"
+
+    dolt checkout main
+    dolt sql -q "INSERT INTO test (pk, c, f) VALUES (5, 9, 2)"
+    dolt commit -am "add row"
+    dolt merge other
+
+    run dolt schema show test
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "\`c\` int unsigned," ]] || false
+    [[ "$output" =~ "\`f\` float unsigned zerofill," ]] || false
+    [[ "$output" =~ "\`u\` decimal(6,2) unsigned zerofill," ]] || false
+
+    run dolt sql -q "SELECT pk, c, f, u FROM test ORDER BY pk" -r csv
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "1,42,0000000001.5,0003.00" ]] || false
+    [[ "$output" =~ "5,9,000000000002," ]] || false
+
+    # Conflicting changes to the attributes are a schema conflict.
+    dolt checkout -b conflict
+    dolt sql -q "ALTER TABLE test MODIFY f FLOAT UNSIGNED"
+    dolt commit -am "drop zerofill"
+    dolt checkout main
+    dolt sql -q "ALTER TABLE test MODIFY f FLOAT"
+    dolt commit -am "drop unsigned"
+    run dolt merge conflict
+    [[ "$output" =~ "CONFLICT (schema)" ]] || false
+}

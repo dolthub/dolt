@@ -176,3 +176,52 @@ func generateTypeInfoArrays(t *testing.T, vrw types.ValueReadWriter) ([][]TypeIn
 			{types.Int(1901), types.Int(1950), types.Int(2000), types.Int(2080), types.Int(2155)}, // Year
 		}
 }
+
+func TestNumericAttributes(t *testing.T) {
+	unsignedDecimal := func(precision, scale uint8, zerofill bool) sql.Type {
+		typ, err := gmstypes.CreateUnsignedColumnDecimalType(precision, scale, zerofill)
+		require.NoError(t, err)
+		return typ
+	}
+	unsignedFloat, err := gmstypes.CreateUnsignedFloatType(sqltypes.Float64)
+	require.NoError(t, err)
+
+	tests := []struct {
+		typ   sql.Type
+		plain sql.Type
+	}{
+		{typ: gmstypes.MustCreateZerofillNumberType(sqltypes.Uint32, 11), plain: gmstypes.Uint32},
+		{typ: gmstypes.MustCreateZerofillNumberType(sqltypes.Uint64, 20), plain: gmstypes.Uint64},
+		{typ: gmstypes.MustCreateZerofillNumberType(sqltypes.Uint8, 3), plain: gmstypes.Uint8},
+		{typ: gmstypes.MustCreateZerofillNumberType(sqltypes.Float32, 0), plain: gmstypes.Float32},
+		{typ: unsignedFloat, plain: gmstypes.Float64},
+		{typ: unsignedDecimal(8, 2, true), plain: gmstypes.MustCreateColumnDecimalType(8, 2)},
+		{typ: unsignedDecimal(8, 2, false), plain: gmstypes.MustCreateColumnDecimalType(8, 2)},
+	}
+	for _, test := range tests {
+		t.Run(test.typ.String(), func(t *testing.T) {
+			ti, err := FromSqlType(test.typ)
+			require.NoError(t, err)
+			// The attributes are kept, so the type is written to and read from storage with them.
+			assert.Equal(t, test.typ.String(), ti.ToSqlType().String())
+
+			plain, err := FromSqlType(test.plain)
+			require.NoError(t, err)
+			assert.False(t, ti.Equals(plain))
+			assert.False(t, plain.Equals(ti))
+			// They're stored the same way, so changing between them doesn't rewrite rows.
+			assert.Equal(t, plain.Encoding(), ti.Encoding())
+
+			same, err := FromSqlType(test.typ)
+			require.NoError(t, err)
+			assert.True(t, ti.Equals(same))
+		})
+	}
+
+	// ZEROFILL integers with different display widths are different types.
+	ti11, err := FromSqlType(gmstypes.MustCreateZerofillNumberType(sqltypes.Uint32, 11))
+	require.NoError(t, err)
+	ti4, err := FromSqlType(gmstypes.MustCreateZerofillNumberType(sqltypes.Uint32, 4))
+	require.NoError(t, err)
+	assert.False(t, ti11.Equals(ti4))
+}

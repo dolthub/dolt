@@ -24,6 +24,7 @@ import (
 	"github.com/dolthub/go-mysql-server/sql/expression/function/vector"
 	gmstypes "github.com/dolthub/go-mysql-server/sql/types"
 	"github.com/dolthub/vitess/go/sqltypes"
+	"github.com/dolthub/vitess/go/vt/proto/query"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -58,6 +59,12 @@ func getSqlTypes() []sql.Type {
 		gmstypes.Float32, // FLOAT
 		gmstypes.Int32,   // INT
 		gmstypes.Uint32,  // INT UNSIGNED
+		gmstypes.MustCreateZerofillNumberType(sqltypes.Uint32, 11), // INT(11) UNSIGNED ZEROFILL
+		gmstypes.MustCreateZerofillNumberType(sqltypes.Uint8, 3),   // TINYINT(3) UNSIGNED ZEROFILL
+		gmstypes.MustCreateZerofillNumberType(sqltypes.Float32, 0), // FLOAT UNSIGNED ZEROFILL
+		mustCreateUnsignedFloatType(sqltypes.Float64),              // DOUBLE UNSIGNED
+		mustCreateUnsignedDecimalType(8, 2, true),                  // DECIMAL(8,2) UNSIGNED ZEROFILL
+		mustCreateUnsignedDecimalType(6, 2, false),                 // DECIMAL(6,2) UNSIGNED
 		// sql.LongBlob, //LONGBLOB
 		gmstypes.LongText, // LONGTEXT
 		// sql.MediumBlob, //MEDIUMBLOB
@@ -79,6 +86,22 @@ func getSqlTypes() []sql.Type {
 		gmstypes.MustCreateString(sqltypes.VarChar, 10, sql.Collation_utf8mb3_bin), // VARCHAR(10) CHARACTER SET utf8mb3 COLLATE utf8mb3_bin
 		gmstypes.Year, // YEAR
 	}
+}
+
+func mustCreateUnsignedFloatType(baseType query.Type) sql.Type {
+	t, err := gmstypes.CreateUnsignedFloatType(baseType)
+	if err != nil {
+		panic(err)
+	}
+	return t
+}
+
+func mustCreateUnsignedDecimalType(precision, scale uint8, zerofill bool) sql.Type {
+	t, err := gmstypes.CreateUnsignedColumnDecimalType(precision, scale, zerofill)
+	if err != nil {
+		panic(err)
+	}
+	return t
 }
 
 func TestTypeInfoMarshalling(t *testing.T) {

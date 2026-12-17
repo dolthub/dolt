@@ -94,19 +94,31 @@ func FromSqlType(sqlType sql.Type) (TypeInfo, error) {
 		return Int32Type, nil
 	case sqltypes.Int64:
 		return Int64Type, nil
-	case sqltypes.Uint8:
-		return Uint8Type, nil
-	case sqltypes.Uint16:
-		return Uint16Type, nil
-	case sqltypes.Uint24:
-		return Uint24Type, nil
-	case sqltypes.Uint32:
-		return Uint32Type, nil
-	case sqltypes.Uint64:
-		return Uint64Type, nil
-	case sqltypes.Float32:
-		return Float32Type, nil
-	case sqltypes.Float64:
+	case sqltypes.Uint8, sqltypes.Uint16, sqltypes.Uint24, sqltypes.Uint32, sqltypes.Uint64:
+		// A ZEROFILL column keeps its display width and attribute in its sql.NumberType.
+		if gmstypes.IsZerofill(sqlType) {
+			return &uintType{sqlUintType: sqlType.(sql.NumberType)}, nil
+		}
+		switch queryType {
+		case sqltypes.Uint8:
+			return Uint8Type, nil
+		case sqltypes.Uint16:
+			return Uint16Type, nil
+		case sqltypes.Uint24:
+			return Uint24Type, nil
+		case sqltypes.Uint32:
+			return Uint32Type, nil
+		default:
+			return Uint64Type, nil
+		}
+	case sqltypes.Float32, sqltypes.Float64:
+		// An UNSIGNED or ZEROFILL column keeps its attributes in its sql.NumberType.
+		if gmstypes.HasUnsignedAttribute(sqlType) {
+			return &floatType{sqlFloatType: sqlType.(sql.NumberType)}, nil
+		}
+		if queryType == sqltypes.Float32 {
+			return Float32Type, nil
+		}
 		return Float64Type, nil
 	case sqltypes.Timestamp, sqltypes.Datetime:
 		return CreateDatetimeTypeFromSqlType(sqlType.(sql.DatetimeType)), nil
