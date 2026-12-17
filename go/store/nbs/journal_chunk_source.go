@@ -73,15 +73,20 @@ func (s journalChunkSource) getCompressed(ctx context.Context, h hash.Hash, _ *S
 func (s journalChunkSource) get(ctx context.Context, h hash.Hash, keeper keeperF, _ *Stats) ([]byte, gcBehavior, error) {
 	defer trace.StartRegion(ctx, "journalChunkSource.get").End()
 
-	cc, err := s.journal.getCompressedChunk(h)
+	cc, pooledBuf, err := s.journal.getCompressedChunkPooled(h)
+	if pooledBuf != nil {
+		defer putCompressedReadBuf(pooledBuf)
+	}
 	if err != nil {
 		return nil, gcBehavior_Continue, err
 	} else if cc.IsEmpty() {
 		return nil, gcBehavior_Continue, nil
 	}
+
 	if keeper != nil && keeper(h) {
 		return nil, gcBehavior_Block, nil
 	}
+
 	ch, err := cc.ToChunk()
 	if err != nil {
 		return nil, gcBehavior_Continue, err

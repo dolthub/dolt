@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"sync"
 	"sync/atomic"
 
 	"github.com/golang/snappy"
@@ -41,6 +42,41 @@ import (
 
 // Do not read more than 128MB at a time.
 const maxReadSize = 128 * 1024 * 1024
+
+const maxPooledCompressedBufSize = 64 * 1024
+
+var compressedReadBufPool = sync.Pool{}
+
+// getCompressedReadBuf returns a byte slice of length |n| for reading a single
+// compressed chunk that will be decompressed immediately and discarded. When
+// |n| <= maxPooledCompressedBufSize, a pooled backing slice is returned along
+// with its pool handle to pass to putCompressedReadBuf.
+func getCompressedReadBuf(n int) ([]byte, *[]byte) {
+	if n > maxPooledCompressedBufSize {
+		return make([]byte, n), nil
+	}
+
+	if v := compressedReadBufPool.Get(); v != nil {
+		bp := v.(*[]byte)
+		if cap(*bp) >= n {
+			return (*bp)[:n], bp
+		}
+		// Grow the pooled backing slice up to maxPooledCompressedBufSize.
+		buf := make([]byte, n)
+		*bp = buf
+		return buf, bp
+	}
+
+	buf := make([]byte, n)
+	return buf, &buf
+}
+
+func putCompressedReadBuf(bp *[]byte) {
+	if bp == nil || cap(*bp) > maxPooledCompressedBufSize {
+		return
+	}
+	compressedReadBufPool.Put(bp)
+}
 
 type ToChunker interface {
 	Hash() hash.Hash
@@ -304,7 +340,10 @@ func (tr tableReader) get(ctx context.Context, h hash.Hash, keeper keeperF, stat
 
 	offset := e.Offset()
 	length := uint64(e.Length())
-	buff := make([]byte, length) // TODO: Avoid this allocation for every get
+	buff, pooledBuf := getCompressedReadBuf(int(length))
+	if pooledBuf != nil {
+		defer putCompressedReadBuf(pooledBuf)
+	}
 
 	n, err := tr.r.ReadAtWithStats(ctx, buff, int64(offset), stats)
 

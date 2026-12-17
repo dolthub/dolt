@@ -250,26 +250,48 @@ func (ns *nodeStore) PurgeCaches() {
 }
 
 func (ns *nodeStore) ReadBytes(ctx context.Context, h hash.Hash) (result []byte, err error) {
+	return ns.ReadBytesInto(ctx, h, nil)
+}
+
+// ReadBytesInto reads the bytes stored at |h|. For single-leaf blobs, it returns
+// a read-only zero-copy subslice of the cached node without touching |buf|. For
+// multi-leaf blobs, it concatenates leaf chunks into |buf| (when non-nil) to
+// avoid allocating a fresh heap slice per value.
+func (ns *nodeStore) ReadBytesInto(ctx context.Context, h hash.Hash, buf *sql.ByteBuffer) (result []byte, err error) {
 	n, err := ns.Read(ctx, h)
 	if err != nil {
 		return nil, err
 	}
 
-	var leaves [][]byte
+	if n.IsLeaf() {
+		v := n.GetValue(0)
+		return v[:len(v):len(v)], nil
+	}
+
+	var leavesBuf [16][]byte
+	leaves := leavesBuf[:0]
 	size := 0
 	err = WalkNodes(ctx, n, ns, func(ctx context.Context, n *Node) error {
 		if n.IsLeaf() {
-			leaves = append(leaves, n.GetValue(0))
-			size += len(n.GetValue(0))
+			v := n.GetValue(0)
+			leaves = append(leaves, v)
+			size += len(v)
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	result = make([]byte, 0, size)
+
+	if buf != nil {
+		result = buf.Reserve(size)
+	} else {
+		result = make([]byte, size)
+	}
+
+	off := 0
 	for _, l := range leaves {
-		result = append(result, l...)
+		off += copy(result[off:], l)
 	}
 	return result, nil
 }
