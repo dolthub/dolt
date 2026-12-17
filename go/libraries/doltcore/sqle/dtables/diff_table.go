@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/dolthub/go-mysql-server/sql"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
+	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/durable"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env/actions/commitwalk"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/expreval"
@@ -502,9 +504,72 @@ type DiffPartition struct {
 	toSch   schema.Schema
 	fromSch schema.Schema
 	ranges  []prolly.Range
+	// rangeSch is the schema whose primary key orders ranges. It is nil when
+	// ranges is nil.
+	rangeSch schema.Schema
+	// suppressWarnings disables unmatched-row warnings for internal callers
+	// such as dolt_column_diff.
+	suppressWarnings bool
+	// rekeyCache optionally caches rekeyed primary indexes across repeated
+	// iterator creations for the same commit pair.
+	rekeyCache *RekeyCache
 }
 
-func NewDiffPartition(to, from *doltdb.Table, toName, fromName string, toDate, fromDate *types.Timestamp, toSch, fromSch schema.Schema, ranges []prolly.Range) *DiffPartition {
+// RekeyCache caches the most recent [diff.RekeyedIndexes] keyed by both sides'
+// row-map and schema hashes so repeated lookups against the same commit pair
+// do not rekey the table on every iterator creation.
+type RekeyCache struct {
+	mu        sync.Mutex
+	key       [4]hash.Hash
+	rekeyed   diff.RekeyedIndexes
+	ok        bool
+	warnedCtx *sql.Context
+}
+
+// Rekey returns cached [diff.RekeyedIndexes] when both row-map and schema
+// hashes match, or computes and caches them via [diff.RekeyPrimaryIndexes].
+// It also reports whether a warning was already emitted for |ctx| on this key.
+func (c *RekeyCache) Rekey(ctx *sql.Context, from, to *doltdb.Table, fromIdx, toIdx durable.Index, fromSch, toSch schema.Schema) (diff.RekeyedIndexes, bool, error) {
+	var key [4]hash.Hash
+	var err error
+	if key[0], err = fromIdx.HashOf(); err != nil {
+		return diff.RekeyedIndexes{}, false, err
+	}
+	if key[1], err = toIdx.HashOf(); err != nil {
+		return diff.RekeyedIndexes{}, false, err
+	}
+	if key[2], err = from.GetSchemaHash(ctx); err != nil {
+		return diff.RekeyedIndexes{}, false, err
+	}
+	if key[3], err = to.GetSchemaHash(ctx); err != nil {
+		return diff.RekeyedIndexes{}, false, err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ok && c.key == key {
+		alreadyWarned := c.warnedCtx == ctx
+		c.warnedCtx = ctx
+		return c.rekeyed, alreadyWarned, nil
+	}
+	rekeyed, err := diff.RekeyPrimaryIndexes(ctx, fromIdx, toIdx, fromSch, toSch)
+	if err != nil {
+		return diff.RekeyedIndexes{}, false, err
+	}
+	c.key, c.rekeyed, c.ok, c.warnedCtx = key, rekeyed, true, ctx
+	return rekeyed, false, nil
+}
+
+// WithRekeyCache attaches a shared [RekeyCache] to |dp|.
+func (dp *DiffPartition) WithRekeyCache(cache *RekeyCache) *DiffPartition {
+	dp.rekeyCache = cache
+	return dp
+}
+
+// NewDiffPartition returns a [sql.Partition] that diffs |to| against |from|.
+// Optional |ranges| narrow the diff to rows whose key, encoded under the
+// primary key of |rangeSch|, falls in a range.
+func NewDiffPartition(to, from *doltdb.Table, toName, fromName string, toDate, fromDate *types.Timestamp, toSch, fromSch schema.Schema, ranges []prolly.Range, rangeSch schema.Schema) *DiffPartition {
 	return &DiffPartition{
 		to:       to,
 		from:     from,
@@ -515,6 +580,7 @@ func NewDiffPartition(to, from *doltdb.Table, toName, fromName string, toDate, f
 		toSch:    toSch,
 		fromSch:  fromSch,
 		ranges:   ranges,
+		rangeSch: rangeSch,
 	}
 }
 
@@ -524,48 +590,63 @@ func (dp DiffPartition) Key() []byte {
 }
 
 func (dp DiffPartition) GetRowIter(ctx *sql.Context) (sql.RowIter, error) {
-	return newProllyDiffIter(ctx, dp, dp.fromSch, dp.toSch, dp.ranges)
+	iter, err := newProllyDiffIter(ctx, dp, dp.fromSch, dp.toSch, dp.ranges)
+	if errors.Is(err, diff.ErrPrimaryKeySetChanged) {
+		if !dp.suppressWarnings {
+			dp.warnUnrekeyable(ctx, err)
+		}
+		return sql.RowsToRowIter(), nil
+	}
+	return iter, err
 }
 
-// isDiffablePartition checks if the commit pair for this partition is "diffable".
-//
-// simpleDiff is returned when [schema.ComparePrimaryKeys] does not return
-// [schema.PrimaryKeysDiffer]. fuzzyDiff is returned when the keys can still be
-// mapped by [schema.MapSchemaBasedOnTagAndName]. Neither is returned when the
-// partition cannot be diffed.
-func (dp *DiffPartition) isDiffablePartition(ctx *sql.Context) (simpleDiff bool, fuzzyDiff bool, err error) {
-	// dp.to is nil when a table has been deleted previously. In this case, we return
-	// false, to stop processing diffs, since that previously deleted table is considered
-	// a logically different table and we don't want to mix the diffs together.
+func (dp DiffPartition) warnUnrekeyable(ctx *sql.Context, rekeyErr error) {
+	if rekeyErr != nil {
+		ctx.Warn(PrimaryKeyChangeWarningCode, "cannot render full diff between commits %s and %s: %s", dp.fromName, dp.toName, rekeyErr.Error())
+		return
+	}
+	ctx.Warn(PrimaryKeyChangeWarningCode, PrimaryKeyChangeWarning, dp.fromName, dp.toName)
+}
+
+// isDiffablePartition reports whether the commit pair in |dp| can be diffed,
+// emitting a warning when the partition cannot be diffed unless warnings are
+// suppressed.
+func (dp *DiffPartition) isDiffablePartition(ctx *sql.Context) (bool, error) {
+	// dp.to is nil when a table has been deleted previously. Stop processing
+	// diffs so an older table with the same name is not mixed in.
 	if dp.to == nil {
-		return false, false, nil
+		if !dp.suppressWarnings {
+			dp.warnUnrekeyable(ctx, nil)
+		}
+		return false, nil
 	}
 
-	// dp.from is nil when the to commit created a new table
+	// dp.from is nil when the to commit created a new table.
 	if dp.from == nil {
-		return true, false, nil
+		return true, nil
 	}
 
 	fromSch, err := dp.from.GetSchema(ctx)
 	if err != nil {
-		return false, false, err
+		return false, err
 	}
 
 	toSch, err := dp.to.GetSchema(ctx)
 	if err != nil {
-		return false, false, err
+		return false, err
 	}
 
-	easyDiff := schema.ComparePrimaryKeys(fromSch, toSch) != schema.PrimaryKeysDiffer
-	if easyDiff {
-		return true, false, nil
+	err = diff.CheckRekeyable(fromSch, toSch)
+	if errors.Is(err, diff.ErrPrimaryKeySetChanged) {
+		if !dp.suppressWarnings {
+			dp.warnUnrekeyable(ctx, err)
+		}
+		return false, nil
 	}
-
-	_, _, err = schema.MapSchemaBasedOnTagAndName(fromSch, toSch)
-	if err == nil {
-		return false, true, nil
+	if err != nil {
+		return false, err
 	}
-	return false, false, nil
+	return true, nil
 }
 
 type partitionSelectFunc func(*sql.Context, DiffPartition) (bool, error)
@@ -640,21 +721,14 @@ func (dpi *diffPartitionIter) Next(ctx *sql.Context) (sql.Partition, error) {
 			next := dpi.buf[0]
 			dpi.buf = dpi.buf[1:]
 
-			simpleDiff, fuzzyDiff, err := next.isDiffablePartition(ctx)
+			isDiffable, err := next.isDiffablePartition(ctx)
 			if err != nil {
 				return nil, err
 			}
 
-			if !simpleDiff && !fuzzyDiff {
-				ctx.Warn(PrimaryKeyChangeWarningCode, PrimaryKeyChangeWarning, next.fromName, next.toName)
+			if !isDiffable {
 				dpi.stopNext = true
 				return nil, io.EOF
-			}
-
-			if !simpleDiff && fuzzyDiff {
-				ctx.Warn(PrimaryKeyChangeWarningCode, PrimaryKeyChangeWarning, next.fromName, next.toName)
-				// TODO(#11140): Halting drops unrelated partitions in sibling branches.
-				dpi.stopNext = true
 			}
 
 			return next, nil
@@ -757,17 +831,13 @@ func (dpi *diffPartitionIter) queue(ctx *sql.Context, fromInfo, toInfo TblInfoAt
 	if toInfo.tblHash == fromInfo.tblHash {
 		return nil
 	}
-	partition := DiffPartition{
-		to:       toInfo.tbl,
-		from:     fromInfo.tbl,
-		toName:   toInfo.name,
-		fromName: fromInfo.name,
-		toDate:   toInfo.date,
-		fromDate: fromInfo.date,
-		fromSch:  dpi.fromSch,
-		toSch:    dpi.toSch,
-		ranges:   dpi.ranges,
-	}
+	partition := *NewDiffPartition(
+		toInfo.tbl, fromInfo.tbl,
+		toInfo.name, fromInfo.name,
+		toInfo.date, fromInfo.date,
+		dpi.toSch, dpi.fromSch,
+		dpi.ranges, dpi.toSch,
+	)
 	selected, err := dpi.selectFunc(ctx, partition)
 	if err != nil || !selected {
 		return err

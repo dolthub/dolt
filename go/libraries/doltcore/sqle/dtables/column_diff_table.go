@@ -536,8 +536,8 @@ func calculateColDelta(ctx *sql.Context, ddb *doltdb.DoltDB, delta *diff.TableDe
 
 	now := time.Now() // accurate commit time returned elsewhere
 	// TODO: schema name?
-	dp := NewDiffPartition(delta.ToTable, delta.FromTable, delta.ToName.Name, delta.FromName.Name, (*dtypes.Timestamp)(&now), (*dtypes.Timestamp)(&now), delta.ToSch, delta.FromSch, nil)
-	ri := NewDiffPartitionRowIter(dp, ddb)
+	dp := NewDiffPartition(delta.ToTable, delta.FromTable, delta.ToName.Name, delta.FromName.Name, (*dtypes.Timestamp)(&now), (*dtypes.Timestamp)(&now), delta.ToSch, delta.FromSch, nil, nil)
+	dp.suppressWarnings = true
 
 	var resultColNames []string
 	var resultDiffTypes []string
@@ -550,6 +550,15 @@ func calculateColDelta(ctx *sql.Context, ddb *doltdb.DoltDB, delta *diff.TableDe
 		resultColNames = append(resultColNames, col)
 		resultDiffTypes = append(resultDiffTypes, diffTypeRemoved)
 	}
+
+	isDiffable, err := dp.isDiffablePartition(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !isDiffable {
+		return resultColNames, resultDiffTypes, nil
+	}
+	ri := NewDiffPartitionRowIter(dp, ddb)
 
 	colNamesSet := make(map[string]struct{})
 	// check each row for diffs in modified columns
