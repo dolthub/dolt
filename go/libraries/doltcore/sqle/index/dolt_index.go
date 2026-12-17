@@ -162,11 +162,15 @@ func DoltDiffIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Tab
 			columns:  keyCols,
 			indexSch: sch,
 			tableSch: sch,
-			unique:   true,
-			comment:  "",
-			vrw:      t.ValueReadWriter(),
-			ns:       t.NodeStore(),
-			keyBld:   keyBld,
+			// A primary key appears once for every commit that changed its row, so the to_pks and from_pks indexes
+			// are not unique. Declaring them unique would also make the planner treat a primary key lookup as a single
+			// row read and prefer it over a commit index lookup, even though a primary key lookup walks every commit
+			// reachable from HEAD.
+			unique:  false,
+			comment: "",
+			vrw:     t.ValueReadWriter(),
+			ns:      t.NodeStore(),
+			keyBld:  keyBld,
 			// only ordered on PK within a diff partition
 			order:                         sql.IndexOrderNone,
 			constrainedToLookupExpression: false,

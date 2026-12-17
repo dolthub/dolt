@@ -21,14 +21,43 @@ import (
 // DoltDiffPlanTests are tests that check our query plans for various operations on the dolt diff system tables
 var DoltDiffPlanTests = []queries.QueryPlanTest{
 	{
-		// See https://github.com/dolthub/dolt/issues/11159
+		// See https://github.com/dolthub/dolt/issues/11159 and https://github.com/dolthub/dolt/issues/12989
+		// Neither the to_commit nor the to_pks index is unique. A to_commit lookup reads only the listed commits, while
+		// a to_pks lookup walks every commit reachable from HEAD, so the planner should use the to_commit index.
 		Query: `select * from dolt_diff_one_pk where to_commit='abc' and to_pk=1`,
-		// A non-unique to_commit index is not a point lookup, so the planner prefers the primary key index.
 		ExpectedPlan: "Filter\n" +
 			" ├─ ((dolt_diff_one_pk.to_commit = 'abc') AND (dolt_diff_one_pk.to_pk = 1))\n" +
 			" └─ IndexedTableAccess(dolt_diff_one_pk)\n" +
-			"     ├─ index: [dolt_diff_one_pk.to_pk]\n" +
-			"     └─ filters: [{[1, 1]}]\n" +
+			"     ├─ index: [dolt_diff_one_pk.to_commit]\n" +
+			"     └─ filters: [{[abc, abc]}]\n" +
+			"",
+	},
+	{
+		// See https://github.com/dolthub/dolt/issues/12989
+		Query: `select * from dolt_diff_one_pk where to_commit in ('abc', 'def', 'ghi', 'jkl', 'mno') and to_pk=1`,
+		ExpectedPlan: "Filter\n" +
+			" ├─ ((dolt_diff_one_pk.to_commit HASH IN ('abc', 'def', 'ghi', 'jkl', 'mno')) AND (dolt_diff_one_pk.to_pk = 1))\n" +
+			" └─ IndexedTableAccess(dolt_diff_one_pk)\n" +
+			"     ├─ index: [dolt_diff_one_pk.to_commit]\n" +
+			"     └─ filters: [{[abc, abc]}, {[def, def]}, {[ghi, ghi]}, {[jkl, jkl]}, {[mno, mno]}]\n" +
+			"",
+	},
+	{
+		Query: `select * from dolt_diff_one_pk where from_commit='abc' and from_pk=1`,
+		ExpectedPlan: "Filter\n" +
+			" ├─ ((dolt_diff_one_pk.from_commit = 'abc') AND (dolt_diff_one_pk.from_pk = 1))\n" +
+			" └─ IndexedTableAccess(dolt_diff_one_pk)\n" +
+			"     ├─ index: [dolt_diff_one_pk.from_commit]\n" +
+			"     └─ filters: [{[abc, abc]}]\n" +
+			"",
+	},
+	{
+		Query: `select * from dolt_diff_one_pk where from_commit in ('abc', 'def') and to_pk=1`,
+		ExpectedPlan: "Filter\n" +
+			" ├─ ((dolt_diff_one_pk.from_commit HASH IN ('abc', 'def')) AND (dolt_diff_one_pk.to_pk = 1))\n" +
+			" └─ IndexedTableAccess(dolt_diff_one_pk)\n" +
+			"     ├─ index: [dolt_diff_one_pk.from_commit]\n" +
+			"     └─ filters: [{[abc, abc]}, {[def, def]}]\n" +
 			"",
 	},
 	{
