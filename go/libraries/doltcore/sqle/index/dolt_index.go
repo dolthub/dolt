@@ -180,7 +180,7 @@ func DoltDiffIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Tab
 
 		// A lookup on the commit column and primary key reads only the listed commits, and only the key ranges within
 		// each, so it is cheaper than a lookup on either the commit or the primary key alone. A commit can change a
-		// primary key's row once per parent, so this index is not unique either.
+		// primary key's row once per parent, so this index is not unique.
 		commitKeyCols := make([]schema.Column, 0, len(keyCols)+1)
 		commitKeyCols = append(commitKeyCols, schema.NewColumn(toFrom+"_commit", schema.DiffCommitTag, types.StringKind, false))
 		commitKeyCols = append(commitKeyCols, keyCols...)
@@ -1652,32 +1652,6 @@ func LookupToPointSelectStr(lookup sql.IndexLookup) ([]string, bool) {
 		selects = append(selects, uk)
 	}
 	return selects, true
-}
-
-// RangeColumnPointStr returns the string key of |rce| and true if |rce| is a
-// closed range over a single string value. |isNull| is true, with ok, if the
-// range's key is NULL, which no commit matches.
-func RangeColumnPointStr(rce sql.MySQLRangeColumnExpr) (key string, isNull bool, ok bool) {
-	lb, ok := rce.LowerBound.(sql.Below)
-	if !ok {
-		return "", false, false
-	}
-	ub, ok := rce.UpperBound.(sql.Above)
-	if !ok {
-		return "", false, false
-	}
-	if lb.Key == nil && ub.Key == nil {
-		return "", true, true
-	}
-	lk, ok := lb.Key.(string)
-	if !ok {
-		return "", false, false
-	}
-	uk, ok := ub.Key.(string)
-	if !ok || uk != lk {
-		return "", false, false
-	}
-	return lk, false, true
 }
 
 // HashesToCommits converts a set of strings into hashes, commits,

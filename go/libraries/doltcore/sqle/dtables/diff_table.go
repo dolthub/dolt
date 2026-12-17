@@ -263,21 +263,30 @@ func (dt *DiffTable) partitionsForCommitPksLookup(ctx *sql.Context, lookup sql.I
 	var commitHashes []string
 	seen := make(map[string]struct{})
 	keyRanges := make([]sql.MySQLRange, 0, len(mysqlRanges))
-	for _, r := range mysqlRanges {
-		if len(r) < 2 {
+	for _, mysqlRange := range mysqlRanges {
+		if len(mysqlRange) < 2 {
 			return nil, fmt.Errorf("failed to parse commit lookup ranges: %s", sql.DebugString(ctx, lookup.Ranges))
 		}
-		if allPoints {
-			if h, isNull, ok := index.RangeColumnPointStr(r[0]); !ok {
+
+		// A range that is not a single commit, including from_commit IS NULL in a shallow clone, reads every commit.
+		commitRange := mysqlRange[0]
+		switch commitRange.Type() {
+		case sql.RangeType_ClosedClosed:
+			lowerKey, isString := sql.GetMySQLRangeCutKey(commitRange.LowerBound).(string)
+			upperKey := sql.GetMySQLRangeCutKey(commitRange.UpperBound)
+			if !isString || lowerKey != upperKey {
 				allPoints = false
-			} else if isNull {
-				continue
-			} else if _, ok := seen[h]; !ok {
-				seen[h] = struct{}{}
-				commitHashes = append(commitHashes, h)
+				break
 			}
+
+			if _, ok := seen[lowerKey]; !ok {
+				seen[lowerKey] = struct{}{}
+				commitHashes = append(commitHashes, lowerKey)
+			}
+		default:
+			allPoints = false
 		}
-		keyRanges = append(keyRanges, r[1:])
+		keyRanges = append(keyRanges, mysqlRange[1:])
 	}
 
 	// Each key range is diffed separately, so overlapping ranges would return a row more than once.
