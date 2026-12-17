@@ -2155,20 +2155,50 @@ tests:
       result:
         columns: ['@@GLOBAL.dolt_cluster_role']
         rows: [['primary']]
-    - query: 'SELECT @@GLOBAL.read_only'
+    - query: 'SELECT @@read_only, @@GLOBAL.read_only'
       result:
-        columns: ['@@GLOBAL.read_only']
-        rows: [['0']]
+        columns: ['@@read_only', '@@GLOBAL.read_only']
+        rows: [['0', '0']]
+    - query: "SHOW GLOBAL VARIABLES LIKE 'read_only'"
+      result:
+        columns: ['Variable_name', 'Value']
+        rows: [['read_only', 'OFF']]
+    - exec: 'SET GLOBAL read_only = 1'
+      error_match: "Variable 'read_only' is a read only variable"
+    - query: 'SELECT @@read_only, @@GLOBAL.read_only'
+      result:
+        columns: ['@@read_only', '@@GLOBAL.read_only']
+        rows: [['0', '0']]
+    - query: "SHOW GLOBAL VARIABLES LIKE 'read_only'"
+      result:
+        columns: ['Variable_name', 'Value']
+        rows: [['read_only', 'OFF']]
   - on: server2
     queries:
     - query: 'SELECT @@GLOBAL.dolt_cluster_role'
       result:
         columns: ['@@GLOBAL.dolt_cluster_role']
         rows: [['standby']]
-    - query: 'SELECT @@GLOBAL.read_only'
+    - query: 'SELECT @@read_only, @@GLOBAL.read_only'
       result:
-        columns: ['@@GLOBAL.read_only']
-        rows: [['1']]
+        columns: ['@@read_only', '@@GLOBAL.read_only']
+        rows: [['1', '1']]
+    - query: "SHOW GLOBAL VARIABLES LIKE 'read_only'"
+      result:
+        columns: ['Variable_name', 'Value']
+        rows: [['read_only', 'ON']]
+    - exec: 'SET GLOBAL read_only = 0'
+      error_match: "Variable 'read_only' is a read only variable"
+    - exec: 'CREATE DATABASE not_created'
+      error_match: 'database server is set to read only mode'
+    - query: 'SELECT @@read_only, @@GLOBAL.read_only'
+      result:
+        columns: ['@@read_only', '@@GLOBAL.read_only']
+        rows: [['1', '1']]
+    - query: "SHOW GLOBAL VARIABLES LIKE 'read_only'"
+      result:
+        columns: ['Variable_name', 'Value']
+        rows: [['read_only', 'ON']]
   - on: server1
     queries:
     - exec: 'USE repo1'
@@ -2180,10 +2210,14 @@ tests:
       result:
         columns: ['@@GLOBAL.dolt_cluster_role']
         rows: [['standby']]
-    - query: 'SELECT @@GLOBAL.read_only'
+    - query: 'SELECT @@read_only, @@GLOBAL.read_only'
       result:
-        columns: ['@@GLOBAL.read_only']
-        rows: [['1']]
+        columns: ['@@read_only', '@@GLOBAL.read_only']
+        rows: [['1', '1']]
+    - query: "SHOW GLOBAL VARIABLES LIKE 'read_only'"
+      result:
+        columns: ['Variable_name', 'Value']
+        rows: [['read_only', 'ON']]
   - on: server2
     queries:
     - exec: "CALL dolt_assume_cluster_role('primary', 2)"
@@ -2194,10 +2228,14 @@ tests:
       result:
         columns: ['@@GLOBAL.dolt_cluster_role']
         rows: [['primary']]
-    - query: 'SELECT @@GLOBAL.read_only'
+    - query: 'SELECT @@read_only, @@GLOBAL.read_only'
       result:
-        columns: ['@@GLOBAL.read_only']
-        rows: [['0']]
+        columns: ['@@read_only', '@@GLOBAL.read_only']
+        rows: [['0', '0']]
+    - query: "SHOW GLOBAL VARIABLES LIKE 'read_only'"
+      result:
+        columns: ['Variable_name', 'Value']
+        rows: [['read_only', 'OFF']]
   - on: server2
     queries:
     - exec: 'USE repo1'
@@ -2212,10 +2250,14 @@ tests:
       result:
         columns: ['@@GLOBAL.dolt_cluster_role']
         rows: [['primary']]
-    - query: 'SELECT @@GLOBAL.read_only'
+    - query: 'SELECT @@read_only, @@GLOBAL.read_only'
       result:
-        columns: ['@@GLOBAL.read_only']
-        rows: [['0']]
+        columns: ['@@read_only', '@@GLOBAL.read_only']
+        rows: [['0', '0']]
+    - query: "SHOW GLOBAL VARIABLES LIKE 'read_only'"
+      result:
+        columns: ['Variable_name', 'Value']
+        rows: [['read_only', 'OFF']]
 # https://github.com/dolthub/dolt/issues/10015
 - name: read_only system variable with behavior config respects cluster role
   multi_repos:
@@ -2268,20 +2310,28 @@ tests:
       result:
         columns: ['@@GLOBAL.dolt_cluster_role']
         rows: [['primary']]
-    - query: 'SELECT @@GLOBAL.read_only'
+    - query: 'SELECT @@read_only, @@GLOBAL.read_only'
       result:
-        columns: ['@@GLOBAL.read_only']
-        rows: [['1']]
+        columns: ['@@read_only', '@@GLOBAL.read_only']
+        rows: [['1', '1']]
+    - query: "SHOW GLOBAL VARIABLES LIKE 'read_only'"
+      result:
+        columns: ['Variable_name', 'Value']
+        rows: [['read_only', 'ON']]
   - on: server2
     queries:
     - query: 'SELECT @@GLOBAL.dolt_cluster_role'
       result:
         columns: ['@@GLOBAL.dolt_cluster_role']
         rows: [['standby']]
-    - query: 'SELECT @@GLOBAL.read_only'
+    - query: 'SELECT @@read_only, @@GLOBAL.read_only'
       result:
-        columns: ['@@GLOBAL.read_only']
-        rows: [['1']]
+        columns: ['@@read_only', '@@GLOBAL.read_only']
+        rows: [['1', '1']]
+    - query: "SHOW GLOBAL VARIABLES LIKE 'read_only'"
+      result:
+        columns: ['Variable_name', 'Value']
+        rows: [['read_only', 'ON']]
   - on: server1
     queries:
     - exec: "CALL dolt_assume_cluster_role('standby', 2)"
@@ -2291,10 +2341,14 @@ tests:
       result:
         columns: ['@@GLOBAL.dolt_cluster_role']
         rows: [['standby']]
-    - query: 'SELECT @@GLOBAL.read_only'
+    - query: 'SELECT @@read_only, @@GLOBAL.read_only'
       result:
-        columns: ['@@GLOBAL.read_only']
-        rows: [['1']]
+        columns: ['@@read_only', '@@GLOBAL.read_only']
+        rows: [['1', '1']]
+    - query: "SHOW GLOBAL VARIABLES LIKE 'read_only'"
+      result:
+        columns: ['Variable_name', 'Value']
+        rows: [['read_only', 'ON']]
   - on: server2
     queries:
     - exec: "CALL dolt_assume_cluster_role('primary', 2)"
@@ -2304,7 +2358,11 @@ tests:
       result:
         columns: ['@@GLOBAL.dolt_cluster_role']
         rows: [['primary']]
-    - query: 'SELECT @@GLOBAL.read_only'
+    - query: 'SELECT @@read_only, @@GLOBAL.read_only'
       result:
-        columns: ['@@GLOBAL.read_only']
-        rows: [['1']]
+        columns: ['@@read_only', '@@GLOBAL.read_only']
+        rows: [['1', '1']]
+    - query: "SHOW GLOBAL VARIABLES LIKE 'read_only'"
+      result:
+        columns: ['Variable_name', 'Value']
+        rows: [['read_only', 'ON']]

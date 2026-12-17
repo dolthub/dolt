@@ -481,3 +481,137 @@ tests:
       result:
         columns: ["contents"]
         rows: [["secret"]]
+- name: "@@read_only reflects --readonly and cannot be set"
+  repos:
+  - name: repo1
+    server:
+      args: ["--readonly", "-P", '{{get_port "repo1"}}']
+      dynamic_port: repo1
+  connections:
+  - on: repo1
+    queries:
+    - query: "select @@read_only, @@GLOBAL.read_only"
+      result:
+        columns: ["@@read_only", "@@GLOBAL.read_only"]
+        rows: [["1", "1"]]
+    - query: "show global variables like 'read_only'"
+      result:
+        columns: ["Variable_name", "Value"]
+        rows: [["read_only", "ON"]]
+    - exec: "set @@GLOBAL.read_only = 0"
+      error_match: "Variable 'read_only' is a read only variable"
+    - exec: "create database not_created"
+      error_match: "read only mode"
+    - query: "select @@read_only, @@GLOBAL.read_only"
+      result:
+        columns: ["@@read_only", "@@GLOBAL.read_only"]
+        rows: [["1", "1"]]
+    - query: "show global variables like 'read_only'"
+      result:
+        columns: ["Variable_name", "Value"]
+        rows: [["read_only", "ON"]]
+- name: "@@read_only reflects behavior.read_only"
+  repos:
+  - name: repo1
+    with_files:
+      - name: "config.yaml"
+        contents: |
+          behavior:
+            read_only: true
+          listener:
+            port: {{get_port "repo1"}}
+    server:
+      args: ["--config", "config.yaml"]
+      dynamic_port: repo1
+  connections:
+  - on: repo1
+    queries:
+    - query: "select @@read_only, @@GLOBAL.read_only"
+      result:
+        columns: ["@@read_only", "@@GLOBAL.read_only"]
+        rows: [["1", "1"]]
+    - query: "show global variables like 'read_only'"
+      result:
+        columns: ["Variable_name", "Value"]
+        rows: [["read_only", "ON"]]
+- name: "@@read_only is 0 on a writable server and cannot be set"
+  repos:
+  - name: repo1
+    server:
+      args: ["-P", '{{get_port "repo1"}}']
+      dynamic_port: repo1
+  connections:
+  - on: repo1
+    queries:
+    - query: "select @@read_only, @@GLOBAL.read_only"
+      result:
+        columns: ["@@read_only", "@@GLOBAL.read_only"]
+        rows: [["0", "0"]]
+    - query: "show global variables like 'read_only'"
+      result:
+        columns: ["Variable_name", "Value"]
+        rows: [["read_only", "OFF"]]
+    - exec: "set @@GLOBAL.read_only = 1"
+      error_match: "Variable 'read_only' is a read only variable"
+    - exec: "set @@PERSIST.read_only = 1"
+      error_match: "Variable 'read_only' is a read only variable"
+    - query: "select @@read_only, @@GLOBAL.read_only"
+      result:
+        columns: ["@@read_only", "@@GLOBAL.read_only"]
+        rows: [["0", "0"]]
+    - query: "show global variables like 'read_only'"
+      result:
+        columns: ["Variable_name", "Value"]
+        rows: [["read_only", "OFF"]]
+    - exec: "create table t (i int primary key)"
+- name: read_only in system_variables is ignored
+  repos:
+  - name: repo1
+    with_files:
+      - name: "config.yaml"
+        contents: |
+          system_variables:
+            read_only: 1
+          listener:
+            port: {{get_port "repo1"}}
+    server:
+      args: ["--config", "config.yaml"]
+      dynamic_port: repo1
+      log_matches:
+      - "ignoring read_only in system_variables; use behavior.read_only"
+  connections:
+  - on: repo1
+    queries:
+    - query: "select @@read_only, @@GLOBAL.read_only"
+      result:
+        columns: ["@@read_only", "@@GLOBAL.read_only"]
+        rows: [["0", "0"]]
+    - query: "show global variables like 'read_only'"
+      result:
+        columns: ["Variable_name", "Value"]
+        rows: [["read_only", "OFF"]]
+    - exec: "create table t (i int primary key)"
+- name: persisted read_only is ignored
+  repos:
+  - name: repo1
+    with_files:
+      - name: ".dolt/config.json"
+        contents: |
+          {"sqlserver.global.read_only":"1"}
+    server:
+      args: ["-P", '{{get_port "repo1"}}']
+      dynamic_port: repo1
+      log_matches:
+      - "ignoring persisted system variable read_only; use behavior.read_only"
+  connections:
+  - on: repo1
+    queries:
+    - query: "select @@read_only, @@GLOBAL.read_only"
+      result:
+        columns: ["@@read_only", "@@GLOBAL.read_only"]
+        rows: [["0", "0"]]
+    - query: "show global variables like 'read_only'"
+      result:
+        columns: ["Variable_name", "Value"]
+        rows: [["read_only", "OFF"]]
+    - exec: "create table t (i int primary key)"
