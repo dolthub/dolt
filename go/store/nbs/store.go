@@ -96,9 +96,9 @@ type CompressedChunkStoreForGC interface {
 
 type NomsBlockStore struct {
 	tables *tableSet
-	// retiring counts table sets swapped out of |tables| whose sources
-	// are not yet closed, because unlocked reads still hold them.
-	retiring sync.WaitGroup
+	// pendingTableSetCloses counts table sets swapped out of |tables| whose
+	// sources are not yet closed, because unlocked reads still hold them.
+	pendingTableSetCloses sync.WaitGroup
 
 	manifest  manifest
 	persister tablePersister
@@ -386,9 +386,9 @@ func (nbs *NomsBlockStore) handleUnlockedRead(ctx context.Context, gcb gcBehavio
 // swapped out of |nbs.tables| under |nbs.mu|. |then|, if non-nil, runs once the
 // sources of |old| are closed, which can be after unlocked reads of it finish.
 func (nbs *NomsBlockStore) retireTables(old *tableSet, then func(error)) {
-	nbs.retiring.Add(1)
+	nbs.pendingTableSetCloses.Add(1)
 	old.retire(func(err error) {
-		defer nbs.retiring.Done()
+		defer nbs.pendingTableSetCloses.Done()
 		if then != nil {
 			then(err)
 		}
@@ -1891,7 +1891,7 @@ func (nbs *NomsBlockStore) Close() error {
 	err = errors.Join(err, nbs.tables.close())
 	// So that Close returns with every source closed, wait for retired
 	// table sets as well, as their last unlocked reads finish.
-	nbs.retiring.Wait()
+	nbs.pendingTableSetCloses.Wait()
 	return err
 }
 
