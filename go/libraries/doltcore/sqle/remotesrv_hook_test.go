@@ -26,6 +26,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/ref"
 	"github.com/dolthub/dolt/go/libraries/doltcore/remotesrv"
+	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/store/datas"
 	"github.com/dolthub/dolt/go/store/hash"
 )
@@ -296,4 +297,62 @@ func TestReplicaWriteFiltersHooks(t *testing.T) {
 		"hook with ExecuteForReplicaWrite()=false must not fire on replica writes")
 	assert.True(t, firedHook.calledFor("refs/heads/main"),
 		"hook with ExecuteForReplicaWrite()=true must fire on replica writes")
+}
+
+// workingSetReplicaRecordingCommitHook fires on working set updates and replica writes, like the auto GC and stats hooks.
+type workingSetReplicaRecordingCommitHook struct {
+	recordingCommitHook
+}
+
+func (h *workingSetReplicaRecordingCommitHook) ExecuteForWorkingSets() bool  { return true }
+func (h *workingSetReplicaRecordingCommitHook) ExecuteForReplicaWrite() bool { return true }
+
+var _ doltdb.CommitHook = (*workingSetReplicaRecordingCommitHook)(nil)
+
+// TestReplicaWriteFiresHooksForWorkingSets verifies that a replica write which
+// only changes a working set fires the hooks that opt in to working sets.
+func TestReplicaWriteFiresHooksForWorkingSets(t *testing.T) {
+	ctx := t.Context()
+	dEnv := CreateTestEnv()
+	defer dEnv.Close()
+
+	ddb := dEnv.DoltDB(ctx)
+	rawDB := doltdb.ExposeDatabaseFromDoltDB(ddb)
+	cs := datas.ChunkStoreFromDatabase(rawDB)
+
+	oldRoot, err := cs.Root(ctx)
+	require.NoError(t, err)
+
+	// Change only the working set.
+	workingRoot, err := dEnv.WorkingRoot(ctx)
+	require.NoError(t, err)
+	workingRoot, err = workingRoot.SetCollation(ctx, schema.Collation_utf8mb4_general_ci)
+	require.NoError(t, err)
+	require.NoError(t, dEnv.UpdateWorkingRoot(ctx, workingRoot))
+
+	newRoot, err := cs.Root(ctx)
+	require.NoError(t, err)
+	require.NotEqual(t, oldRoot, newRoot)
+
+	// Rewind so we can replay via the low-level store path.
+	rewound, err := cs.Commit(ctx, oldRoot, newRoot)
+	require.NoError(t, err)
+	require.True(t, rewound)
+
+	workingSetHook := &workingSetReplicaRecordingCommitHook{}
+	refOnlyHook := &replicaWriteRecordingCommitHook{}
+	ddb.PrependCommitHooks(ctx, workingSetHook, refOnlyHook)
+
+	rss, ok := cs.(remotesrv.RemoteSrvStore)
+	require.True(t, ok)
+
+	store := hooksFiringRemoteSrvStore{RemoteSrvStore: rss, ddb: ddb, replicaWrite: true}
+	committed, err := store.Commit(ctx, newRoot, oldRoot)
+	require.NoError(t, err)
+	require.True(t, committed)
+
+	assert.True(t, workingSetHook.calledFor("workingSets/heads/main"),
+		"hook with ExecuteForWorkingSets()=true must fire for a replicated working set update")
+	assert.Equal(t, 0, refOnlyHook.numCalls(),
+		"hook with ExecuteForWorkingSets()=false must not fire for a working set update")
 }

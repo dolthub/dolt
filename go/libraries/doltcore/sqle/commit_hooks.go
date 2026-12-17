@@ -72,6 +72,8 @@ func (ph *PushOnWriteHook) Execute(ctx context.Context, ds datas.Dataset, srcDb 
 }
 
 func pushDataset(ctx context.Context, destDB, srcDB *doltdb.DoltDB, ds datas.Dataset, tmpDir string) error {
+	defer destDB.BeginUse()()
+
 	addr, ok := ds.MaybeHeadAddr()
 	if !ok {
 		// TODO: fix up hack usage.
@@ -435,12 +437,14 @@ func getDestinationDb(ctx context.Context, dEnv *env.DoltEnv, remoteName string)
 
 // openRemoteDB opens |r| without the singleton cache, so the caller owns the returned DB and must close it. Unlike
 // [env.Remote.GetRemoteDBWithoutCaching], it keeps the remote chunk cache, which a long-lived holder benefits from.
+// Operations on the returned DB must be bracketed with [doltdb.DoltDB.BeginUse].
 func openRemoteDB(ctx context.Context, r env.Remote, dialer dbfactory.GRPCDialProvider) (*doltdb.DoltDB, error) {
 	params, err := r.DBFactoryParams(dialer)
 	if err != nil {
 		return nil, err
 	}
 	params[dbfactory.DisableSingletonCacheParam] = "true"
+	params[dbfactory.LongLivedHandleParam] = "true"
 	return doltdb.LoadDoltDBWithParams(ctx, types.Format_DOLT, r.Url, filesys.LocalFS, params)
 }
 

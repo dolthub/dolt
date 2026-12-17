@@ -1364,6 +1364,16 @@ func TestStoredProcedures(t *testing.T) {
 	RunStoredProceduresTest(t, h)
 }
 
+func TestStoredFunctions(t *testing.T) {
+	h := newDoltEnginetestHarness(t)
+	RunStoredFunctionsTest(t, h)
+}
+
+func TestDoltUserFunctions(t *testing.T) {
+	h := newDoltEnginetestHarness(t)
+	RunDoltUserFunctionsTest(t, h)
+}
+
 func TestDoltStoredProcedures(t *testing.T) {
 	h := newDoltEnginetestHarness(t)
 	RunDoltStoredProceduresTest(t, h)

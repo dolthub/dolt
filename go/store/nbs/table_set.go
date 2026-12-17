@@ -54,8 +54,27 @@ const concurrentCompactions = 5
 const maxConcurrentTableOpens = 64
 
 func newTableSet(p tablePersister, q MemoryQuotaProvider) *tableSet {
-	var cnt int32 = 1
-	return &tableSet{p: p, q: q, rl: make(chan struct{}, concurrentCompactions), cnt: &cnt, closeCh: make(chan struct{})}
+	return &tableSet{p: p, q: q, rl: make(chan struct{}, concurrentCompactions), refs: newTableSetRefs()}
+}
+
+// tableSetRefs counts references to the sources of a tableSet and of the sets
+// append and flatten derive from it, which share those sources. The owner of
+// the set, usually nbs.tables, holds one reference and each unlocked read holds
+// one.
+type tableSetRefs struct {
+	cnt atomic.Int32
+	// Written by retire before it drops the owner's reference.
+	closing *tableSet
+	then    func(error)
+	// Written before |done| is closed.
+	err  error
+	done chan struct{}
+}
+
+func newTableSetRefs() *tableSetRefs {
+	r := &tableSetRefs{done: make(chan struct{})}
+	r.cnt.Store(1)
+	return r
 }
 
 // tableSet is an immutable set of persistable chunkSources.
@@ -65,8 +84,7 @@ type tableSet struct {
 	q               MemoryQuotaProvider
 	rl              chan struct{}
 
-	cnt     *int32
-	closeCh chan struct{}
+	refs *tableSetRefs
 }
 
 func (ts *tableSet) has(h hash.Hash, keeper keeperF) (bool, gcBehavior, error) {
@@ -287,26 +305,50 @@ func (ts *tableSet) physicalLen() (uint64, error) {
 	return lenNovel + lenUp, nil
 }
 
-func (ts *tableSet) close() (err error) {
+// retire drops the owner's reference to |ts|. Its sources are closed, and then
+// |then| is called with the result if it is non-nil, by whichever release drops
+// the last reference: this one, or that of an unlocked read still using |ts|.
+// retire does not wait for such reads, which can run for a long time; callers
+// which need the sources closed use wait, without holding nbs.mu.
+func (ts *tableSet) retire(then func(error)) {
+	ts.refs.closing = ts
+	ts.refs.then = then
 	ts.release()
-	<-ts.closeCh
-	for _, t := range ts.novel {
-		err = errors.Join(err, t.close())
-	}
-	for _, t := range ts.upstream {
-		err = errors.Join(err, t.close())
-	}
-	return
+}
+
+// wait blocks until the sources of a retired |ts| are closed.
+func (ts *tableSet) wait() error {
+	<-ts.refs.done
+	return ts.refs.err
+}
+
+// close retires |ts| and waits for its sources to be closed.
+func (ts *tableSet) close() error {
+	ts.retire(nil)
+	return ts.wait()
 }
 
 func (ts *tableSet) acquire() {
-	atomic.AddInt32(ts.cnt, 1)
+	ts.refs.cnt.Add(1)
 }
 
 func (ts *tableSet) release() {
-	if new := atomic.AddInt32(ts.cnt, -1); new == 0 {
-		close(ts.closeCh)
+	r := ts.refs
+	if r.cnt.Add(-1) != 0 {
+		return
 	}
+	var err error
+	for _, t := range r.closing.novel {
+		err = errors.Join(err, t.close())
+	}
+	for _, t := range r.closing.upstream {
+		err = errors.Join(err, t.close())
+	}
+	r.err = err
+	if r.then != nil {
+		r.then(err)
+	}
+	close(r.done)
 }
 
 // Size returns the number of tables in this tableSet.
@@ -352,9 +394,8 @@ func (ts *tableSet) append(ctx context.Context, fatalBehavior dherrors.FatalBeha
 		q:        ts.q,
 		rl:       ts.rl,
 		// The tableset we return takes ownership of the existing
-		// chunk sources. We share the reference count and closeCh.
-		cnt:     ts.cnt,
-		closeCh: ts.closeCh,
+		// chunk sources. We share their reference count.
+		refs: ts.refs,
 	}
 	newTs.novel[cs.hash()] = cs
 	return newTs, gcBehavior_Continue, nil
@@ -369,9 +410,8 @@ func (ts *tableSet) flatten(ctx context.Context) (*tableSet, error) {
 		q:        ts.q,
 		rl:       ts.rl,
 		// We take ownership of the chunk sources here,
-		// and so inherit/share the cnt and closeCh.
-		cnt:     ts.cnt,
-		closeCh: ts.closeCh,
+		// and so share their reference count.
+		refs: ts.refs,
 	}
 
 	for _, src := range ts.novel {
@@ -595,15 +635,13 @@ func (ts *tableSet) rebase(ctx context.Context, specs []tableSpec, srcs chunkSou
 		return nil, err
 	}
 
-	var cnt int32 = 1
 	return &tableSet{
 		novel:    novel,
 		upstream: upstream,
 		p:        ts.p,
 		q:        ts.q,
 		rl:       ts.rl,
-		cnt:      &cnt,
-		closeCh:  make(chan struct{}),
+		refs:     newTableSetRefs(),
 	}, nil
 }
 

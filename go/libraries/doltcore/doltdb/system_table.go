@@ -98,7 +98,9 @@ func IsReadOnlySystemTable(name TableName) bool {
 // IsNonAlterableSystemTable returns whether the table name given is a system table that cannot be dropped or altered
 // by the user.
 func IsNonAlterableSystemTable(name TableName) bool {
-	return (IsReadOnlySystemTable(name) && !IsFullTextTable(name.Name)) || strings.EqualFold(name.Name, SchemasTableName)
+	return (IsReadOnlySystemTable(name) && !IsFullTextTable(name.Name)) ||
+		strings.EqualFold(name.Name, SchemasTableName) ||
+		strings.EqualFold(name.Name, UserFunctionsTableName)
 }
 
 // GetNonSystemTableNames gets non-system table names
@@ -123,6 +125,7 @@ var getWriteableSystemTables = func() []string {
 		DoltQueryCatalogTableName,
 		SchemasTableName,
 		ProceduresTableName,
+		UserFunctionsTableName,
 		IgnoreTableName,
 		GetRebaseTableName(),
 		GetQueryCatalogTableName(),
@@ -670,6 +673,21 @@ const (
 	// ProceduresTableSqlModeCol is the name of the column that stores the SQL_MODE string used when this fragment
 	// was originally defined. Mode settings, such as ANSI_QUOTES, are needed to correctly parse the fragment.
 	ProceduresTableSqlModeCol = "sql_mode"
+)
+
+const (
+	// UserFunctionsTableName is the name of the dolt user-defined stored functions table.
+	UserFunctionsTableName = "dolt_user_functions"
+	// UserFunctionsTableNameCol is the name of the stored function (always lowercased).
+	UserFunctionsTableNameCol = "name"
+	// UserFunctionsTableCreateStmtCol is the CREATE FUNCTION statement for this stored function.
+	UserFunctionsTableCreateStmtCol = "create_stmt"
+	// UserFunctionsTableCreatedAtCol is the time that the stored function was created at, in UTC.
+	UserFunctionsTableCreatedAtCol = "created_at"
+	// UserFunctionsTableModifiedAtCol is the time that the stored function was last modified, in UTC.
+	UserFunctionsTableModifiedAtCol = "modified_at"
+	// UserFunctionsTableSqlModeCol is the SQL_MODE string used when this function was defined.
+	UserFunctionsTableSqlModeCol = "sql_mode"
 )
 
 const (

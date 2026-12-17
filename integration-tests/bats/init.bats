@@ -174,6 +174,29 @@ teardown() {
   [ "$status" -eq 1 ]
 }
 
+@test "init: rejects nonempty tmp in a symlinked .dolt directory" {
+  mkdir -p target/tmp
+  echo original > target/tmp/testfile
+  ln -s target .dolt && [ -L .dolt ] || skip "directory symlinks unavailable"
+
+  run dolt init --name tester --email tester@example.com
+  [ "$status" -eq 1 ]
+  [[ "$output" == *".dolt directory already exists"* ]] || false
+  [ "$(cat target/tmp/testfile)" = original ]
+}
+
+@test "init: failed init removes only newly created local temp directories" {
+  export DOLT_FORCE_LOCAL_TEMP_FILES=1
+  for existing in . .dolt .dolt/tmp; do
+    mkdir -p "$existing"
+    run dolt init --name tester --email tester@example.com -b bad..branch
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Invalid dataset ID"* ]] || false
+    [ -d "$existing" ]
+    [ -z "$(ls -A "$existing")" ]
+  done
+}
+
 @test "init: running init with invalid argument or option fails" {
   set_dolt_user "baz", "baz@bash.com"
 

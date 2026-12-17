@@ -174,6 +174,35 @@ func (m *failingFakeS3) UploadPart(ctx context.Context, input *s3.UploadPartInpu
 	return nil, mockAWSError("MalformedXML")
 }
 
+func TestAWSTablePersisterUploadPartSize(t *testing.T) {
+	const gib = uint64(1) << 30
+	tests := []struct {
+		name string
+		sz   uint64
+		want int64
+	}{
+		{"unknown size", 0, minS3PartSize},
+		{"small file", 15 << 20, minS3PartSize},
+		{"largest file that fits the target", minS3PartSize * maxS3Parts, minS3PartSize},
+		{"one byte over the target limit", minS3PartSize*maxS3Parts + 1, minS3PartSize + 1},
+		{"50GiB", 50 * gib, 5368710},
+		{"1TiB", 1024 * gib, 109951163},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := uploadPartSize(defaultS3PartSize, tt.sz)
+			assert.Equal(t, tt.want, got)
+			if tt.sz > 0 {
+				parts := tt.sz / uint64(got)
+				if tt.sz%uint64(got) > 0 {
+					parts++
+				}
+				assert.LessOrEqual(t, parts, uint64(maxS3Parts))
+			}
+		})
+	}
+}
+
 func TestAWSTablePersisterDividePlan(t *testing.T) {
 	assert := assert.New(t)
 	minPartSize, maxPartSize := uint64(16), uint64(32)

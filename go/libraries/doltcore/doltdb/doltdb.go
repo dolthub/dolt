@@ -357,6 +357,22 @@ func (ddb *DoltDB) Close() error {
 	return errors.Join(ddb.db.Close(), hooksErr)
 }
 
+// BeginUse marks the start of an operation on a DoltDB opened with
+// [dbfactory.LongLivedHandleParam]. The caller must call |end| when the operation is over. It
+// does nothing for any other DoltDB.
+func (ddb *DoltDB) BeginUse() (end func()) {
+	handle, ok := ddb.db.Database.(dbfactory.LongLivedHandle)
+	if !ok {
+		return func() {}
+	}
+	endUse := handle.BeginUse()
+	return func() {
+		if err := endUse(); err != nil {
+			logrus.Warnf("failed to remove temporary files of remote database: %v", err)
+		}
+	}
+}
+
 func (ddb *DoltDB) Teardown(ctx context.Context) error {
 	return datas.ChunkStoreFromDatabase(ddb.db).Teardown(ctx)
 }
