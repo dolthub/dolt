@@ -35,6 +35,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
 	"github.com/dolthub/dolt/go/libraries/doltcore/mvdata"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
+	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/sqlfmt"
 	"github.com/dolthub/dolt/go/libraries/doltcore/table"
 	"github.com/dolthub/dolt/go/libraries/doltcore/table/editor"
 	"github.com/dolthub/dolt/go/libraries/doltcore/table/untyped/sqlexport"
@@ -128,15 +129,25 @@ func (cmd DumpCmd) Exec(ctx context.Context, commandStr string, args []string, d
 	if err != nil {
 		return HandleVErrAndExitCode(errhand.BuildDError("error: failed to get tables").AddCause(err).Build(), usage)
 	}
-	if len(tblNames) == 0 {
-		cli.Println("No tables to export.")
-		return 0
-	}
 
 	force := apr.Contains(forceParam)
 	schemaOnly := apr.Contains(schemaOnlyFlag)
 	resFormat, _ := apr.GetValue(FormatFlag)
 	resFormat = strings.TrimPrefix(resFormat, ".")
+
+	if len(tblNames) == 0 {
+		hasSchemaElems := false
+		if resFormat == emptyFileExt || resFormat == sqlFileExt {
+			hasSchemaElems, err = hasDumpableSchemaElements(ctx, root)
+			if err != nil {
+				return HandleVErrAndExitCode(errhand.BuildDError("error: failed to check schema elements").AddCause(err).Build(), usage)
+			}
+		}
+		if !hasSchemaElems {
+			cli.Println("No tables to export.")
+			return 0
+		}
+	}
 
 	outputFileOrDirName, vErr := validateDumpArgs(apr)
 	if vErr != nil {
@@ -225,6 +236,11 @@ func dumpSchemaElements(ctx *sql.Context, eng *engine.SqlEngine, root doltdb.Roo
 		return errhand.VerboseErrorFromError(err)
 	}
 
+	err = dumpUserFunctions(ctx, eng, root, writer)
+	if err != nil {
+		return errhand.VerboseErrorFromError(err)
+	}
+
 	err = dumpViews(ctx, eng, root, writer)
 	if err != nil {
 		return errhand.VerboseErrorFromError(err)
@@ -248,20 +264,45 @@ func dumpSchemaElements(ctx *sql.Context, eng *engine.SqlEngine, root doltdb.Roo
 	return nil
 }
 
-// writeWithDelimiter writes |stmt| under a custom delimiter, so that semicolons in a BEGIN ... END body do not split
-// it when the dump is loaded. The delimiter is |base|, suffixed as needed so that it does not appear anywhere in
-// |stmt|, compared case-insensitively.
-func writeWithDelimiter(writer io.Writer, base, stmt string) error {
-	upper := strings.ToUpper(stmt)
-	delim := base
-	for i := 1; strings.Contains(upper, delim); i++ {
-		delim = fmt.Sprintf("%s_%d", base, i)
+func hasDumpableSchemaElements(ctx context.Context, root doltdb.RootValue) (bool, error) {
+	for _, sysTbl := range []string{
+		doltdb.UserFunctionsTableName,
+		doltdb.SchemasTableName,
+		doltdb.ProceduresTableName,
+	} {
+		tbl, _, ok, err := doltdb.GetTableInsensitive(ctx, root, doltdb.TableName{Name: sysTbl})
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			continue
+		}
+
+		rows, err := tbl.GetRowData(ctx)
+		if err != nil {
+			return false, err
+		}
+
+		empty, err := rows.Empty()
+		if err != nil {
+			return false, err
+		}
+		if !empty {
+			return true, nil
+		}
 	}
-	return iohelp.WriteLine(writer, fmt.Sprintf("delimiter %s\n%s;\n%s\ndelimiter ;", delim, stmt, delim))
+
+	return false, nil
 }
 
-func dumpProcedures(sqlCtx *sql.Context, engine *engine.SqlEngine, root doltdb.RootValue, writer io.WriteCloser) (rerr error) {
-	_, _, ok, err := doltdb.GetTableInsensitive(sqlCtx, root, doltdb.TableName{Name: doltdb.ProceduresTableName})
+// writeWithDelimiter writes |stmt| under a custom delimiter, so that semicolons in a BEGIN ... END body do not split
+// it when the dump is loaded.
+func writeWithDelimiter(writer io.Writer, base, stmt string) error {
+	return sqlfmt.WriteRoutineWithDelimiter(writer, base, stmt)
+}
+
+func dumpProcedures(ctx *sql.Context, engine *engine.SqlEngine, root doltdb.RootValue, writer io.WriteCloser) (rerr error) {
+	_, _, ok, err := doltdb.GetTableInsensitive(ctx, root, doltdb.TableName{Name: doltdb.ProceduresTableName})
 	if err != nil {
 		return err
 	}
@@ -270,7 +311,7 @@ func dumpProcedures(sqlCtx *sql.Context, engine *engine.SqlEngine, root doltdb.R
 		return nil
 	}
 
-	sch, iter, _, err := engine.Query(sqlCtx, "select * from "+doltdb.ProceduresTableName)
+	sch, iter, _, err := engine.Query(ctx, "select * from "+doltdb.ProceduresTableName)
 	if err != nil {
 		return err
 	}
@@ -279,15 +320,15 @@ func dumpProcedures(sqlCtx *sql.Context, engine *engine.SqlEngine, root doltdb.R
 	// Note: 'sql_mode' column of `dolt_procedures` table is not present in databases that were created before this column got added
 	sqlModeIdx := sch.IndexOfColName(doltdb.ProceduresTableSqlModeCol)
 
-	defer func(iter sql.RowIter, context *sql.Context) {
-		err := iter.Close(context)
+	defer func(iter sql.RowIter, ctx *sql.Context) {
+		err := iter.Close(ctx)
 		if rerr == nil && err != nil {
 			rerr = err
 		}
-	}(iter, sqlCtx)
+	}(iter, ctx)
 
 	for {
-		row, err := iter.Next(sqlCtx)
+		row, err := iter.Next(ctx)
 		if err == io.EOF {
 			break
 		} else if err != nil {
@@ -296,7 +337,7 @@ func dumpProcedures(sqlCtx *sql.Context, engine *engine.SqlEngine, root doltdb.R
 
 		sqlMode := ""
 		if sqlModeIdx >= 0 {
-			s, ok, err := sql.Unwrap[string](sqlCtx, row[sqlModeIdx])
+			s, ok, err := sql.Unwrap[string](ctx, row[sqlModeIdx])
 			if err != nil {
 				return err
 			}
@@ -305,7 +346,7 @@ func dumpProcedures(sqlCtx *sql.Context, engine *engine.SqlEngine, root doltdb.R
 			}
 		}
 
-		modeChanged, err := changeSqlMode(sqlCtx, writer, sqlMode)
+		modeChanged, err := changeSqlMode(ctx, writer, sqlMode)
 		if err != nil {
 			return err
 		}
@@ -319,6 +360,62 @@ func dumpProcedures(sqlCtx *sql.Context, engine *engine.SqlEngine, root doltdb.R
 			if err := resetSqlMode(writer); err != nil {
 				return err
 			}
+		}
+	}
+
+	return nil
+}
+
+func dumpUserFunctions(ctx *sql.Context, engine *engine.SqlEngine, root doltdb.RootValue, writer io.WriteCloser) (rerr error) {
+	_, _, ok, err := doltdb.GetTableInsensitive(ctx, root, doltdb.TableName{Name: doltdb.UserFunctionsTableName})
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+
+	sch, iter, _, err := engine.Query(ctx, "select * from "+doltdb.UserFunctionsTableName)
+	if err != nil {
+		return err
+	}
+
+	stmtColIdx := sch.IndexOfColName(doltdb.UserFunctionsTableCreateStmtCol)
+	sqlModeIdx := sch.IndexOfColName(doltdb.UserFunctionsTableSqlModeCol)
+
+	defer func(iter sql.RowIter, ctx *sql.Context) {
+		err := iter.Close(ctx)
+		if rerr == nil && err != nil {
+			rerr = err
+		}
+	}(iter, ctx)
+
+	for {
+		row, err := iter.Next(ctx)
+		if err == io.EOF {
+			break
+		} else if err != nil {
+			return err
+		}
+
+		sqlMode := ""
+		if sqlModeIdx >= 0 {
+			s, ok, err := sql.Unwrap[string](ctx, row[sqlModeIdx])
+			if err != nil {
+				return err
+			}
+			if ok {
+				sqlMode = s
+			}
+		}
+
+		stmtVal, err := sql.UnwrapAny(ctx, row[stmtColIdx])
+		if err != nil {
+			return err
+		}
+
+		if err := sqlfmt.WriteFormattedUserFunction(ctx, writer, fmt.Sprintf("%s", stmtVal), sqlMode); err != nil {
+			return err
 		}
 	}
 
@@ -513,41 +610,11 @@ func dumpViews(ctx *sql.Context, engine *engine.SqlEngine, root doltdb.RootValue
 // SQL_MODE (the default, global @@SQL_MODE), then no statements are written to |writer|. The boolean return code
 // indicates if any statements were written.
 func changeSqlMode(ctx *sql.Context, writer io.WriteCloser, newSqlMode string) (bool, error) {
-	if newSqlMode == "" {
-		return false, nil
-	}
-
-	variable, err := ctx.Session.GetSessionVariable(ctx, "SQL_MODE")
-	if err != nil {
-		return false, err
-	}
-	currentSqlMode, ok := variable.(string)
-	if !ok {
-		return false, fmt.Errorf("unable to read @@SQL_MODE system variable from value '%v'", currentSqlMode)
-	}
-
-	if currentSqlMode == newSqlMode {
-		return false, nil
-	}
-
-	err = iohelp.WriteLine(writer, "SET @previousSqlMode=@@SQL_MODE;")
-	if err != nil {
-		return false, err
-	}
-
-	err = iohelp.WriteLine(writer, fmt.Sprintf("SET @@SQL_MODE='%s';", newSqlMode))
-	if err != nil {
-		return false, err
-	}
-
-	return true, nil
+	return sqlfmt.WriteSqlModeChange(ctx, writer, newSqlMode)
 }
 
-// resetSqlMode outputs a SQL statement to |writer| to reset @@SQL_MODE back to the previous value stored
-// by the last call to changeSqlMode. This function should only be called after changeSqlMode, otherwise the
-// @previousSqlMode variable will not be set correctly.
 func resetSqlMode(writer io.WriteCloser) error {
-	return iohelp.WriteLine(writer, "SET @@SQL_MODE=@previousSqlMode;")
+	return sqlfmt.WriteSqlModeReset(writer)
 }
 
 type dumpOptions struct {

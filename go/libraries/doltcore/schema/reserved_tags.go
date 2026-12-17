@@ -235,3 +235,12 @@ const (
 	// WorkflowSavedQueryStepExpectedRowColumnResultsUpdatedAtTag is the name of the tag on the updated at column on the workflow saved query step expected row column results table
 	WorkflowSavedQueryStepExpectedRowColumnResultsUpdatedAtTag
 )
+
+// Tags for the dolt_user_functions table
+const (
+	DoltUserFunctionsNameTag = iota + SystemTableReservedMin + uint64(10000)
+	DoltUserFunctionsCreateStmtTag
+	DoltUserFunctionsCreatedAtTag
+	DoltUserFunctionsModifiedAtTag
+	DoltUserFunctionsSqlModeTag
+)

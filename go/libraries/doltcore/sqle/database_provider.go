@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/go-mysql-server/sql/procedures"
 
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
 	"github.com/dolthub/dolt/go/libraries/doltcore/branch_control"
@@ -1847,13 +1848,27 @@ func (p *DoltDatabaseProvider) SessionDatabase(ctx *sql.Context, name string) (d
 	return wrapForStandby(db, standby), true, nil
 }
 
-// Function implements the FunctionProvider interface
-func (p *DoltDatabaseProvider) Function(_ *sql.Context, schema, name string) (sql.Function, bool) {
+// BuiltinFunction returns a Dolt built-in function (e.g. dolt_version, dolt_hashof) for unqualified calls.
+func (p *DoltDatabaseProvider) BuiltinFunction(schema, name string) (sql.Function, bool) {
+	if schema != "" {
+		return nil, false
+	}
 	fn, ok := p.functions[strings.ToLower(name)]
 	if !ok {
 		return nil, false
 	}
 	return fn, true
+}
+
+// Function implements the sql.FunctionProvider interface.
+func (p *DoltDatabaseProvider) Function(ctx *sql.Context, schema, name string) (sql.Function, bool) {
+	if fn, ok := p.BuiltinFunction(schema, name); ok {
+		return fn, true
+	}
+	if p.overrides.Builder.FunctionProvider != nil {
+		return nil, false
+	}
+	return procedures.ResolveStoredFunction(ctx, p, schema, name)
 }
 
 func (p *DoltDatabaseProvider) Register(d sql.ExternalStoredProcedureDetails) {
