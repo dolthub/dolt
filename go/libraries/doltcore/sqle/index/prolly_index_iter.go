@@ -359,6 +359,9 @@ func (p prollyCoveringIndexIter) Close(*sql.Context) error {
 }
 
 func columnIdMapping(tableSchema schema.Schema, projections []uint64, columnIds sql.ColSet) []sql.ColumnId {
+	if columnIds.Empty() {
+		return nil
+	}
 	result := make([]sql.ColumnId, len(projections))
 	columnId, _ := columnIds.Next(1)
 	for _, tableColumn := range tableSchema.GetAllCols().GetColumns() {
