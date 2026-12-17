@@ -104,24 +104,8 @@ func NewFileFlusher(fs filesys.Filesys, userHomeDir string, doltDir string, emit
 	return &FileFlusher{emitter: emitter, fbp: fbp}
 }
 
-// ClearEventsDir deletes pending event files and stale temp files in the events data
-// directory under lock without sending them. It is a no-op if the directory does not exist.
-func ClearEventsDir(fsys filesys.Filesys, userHomeDir string, doltDir string) error {
-	ed := newEventsDataDir(fsys, userHomeDir, doltDir)
-	if exists, _ := fsys.Exists(ed.getPath()); !exists {
-		return nil
-	}
-
-	flusher := NewFileFlusher(fsys, userHomeDir, doltDir, NullEmitter{})
-	return flusher.Clear()
-}
-
-// Clear deletes all pending event files and stale temp files under lock without sending them.
-func (f FileFlusher) Clear() error {
-	fsys := f.fbp.GetFileSys()
-	dirPath := f.fbp.GetEventsDirPath()
-
-	fsLock := filesys.CreateFilesysLock(fsys, f.fbp.LockPath)
+func withLock(fsys filesys.Filesys, lockPath string, fn func() error) error {
+	fsLock := filesys.CreateFilesysLock(fsys, lockPath)
 	isUnlocked, err := fsLock.TryLock()
 	if err != nil {
 		if errors.Is(err, filelocks.ErrLocked) {
@@ -136,29 +120,60 @@ func (f FileFlusher) Clear() error {
 		_ = fsLock.Unlock()
 	}()
 
-	now := EventNowFunc()
-	staleTempAge := f.getStaleTempAge()
+	return fn()
+}
 
-	iterErr := fsys.Iter(dirPath, false, func(path string, size int64, isDir bool) (stop bool) {
-		if isDir || filepath.Base(path) == doltLockFile {
-			return false
-		}
-		if isTempEventFile(path) {
-			if modTime, exists := fsys.LastModified(path); exists && now.Sub(modTime) > staleTempAge {
-				_ = fsys.DeleteFile(path)
-			}
-			return false
-		}
-		if isEventDataFile(path) {
-			_ = fsys.DeleteFile(path)
-		}
-		return false
-	})
-
-	if errors.Is(iterErr, fs.ErrNotExist) {
+// ClearEventsDir deletes all pending event files and stale temp files under lock
+// without sending them. It is a no-op if the events directory does not exist.
+func ClearEventsDir(fsys filesys.Filesys, userHomeDir string, doltDir string) error {
+	ed := newEventsDataDir(fsys, userHomeDir, doltDir)
+	if exists, _ := fsys.Exists(ed.getPath()); !exists {
 		return nil
 	}
-	return iterErr
+
+	return NewFileFlusher(fsys, userHomeDir, doltDir, NullEmitter{}).Clear()
+}
+
+// PruneEventsDir enforces size, count, and age limits on the events directory under
+// lock without sending events. It is a no-op if the events directory does not exist.
+func PruneEventsDir(fsys filesys.Filesys, userHomeDir string, doltDir string) error {
+	ed := newEventsDataDir(fsys, userHomeDir, doltDir)
+	if exists, _ := fsys.Exists(ed.getPath()); !exists {
+		return nil
+	}
+
+	return NewFileFlusher(fsys, userHomeDir, doltDir, NullEmitter{}).Prune()
+}
+
+// Clear deletes all pending event files and stale temp files under lock without sending them.
+func (f FileFlusher) Clear() error {
+	fsys := f.fbp.GetFileSys()
+	dirPath := f.fbp.GetEventsDirPath()
+
+	return withLock(fsys, f.fbp.LockPath, func() error {
+		files, iterErr := f.collectAndPruneEventFiles(fsys, dirPath, false)
+		for _, info := range files {
+			_ = fsys.DeleteFile(info.path)
+		}
+		if errors.Is(iterErr, fs.ErrNotExist) {
+			return nil
+		}
+		return iterErr
+	})
+}
+
+// Prune enforces size, count, and age limits under lock without sending events.
+func (f FileFlusher) Prune() error {
+	fsys := f.fbp.GetFileSys()
+	dirPath := f.fbp.GetEventsDirPath()
+
+	return withLock(fsys, f.fbp.LockPath, func() error {
+		_, iterErr := f.collectAndPruneEventFiles(fsys, dirPath, true)
+		if errors.Is(iterErr, fs.ErrNotExist) {
+			return nil
+		}
+		return iterErr
+	})
 }
 
 func (f FileFlusher) Flush(ctx context.Context) error {
@@ -310,51 +325,36 @@ func (f FileFlusher) collectAndPruneEventFiles(fsys filesys.Filesys, dirPath str
 // lockAndFlush locks lockPath, prunes oversized and stale temp files, flushes pending
 // event files to the emitter, and enforces retention limits if flushing fails.
 func (f FileFlusher) lockAndFlush(ctx context.Context, fsys filesys.Filesys, dirPath string, lockPath string) error {
-	fsLock := filesys.CreateFilesysLock(fsys, lockPath)
+	return withLock(fsys, lockPath, func() error {
+		files, iterErr := f.collectAndPruneEventFiles(fsys, dirPath, false)
 
-	isUnlocked, err := fsLock.TryLock()
-	if err != nil {
-		if errors.Is(err, filelocks.ErrLocked) {
-			return ErrFileLocked
-		}
-		return err
-	}
-
-	if !isUnlocked {
-		return nil
-	}
-	defer func() {
-		_ = fsLock.Unlock()
-	}()
-
-	files, iterErr := f.collectAndPruneEventFiles(fsys, dirPath, false)
-
-	var returnErr error
-	for _, info := range files {
-		if err := f.flush(ctx, info.path); err != nil {
-			if errors.Is(err, errInvalidFile) {
-				continue
-			} else if _, isPathError := err.(*fs.PathError); isPathError {
-				// The lock file on windows has this issue, skip this file
-				// We can't use errors.Is because fs.PathError doesn't implement Is
-				continue
-			} else if isPermanentEmitterError(err) {
-				_ = fsys.DeleteFile(info.path)
-				continue
+		var returnErr error
+		for _, info := range files {
+			if err := f.flush(ctx, info.path); err != nil {
+				if errors.Is(err, errInvalidFile) {
+					continue
+				} else if _, isPathError := err.(*fs.PathError); isPathError {
+					// The lock file on windows has this issue, skip this file
+					// We can't use errors.Is because fs.PathError doesn't implement Is
+					continue
+				} else if isPermanentEmitterError(err) {
+					_ = fsys.DeleteFile(info.path)
+					continue
+				}
+				returnErr = err
+				break
 			}
-			returnErr = err
-			break
 		}
-	}
 
-	if returnErr != nil {
-		_, _ = f.collectAndPruneEventFiles(fsys, dirPath, true)
-		return returnErr
-	}
+		if returnErr != nil {
+			_, _ = f.collectAndPruneEventFiles(fsys, dirPath, true)
+			return returnErr
+		}
 
-	if errors.Is(iterErr, fs.ErrNotExist) {
-		return nil
-	}
+		if errors.Is(iterErr, fs.ErrNotExist) {
+			return nil
+		}
 
-	return iterErr
+		return iterErr
+	})
 }

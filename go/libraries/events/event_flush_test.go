@@ -579,6 +579,60 @@ func TestClearEventsDir(t *testing.T) {
 	})
 }
 
+func TestPruneEventsDir(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	origEventNow := EventNowFunc
+	t.Cleanup(func() {
+		EventNowFunc = origEventNow
+	})
+	EventNowFunc = func() time.Time { return now }
+
+	t.Run("missingDirIsNoOp", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		require.NoError(t, PruneEventsDir(filesys.LocalFS, tmpDir, ".dolt"))
+		exists, _ := filesys.LocalFS.Exists(filepath.Join(tmpDir, ".dolt", eventsDir))
+		assert.False(t, exists)
+	})
+
+	t.Run("prunesOversizedAndStaleKeepsFresh", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		fbp := NewFileBackedProc(filesys.LocalFS, tmpDir, ".dolt", MD5FileNamer, CheckFilenameMD5)
+		evtsDir := fbp.GetEventsDirPath()
+
+		require.NoError(t, fbp.WriteEvents(testVersion, []*eventsapi.ClientEvent{{Id: "old-evt"}}))
+		oldFiles := listEventFiles(t, filesys.LocalFS, evtsDir)
+		require.Len(t, oldFiles, 1)
+		oldPath := filepath.Join(evtsDir, oldFiles[0])
+		oldTime := now.Add(-10 * 24 * time.Hour)
+		require.NoError(t, os.Chtimes(oldPath, oldTime, oldTime))
+
+		require.NoError(t, fbp.WriteEvents(testVersion, []*eventsapi.ClientEvent{{Id: "fresh-evt"}}))
+		var freshPath string
+		for _, name := range listEventFiles(t, filesys.LocalFS, evtsDir) {
+			p := filepath.Join(evtsDir, name)
+			if p != oldPath {
+				freshPath = p
+				freshTime := now.Add(-time.Hour)
+				require.NoError(t, os.Chtimes(p, freshTime, freshTime))
+			}
+		}
+		require.NotEmpty(t, freshPath)
+
+		oversizedPath := filepath.Join(evtsDir, "huge"+evtDataExt)
+		require.NoError(t, filesys.LocalFS.WriteFile(oversizedPath, make([]byte, defaultMaxEventFileSize+1), 0644))
+
+		require.NoError(t, PruneEventsDir(filesys.LocalFS, tmpDir, ".dolt"))
+
+		exists, _ := filesys.LocalFS.Exists(oldPath)
+		assert.False(t, exists)
+		exists, _ = filesys.LocalFS.Exists(oversizedPath)
+		assert.False(t, exists)
+		exists, _ = filesys.LocalFS.Exists(freshPath)
+		assert.True(t, exists)
+		assert.Len(t, listEventFiles(t, filesys.LocalFS, evtsDir), 1)
+	})
+}
+
 func TestFlushSucceedsWithOldFilesUnderLimits(t *testing.T) {
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	origEventNow := EventNowFunc
