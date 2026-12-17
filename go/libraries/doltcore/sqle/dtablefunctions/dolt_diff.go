@@ -67,6 +67,7 @@ type DiffTableFunction struct {
 	includeCols      map[string]struct{}
 	sqlSch           sql.Schema
 	showSkinny       bool
+	rekeyCache       *dtables.RekeyCache
 }
 
 // CollationCoercibility implements the interface sql.CollationCoercible.
@@ -126,7 +127,8 @@ func (dtf *DiffTableFunction) GetIndexes(ctx *sql.Context) ([]sql.Index, error) 
 	// - It's a covering index (virtual columns exempted)
 	// - It exists on both commits and has the same schema
 	if dtf.tableDelta.ToTable != nil && dtf.tableDelta.FromTable != nil &&
-		dtf.tableDelta.ToSch != nil && dtf.tableDelta.FromSch != nil {
+		dtf.tableDelta.ToSch != nil && dtf.tableDelta.FromSch != nil &&
+		schema.ComparePrimaryKeys(dtf.tableDelta.FromSch, dtf.tableDelta.ToSch) != schema.PrimaryKeysDiffer {
 		for _, toIdx := range dtf.tableDelta.ToSch.Indexes().AllIndexes() {
 			fromIdx := dtf.tableDelta.FromSch.Indexes().GetByName(toIdx.Name())
 			if fromIdx == nil {
@@ -179,7 +181,8 @@ func (dtf *DiffTableFunction) Partitions(*sql.Context) (sql.PartitionIter, error
 // NewInstance creates a new instance of TableFunction interface
 func (dtf *DiffTableFunction) NewInstance(ctx *sql.Context, database sql.Database, expressions []sql.Expression) (sql.Node, error) {
 	newInstance := &DiffTableFunction{
-		database: database,
+		database:   database,
+		rekeyCache: &dtables.RekeyCache{},
 	}
 
 	node, err := newInstance.WithExpressions(ctx, expressions...)
@@ -350,7 +353,7 @@ func (dtf *DiffTableFunction) RowIter(ctx *sql.Context, _ sql.Row) (sql.RowIter,
 		dtf.toRefDetails.refStr, dtf.fromRefDetails.refStr,
 		dtf.toRefDetails.commitTime, dtf.fromRefDetails.commitTime,
 		toSchema, fromSchema,
-		nil)
+		nil, nil).WithRekeyCache(dtf.rekeyCache)
 
 	return dtables.NewDiffPartitionRowIter(dp, ddb), nil
 }
@@ -741,23 +744,27 @@ func (dtf *DiffTableFunction) LookupPartitions(ctx *sql.Context, lookup sql.Inde
 		return dtf.lookupSecondaryIndexPartition(ctx, lookup, indexType, indexName)
 	}
 
-	return dtf.lookupPrimaryIndexPartition(ctx, lookup)
+	return dtf.lookupPrimaryIndexPartition(ctx, lookup, indexID)
 }
 
 // lookupPrimaryIndexPartition creates a partition iter based on a lookup into the primary index of the underlying table.
-func (dtf *DiffTableFunction) lookupPrimaryIndexPartition(ctx *sql.Context, lookup sql.IndexLookup) (sql.PartitionIter, error) {
+func (dtf *DiffTableFunction) lookupPrimaryIndexPartition(ctx *sql.Context, lookup sql.IndexLookup, indexID string) (sql.PartitionIter, error) {
 	prollyRanges, err := index.ProllyRangesFromIndexLookup(ctx, lookup)
 	if err != nil {
 		return nil, err
 	}
 
 	toSchema, fromSchema := dtf.getSchemas()
+	rangeSch := fromSchema
+	if indexID == "commits_to" {
+		rangeSch = toSchema
+	}
 	partition := dtables.NewDiffPartition(
 		dtf.tableDelta.ToTable, dtf.tableDelta.FromTable,
 		dtf.toRefDetails.refStr, dtf.fromRefDetails.refStr,
 		dtf.toRefDetails.commitTime, dtf.fromRefDetails.commitTime,
 		toSchema, fromSchema,
-		prollyRanges)
+		prollyRanges, rangeSch).WithRekeyCache(dtf.rekeyCache)
 	return dtables.NewSliceOfPartitionsItr([]sql.Partition{partition}), nil
 }
 

@@ -111,6 +111,19 @@ func (r RekeyedIndexes) Equal() (bool, error) {
 	return fromHash.Equal(toHash), nil
 }
 
+// CheckRekeyable reports whether |fromSch| and |toSch| can be diffed without
+// an unsupported primary key change error.
+func CheckRekeyable(fromSch, toSch schema.Schema) error {
+	if schema.ComparePrimaryKeys(fromSch, toSch) != schema.PrimaryKeysDiffer {
+		return nil
+	}
+	if schema.IsKeyless(fromSch) || schema.IsKeyless(toSch) {
+		return nil
+	}
+	_, _, _, err := schema.PlanCommonPrimaryKey(fromSch, toSch, diffRekeyOpts)
+	return err
+}
+
 // RekeyPrimaryIndexes aligns |from| and |to| onto a common primary key via
 // [schema.PlanCommonPrimaryKey], [rekeyMap], and [unmatchedPrimaryIndexes].
 //
