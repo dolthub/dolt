@@ -94,6 +94,17 @@ func (cmd SendMetricsCmd) Exec(ctx context.Context, commandStr string, args []st
 	}
 
 	if disabled {
+		globalDisabled := false
+		if globalCfg, ok := dEnv.Config.GetConfig(env.GlobalConfig); ok {
+			globalDisabled, _ = strconv.ParseBool(globalCfg.GetStringOrDefault(config.MetricsDisabled, "false"))
+		}
+		if userHomeDir, err := dEnv.GetUserHomeDir(); err == nil {
+			if globalDisabled {
+				_ = events.ClearEventsDir(dEnv.FS, userHomeDir, dbfactory.DoltDir)
+			} else {
+				_ = events.PruneEventsDir(dEnv.FS, userHomeDir, dbfactory.DoltDir)
+			}
+		}
 		cli.Println(color.CyanString("Sending metrics is currently disabled\n"))
 		return 0
 	}

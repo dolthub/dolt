@@ -23,6 +23,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
 
 	filesys "github.com/dolthub/dolt/go/libraries/utils/filesys"
@@ -31,10 +32,11 @@ import (
 )
 
 const (
-	eventsDir    = "eventsData"
-	localPath    = "temp"
-	evtDataExt   = ".devts"
-	doltLockFile = "dolt.lock"
+	eventsDir               = "eventsData"
+	localPath               = "temp"
+	evtDataExt              = ".devts"
+	doltLockFile            = "dolt.lock"
+	defaultMaxEventFileSize = 1 * 1024 * 1024
 )
 
 // fileNamingFunc is the signature used for functions used to create
@@ -119,6 +121,14 @@ type FileBackedProc struct {
 	namingFunc   fileNamingFunc
 	CheckingFunc fileCheckingFunc
 	LockPath     string
+	maxFileSize  int64
+}
+
+func (fbp *FileBackedProc) getMaxFileSize() int64 {
+	if fbp.maxFileSize > 0 {
+		return fbp.maxFileSize
+	}
+	return defaultMaxEventFileSize
 }
 
 // NewFileBackedProc creates a new FileBackedProc
@@ -140,25 +150,6 @@ func NewFileBackedProc(fs filesys.Filesys, userHomeDir string, doltDir string, n
 	}
 
 	return &FileBackedProc{ed: eventsDataDir, namingFunc: nf, CheckingFunc: cf, LockPath: lp}
-}
-
-// renameFile renames the request events file using the namingFunc
-func (fbp *FileBackedProc) renameFile(dir string, oldName string) error {
-	oldPath := filepath.Join(dir, oldName)
-
-	data, err := fbp.ed.fs.ReadFile(oldPath)
-	if err != nil {
-		return err
-	}
-
-	filename := fbp.namingFunc(data)
-	newPath := filepath.Join(dir, filename)
-
-	if err := fbp.ed.fs.MoveFile(oldPath, newPath); err != nil {
-		return nil
-	}
-
-	return nil
 }
 
 // EventsDirExists returns true iff the events data dir exists
@@ -195,43 +186,51 @@ func (fbp *FileBackedProc) WriteEvents(version string, evts []*eventsapi.ClientE
 		plat = eventsapi.Platform_WINDOWS
 	}
 
-	if dirExists := fbp.EventsDirExists(); dirExists {
-		eventsPath := fbp.ed.getPath()
-		tempFilename := filepath.Join(eventsPath, localPath)
+	if !fbp.EventsDirExists() {
+		return errEventsDirNotExists
+	}
 
-		f, err := fbp.ed.fs.OpenForWrite(tempFilename, os.ModePerm)
+	req := &eventsapi.LogEventsRequest{
+		MachineId: getMachineID(),
+		Version:   version,
+		Platform:  plat,
+		Events:    evts,
+		App:       Application,
+	}
 
-		if err != nil {
-			return err
-		}
+	data, err := proto.Marshal(req)
+	if err != nil {
+		return err
+	}
 
-		req := &eventsapi.LogEventsRequest{
-			MachineId: getMachineID(),
-			Version:   version,
-			Platform:  plat,
-			Events:    evts,
-			App:       Application,
-		}
-
-		data, err := proto.Marshal(req)
-		if err != nil {
-			return err
-		}
-
-		if err := iohelp.WriteAll(f, data); err != nil {
-			return err
-		}
-
-		if err := f.Close(); err != nil {
-			return err
-		}
-
-		if err = fbp.renameFile(eventsPath, localPath); err != nil {
-			return err
-		}
-
+	if int64(len(data)) > fbp.getMaxFileSize() {
 		return nil
 	}
 
-	return errEventsDirNotExists
+	eventsPath := fbp.ed.getPath()
+	tempPath := filepath.Join(eventsPath, localPath+"-"+uuid.New().String())
+
+	f, err := fbp.ed.fs.OpenForWrite(tempPath, os.ModePerm)
+	if err != nil {
+		return err
+	}
+
+	if err := iohelp.WriteAll(f, data); err != nil {
+		_ = f.Close()
+		_ = fbp.ed.fs.DeleteFile(tempPath)
+		return err
+	}
+
+	if err := f.Close(); err != nil {
+		_ = fbp.ed.fs.DeleteFile(tempPath)
+		return err
+	}
+
+	destPath := filepath.Join(eventsPath, fbp.namingFunc(data))
+	if err := fbp.ed.fs.MoveFile(tempPath, destPath); err != nil {
+		_ = fbp.ed.fs.DeleteFile(tempPath)
+		return err
+	}
+
+	return nil
 }
