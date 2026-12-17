@@ -19,9 +19,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/go-mysql-server/sql/expression"
 	gmstypes "github.com/dolthub/go-mysql-server/sql/types"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
@@ -55,6 +57,7 @@ var _ sql.Table = (*DiffTable)(nil)
 var _ sql.IndexedTable = (*DiffTable)(nil)
 var _ sql.IndexAddressable = (*DiffTable)(nil)
 var _ sql.StatisticsTable = (*DiffTable)(nil)
+var _ sql.IndexSearchableTable = (*DiffTable)(nil)
 
 type DiffTable struct {
 	workingRoot doltdb.RootValue
@@ -524,6 +527,134 @@ func (dt *DiffTable) IndexedAccess(ctx *sql.Context, lookup sql.IndexLookup) sql
 // PreciseMatch implements sql.IndexAddressable
 func (dt *DiffTable) PreciseMatch() bool {
 	return false
+}
+
+// SkipIndexCosting implements [sql.IndexSearchable]. Filters that
+// LookupForExpressions does not use still go through index costing.
+func (dt *DiffTable) SkipIndexCosting() bool {
+	return false
+}
+
+// LookupForExpressions implements [sql.IndexSearchable]. When |exprs| limit a
+// commit column to listed commits and the leading primary key columns of the
+// same side of the diff to listed values, it returns a lookup on the
+// to_commit_pks or from_commit_pks index, which reads only those commits and
+// only those keys within each.
+//
+// Index costing would not choose that index. The to_pks and from_pks indexes
+// are declared unique, so a primary key filter on them looks like a single row
+// read, though such a lookup walks every commit reachable from HEAD. They stay
+// unique so that joins on the primary key keep using lookup joins.
+//
+// Only expressions that name this table directly, rather than through an
+// alias, are used, since the table does not know its alias. Every expression
+// stays as a filter above the lookup.
+func (dt *DiffTable) LookupForExpressions(ctx *sql.Context, exprs ...sql.Expression) (sql.IndexLookup, *sql.FuncDepSet, sql.Expression, bool, error) {
+	keys := make(map[string][]*expression.Literal)
+	for _, e := range exprs {
+		col, lits, ok := dt.lookupLiteralsForExpression(ctx, e)
+		if !ok {
+			continue
+		}
+		// A second filter on the same column can only narrow the rows, so the first is enough for the lookup.
+		if _, ok := keys[col]; !ok {
+			keys[col] = lits
+		}
+	}
+	if len(keys) == 0 {
+		return sql.IndexLookup{}, nil, nil, false, nil
+	}
+
+	indexes, err := dt.GetIndexes(ctx)
+	if err != nil {
+		return sql.IndexLookup{}, nil, nil, false, err
+	}
+	for _, idx := range indexes {
+		if idx.ID() != index.ToCommitPksIndexId && idx.ID() != index.FromCommitPksIndexId {
+			continue
+		}
+		if lookup, ok := commitPksLookup(ctx, idx, keys); ok {
+			return lookup, nil, expression.JoinAnd(exprs...), true, nil
+		}
+	}
+	return sql.IndexLookup{}, nil, nil, false, nil
+}
+
+// commitPksLookup builds a lookup on |idx|, a commit column followed by primary
+// key columns, from the literals in |keys|. It returns false unless |keys|
+// cover the commit column and at least the first primary key column.
+func commitPksLookup(ctx *sql.Context, idx sql.Index, keys map[string][]*expression.Literal) (sql.IndexLookup, bool) {
+	b := sql.NewMySQLIndexBuilder(ctx, idx)
+	numCols := 0
+	for _, cet := range idx.ColumnExpressionTypes(ctx) {
+		colExpr := strings.ToLower(cet.Expression)
+		lits, ok := keys[colExpr[strings.LastIndex(colExpr, ".")+1:]]
+		if !ok {
+			break
+		}
+		keyType := lits[0].Type(ctx)
+		if !sql.IsConvertibleKeyType(cet.Type, keyType) {
+			break
+		}
+		vals := make([]interface{}, len(lits))
+		for i, lit := range lits {
+			vals[i] = lit.Value()
+		}
+		b = b.Equals(ctx, colExpr, keyType, vals...)
+		numCols++
+	}
+	if numCols < 2 {
+		return sql.IndexLookup{}, false
+	}
+
+	lookup, err := b.Build(ctx)
+	if err != nil || lookup.IsEmpty() {
+		// A key that cannot be converted to its column's type leaves the choice to index costing.
+		return sql.IndexLookup{}, false
+	}
+	return lookup, true
+}
+
+// lookupLiteralsForExpression returns the lowercase column name and the
+// literals |e| allows for it, if |e| is an equality or IN comparison between a
+// column of this table and non-NULL literals of one type.
+func (dt *DiffTable) lookupLiteralsForExpression(ctx *sql.Context, e sql.Expression) (string, []*expression.Literal, bool) {
+	var left, right sql.Expression
+	switch e := e.(type) {
+	case *expression.InTuple:
+		left, right = e.Left(), e.Right()
+	case *expression.HashInTuple:
+		left, right = e.Left(), e.Right()
+	case expression.Equality:
+		if !e.RepresentsEquality() {
+			return "", nil, false
+		}
+		left, right = e.Left(), e.Right()
+		if _, ok := left.(*expression.Literal); ok {
+			left, right = right, left
+		}
+	default:
+		return "", nil, false
+	}
+
+	gf, ok := left.(*expression.GetField)
+	if !ok || !strings.EqualFold(gf.Table(), dt.Name()) || !strings.EqualFold(gf.Database(), dt.dbName) {
+		return "", nil, false
+	}
+
+	exprs := []sql.Expression{right}
+	if tup, ok := right.(expression.Tuple); ok {
+		exprs = tup
+	}
+	lits := make([]*expression.Literal, len(exprs))
+	for i, e := range exprs {
+		lit, ok := e.(*expression.Literal)
+		if !ok || lit.Value() == nil || !lit.Type(ctx).Equals(exprs[0].Type(ctx)) {
+			return "", nil, false
+		}
+		lits[i] = lit
+	}
+	return strings.ToLower(gf.Name()), lits, len(lits) > 0
 }
 
 type TblInfoAtCommit struct {
