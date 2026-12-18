@@ -15,6 +15,8 @@
 package nbs
 
 import (
+	"sync"
+
 	"github.com/dolthub/gozstd"
 
 	"github.com/dolthub/dolt/go/store/chunks"
@@ -25,10 +27,13 @@ import (
 // the raw dictionary from one archive to another. The C interface around zStd objects doesn't give us a way to
 // get the raw dictionary bytes, so we'll use this struct as the primary interface to pass around dictionaries.
 //
-// We also track the compression dictionary (CDict) because we sometimes need it too.
+// The compression dictionary (CDict) is initialized lazily on first compression
+// use so read-only archive paths do not allocate unused C compression tables.
 type DecompBundle struct {
 	dDict         *gozstd.DDict
+	cDictOnce     sync.Once
 	cDict         *gozstd.CDict
+	cDictErr      error
 	rawDictionary *[]byte
 	contentKey    hash.Hash
 }
@@ -41,17 +46,21 @@ func NewDecompBundle(compressedDict []byte) (*DecompBundle, error) {
 	if err != nil {
 		return nil, err
 	}
-	cDict, err := gozstd.NewCDict(rawDict)
-	if err != nil {
-		return nil, err
-	}
 
 	dict, err := gozstd.NewDDict(rawDict)
 	if err != nil {
 		return nil, err
 	}
 
-	return &DecompBundle{dDict: dict, rawDictionary: &rawDict, cDict: cDict, contentKey: hash.Of(rawDict)}, nil
+	return &DecompBundle{dDict: dict, rawDictionary: &rawDict, contentKey: hash.Of(rawDict)}, nil
+}
+
+// compressionDict returns the zStd compression dictionary, building it once.
+func (b *DecompBundle) compressionDict() (*gozstd.CDict, error) {
+	b.cDictOnce.Do(func() {
+		b.cDict, b.cDictErr = gozstd.NewCDict(*b.rawDictionary)
+	})
+	return b.cDict, b.cDictErr
 }
 
 type ArchiveToChunker struct {

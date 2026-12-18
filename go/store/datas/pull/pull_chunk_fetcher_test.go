@@ -199,15 +199,15 @@ func TestPop(t *testing.T) {
 	// |nil|.
 	for i := range 16 {
 		var p *int
-		p, s = pop(s)
+		p, s = popAt(s, 0)
 		assert.Len(t, s, 16-i-1)
 		assert.Equal(t, i, *p)
 		// One off the end of the new |s| is now nil.
 		assert.Nil(t, backing[16-i-1], "i is %d", i)
 	}
-	// pop has a precondition of len > 0. This should panic.
+	// popAt has a precondition of len > 0. This should panic.
 	assert.Panics(t, func() {
-		pop(backing[:0])
+		popAt(backing[:0], 0)
 	})
 }
 
