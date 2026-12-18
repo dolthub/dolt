@@ -95,8 +95,11 @@ func TestDoltOrdinalIndex(t *testing.T) {
 
 		require.Equal(t, expectedByPK, mustReadOrdinalRows(t, sqlCtx, idxTbl, indexes["idx_code"]))
 		require.Equal(t, expectedByPK, mustReadOrdinalRows(t, sqlCtx, idxTbl, indexes["idx_val_prefix"]))
+		_, supported, err := indexes["idx_val_prefix"].(sql.OrdinalIndex).OrdinalRanges(sqlCtx, sql.MySQLRangeCollection{})
+		require.NoError(t, err)
+		require.False(t, supported)
 
-		_, supported, err := indexes["idx_ft"].(sql.OrdinalIndex).OrdinalCount(sqlCtx)
+		_, supported, err = indexes["idx_ft"].(sql.OrdinalIndex).OrdinalCount(sqlCtx)
 		require.NoError(t, err)
 		require.False(t, supported)
 	})
@@ -123,6 +126,9 @@ func TestDoltOrdinalIndex(t *testing.T) {
 		_, supported, err = partIndexes["idx_partial"].(sql.OrdinalIndex).OrdinalCount(sqlCtx)
 		require.NoError(t, err)
 		require.False(t, supported)
+		_, supported, err = partIndexes["idx_partial"].(sql.OrdinalIndex).OrdinalRanges(sqlCtx, sql.MySQLRangeCollection{})
+		require.NoError(t, err)
+		require.False(t, supported)
 	})
 
 	t.Run("uncommitted edits disable both primary and secondary indexes", func(t *testing.T) {
@@ -132,9 +138,13 @@ func TestDoltOrdinalIndex(t *testing.T) {
 
 		_, indexes := mustTable(t, "items")
 		for _, name := range []string{"PRIMARY", "idx_grp", "idx_code"} {
-			_, supported, err := indexes[name].(sql.OrdinalIndex).OrdinalCount(sqlCtx)
+			ordIdx := indexes[name].(sql.OrdinalIndex)
+			_, supported, err := ordIdx.OrdinalCount(sqlCtx)
 			require.NoError(t, err)
 			require.False(t, supported, "expected index %s to report unsupported with uncommitted edits", name)
+			_, supported, err = ordIdx.OrdinalRanges(sqlCtx, sql.MySQLRangeCollection{})
+			require.NoError(t, err)
+			require.False(t, supported, "expected OrdinalRanges on %s to report unsupported with uncommitted edits", name)
 		}
 	})
 }

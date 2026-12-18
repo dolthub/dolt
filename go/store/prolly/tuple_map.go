@@ -359,6 +359,21 @@ func (m Map) GetOrdinalForKey(ctx context.Context, query val.Tuple) (uint64, err
 	return m.tuples.GetOrdinalForKey(ctx, query)
 }
 
+// OrdinalRange returns [tree.StaticMap.GetOrdinalRange] for a contiguous |rng|,
+// reporting ok == false otherwise. For a contiguous range, rangeStartSearchFn
+// and rangeStopSearchFn evaluate the same bound comparator as Range.Matches, so
+// [start, stop) covers exactly the entries yielded by IterRange.
+func (m Map) OrdinalRange(ctx context.Context, rng Range) (start, stop uint64, ok bool, err error) {
+	if !rng.IsContiguous {
+		return 0, 0, false, nil
+	}
+	start, stop, err = m.tuples.GetOrdinalRange(ctx, rangeStartSearchFn(rng), rangeStopSearchFn(rng))
+	if err != nil {
+		return 0, 0, false, err
+	}
+	return start, stop, true, nil
+}
+
 // GetKeyRangeCardinality returns the number of key-value tuples between |start|
 // and |stopExclusive|. If |start| and/or |stop| is null that end is unbounded.
 func (m Map) GetKeyRangeCardinality(ctx context.Context, startInclusive val.Tuple, endExclusive val.Tuple) (uint64, error) {

@@ -736,25 +736,49 @@ var _ sql.OrdinalIndex = (*doltIndex)(nil)
 
 // OrdinalCount implements [sql.OrdinalIndex].
 func (di *doltIndex) OrdinalCount(ctx *sql.Context) (uint64, bool, error) {
-	if di.table == nil || schema.IsKeyless(di.tableSch) || di.spatial || di.fulltext || di.vector || di.predicate != "" {
-		return 0, false, nil
-	}
-	s, err := di.getDurableState(ctx, di.table)
-	if err != nil {
+	m, ok, err := di.ordinalMap(ctx)
+	if err != nil || !ok {
 		return 0, false, err
-	}
-	if s.pending != nil {
-		return 0, false, nil
-	}
-	m, ok := durable.MapFromIndex(s.Secondary).(prolly.Map)
-	if !ok {
-		return 0, false, nil
 	}
 	cnt, err := m.Count()
 	if err != nil {
 		return 0, false, err
 	}
 	return uint64(cnt), true, nil
+}
+
+// OrdinalRanges implements [sql.OrdinalIndex].
+func (di *doltIndex) OrdinalRanges(ctx *sql.Context, rc sql.RangeCollection) (sql.OrdinalRanges, bool, error) {
+	if len(di.prefixLengths) > 0 || di.hasCellEncodedField() {
+		return nil, false, nil
+	}
+	mysqlRanges, ok := rc.(sql.MySQLRangeCollection)
+	if !ok {
+		return nil, false, nil
+	}
+	m, ok, err := di.ordinalMap(ctx)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	if len(mysqlRanges) == 0 {
+		return nil, true, nil
+	}
+	prollyRanges, err := di.prollyRanges(ctx, di.ns, mysqlRanges...)
+	if err != nil {
+		return nil, false, err
+	}
+	ranges := make(sql.OrdinalRanges, 0, len(prollyRanges))
+	for _, r := range prollyRanges {
+		start, stop, ok, err := m.OrdinalRange(ctx, r)
+		if err != nil || !ok {
+			return nil, false, err
+		}
+		ranges, ok = ranges.Append(sql.OrdinalRange{Start: start, Stop: stop})
+		if !ok {
+			return nil, false, nil
+		}
+	}
+	return ranges, true, nil
 }
 
 // OrdinalLookup implements [sql.OrdinalIndex].
@@ -764,6 +788,26 @@ func (di *doltIndex) OrdinalLookup(_ *sql.Context, ordinal uint64) (sql.IndexLoo
 		Ordinal:         ordinal,
 		IsOrdinalLookup: true,
 	}, nil
+}
+
+// ordinalMap returns the [prolly.Map] backing |di| when |di| supports
+// [sql.OrdinalIndex] in its current state.
+func (di *doltIndex) ordinalMap(ctx *sql.Context) (prolly.Map, bool, error) {
+	if di.table == nil || schema.IsKeyless(di.tableSch) || di.spatial || di.fulltext || di.vector || di.predicate != "" {
+		return prolly.Map{}, false, nil
+	}
+	s, err := di.getDurableState(ctx, di.table)
+	if err != nil {
+		return prolly.Map{}, false, err
+	}
+	if s.pending != nil {
+		return prolly.Map{}, false, nil
+	}
+	m, ok := durable.MapFromIndex(s.Secondary).(prolly.Map)
+	if !ok {
+		return prolly.Map{}, false, nil
+	}
+	return m, true, nil
 }
 
 func (di *doltIndex) String() string {

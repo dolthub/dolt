@@ -2225,6 +2225,127 @@ SELECT n, CONCAT('val-', n) FROM seq`,
 			},
 		},
 	},
+	{
+		// https://github.com/dolthub/dolt/issues/11900
+		Name: "indexed range filters use random sample plan",
+		SetUpScript: []string{
+			`CREATE TABLE ft (
+				id INT PRIMARY KEY,
+				grp INT NOT NULL,
+				score INT NOT NULL,
+				tag VARCHAR(32) COLLATE utf8mb4_0900_ai_ci NOT NULL,
+				amt DECIMAL(10,2) NOT NULL,
+				created_at DATETIME NOT NULL,
+				nullable_grp INT,
+				KEY idx_grp (grp),
+				KEY idx_grp_score (grp, score),
+				KEY idx_desc (score DESC),
+				KEY idx_tag (tag),
+				KEY idx_amt (amt),
+				KEY idx_created (created_at),
+				KEY idx_null (nullable_grp)
+			)`,
+			`INSERT INTO ft
+WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 200)
+SELECT n, n % 2, n, CONCAT('tag-', n % 2), n + 0.50, TIMESTAMPADD(DAY, n, '2026-01-01 00:00:00'), IF(n <= 40, NULL, n) FROM seq`,
+			`CREATE TABLE vt (id INT PRIMARY KEY, a INT NOT NULL, v INT AS (a * 10) VIRTUAL, KEY idx_a (a), KEY idx_v (v))`,
+			`INSERT INTO vt (id, a) WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 200) SELECT n, n FROM seq`,
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "EXPLAIN PLAN SELECT id, grp FROM ft WHERE grp = 1 ORDER BY RAND() LIMIT 5",
+				Expected: []sql.Row{{"RandomSample(ft, idx_grp, 5, [{[1, 1]}])"}},
+			},
+			{
+				Query:    "SELECT COUNT(DISTINCT id), MIN(grp), MAX(grp) FROM (SELECT id, grp FROM ft WHERE grp = 1 ORDER BY RAND() LIMIT 5) s",
+				Expected: []sql.Row{{int64(5), int32(1), int32(1)}},
+			},
+			{
+				Query:    "SELECT COUNT(DISTINCT id), MIN(id) > 10 FROM (SELECT id FROM ft WHERE id > 10 ORDER BY RAND() LIMIT 5) s",
+				Expected: []sql.Row{{int64(5), true}},
+			},
+			{
+				Query:    "SELECT COUNT(DISTINCT id), MIN(grp), MIN(score) > 50 FROM (SELECT id, grp, score FROM ft WHERE grp = 1 AND score > 50 ORDER BY RAND() LIMIT 2) s",
+				Expected: []sql.Row{{int64(2), int32(1), true}},
+			},
+			{
+				Query:    "EXPLAIN PLAN SELECT id, score FROM ft FORCE INDEX (idx_desc) WHERE score >= 50 ORDER BY RAND() LIMIT 5",
+				Expected: []sql.Row{{"RandomSample(ft, idx_desc, 5, [{[50, ∞)}])"}},
+			},
+			{
+				Query:    "SELECT COUNT(DISTINCT id), MIN(score) >= 50 FROM (SELECT id, score FROM ft FORCE INDEX (idx_desc) WHERE score >= 50 ORDER BY RAND() LIMIT 5) s",
+				Expected: []sql.Row{{int64(5), true}},
+			},
+			{
+				Query:    "SELECT COUNT(DISTINCT id), COUNT(*) FROM (SELECT id, grp FROM ft WHERE grp IN (0, 1) ORDER BY RAND() LIMIT 5) s",
+				Expected: []sql.Row{{int64(5), int64(5)}},
+			},
+			{
+				Query:    "EXPLAIN PLAN SELECT id, tag FROM ft WHERE tag = 'TAG-1' ORDER BY RAND() LIMIT 5",
+				Expected: []sql.Row{{"RandomSample(ft, idx_tag, 5, [{[TAG-1, TAG-1]}])"}},
+			},
+			{
+				Query:    "SELECT COUNT(DISTINCT id), MIN(tag), MAX(tag) FROM (SELECT id, tag FROM ft WHERE tag = 'TAG-1' ORDER BY RAND() LIMIT 5) s",
+				Expected: []sql.Row{{int64(5), "tag-1", "tag-1"}},
+			},
+			{
+				Query:    "EXPLAIN PLAN SELECT id, amt FROM ft WHERE amt > 20.50 ORDER BY RAND() LIMIT 5",
+				Expected: []sql.Row{{"RandomSample(ft, idx_amt, 5, [{(20.50, ∞)}])"}},
+			},
+			{
+				Query:    "SELECT COUNT(DISTINCT id), MIN(amt) > 20.50 FROM (SELECT id, amt FROM ft WHERE amt > 20.50 ORDER BY RAND() LIMIT 5) s",
+				Expected: []sql.Row{{int64(5), true}},
+			},
+			{
+				Query:    "SELECT COUNT(DISTINCT id), MIN(amt) > 195.50 FROM (SELECT id, amt FROM ft WHERE amt > 195.50 ORDER BY RAND() LIMIT 10) s",
+				Expected: []sql.Row{{int64(5), true}},
+			},
+			{
+				Query:    "EXPLAIN PLAN SELECT id, created_at FROM ft WHERE created_at >= CAST('2026-01-10 00:00:00' AS DATETIME) ORDER BY RAND() LIMIT 5",
+				Expected: []sql.Row{{"RandomSample(ft, idx_created, 5, [{[2026-01-10 00:00:00 +0000 UTC, ∞)}])"}},
+			},
+			{
+				Query:    "SELECT COUNT(DISTINCT id), MIN(created_at) >= CAST('2026-01-10 00:00:00' AS DATETIME) FROM (SELECT id, created_at FROM ft WHERE created_at >= CAST('2026-01-10 00:00:00' AS DATETIME) ORDER BY RAND() LIMIT 5) s",
+				Expected: []sql.Row{{int64(5), true}},
+			},
+			{
+				Query:    "SELECT COUNT(DISTINCT id), COUNT(nullable_grp) FROM (SELECT id, nullable_grp FROM ft WHERE nullable_grp IS NULL ORDER BY RAND() LIMIT 2) s",
+				Expected: []sql.Row{{int64(2), int64(0)}},
+			},
+			{
+				Query:    "SELECT COUNT(DISTINCT id), SUM(v = a * 10) FROM (SELECT id, a, v FROM vt ORDER BY RAND() LIMIT 5) s",
+				Expected: []sql.Row{{int64(5), float64(5)}},
+			},
+			{
+				Query:    "SELECT COUNT(DISTINCT id), SUM(v = a * 10), MIN(a) > 50 FROM (SELECT id, a, v FROM vt WHERE a > 50 ORDER BY RAND() LIMIT 5) s",
+				Expected: []sql.Row{{int64(5), float64(5), true}},
+			},
+			{
+				Query:    "EXPLAIN PLAN SELECT id, a, v FROM vt WHERE v > 500 ORDER BY RAND() LIMIT 5",
+				Expected: []sql.Row{{"RandomSample(vt, idx_v, 5, [{(500, ∞)}])"}},
+			},
+			{
+				Query:    "SELECT COUNT(DISTINCT id), SUM(v = a * 10), MIN(v) > 500 FROM (SELECT id, a, v FROM vt WHERE v > 500 ORDER BY RAND() LIMIT 5) s",
+				Expected: []sql.Row{{int64(5), float64(5), true}},
+			},
+			{
+				Query:    "BEGIN",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "INSERT INTO ft VALUES (201, 1, 201, 'tag-1', 201.50, '2026-08-01 00:00:00', 201)",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "SELECT COUNT(DISTINCT id) FROM (SELECT id FROM ft WHERE grp = 1 ORDER BY RAND() LIMIT 5) s",
+				Expected: []sql.Row{{int64(5)}},
+			},
+			{
+				Query:    "ROLLBACK",
+				Expected: []sql.Row{},
+			},
+		},
+	},
 }
 
 func makeLargeInsert(sz int) string {

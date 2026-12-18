@@ -220,6 +220,15 @@ func testIterPrefixRange(t *testing.T, om testMap, tuples [][2]val.Tuple) {
 
 			expCount := getExpectedRangeSize(t, test.testRange, tuples)
 			assert.Equal(t, expCount, actCount)
+
+			if m, ok := om.(Map); ok {
+				start, stop, exact, err := m.OrdinalRange(ctx, test.testRange)
+				require.NoError(t, err)
+				assert.Equal(t, test.testRange.IsContiguous, exact)
+				if exact {
+					assert.Equal(t, expCount, int(stop-start))
+				}
+			}
 		}
 	}
 }
