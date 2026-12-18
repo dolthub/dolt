@@ -84,7 +84,12 @@ func NewTupleBuilder(desc *TupleDesc, vs ValueStore) *TupleBuilder {
 	}
 }
 
+// WithMaxRowSize returns a copy of |tb| that moves adaptive values out of band to keep a tuple's data within |target|
+// bytes. A |target| above MaxTupleDataSize is capped to it, since a larger tuple cannot be built.
 func (tb *TupleBuilder) WithMaxRowSize(target uint16) *TupleBuilder {
+	if target > uint16(MaxTupleDataSize) {
+		target = uint16(MaxTupleDataSize)
+	}
 	other := *tb
 	other.tupleLengthTarget = target
 	return &other
