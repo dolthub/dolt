@@ -91,6 +91,42 @@ var DiffSystemTableScriptTests = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "dolt_diff_ table commit and primary key lookup with keys out of the key type's range",
+		SetUpScript: []string{
+			"create table small (id tinyint primary key, v int);",
+			"create table uns (id bigint unsigned primary key, v int);",
+			"insert into small values (1, 0), (127, 0);",
+			"insert into uns values (1, 0);",
+			"call dolt_commit('-Am', 'seed');",
+			"update small set v = 1;",
+			"update uns set v = 1;",
+			"set @Commit1 = '';",
+			"call dolt_commit_hash_out(@Commit1, '-am', 'update');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select to_id from dolt_diff_small where to_commit = @Commit1 and to_id = 128;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "select from_id from dolt_diff_small where from_commit = @Commit1 and from_id = 128;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "select to_id from dolt_diff_small where to_commit = @Commit1 and to_id in (127, 128);",
+				Expected: []sql.Row{{int8(127)}},
+			},
+			{
+				Query:    "select to_id from dolt_diff_small where to_commit = @Commit1 and to_id = 1.5;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "select to_id from dolt_diff_uns where to_commit = @Commit1 and to_id in (-1, -2);",
+				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
 		Name: "base case: added rows",
 		SetUpScript: []string{
 			"create table t (pk int primary key, c1 int, c2 int);",

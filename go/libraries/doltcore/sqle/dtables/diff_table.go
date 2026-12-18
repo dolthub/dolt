@@ -617,8 +617,9 @@ func commitPksLookup(ctx *sql.Context, idx sql.Index, keys map[string][]*express
 	}
 
 	lookup, err := b.Build(ctx)
-	if err != nil || lookup.IsEmpty() {
-		// A key that cannot be converted to its column's type leaves the choice to index costing.
+	// A key that cannot be converted to its column's type, or that is out of the type's range, leaves the choice to
+	// index costing. The builder marks out of range keys with a range that is not empty but that |idx| cannot support.
+	if err != nil || lookup.IsEmpty() || !idx.CanSupport(ctx, lookup.Ranges.ToRanges()...) {
 		return sql.IndexLookup{}, false
 	}
 	return lookup, true
