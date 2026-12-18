@@ -15,6 +15,7 @@
 package val
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
@@ -193,4 +194,19 @@ func TestAdaptiveValue_OutOfBandAddr(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, addr.IsEmpty())
 	})
+}
+
+// TestAdaptiveValueOutOfBandSize checks that outOfBandSize matches the length of the value actually produced when an
+// inline value is moved out of band, including payloads whose length varint takes more than one byte (>= 241 bytes).
+// See https://github.com/dolthub/dolt/issues/12952
+func TestAdaptiveValueOutOfBandSize(t *testing.T) {
+	ctx := context.Background()
+	vs := &mockValueStore{}
+	for _, n := range []int{1, 20, 240, 241, 1500, 2287, 2288, 10000, 67823, 67824} {
+		inline := AdaptiveValue(AdaptiveValueInlineBytes(bytes.Repeat([]byte("a"), n)))
+		oob, err := inline.convertToOutOfBand(ctx, vs, nil)
+		require.NoError(t, err)
+		require.Equal(t, int64(len(oob)), inline.outOfBandSize(), "payload length %d", n)
+		require.Equal(t, int64(len(oob)), oob.outOfBandSize(), "payload length %d", n)
+	}
 }

@@ -405,7 +405,20 @@ func DoltCommitIndexes(dbName, tab string, db *doltdb.DoltDB, unique bool) (inde
 	}, nil
 }
 
-func DoltIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Table) (indexes []sql.Index, err error) {
+// IndexOption configures optional behavior on indexes returned by
+// [DoltIndexesFromTable].
+type IndexOption func(*doltIndex)
+
+// WithTable attaches |dt| to each constructed index so ordinal index methods
+// can read the table's live durable and pending state.
+func WithTable(dt DoltTableable) IndexOption {
+	return func(di *doltIndex) {
+		di.table = dt
+	}
+}
+
+// DoltIndexesFromTable returns the SQL indexes for |t|.
+func DoltIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Table, opts ...IndexOption) (indexes []sql.Index, err error) {
 	sch, err := t.GetSchema(ctx)
 	if err != nil {
 		return nil, err
@@ -416,6 +429,11 @@ func DoltIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Table) 
 		if err != nil {
 			return nil, err
 		}
+		if di, ok := idx.(*doltIndex); ok {
+			for _, opt := range opts {
+				opt(di)
+			}
+		}
 		indexes = append(indexes, idx)
 	}
 
@@ -423,6 +441,11 @@ func DoltIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Table) 
 		idx, err := getSecondaryIndex(ctx, db, tbl, t, sch, definition)
 		if err != nil {
 			return nil, err
+		}
+		if di, ok := idx.(*doltIndex); ok {
+			for _, opt := range opts {
+				opt(di)
+			}
 		}
 		indexes = append(indexes, idx)
 	}
@@ -689,6 +712,7 @@ func (i *cachedDurableIndexes) store(v *durableIndexState) {
 }
 
 type doltIndex struct {
+	table       DoltTableable
 	ns          tree.NodeStore
 	vrw         types.ValueReadWriter
 	keyBld      *val.TupleBuilder
@@ -769,6 +793,39 @@ func GetStrictLookups(ctx *sql.Context, schCols *schema.ColCollection, indexes [
 var _ DoltIndex = (*doltIndex)(nil)
 var _ sql.ExtendedIndex = (*doltIndex)(nil)
 var _ sql.NullsNotDistinctIndex = (*doltIndex)(nil)
+var _ sql.OrdinalIndex = (*doltIndex)(nil)
+
+// OrdinalCount implements [sql.OrdinalIndex].
+func (di *doltIndex) OrdinalCount(ctx *sql.Context) (uint64, bool, error) {
+	if di.table == nil || schema.IsKeyless(di.tableSch) || di.spatial || di.fulltext || di.vector || di.predicate != "" {
+		return 0, false, nil
+	}
+	s, err := di.getDurableState(ctx, di.table)
+	if err != nil {
+		return 0, false, err
+	}
+	if s.pending != nil {
+		return 0, false, nil
+	}
+	m, ok := durable.MapFromIndex(s.Secondary).(prolly.Map)
+	if !ok {
+		return 0, false, nil
+	}
+	cnt, err := m.Count()
+	if err != nil {
+		return 0, false, err
+	}
+	return uint64(cnt), true, nil
+}
+
+// OrdinalLookup implements [sql.OrdinalIndex].
+func (di *doltIndex) OrdinalLookup(_ *sql.Context, ordinal uint64) (sql.IndexLookup, error) {
+	return sql.IndexLookup{
+		Index:           di,
+		Ordinal:         ordinal,
+		IsOrdinalLookup: true,
+	}, nil
+}
 
 func (di *doltIndex) String() string {
 	return di.dbName + "." + di.tblName + "." + di.id

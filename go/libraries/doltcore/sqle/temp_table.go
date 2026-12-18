@@ -234,7 +234,7 @@ func (t *TempTable) RowCount(ctx *sql.Context) (uint64, bool, error) {
 }
 
 func (t *TempTable) GetIndexes(ctx *sql.Context) ([]sql.Index, error) {
-	return index.DoltIndexesFromTable(ctx, t.dbName, t.tableName, t.table)
+	return index.DoltIndexesFromTable(ctx, t.dbName, t.tableName, t.table, index.WithTable(t))
 }
 
 func (t *TempTable) PreciseMatch() bool {

@@ -493,6 +493,61 @@ var AdaptiveEncodingScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		// A target_row_size above the maximum tuple data size (65504) is capped to it when rows are written. Without the
+		// cap, a value that fits under the target but not under the maximum stays inline and panics on insert.
+		Name: "target_row_size above the maximum tuple data size",
+		SetUpScript: []string{
+			`CREATE TABLE t_ae_over_max (pk INT NOT NULL PRIMARY KEY, b TEXT) target_row_size=65535`,
+			`INSERT INTO t_ae_over_max VALUES (1, REPEAT('a', 65503)), (2, REPEAT('a', 65520)), (3, REPEAT('a', 65535))`,
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT pk, LENGTH(b) FROM t_ae_over_max ORDER BY pk",
+				Expected: []sql.Row{{1, 65503}, {2, 65520}, {3, 65535}},
+			},
+			{
+				Query:    "SELECT pk FROM t_ae_over_max WHERE b = REPEAT('a', 65520)",
+				Expected: []sql.Row{{2}},
+			},
+			{
+				Query: "SHOW CREATE TABLE t_ae_over_max",
+				Expected: []sql.Row{{"t_ae_over_max", "CREATE TABLE `t_ae_over_max` (\n" +
+					"  `pk` int NOT NULL,\n" +
+					"  `b` text,\n" +
+					"  PRIMARY KEY (`pk`)\n" +
+					") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin TARGET_ROW_SIZE=65535"}},
+			},
+		},
+	},
+	{
+		// See https://github.com/dolthub/dolt/issues/12952
+		// Moving b1 out of band leaves an estimated row size of exactly 65504 bytes, the maximum tuple data size. If the
+		// size of b1's 3-byte length varint were undercounted, b2 would stay inline and the row would exceed the
+		// maximum, panicking on insert.
+		Name: "adaptive columns spill correctly when target_row_size is the maximum tuple data size",
+		SetUpScript: []string{
+			`CREATE TABLE t_ae_max_target (pk INT NOT NULL PRIMARY KEY, b1 TEXT, b2 TEXT) target_row_size=65504`,
+			`INSERT INTO t_ae_max_target VALUES
+				(1, REPEAT('a', 65483), REPEAT('b', 65480)),
+				(2, REPEAT('a', 65483), REPEAT('b', 65481)),
+				(3, REPEAT('a', 65483), REPEAT('b', 65482))`,
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: "SELECT pk, LENGTH(b1), LENGTH(b2) FROM t_ae_max_target ORDER BY pk",
+				Expected: []sql.Row{
+					{1, 65483, 65480},
+					{2, 65483, 65481},
+					{3, 65483, 65482},
+				},
+			},
+			{
+				Query:    "SELECT pk FROM t_ae_max_target WHERE b2 = REPEAT('b', 65482)",
+				Expected: []sql.Row{{3}},
+			},
+		},
+	},
+	{
 		Name: "multiple large adaptive columns with combined inline size approaching 64KB",
 		SetUpScript: []string{
 			`CREATE TABLE t_ae_large_combined (
