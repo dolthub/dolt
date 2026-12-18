@@ -41,6 +41,15 @@ var DoltDiffPlanTests = []queries.QueryPlanTest{
 			"",
 	},
 	{
+		Query: `select * from dolt_diff_one_pk where to_commit='abc' and to_pk in (1, 1000)`,
+		ExpectedPlan: "Filter\n" +
+			" ├─ ((dolt_diff_one_pk.to_commit = 'abc') AND (dolt_diff_one_pk.to_pk HASH IN (1, 1000)))\n" +
+			" └─ IndexedTableAccess(dolt_diff_one_pk)\n" +
+			"     ├─ index: [dolt_diff_one_pk.to_commit,dolt_diff_one_pk.to_pk]\n" +
+			"     └─ filters: [{[abc, abc], [1000, 1000]}, {[abc, abc], [1, 1]}]\n" +
+			"",
+	},
+	{
 		Query: `select * from dolt_diff_one_pk where from_commit='abc' and from_pk=1`,
 		ExpectedPlan: "Filter\n" +
 			" ├─ ((dolt_diff_one_pk.from_commit = 'abc') AND (dolt_diff_one_pk.from_pk = 1))\n" +

@@ -127,6 +127,33 @@ var DiffSystemTableScriptTests = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "dolt_diff_ table OR IS NULL and mixed-width IN lookups",
+		SetUpScript: []string{
+			"create table t_or (id int primary key, v int);",
+			"insert into t_or values (1, 10), (2, 20), (1000, 1000);",
+			"set @Commit1 = '';",
+			"call dolt_commit_hash_out(@Commit1, '-Am', 'seed');",
+			"update t_or set v = 11 where id = 1;",
+			"delete from t_or where id = 2;",
+			"set @Commit2 = '';",
+			"call dolt_commit_hash_out(@Commit2, '-am', 'update and delete');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select to_id, from_id, diff_type from dolt_diff_t_or where to_commit = @Commit2 and (to_id = 1 or to_id is null) order by 1, 2;",
+				Expected: []sql.Row{{nil, 2, "removed"}, {1, 1, "modified"}},
+			},
+			{
+				Query:    "select to_id, from_id, diff_type from dolt_diff_t_or where to_id = 1 or to_id is null order by 1, 2, 3;",
+				Expected: []sql.Row{{nil, 2, "removed"}, {1, nil, "added"}, {1, 1, "modified"}},
+			},
+			{
+				Query:    "select to_id, to_v from dolt_diff_t_or where to_commit = @Commit1 and to_id in (1, 1000) order by 1;",
+				Expected: []sql.Row{{1, 10}, {1000, 1000}},
+			},
+		},
+	},
+	{
 		Name: "base case: added rows",
 		SetUpScript: []string{
 			"create table t (pk int primary key, c1 int, c2 int);",

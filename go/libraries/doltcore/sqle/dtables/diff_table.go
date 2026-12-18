@@ -601,15 +601,21 @@ func commitPksLookup(ctx *sql.Context, idx sql.Index, keys map[string][]*express
 		if !ok {
 			break
 		}
-		keyType := lits[0].Type(ctx)
-		if !sql.IsConvertibleKeyType(cet.Type, keyType) {
-			break
-		}
+		keyTypes := make([]sql.Type, len(lits))
 		vals := make([]interface{}, len(lits))
+		convertible := true
 		for i, lit := range lits {
+			keyTypes[i] = lit.Type(ctx)
+			if !sql.IsConvertibleKeyType(cet.Type, keyTypes[i]) {
+				convertible = false
+				break
+			}
 			vals[i] = lit.Value()
 		}
-		b = b.Equals(ctx, colExpr, keyType, vals...)
+		if !convertible {
+			break
+		}
+		b = b.In(ctx, colExpr, keyTypes, vals)
 		numCols++
 	}
 	if numCols < 2 {
@@ -627,7 +633,7 @@ func commitPksLookup(ctx *sql.Context, idx sql.Index, keys map[string][]*express
 
 // lookupLiteralsForExpression returns the lowercase column name and the
 // literals |e| allows for it, if |e| is an equality or IN comparison between a
-// column of this table and non-NULL literals of one type.
+// column of this table and non-NULL literals.
 func (dt *DiffTable) lookupLiteralsForExpression(ctx *sql.Context, e sql.Expression) (string, []*expression.Literal, bool) {
 	var left, right sql.Expression
 	switch e := e.(type) {
@@ -659,7 +665,7 @@ func (dt *DiffTable) lookupLiteralsForExpression(ctx *sql.Context, e sql.Express
 	lits := make([]*expression.Literal, len(exprs))
 	for i, e := range exprs {
 		lit, ok := e.(*expression.Literal)
-		if !ok || lit.Value() == nil || !lit.Type(ctx).Equals(exprs[0].Type(ctx)) {
+		if !ok || lit.Value() == nil {
 			return "", nil, false
 		}
 		lits[i] = lit
