@@ -94,6 +94,7 @@ var _ sql.CollatedDatabase = Database{}
 var _ sql.Database = Database{}
 var _ sql.IndexNameGenerator = Database{}
 var _ sql.StoredProcedureDatabase = Database{}
+var _ sql.StoredFunctionDatabase = Database{}
 var _ sql.TableCreator = Database{}
 var _ sql.IndexedTableCreator = Database{}
 var _ sql.TableDropper = Database{}
@@ -562,6 +563,16 @@ func (db Database) getSystemTableInsensitiveWithRoot(ctx *sql.Context, head *dol
 		}
 		return DoltProceduresHistoryTable(db.ddb, head, db), true, nil
 
+	case lwrName == doltdb.DoltHistoryTablePrefix+doltdb.UserFunctionsTableName:
+		if head == nil {
+			var err error
+			head, err = ds.GetHeadCommit(ctx, db.RevisionQualifiedName())
+			if err != nil {
+				return nil, false, err
+			}
+		}
+		return DoltUserFunctionsHistoryTable(db.ddb, head, db), true, nil
+
 	case strings.HasPrefix(lwrName, doltdb.DoltHistoryTablePrefix):
 		baseTableName := tblName[len(doltdb.DoltHistoryTablePrefix):]
 		baseTable, ok, err := db.getTable(ctx, root, baseTableName)
@@ -941,6 +952,18 @@ func (db Database) getSystemTableInsensitiveWithRoot(ctx *sql.Context, head *dol
 		} else {
 			writeTable := backingTable.(*WritableDoltTable)
 			dt = NewProceduresTable(writeTable)
+		}
+	case doltdb.UserFunctionsTableName:
+		found = true
+		backingTable, _, err := db.getTable(ctx, root, doltdb.UserFunctionsTableName)
+		if err != nil {
+			return nil, false, err
+		}
+		if backingTable == nil {
+			dt = NewEmptyUserFunctionsTable()
+		} else {
+			writeTable := backingTable.(*WritableDoltTable)
+			dt = NewUserFunctionsTable(writeTable)
 		}
 	case doltdb.SchemasTableName:
 		found = true
@@ -3036,6 +3059,32 @@ func (db Database) DropStoredProcedure(ctx *sql.Context, name string) error {
 		return err
 	}
 	return DoltProceduresDropProcedure(ctx, db, name)
+}
+
+// GetStoredFunction implements sql.StoredFunctionDatabase.
+func (db Database) GetStoredFunction(ctx *sql.Context, name string) (sql.StoredFunctionDetails, bool, error) {
+	return DoltUserFunctionsGet(ctx, db, name)
+}
+
+// GetStoredFunctions implements sql.StoredFunctionDatabase.
+func (db Database) GetStoredFunctions(ctx *sql.Context) ([]sql.StoredFunctionDetails, error) {
+	return DoltUserFunctionsGetAll(ctx, db)
+}
+
+// SaveStoredFunction implements sql.StoredFunctionDatabase.
+func (db Database) SaveStoredFunction(ctx *sql.Context, sfd sql.StoredFunctionDetails) error {
+	if err := dsess.CheckAccessForDb(ctx, db, branch_control.Permissions_Write); err != nil {
+		return err
+	}
+	return DoltUserFunctionsAdd(ctx, db, sfd)
+}
+
+// DropStoredFunction implements sql.StoredFunctionDatabase.
+func (db Database) DropStoredFunction(ctx *sql.Context, name string) error {
+	if err := dsess.CheckAccessForDb(ctx, db, branch_control.Permissions_Write); err != nil {
+		return err
+	}
+	return DoltUserFunctionsDrop(ctx, db, name)
 }
 
 func (db Database) addFragToSchemasTable(ctx *sql.Context, fragType, name, definition string, created time.Time, existingErr error) (err error) {

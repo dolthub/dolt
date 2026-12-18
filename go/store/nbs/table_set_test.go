@@ -331,3 +331,31 @@ func TestTableSetOpenForAddBoundsConcurrentOpens(t *testing.T) {
 	}
 	require.NoError(t, ts.close())
 }
+
+func TestTableSetRetireDoesNotWaitForReads(t *testing.T) {
+	q := NewUnlimitedMemQuotaProvider()
+	ts := newFakeTableSet(q)
+	mt := newMemTable(testMemTableSize)
+	mt.addChunk(computeAddr(testChunks[0]), testChunks[0])
+	hasCache, err := lru.New2Q[hash.Hash, struct{}](1024)
+	require.NoError(t, err)
+	ts, _, err = ts.append(context.Background(), dherrors.FatalBehaviorError, mt, hasManyHasAll, nil, hasCache, &Stats{})
+	require.NoError(t, err)
+
+	// Stand in for an unlocked read in flight.
+	ts.acquire()
+	var closed atomic.Bool
+	ts.retire(func(err error) {
+		assert.NoError(t, err)
+		closed.Store(true)
+	})
+	assert.False(t, closed.Load(), "sources closed while a read holds them")
+	has, _, err := ts.has(computeAddr(testChunks[0]), nil)
+	require.NoError(t, err)
+	assert.True(t, has)
+
+	ts.release()
+	assert.True(t, closed.Load())
+	require.NoError(t, ts.wait())
+	assert.EqualValues(t, 0, q.Usage())
+}

@@ -28,6 +28,7 @@ import (
 	"io"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -472,8 +473,7 @@ func (fm *fakeManifest) set(version string, lock hash.Hash, root hash.Hash, spec
 }
 
 func newFakeTableSet(q MemoryQuotaProvider) *tableSet {
-	var cnt int32 = 1
-	return &tableSet{p: newFakeTablePersister(q), q: q, rl: make(chan struct{}, 1), cnt: &cnt, closeCh: make(chan struct{})}
+	return &tableSet{p: newFakeTablePersister(q), q: q, rl: make(chan struct{}, 1), refs: newTableSetRefs()}
 }
 
 func newFakeTablePersister(q MemoryQuotaProvider) fakeTablePersister {
@@ -657,4 +657,56 @@ func extractAllChunks(ctx context.Context, src chunkSource, cb func(rec extractR
 		cb(extractRecord{a: chunk.Hash(), data: chunk.Data()})
 	}, &Stats{})
 	return
+}
+
+// Swapping out the table set must not wait, holding nbs.mu, for unlocked reads of it.
+func TestChunkStoreRebaseDoesNotWaitForReads(t *testing.T) {
+	ctx := context.Background()
+	mm := manifest(&fakeManifest{})
+	q := NewUnlimitedMemQuotaProvider()
+	p := newFakeTablePersister(q)
+	c := inlineConjoiner{defaultMaxTables}
+
+	store, err := newNomsBlockStore(ctx, constants.FormatDoltString, mm, p, q, c, defaultMemTableSize)
+	require.NoError(t, err)
+	interloper, err := newNomsBlockStore(ctx, constants.FormatDoltString, mm, p, q, c, defaultMemTableSize)
+	require.NoError(t, err)
+
+	first := chunks.NewChunk([]byte("hello"))
+	require.NoError(t, store.Put(ctx, first, noopGetAddrs))
+	ok, err := store.Commit(ctx, first.Hash(), hash.Hash{})
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	require.NoError(t, interloper.Rebase(ctx))
+	second := chunks.NewChunk([]byte("goodbye"))
+	require.NoError(t, interloper.Put(ctx, second, noopGetAddrs))
+	ok, err = interloper.Commit(ctx, second.Hash(), first.Hash())
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// Stand in for an unlocked read in flight.
+	store.mu.Lock()
+	pinned := store.tables
+	pinned.acquire()
+	store.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() { done <- store.Rebase(ctx) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		pinned.release()
+		t.Fatal("Rebase waited for an unlocked read of the old table set")
+	}
+	has, _, err := pinned.has(first.Hash(), nil)
+	require.NoError(t, err)
+	assert.True(t, has)
+
+	pinned.release()
+	require.NoError(t, pinned.wait())
+	require.NoError(t, store.Close())
+	require.NoError(t, interloper.Close())
+	assert.EqualValues(t, 0, q.Usage())
 }

@@ -88,6 +88,25 @@ func (database) DropStoredProcedure(ctx *sql.Context, name string) error {
 	return errors.New("unimplemented")
 }
 
+// Implement StoredFunctionDatabase as no-ops for the cluster database.
+var _ sql.StoredFunctionDatabase = database{}
+
+func (database) GetStoredFunction(ctx *sql.Context, name string) (sql.StoredFunctionDetails, bool, error) {
+	return sql.StoredFunctionDetails{}, false, nil
+}
+
+func (database) GetStoredFunctions(ctx *sql.Context) ([]sql.StoredFunctionDetails, error) {
+	return nil, nil
+}
+
+func (database) SaveStoredFunction(ctx *sql.Context, sfd sql.StoredFunctionDetails) error {
+	return errors.New("unimplemented")
+}
+
+func (database) DropStoredFunction(ctx *sql.Context, name string) error {
+	return errors.New("unimplemented")
+}
+
 // Implement EventDatabase (and QuiescableEventDatabase) as no-ops so the cluster database
 // never blocks event reloading or quiescing.
 var _ sql.EventDatabase = database{}

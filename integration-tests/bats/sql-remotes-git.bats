@@ -380,3 +380,174 @@ SQL
     run git --git-dir ../remote.git show-ref refs/dolt/data
     [ "$status" -ne 0 ]
 }
+
+assert_no_git_spools() {
+    local srv_dir="$1"
+    run find "$srv_dir" -name 'nbs-spool-*'
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    if [ -d "/proc/$SERVER_PID/fd" ]; then
+        run sh -c "ls -l /proc/$SERVER_PID/fd 2>/dev/null | grep 'nbs-spool-' || true"
+        [ "$status" -eq 0 ]
+        [ -z "$output" ]
+    elif command -v lsof >/dev/null 2>&1; then
+        run sh -c "lsof -p $SERVER_PID 2>/dev/null | grep 'nbs-spool-' || true"
+        [ "$status" -eq 0 ]
+        [ -z "$output" ]
+    fi
+}
+
+@test "sql-remotes-git: sql-server releases spool files after fetch, pull, and push" {
+    # Regression for https://github.com/dolthub/dolt/issues/12946.
+    git init --bare remote.git
+    seed_git_remote_branch remote.git main
+    local remote_url="git+file://$PWD/remote.git"
+    dolt sql -q "create table t(id int primary key);
+        insert into t values (1);
+        call dolt_commit('-Am', 'initial');
+        call dolt_remote('add', 'origin', '$remote_url');
+        call dolt_push('origin', 'main');"
+
+    local srv_dir="$PWD/srv"
+    mkdir "$srv_dir" client
+    dolt clone "$remote_url" "$srv_dir/db1"
+    dolt clone "$remote_url" "$srv_dir/db2"
+
+    cd "$srv_dir"
+    start_sql_server db1 server.log
+    cd ../client
+    local client_args=(--host 127.0.0.1 --port "$PORT" --user root --password "" --no-tls)
+
+    dolt "${client_args[@]}" --use-db db1 sql -q "
+        insert into t values (2);
+        call dolt_commit('-am', 'second');
+        call dolt_push('origin', 'main');"
+    assert_no_git_spools "$srv_dir"
+
+    dolt "${client_args[@]}" --use-db db1 sql -q "
+        insert into t values (3);
+        call dolt_commit('-am', 'third');
+        call dolt_push('origin', 'main');"
+    assert_no_git_spools "$srv_dir"
+
+    dolt "${client_args[@]}" --use-db db2 sql -q "call dolt_fetch('origin');"
+    assert_no_git_spools "$srv_dir"
+
+    dolt "${client_args[@]}" --use-db db2 sql -q "call dolt_pull('origin', 'main');"
+    assert_no_git_spools "$srv_dir"
+    run dolt "${client_args[@]}" --use-db db2 sql -r csv -q 'select id from t order by id;'
+    [ "$status" -eq 0 ]
+    [ "$output" = $'id\n1\n2\n3' ]
+
+    dolt "${client_args[@]}" --use-db db1 sql -q "
+        insert into t values (4);
+        call dolt_commit('-am', 'fourth');
+        call dolt_push('origin', 'main');"
+    assert_no_git_spools "$srv_dir"
+
+    pull_until_rows db2 t $'id\n1\n2\n3\n4'
+    assert_no_git_spools "$srv_dir"
+}
+
+# Creates remote.git holding one commit of table t on main, and clones it to srv/db1.
+setup_git_remote_clone() {
+    git init --bare remote.git
+    seed_git_remote_branch remote.git main
+    remote_url="git+file://$PWD/remote.git"
+    dolt sql -q "create table t(id int primary key);
+        insert into t values (1);
+        call dolt_commit('-Am', 'initial');
+        call dolt_remote('add', 'origin', '$remote_url');
+        call dolt_push('origin', 'main');"
+    srv_dir="$PWD/srv"
+    mkdir "$srv_dir" client
+    dolt clone "$remote_url" "$srv_dir/db1"
+}
+
+@test "sql-remotes-git: sql-server releases spool files while replicating to a git remote" {
+    setup_git_remote_clone
+    cd "$srv_dir"
+    start_sql_server db1 server.log
+    cd ../client
+    local client_args=(--host 127.0.0.1 --port "$PORT" --user root --password "" --no-tls --use-db db1)
+
+    dolt "${client_args[@]}" sql -q "set @@global.dolt_replicate_to_remote = 'origin';"
+    dolt "${client_args[@]}" sql -q "
+        insert into t values (2);
+        call dolt_commit('-am', 'replicated');"
+    assert_no_git_spools "$srv_dir"
+
+    # The replication hook keeps the remote open, which must not stop other operations cleaning up.
+    dolt "${client_args[@]}" sql -q "call dolt_fetch('origin');"
+    assert_no_git_spools "$srv_dir"
+
+    dolt "${client_args[@]}" sql -q "set @@global.dolt_replicate_to_remote = '';"
+    dolt "${client_args[@]}" sql -q "
+        insert into t values (3);
+        call dolt_commit('-am', 'pushed by hand');
+        call dolt_push('origin', 'main');"
+    assert_no_git_spools "$srv_dir"
+
+    cd ..
+    dolt clone "$remote_url" check
+    cd check
+    run dolt sql -r csv -q 'select id from t order by id;'
+    [ "$status" -eq 0 ]
+    [ "$output" = $'id\n1\n2\n3' ]
+}
+
+@test "sql-remotes-git: sql-server releases spool files after async replication to a git remote" {
+    setup_git_remote_clone
+    cd "$srv_dir"
+    start_sql_server db1 server.log
+    cd ../client
+    local client_args=(--host 127.0.0.1 --port "$PORT" --user root --password "" --no-tls --use-db db1)
+    local before
+    before=$(git --git-dir ../remote.git rev-parse refs/dolt/data)
+
+    dolt "${client_args[@]}" sql -q "set @@global.dolt_async_replication = 1;
+        set @@global.dolt_replicate_to_remote = 'origin';"
+    dolt "${client_args[@]}" sql -q "
+        insert into t values (2);
+        call dolt_commit('-am', 'replicated');"
+
+    # The push runs in the background, and cleans up shortly after the remote is updated.
+    for _ in $(seq 60); do
+        if [ "$(git --git-dir ../remote.git rev-parse refs/dolt/data)" != "$before" ] &&
+            [ -z "$(find "$srv_dir" -name 'nbs-spool-*')" ]; then
+            break
+        fi
+        sleep 0.5
+    done
+    [ "$(git --git-dir ../remote.git rev-parse refs/dolt/data)" != "$before" ]
+    assert_no_git_spools "$srv_dir"
+}
+
+@test "sql-remotes-git: read replica of a git remote releases spool files after each pull" {
+    setup_git_remote_clone
+    cd "$srv_dir/db1"
+    dolt config --local --add sqlserver.global.dolt_read_replica_remote origin
+    dolt config --local --add sqlserver.global.dolt_replicate_heads main
+    start_sql_server db1 server.log
+    cd ../..
+
+    local expected=$'id\n1'
+    for id in 2 3; do
+        dolt sql -q "insert into t values ($id);
+            call dolt_commit('-am', 'commit $id');
+            call dolt_push('origin', 'main');"
+        expected+=$'\n'"$id"
+        cd client
+        # Reads within a second of the last fetch can be served from the replica's cached view.
+        for _ in $(seq 20); do
+            run dolt --host 127.0.0.1 --port "$PORT" --user root --password "" --no-tls --use-db db1 \
+                sql -r csv -q 'select id from t order by id;'
+            [ "$status" -eq 0 ]
+            [ "$output" = "$expected" ] && break
+            sleep 0.5
+        done
+        [ "$output" = "$expected" ]
+        assert_no_git_spools "$srv_dir"
+        cd ..
+    done
+}

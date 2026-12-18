@@ -22,7 +22,6 @@ import (
 	"io"
 	"math"
 	"os"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -58,31 +57,10 @@ import (
 	"github.com/dolthub/dolt/go/store/val"
 )
 
-const (
-	partitionMultiplier = 2.0
-)
-
+// MaxRowsPerPartition is the most rows in one partition of a table. Partitions are scanned one after another, and
+// each one costs a cursor seek and an iterator, so tables are split only to bound the size of a partition. Tests
+// lower it to scan tables in several partitions.
 var MaxRowsPerPartition uint64 = 32 * 1024
-var MinRowsPerPartition uint64 = 1024
-
-func init() {
-	isTest := false
-	for _, arg := range os.Args {
-		lwr := strings.ToLower(arg)
-		if lwr == "-test.v" ||
-			lwr == "-test.run" ||
-			strings.HasPrefix(lwr, "-test.testlogfile") ||
-			strings.HasPrefix(lwr, "-test.timeout") ||
-			strings.HasPrefix(lwr, "-test.count") {
-			isTest = true
-			break
-		}
-	}
-
-	if isTest {
-		MinRowsPerPartition = 2
-	}
-}
 
 var _ dtables.VersionableTable = (*DoltTable)(nil)
 
@@ -560,7 +538,7 @@ func (t *DoltTable) GetIndexes(ctx *sql.Context) ([]sql.Index, error) {
 		if err != nil {
 			return nil, err
 		}
-		return index.DoltIndexesFromTable(ctx, t.db.Name(), t.tableName, tbl)
+		return index.DoltIndexesFromTable(ctx, t.db.Name(), t.tableName, tbl, index.WithTable(t))
 	}
 
 	sess := dsess.DSessFromSess(ctx.Session)
@@ -583,7 +561,7 @@ func (t *DoltTable) GetIndexes(ctx *sql.Context) ([]sql.Index, error) {
 		return nil, err
 	}
 
-	indexes, err = index.DoltIndexesFromTable(ctx, t.db.Name(), t.tableName, tbl)
+	indexes, err = index.DoltIndexesFromTable(ctx, t.db.Name(), t.tableName, tbl, index.WithTable(t))
 	if err != nil {
 		return nil, err
 	}
@@ -1649,35 +1627,30 @@ func partitionsFromTableRows(rows durable.Index) ([]doltTablePartition, error) {
 	if err != nil {
 		return nil, err
 	}
-	itemsPerPartition := MaxRowsPerPartition
-	numPartitions := (numElements / itemsPerPartition) + 1
-
-	if numPartitions < uint64(partitionMultiplier*runtime.NumCPU()) {
-		itemsPerPartition = numElements / uint64(partitionMultiplier*runtime.NumCPU())
-		if itemsPerPartition == 0 {
-			itemsPerPartition = numElements
-			numPartitions = 1
-		} else {
-			numPartitions = (numElements / itemsPerPartition) + 1
-		}
+	bounds := partitionBounds(numElements, MaxRowsPerPartition)
+	partitions := make([]doltTablePartition, len(bounds))
+	for i, b := range bounds {
+		partitions[i] = doltTablePartition{start: b[0], end: b[1], rowData: rows}
 	}
-
-	partitions := make([]doltTablePartition, numPartitions)
-	for i := uint64(0); i < numPartitions-1; i++ {
-		partitions[i] = doltTablePartition{
-			start:   i * itemsPerPartition,
-			end:     (i + 1) * itemsPerPartition,
-			rowData: rows,
-		}
-	}
-
-	partitions[numPartitions-1] = doltTablePartition{
-		start:   (numPartitions - 1) * itemsPerPartition,
-		end:     numElements,
-		rowData: rows,
-	}
-
 	return partitions, nil
+}
+
+// partitionBounds splits |numElements| rows into consecutive [start, end) ranges of at most |maxRows| rows each. It
+// returns one range for no rows.
+func partitionBounds(numElements, maxRows uint64) [][2]uint64 {
+	if maxRows == 0 {
+		maxRows = 1
+	}
+	numPartitions := (numElements + maxRows - 1) / maxRows
+	if numPartitions == 0 {
+		numPartitions = 1
+	}
+	bounds := make([][2]uint64, numPartitions)
+	for i := range bounds {
+		start := uint64(i) * maxRows
+		bounds[i] = [2]uint64{start, min(start+maxRows, numElements)}
+	}
+	return bounds
 }
 
 // Key returns the key for this partition, which must uniquely identity the partition.

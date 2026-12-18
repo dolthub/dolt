@@ -247,6 +247,23 @@ func NewVectorPartitionIter(lookup sql.IndexLookup) (sql.PartitionIter, error) {
 	}, nil
 }
 
+// NewOrdinalPartition returns a [sql.Partition] for reading the single row at
+// the 0-based |ordinal| position.
+func NewOrdinalPartition(ordinal uint64) sql.Partition {
+	return ordinalPartition{ordinal: ordinal}
+}
+
+type ordinalPartition struct {
+	ordinal uint64
+}
+
+var _ sql.Partition = ordinalPartition{}
+
+// Key implements [sql.Partition].
+func (o ordinalPartition) Key() []byte {
+	return nil
+}
+
 // IndexScanBuilder generates secondary lookups for partitions and
 // encapsulates fast path optimizations for certain point lookups.
 type IndexScanBuilder interface {
@@ -449,6 +466,12 @@ func (ib *baseIndexImplBuilder) newPointLookup(ctx *sql.Context, rang prolly.Ran
 
 func (ib *baseIndexImplBuilder) rangeIter(ctx *sql.Context, part sql.Partition) (prolly.MapIter, error) {
 	switch p := part.(type) {
+	case ordinalPartition:
+		m, ok := ib.sec.(prolly.Map)
+		if !ok {
+			return nil, fmt.Errorf("ordinal lookup requires prolly.Map, got %T", ib.sec)
+		}
+		return m.IterOrdinalRange(ctx, p.ordinal, p.ordinal+1)
 	case pointPartition:
 		return ib.newPointLookup(ctx, p.r)
 	case rangePartition:

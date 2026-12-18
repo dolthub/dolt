@@ -739,3 +739,65 @@ func TestTupleBuilder_BuildPermissive(t *testing.T) {
 		})
 	}
 }
+
+// TestTupleBuilderTargetAboveMaxTupleDataSize checks that a target row size above MaxTupleDataSize is capped, so a
+// value that fits under the target but not under MaxTupleDataSize is moved out of band instead of panicking.
+func TestTupleBuilderTargetAboveMaxTupleDataSize(t *testing.T) {
+	ctx := context.Background()
+	desc := NewTupleDescriptor(Type{Enc: StringAdaptiveEnc, Nullable: false})
+	tb := NewTupleBuilder(desc, &mockValueStore{}).WithMaxRowSize(math.MaxUint16)
+	require.NoError(t, tb.PutAdaptiveStringFromInline(ctx, 0, string(bytes.Repeat([]byte("a"), 65520))))
+	var tup Tuple
+	require.NotPanics(t, func() {
+		var err error
+		tup, err = tb.Build(ctx, testPool)
+		require.NoError(t, err)
+	})
+	require.True(t, AdaptiveValue(tup.GetField(0)).IsOutOfBand())
+}
+
+// TestTupleBuilderSpillRespectsTarget checks that BuildPermissive moves enough adaptive values out of band to keep the
+// tuple's data within the target length when the moved values' length varints take more than one byte.
+// See https://github.com/dolthub/dolt/issues/12952
+func TestTupleBuilderSpillRespectsTarget(t *testing.T) {
+	ctx := context.Background()
+	vs := &mockValueStore{}
+	desc := NewTupleDescriptor(
+		Type{Enc: StringAdaptiveEnc, Nullable: false},
+		Type{Enc: StringAdaptiveEnc, Nullable: false},
+		Type{Enc: StringAdaptiveEnc, Nullable: false},
+	)
+	dataSize := func(tup Tuple) int {
+		return len(tup) - (desc.Count()-1)*2 - 2
+	}
+
+	t.Run("default target", func(t *testing.T) {
+		tb := NewTupleBuilder(desc, vs)
+		require.NoError(t, tb.PutAdaptiveStringFromInline(ctx, 0, string(bytes.Repeat([]byte("a"), 1500))))
+		require.NoError(t, tb.PutAdaptiveStringFromInline(ctx, 1, string(bytes.Repeat([]byte("b"), 1020))))
+		require.NoError(t, tb.PutAdaptiveStringFromInline(ctx, 2, string(bytes.Repeat([]byte("c"), 1005))))
+		tup, err := tb.Build(ctx, testPool)
+		require.NoError(t, err)
+		require.LessOrEqual(t, dataSize(tup), int(DefaultTupleLengthTarget))
+	})
+
+	t.Run("target at maximum tuple data size", func(t *testing.T) {
+		// Moving the first value out of band leaves an estimated size of exactly MaxTupleDataSize. Undercounting the
+		// first value's 3-byte length varint would stop spilling there and build a tuple over MaxTupleDataSize, which
+		// panics in NewTuple.
+		desc := NewTupleDescriptor(
+			Type{Enc: StringAdaptiveEnc, Nullable: false},
+			Type{Enc: StringAdaptiveEnc, Nullable: false},
+		)
+		tb := NewTupleBuilder(desc, vs).WithMaxRowSize(uint16(MaxTupleDataSize))
+		require.NoError(t, tb.PutAdaptiveStringFromInline(ctx, 0, string(bytes.Repeat([]byte("a"), 65483))))
+		require.NoError(t, tb.PutAdaptiveStringFromInline(ctx, 1, string(bytes.Repeat([]byte("b"), 65482))))
+		var tup Tuple
+		require.NotPanics(t, func() {
+			var err error
+			tup, err = tb.Build(ctx, testPool)
+			require.NoError(t, err)
+		})
+		require.LessOrEqual(t, len(tup)-(desc.Count()-1)*2-2, int(MaxTupleDataSize))
+	})
+}

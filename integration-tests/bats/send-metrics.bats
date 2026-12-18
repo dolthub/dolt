@@ -150,3 +150,90 @@ teardown() {
     wc=`grep 'fake.server' heartbeats.out | wc -l`
     [ $wc -gt 0 ]
 }
+
+@test "send-metrics: failed flush cleans up oversized, stale, and corrupt event files" {
+    events_dir="$BATS_TMPDIR/config-$$/.dolt/eventsData"
+
+    # Generate one fresh valid event file
+    DOLT_DISABLE_EVENT_FLUSH=true dolt status
+
+    # Add an oversized .devts file (> 1 MiB)
+    dd if=/dev/zero of="$events_dir/oversized.devts" bs=1048576 count=2
+
+    # Add a valid but stale .devts file older than 7 days
+    cp "$BATS_TEST_DIRNAME/helper/testEvents/Epb8UsWYXQCy2c0xeLDl3g.devts" "$events_dir/Epb8UsWYXQCy2c0xeLDl3g.devts"
+    touch -t 202001010000 "$events_dir/Epb8UsWYXQCy2c0xeLDl3g.devts"
+
+    # Add a stale temp file
+    echo "stale temp" > "$events_dir/temp"
+    touch -t 202001010000 "$events_dir/temp"
+
+    # Force send-metrics to fail against an unreachable server
+    dolt config --global --add metrics.host "fake.server"
+    run dolt send-metrics
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ "Error flushing events" ]] || false
+
+    # Oversized, stale .devts, and stale temp files should be deleted
+    [ ! -f "$events_dir/oversized.devts" ]
+    [ ! -f "$events_dir/Epb8UsWYXQCy2c0xeLDl3g.devts" ]
+    [ ! -f "$events_dir/temp" ]
+
+    # The fresh valid event file should still be retained
+    devts_count=$(ls -1 "$events_dir"/*.devts | wc -l)
+    [ "$devts_count" -eq 1 ]
+
+    # Corrupt .devts files should be deleted without blocking valid events
+    echo "corrupt" > "$events_dir/corrupt.devts"
+    run dolt send-metrics --output-format stdout
+    [ "$status" -eq 0 ]
+    [ "${#lines[@]}" -eq 1 ]
+    [ ! -f "$events_dir/corrupt.devts" ]
+    shopt -s nullglob
+    remaining=("$events_dir"/*.devts)
+    [ "${#remaining[@]}" -eq 0 ]
+}
+
+@test "send-metrics: clears leftover event files when metrics are disabled" {
+    events_dir="$BATS_TMPDIR/config-$$/.dolt/eventsData"
+
+    DOLT_DISABLE_EVENT_FLUSH=true dolt status
+    dd if=/dev/zero of="$events_dir/oversized.devts" bs=1048576 count=2
+
+    dolt config --global --add metrics.disabled true
+    run dolt send-metrics
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "Sending metrics is currently disabled" ]] || false
+
+    shopt -s nullglob
+    remaining=("$events_dir"/*.devts)
+    [ "${#remaining[@]}" -eq 0 ]
+}
+
+@test "send-metrics: local metrics.disabled prunes oversized and stale files without clearing other repos' fresh events" {
+    events_dir="$BATS_TMPDIR/config-$$/.dolt/eventsData"
+
+    # Generate a fresh event file from the first repo (metrics enabled globally)
+    DOLT_DISABLE_EVENT_FLUSH=true dolt status
+
+    # Add an oversized .devts file and a stale .devts file
+    dd if=/dev/zero of="$events_dir/oversized.devts" bs=1048576 count=2
+    cp "$BATS_TEST_DIRNAME/helper/testEvents/Epb8UsWYXQCy2c0xeLDl3g.devts" "$events_dir/Epb8UsWYXQCy2c0xeLDl3g.devts"
+    touch -t 202001010000 "$events_dir/Epb8UsWYXQCy2c0xeLDl3g.devts"
+
+    # Opt out locally in a separate repo
+    mkdir other_repo
+    cd other_repo
+    dolt init
+    dolt config --local --add metrics.disabled true
+
+    run dolt send-metrics
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "Sending metrics is currently disabled" ]] || false
+
+    # Oversized and stale files should be removed, while the other repo's fresh event file stays
+    [ ! -f "$events_dir/oversized.devts" ]
+    [ ! -f "$events_dir/Epb8UsWYXQCy2c0xeLDl3g.devts" ]
+    devts_count=$(ls -1 "$events_dir"/*.devts | wc -l)
+    [ "$devts_count" -eq 1 ]
+}
