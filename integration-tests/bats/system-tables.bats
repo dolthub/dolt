@@ -438,6 +438,54 @@ SQL
     [[ "$output" =~ "$EXPECTED" ]] || false
 }
 
+@test "system-tables: dolt_diff_ commit and primary key lookups return the same rows as a scan" {
+    dolt sql <<SQL
+create table t (pk1 int, pk2 int, v int, primary key (pk1, pk2));
+insert into t values (1,1,0), (1,2,0), (2,1,0), (2,2,0), (3,1,0);
+call dolt_commit('-Am', 'seed');
+update t set v = 1 where pk1 = 1;
+call dolt_commit('-am', 'one');
+call dolt_checkout('-b', 'side');
+update t set v = 2 where pk1 = 2 and pk2 = 1;
+call dolt_commit('-am', 'side');
+call dolt_checkout('main');
+update t set v = 3 where pk1 = 3;
+call dolt_commit('-am', 'main');
+call dolt_merge('side', '--no-ff', '-m', 'merge');
+update t set v = 4 where pk1 = 1 and pk2 = 2;
+SQL
+    all=$(dolt sql -r csv -q "select commit_hash from dolt_log" | tail -n +2 | sed "s/.*/'&'/" | paste -sd, -)
+    merge=$(dolt sql -r csv -q "select commit_hash from dolt_log where message = 'merge'" | tail -n 1)
+
+    filters=(
+        "to_commit in ($all, 'WORKING') and to_pk1 = 1"
+        "to_commit in ($all, 'WORKING') and to_pk1 in (1, 2) and to_pk2 = 1"
+        "to_commit = '$merge' and to_pk1 in (1, 2, 3)"
+        "to_commit = '$merge' and to_pk1 = 2 and to_pk2 = 1"
+        "from_commit in ($all) and from_pk1 = 2 and from_pk2 in (1, 2)"
+    )
+    select="select to_commit, from_commit, to_pk1, to_pk2, from_pk1, from_pk2, to_v, from_v, diff_type from dolt_diff_t"
+    order="order by 1, 2, 3, 4, 5, 6"
+    for filter in "${filters[@]}"; do
+        run dolt sql -q "explain plan $select where $filter $order"
+        [ "$status" -eq 0 ]
+        [[ "$output" =~ "_commit,dolt_diff_t." ]] || false
+        run dolt sql -r csv -q "$select where $filter $order"
+        [ "$status" -eq 0 ]
+        [ "${#lines[@]}" -gt 1 ] || false
+        indexed="$output"
+
+        # Wrapping each column in an expression keeps the planner from using any index.
+        scan="$filter"
+        for col in to_commit from_commit to_pk1 to_pk2 from_pk1 from_pk2; do
+            scan="${scan//"$col "/"concat($col, '') "}"
+        done
+        run dolt sql -r csv -q "$select where $scan $order"
+        [ "$status" -eq 0 ]
+        [ "$output" = "$indexed" ] || false
+    done
+}
+
 @test "system-tables: query dolt_diff_ and dolt_commit_diff_ highlighting differences" {
     dolt branch before_creation main
     dolt sql -q "CREATE TABLE test (pk INT, c1 INT, PRIMARY KEY(pk))"

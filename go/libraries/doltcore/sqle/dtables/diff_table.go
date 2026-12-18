@@ -19,9 +19,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/go-mysql-server/sql/expression"
 	gmstypes "github.com/dolthub/go-mysql-server/sql/types"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
@@ -55,6 +57,7 @@ var _ sql.Table = (*DiffTable)(nil)
 var _ sql.IndexedTable = (*DiffTable)(nil)
 var _ sql.IndexAddressable = (*DiffTable)(nil)
 var _ sql.StatisticsTable = (*DiffTable)(nil)
+var _ sql.IndexSearchableTable = (*DiffTable)(nil)
 
 type DiffTable struct {
 	workingRoot doltdb.RootValue
@@ -69,6 +72,7 @@ type DiffTable struct {
 	table            *doltdb.Table
 	tableName        doltdb.TableName
 	sqlSch           sql.PrimaryKeySchema
+	dbName           string
 	partitionFilters []sql.Expression
 	headHash         hash.Hash
 }
@@ -124,6 +128,7 @@ func NewDiffTable(ctx *sql.Context, dbName string, tblName doltdb.TableName, ddb
 		targetSch:        sch,
 		diffTableSch:     diffTableSchema,
 		sqlSch:           sqlSch,
+		dbName:           dbName,
 		partitionFilters: nil,
 		table:            table,
 	}, nil
@@ -216,7 +221,7 @@ func (dt *DiffTable) LookupPartitions(ctx *sql.Context, lookup sql.IndexLookup) 
 		if len(hashes) == 0 {
 			return sql.PartitionsToPartitionIter(), nil
 		}
-		return dt.partitionsForToCommits(ctx, hashes, commits)
+		return dt.partitionsForToCommits(ctx, hashes, commits, nil)
 	case index.FromCommitIndexId:
 		hs, ok := index.LookupToPointSelectStr(lookup)
 		if !ok {
@@ -226,7 +231,9 @@ func (dt *DiffTable) LookupPartitions(ctx *sql.Context, lookup sql.IndexLookup) 
 		if len(hashes) == 0 {
 			return sql.PartitionsToPartitionIter(), nil
 		}
-		return dt.partitionsForFromCommits(ctx, hashes, commits)
+		return dt.partitionsForFromCommits(ctx, hashes, commits, nil)
+	case index.ToCommitPksIndexId, index.FromCommitPksIndexId:
+		return dt.partitionsForCommitPksLookup(ctx, lookup)
 	default:
 		ranges, err := index.ProllyRangesFromIndexLookup(ctx, lookup)
 		if err != nil {
@@ -234,6 +241,83 @@ func (dt *DiffTable) LookupPartitions(ctx *sql.Context, lookup sql.IndexLookup) 
 		}
 		return dt.partitionsForRanges(ctx, ranges)
 	}
+}
+
+// partitionsForCommitPksLookup creates a [sql.PartitionIter] for a |lookup| on
+// the to_commit_pks or from_commit_pks index, whose first column is a commit
+// and whose remaining columns are the primary key.
+//
+// When every range names a single commit, only those commits are read, and
+// within each only the union of the ranges' primary key parts. Pairing every
+// listed commit with every key range can return rows outside |lookup|, which
+// is safe because DiffTable is not a precise match and its filters stay above
+// the lookup. When any range spans more than one commit, every commit is read,
+// limited to the primary key ranges.
+func (dt *DiffTable) partitionsForCommitPksLookup(ctx *sql.Context, lookup sql.IndexLookup) (sql.PartitionIter, error) {
+	mysqlRanges, ok := lookup.Ranges.(sql.MySQLRangeCollection)
+	if !ok {
+		return nil, fmt.Errorf("failed to parse commit lookup ranges: %s", sql.DebugString(ctx, lookup.Ranges))
+	}
+
+	allPoints := true
+	var commitHashes []string
+	seen := make(map[string]struct{})
+	keyRanges := make([]sql.MySQLRange, 0, len(mysqlRanges))
+	for _, mysqlRange := range mysqlRanges {
+		if len(mysqlRange) < 2 {
+			return nil, fmt.Errorf("failed to parse commit lookup ranges: %s", sql.DebugString(ctx, lookup.Ranges))
+		}
+
+		// A range that is not a single commit, including from_commit IS NULL in a shallow clone, reads every commit.
+		commitRange := mysqlRange[0]
+		switch commitRange.Type() {
+		case sql.RangeType_ClosedClosed:
+			lowerKey, isString := sql.GetMySQLRangeCutKey(commitRange.LowerBound).(string)
+			upperKey := sql.GetMySQLRangeCutKey(commitRange.UpperBound)
+			if !isString || lowerKey != upperKey {
+				allPoints = false
+				break
+			}
+
+			if _, ok := seen[lowerKey]; !ok {
+				seen[lowerKey] = struct{}{}
+				commitHashes = append(commitHashes, lowerKey)
+			}
+		default:
+			allPoints = false
+		}
+		keyRanges = append(keyRanges, mysqlRange[1:])
+	}
+
+	// Each key range is diffed separately, so overlapping ranges would return a row more than once.
+	merged, err := sql.RemoveOverlappingRanges(ctx, keyRanges...)
+	if err != nil {
+		return nil, err
+	}
+	ranges, err := index.ProllyRangesFromIndexLookup(ctx, sql.NewIndexLookup(lookup.Index, merged, false, false, false, false))
+	if err != nil {
+		return nil, err
+	}
+	if len(ranges) == 0 {
+		return sql.PartitionsToPartitionIter(), nil
+	}
+
+	if !allPoints {
+		return dt.partitionsForRanges(ctx, ranges)
+	}
+
+	if lookup.Index.ID() == index.ToCommitPksIndexId {
+		hashes, commits, _ := index.HashesToCommits(ctx, dt.ddb, commitHashes, dt.head, false)
+		if len(hashes) == 0 {
+			return sql.PartitionsToPartitionIter(), nil
+		}
+		return dt.partitionsForToCommits(ctx, hashes, commits, ranges)
+	}
+	hashes, commits, _ := index.HashesToCommits(ctx, dt.ddb, commitHashes, nil, false)
+	if len(hashes) == 0 {
+		return sql.PartitionsToPartitionIter(), nil
+	}
+	return dt.partitionsForFromCommits(ctx, hashes, commits, ranges)
 }
 
 // partitionsForRanges creates a [sql.PartitionIter] across all commits
@@ -270,19 +354,19 @@ func (dt *DiffTable) partitionsForRanges(ctx *sql.Context, ranges []prolly.Range
 
 // partitionsForFromCommits creates a [sql.PartitionIter] that walks history
 // from HEAD to find every child of the parent entries in |hashes| and
-// |commits|.
+// |commits|, limiting rows to the primary key |ranges| when they are non-nil.
 //
 // The walk stops at the minimum height of the in-scope parents because no
 // descendant at or below that height can reference them. In-scope parent
 // |hashes| are stored in diffPartitionIter.parentHashFilter so only matching
 // children are loaded.
-func (dt *DiffTable) partitionsForFromCommits(ctx *sql.Context, hashes []hash.Hash, commits []*doltdb.Commit) (sql.PartitionIter, error) {
+func (dt *DiffTable) partitionsForFromCommits(ctx *sql.Context, hashes []hash.Hash, commits []*doltdb.Commit, ranges []prolly.Range) (sql.PartitionIter, error) {
 	headHash, err := dt.HeadHash()
 	if err != nil {
 		return nil, err
 	}
 
-	dpi, err := dt.newDiffPartitionIter(ctx, nil)
+	dpi, err := dt.newDiffPartitionIter(ctx, ranges)
 	if err != nil {
 		return nil, err
 	}
@@ -333,19 +417,20 @@ func (dt *DiffTable) partitionsForFromCommits(ctx *sql.Context, hashes []hash.Ha
 }
 
 // partitionsForToCommits creates a [sql.PartitionIter] that pairs each in-scope
-// entry in |hashes| and |commits| with its immediate parents.
+// entry in |hashes| and |commits| with its immediate parents, limiting rows to
+// the primary key |ranges| when they are non-nil.
 //
 // Each entry references its parents directly, so in-scope entries are wrapped
 // in a [doltdb.CommitSliceIter] and resolved lazily without walking the graph.
 // Commits where the table does not exist are skipped so unrelated entries in
 // the same lookup are still returned.
-func (dt *DiffTable) partitionsForToCommits(ctx *sql.Context, hashes []hash.Hash, commits []*doltdb.Commit) (sql.PartitionIter, error) {
+func (dt *DiffTable) partitionsForToCommits(ctx *sql.Context, hashes []hash.Hash, commits []*doltdb.Commit, ranges []prolly.Range) (sql.PartitionIter, error) {
 	headHash, err := dt.HeadHash()
 	if err != nil {
 		return nil, err
 	}
 
-	dpi, err := dt.newDiffPartitionIter(ctx, nil)
+	dpi, err := dt.newDiffPartitionIter(ctx, ranges)
 	if err != nil {
 		return nil, err
 	}
@@ -451,6 +536,141 @@ func (dt *DiffTable) IndexedAccess(ctx *sql.Context, lookup sql.IndexLookup) sql
 // PreciseMatch implements sql.IndexAddressable
 func (dt *DiffTable) PreciseMatch() bool {
 	return false
+}
+
+// SkipIndexCosting implements [sql.IndexSearchable]. Filters that
+// LookupForExpressions does not use still go through index costing.
+func (dt *DiffTable) SkipIndexCosting() bool {
+	return false
+}
+
+// LookupForExpressions implements [sql.IndexSearchable]. When |exprs| limit a
+// commit column to listed commits and the leading primary key columns of the
+// same side of the diff to listed values, it returns a lookup on the
+// to_commit_pks or from_commit_pks index, which reads only those commits and
+// only those keys within each.
+//
+// Index costing would not choose that index. The to_pks and from_pks indexes
+// are declared unique, so a primary key filter on them looks like a single row
+// read, though such a lookup walks every commit reachable from HEAD. They stay
+// unique so that joins on the primary key keep using lookup joins.
+//
+// Only expressions that name this table directly, rather than through an
+// alias, are used, since the table does not know its alias. Every expression
+// stays as a filter above the lookup.
+func (dt *DiffTable) LookupForExpressions(ctx *sql.Context, exprs ...sql.Expression) (sql.IndexLookup, *sql.FuncDepSet, sql.Expression, bool, error) {
+	keys := make(map[string][]*expression.Literal)
+	for _, e := range exprs {
+		col, lits, ok := dt.lookupLiteralsForExpression(ctx, e)
+		if !ok {
+			continue
+		}
+		// A second filter on the same column can only narrow the rows, so the first is enough for the lookup.
+		if _, ok := keys[col]; !ok {
+			keys[col] = lits
+		}
+	}
+	if len(keys) == 0 {
+		return sql.IndexLookup{}, nil, nil, false, nil
+	}
+
+	indexes, err := dt.GetIndexes(ctx)
+	if err != nil {
+		return sql.IndexLookup{}, nil, nil, false, err
+	}
+	for _, idx := range indexes {
+		if idx.ID() != index.ToCommitPksIndexId && idx.ID() != index.FromCommitPksIndexId {
+			continue
+		}
+		if lookup, ok := commitPksLookup(ctx, idx, keys); ok {
+			return lookup, nil, expression.JoinAnd(exprs...), true, nil
+		}
+	}
+	return sql.IndexLookup{}, nil, nil, false, nil
+}
+
+// commitPksLookup builds a lookup on |idx|, a commit column followed by primary
+// key columns, from the literals in |keys|. It returns false unless |keys|
+// cover the commit column and at least the first primary key column.
+func commitPksLookup(ctx *sql.Context, idx sql.Index, keys map[string][]*expression.Literal) (sql.IndexLookup, bool) {
+	b := sql.NewMySQLIndexBuilder(ctx, idx)
+	numCols := 0
+	for _, cet := range idx.ColumnExpressionTypes(ctx) {
+		colExpr := strings.ToLower(cet.Expression)
+		lits, ok := keys[colExpr[strings.LastIndex(colExpr, ".")+1:]]
+		if !ok {
+			break
+		}
+		keyTypes := make([]sql.Type, len(lits))
+		vals := make([]interface{}, len(lits))
+		convertible := true
+		for i, lit := range lits {
+			keyTypes[i] = lit.Type(ctx)
+			if !sql.IsConvertibleKeyType(cet.Type, keyTypes[i]) {
+				convertible = false
+				break
+			}
+			vals[i] = lit.Value()
+		}
+		if !convertible {
+			break
+		}
+		b = b.In(ctx, colExpr, keyTypes, vals)
+		numCols++
+	}
+	if numCols < 2 {
+		return sql.IndexLookup{}, false
+	}
+
+	lookup, err := b.Build(ctx)
+	// A key that cannot be converted to its column's type, or that is out of the type's range, leaves the choice to
+	// index costing. The builder marks out of range keys with a range that is not empty but that |idx| cannot support.
+	if err != nil || lookup.IsEmpty() || !idx.CanSupport(ctx, lookup.Ranges.ToRanges()...) {
+		return sql.IndexLookup{}, false
+	}
+	return lookup, true
+}
+
+// lookupLiteralsForExpression returns the lowercase column name and the
+// literals |e| allows for it, if |e| is an equality or IN comparison between a
+// column of this table and non-NULL literals.
+func (dt *DiffTable) lookupLiteralsForExpression(ctx *sql.Context, e sql.Expression) (string, []*expression.Literal, bool) {
+	var left, right sql.Expression
+	switch e := e.(type) {
+	case *expression.InTuple:
+		left, right = e.Left(), e.Right()
+	case *expression.HashInTuple:
+		left, right = e.Left(), e.Right()
+	case expression.Equality:
+		if !e.RepresentsEquality() {
+			return "", nil, false
+		}
+		left, right = e.Left(), e.Right()
+		if _, ok := left.(*expression.Literal); ok {
+			left, right = right, left
+		}
+	default:
+		return "", nil, false
+	}
+
+	gf, ok := left.(*expression.GetField)
+	if !ok || !strings.EqualFold(gf.Table(), dt.Name()) || !strings.EqualFold(gf.Database(), dt.dbName) {
+		return "", nil, false
+	}
+
+	exprs := []sql.Expression{right}
+	if tup, ok := right.(expression.Tuple); ok {
+		exprs = tup
+	}
+	lits := make([]*expression.Literal, len(exprs))
+	for i, e := range exprs {
+		lit, ok := e.(*expression.Literal)
+		if !ok || lit.Value() == nil {
+			return "", nil, false
+		}
+		lits[i] = lit
+	}
+	return strings.ToLower(gf.Name()), lits, len(lits) > 0
 }
 
 type TblInfoAtCommit struct {

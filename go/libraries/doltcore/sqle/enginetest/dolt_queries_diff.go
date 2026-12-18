@@ -51,26 +51,105 @@ func dropAndRecreateScript(keyType string) []string {
 var DiffSystemTableScriptTests = []queries.ScriptTest{
 	{
 		// See https://github.com/dolthub/dolt/issues/11159
-		Name: "dolt_diff_ table to_commit and from_commit indexes are non-unique",
+		Name: "dolt_diff_ table indexes",
 		SetUpScript: []string{
 			"create table foo (id int primary key, v int);",
 			"insert into foo values (1,1),(2,1),(3,1),(4,1);",
 			"call dolt_commit('-Am', 'seed');",
+			"update foo set v = 2 where id = 1;",
+			"call dolt_commit('-am', 'update id 1');",
 		},
 		Assertions: []queries.ScriptTestAssertion{
 			{
 				Query:    "SELECT COUNT(*) FROM dolt_diff_foo;",
-				Expected: []sql.Row{{4}},
+				Expected: []sql.Row{{5}},
+			},
+			{
+				// A primary key appears once for every commit that changed its row. The to_pks and from_pks indexes are
+				// still declared unique, so that joins on the primary key use lookup joins.
+				Query:    "SELECT to_v FROM dolt_diff_foo WHERE to_id = 1 ORDER BY to_v;",
+				Expected: []sql.Row{{1}, {2}},
+			},
+			{
+				Query:    "SELECT COUNT(DISTINCT to_id) FROM dolt_diff_foo WHERE to_id = 1;",
+				Expected: []sql.Row{{1}},
 			},
 			{
 				// The harness skips assertions containing "show indexes from", so this uses the singular synonym.
 				Query: "SHOW INDEX FROM dolt_diff_foo;",
 				Expected: []sql.Row{
 					{"dolt_diff_foo", 0, "to_pks", 1, "to_id", "A", int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
+					{"dolt_diff_foo", 1, "to_commit_pks", 1, "to_commit", "A", int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
+					{"dolt_diff_foo", 1, "to_commit_pks", 2, "to_id", "A", int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
 					{"dolt_diff_foo", 0, "from_pks", 1, "from_id", "A", int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
+					{"dolt_diff_foo", 1, "from_commit_pks", 1, "from_commit", "A", int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
+					{"dolt_diff_foo", 1, "from_commit_pks", 2, "from_id", "A", int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
 					{"dolt_diff_foo", 1, "to_commit", 1, "to_commit", "A", int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
 					{"dolt_diff_foo", 1, "from_commit", 1, "from_commit", "A", int64(0), nil, nil, "YES", "BTREE", "", "", "YES", nil},
 				},
+			},
+		},
+	},
+	{
+		Name: "dolt_diff_ table commit and primary key lookup with keys out of the key type's range",
+		SetUpScript: []string{
+			"create table small (id tinyint primary key, v int);",
+			"create table uns (id bigint unsigned primary key, v int);",
+			"insert into small values (1, 0), (127, 0);",
+			"insert into uns values (1, 0);",
+			"call dolt_commit('-Am', 'seed');",
+			"update small set v = 1;",
+			"update uns set v = 1;",
+			"set @Commit1 = '';",
+			"call dolt_commit_hash_out(@Commit1, '-am', 'update');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select to_id from dolt_diff_small where to_commit = @Commit1 and to_id = 128;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "select from_id from dolt_diff_small where from_commit = @Commit1 and from_id = 128;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "select to_id from dolt_diff_small where to_commit = @Commit1 and to_id in (127, 128);",
+				Expected: []sql.Row{{int8(127)}},
+			},
+			{
+				Query:    "select to_id from dolt_diff_small where to_commit = @Commit1 and to_id = 1.5;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "select to_id from dolt_diff_uns where to_commit = @Commit1 and to_id in (-1, -2);",
+				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
+		Name: "dolt_diff_ table OR IS NULL and mixed-width IN lookups",
+		SetUpScript: []string{
+			"create table t_or (id int primary key, v int);",
+			"insert into t_or values (1, 10), (2, 20), (1000, 1000);",
+			"set @Commit1 = '';",
+			"call dolt_commit_hash_out(@Commit1, '-Am', 'seed');",
+			"update t_or set v = 11 where id = 1;",
+			"delete from t_or where id = 2;",
+			"set @Commit2 = '';",
+			"call dolt_commit_hash_out(@Commit2, '-am', 'update and delete');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select to_id, from_id, diff_type from dolt_diff_t_or where to_commit = @Commit2 and (to_id = 1 or to_id is null) order by 1, 2;",
+				Expected: []sql.Row{{nil, 2, "removed"}, {1, 1, "modified"}},
+			},
+			{
+				Query:    "select to_id, from_id, diff_type from dolt_diff_t_or where to_id = 1 or to_id is null order by 1, 2, 3;",
+				Expected: []sql.Row{{nil, 2, "removed"}, {1, nil, "added"}, {1, 1, "modified"}},
+			},
+			{
+				Query:    "select to_id, to_v from dolt_diff_t_or where to_commit = @Commit1 and to_id in (1, 1000) order by 1;",
+				Expected: []sql.Row{{1, 10}, {1000, 1000}},
 			},
 		},
 	},
