@@ -114,6 +114,10 @@ func (m refmapDatasetsMap) IterAll(ctx context.Context, cb func(string, hash.Has
 	return m.am.IterAll(ctx, cb)
 }
 
+func (m refmapDatasetsMap) IterPrefix(ctx context.Context, prefix string, cb func(string, hash.Hash) (bool, error)) error {
+	return m.am.IterPrefix(ctx, prefix, cb)
+}
+
 // Datasets returns the Map of Datasets in the current root. If you intend to edit the map and commit changes back,
 // then you should fetch the current root, then call DatasetsInRoot with that hash. Otherwise, another writer could
 // change the root value between when you get the root hash and call this method.
