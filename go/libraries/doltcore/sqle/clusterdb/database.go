@@ -107,13 +107,8 @@ func (database) DropStoredFunction(ctx *sql.Context, name string) error {
 	return errors.New("unimplemented")
 }
 
-// Implement EventDatabase (and QuiescableEventDatabase) as no-ops. The cluster database never has
-// events, but the event scheduler wraps every catalog database in a mysql_db.PrivilegedDatabase,
-// which exposes the sql.EventDatabase interface unconditionally and returns
-// sql.ErrEventsNotSupported when the underlying database doesn't implement events. Without these
-// no-op implementations the event executor logs "unable to determine if events need to be
-// reloaded: database 'dolt_cluster' doesn't support events", short-circuits its reload check for
-// every database iterated after dolt_cluster, and is prevented from ever quiescing.
+// Implement EventDatabase (and QuiescableEventDatabase) as no-ops so the cluster database
+// never blocks event reloading or quiescing.
 var _ sql.EventDatabase = database{}
 var _ sql.QuiescableEventDatabase = database{}
 
