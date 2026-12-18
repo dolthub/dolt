@@ -1164,7 +1164,7 @@ func (d *DoltSession) newPendingCommit(ctx *sql.Context, dbName string, branchSt
 	if err != nil {
 		return nil, err
 	}
-	pendingCommit, err := actions.GetCommitStaged(ctx, tableResolver, roots, ws, mergeParentCommits, amendedCommit, branchState.dbData.Ddb, props)
+	pendingCommit, err := actions.GetCommitStaged(ctx, dbName, tableResolver, roots, ws, mergeParentCommits, amendedCommit, branchState.dbData.Ddb, props)
 	if err != nil {
 		// Special case for nothing staged, which is not an error
 		if _, ok := err.(actions.NothingStaged); !ok {
@@ -1584,6 +1584,50 @@ func (d *DoltSession) setWorkingRootOf(ctx *sql.Context, branchState *branchStat
 		return fmt.Errorf("cannot set root on read-only session")
 	}
 	return d.setWorkingSetOf(ctx, branchState, existingWorkingSet.WithWorkingRoot(newRoot))
+}
+
+// WithTemporaryRoot calls |fn| with |root| as both the working and staged root of the database named, then restores the
+// working set. |fn| must only read, and must not end the transaction.
+func (d *DoltSession) WithTemporaryRoot(ctx *sql.Context, dbName string, root doltdb.RootValue, fn func() error) (err error) {
+	// Starting a transaction replaces the branch states, so a query in |fn| that started one wouldn't see |root|.
+	if d.GetTransaction() == nil {
+		if _, err = d.StartTransaction(ctx, sql.ReadWrite); err != nil {
+			return err
+		}
+	}
+
+	branchState, ok, err := d.lookupDbState(ctx, dbName)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return sql.ErrDatabaseNotFound.New(dbName)
+	}
+	original, err := branchState.WorkingSet(ctx)
+	if err != nil {
+		return err
+	}
+	if original == nil {
+		return doltdb.ErrOperationNotSupportedInDetachedHead
+	}
+
+	// This bypasses setWorkingSetOf because a temporary root doesn't make the branch state dirty.
+	swap := func(ws *doltdb.WorkingSet) error {
+		if err := branchState.replaceWorkingSet(ctx, ws); err != nil {
+			return err
+		}
+		return d.setDbSessionVars(ctx, branchState, true)
+	}
+
+	defer func() {
+		if restoreErr := swap(original); restoreErr != nil {
+			err = errors.Join(err, restoreErr)
+		}
+	}()
+	if err = swap(original.WithWorkingRoot(root).WithStagedRoot(root)); err != nil {
+		return err
+	}
+	return fn()
 }
 
 // SetStagingRoot sets the staging root for the session's current database. This is useful when editing the staged
