@@ -1685,15 +1685,6 @@ func (nbs *NomsBlockStore) commit(ctx context.Context, current, last hash.Hash, 
 	nbs.mu.Lock()
 	defer nbs.mu.Unlock()
 
-	if nbs.keeperFunc != nil {
-		if nbs.keeperFunc(current) {
-			err = nbs.waitForGC(ctx, nbs.gcCycleCounter)
-			if err != nil {
-				return false, err
-			}
-		}
-	}
-
 	anyPossiblyNovelChunks := nbs.memtable != nil || len(nbs.tables.novel) > 0
 
 	if !anyPossiblyNovelChunks && current == last {
@@ -1709,7 +1700,7 @@ func (nbs *NomsBlockStore) commit(ctx context.Context, current, last hash.Hash, 
 			return true, nil
 		} else if err == errOptimisticLockFailedRoot || err == errLastRootMismatch {
 			return false, nil
-		} else if err != errOptimisticLockFailedTables {
+		} else if err != errOptimisticLockFailedTables && err != errWaitedForGC {
 			return false, err
 		}
 	}
@@ -1720,12 +1711,24 @@ var (
 	errOptimisticLockFailedRoot   = fmt.Errorf("root moved")
 	errOptimisticLockFailedTables = fmt.Errorf("tables changed")
 	errReadOnlyManifest           = fmt.Errorf("cannot update manifest: database is read only")
+	errWaitedForGC                = fmt.Errorf("released lock to wait for gc")
 )
 
 // callers must acquire lock |nbs.mu|
 func (nbs *NomsBlockStore) updateManifest(ctx context.Context, current, last hash.Hash, checker refCheck) error {
 	if nbs.upstream.root != last {
 		return errLastRootMismatch
+	}
+
+	// The GC in progress must see |current| before it is published. Waiting
+	// for a GC releases |nbs.mu|, after which the root can have moved and a
+	// new GC can have started, so every wait below returns errWaitedForGC and
+	// the caller retries from the top.
+	if nbs.keeperFunc != nil && nbs.keeperFunc(current) {
+		if err := nbs.waitForGC(ctx, nbs.gcCycleCounter); err != nil {
+			return err
+		}
+		return errWaitedForGC
 	}
 
 	handleOptimisticLockFailure := func(upstream manifestContents) error {
@@ -1748,26 +1751,20 @@ func (nbs *NomsBlockStore) updateManifest(ctx context.Context, current, last has
 		return errOptimisticLockFailedTables
 	}
 
-	for {
-		if nbs.memtable != nil {
-			if nbs.memtable.count() > 0 {
-				ts, gcb, err := nbs.tables.append(ctx, nbs.fatalBehavior, nbs.memtable, checker, nbs.keeperFunc, nbs.hasCache, nbs.stats)
-				if err != nil {
-					nbs.handlePossibleDanglingRefError(err)
-					return err
-				}
-				if gcb == gcBehavior_Block {
-					err = nbs.waitForGC(ctx, nbs.gcCycleCounter)
-					if err != nil {
-						return err
-					}
-					continue
-				}
-				nbs.addPendingRefsToHasCache()
-				nbs.tables, nbs.memtable = ts, nil
-			}
+	if nbs.memtable != nil && nbs.memtable.count() > 0 {
+		ts, gcb, err := nbs.tables.append(ctx, nbs.fatalBehavior, nbs.memtable, checker, nbs.keeperFunc, nbs.hasCache, nbs.stats)
+		if err != nil {
+			nbs.handlePossibleDanglingRefError(err)
+			return err
 		}
-		break
+		if gcb == gcBehavior_Block {
+			if err := nbs.waitForGC(ctx, nbs.gcCycleCounter); err != nil {
+				return err
+			}
+			return errWaitedForGC
+		}
+		nbs.addPendingRefsToHasCache()
+		nbs.tables, nbs.memtable = ts, nil
 	}
 
 	err := nbs.startConjoinIfRequired(ctx)
@@ -2751,6 +2748,10 @@ func (i *markAndSweeper) SaveHashes(ctx context.Context, toVisit hash.HashSet) e
 				nextToVisit.Insert(h)
 				return nil
 			})
+			if addErr != nil {
+				// Keeping |c| without its children would drop them.
+				return
+			}
 
 			// To maintain the invariant that the destination only contains references to other chunks in
 			// the destination, we can only safely write leaf chunks into incremental chunk files.
@@ -2760,16 +2761,12 @@ func (i *markAndSweeper) SaveHashes(ctx context.Context, toVisit hash.HashSet) e
 				addErr = i.gcc.addChunk(ctx, tc)
 				i.visited.Insert(tc.Hash())
 			}
-
-			if addErr != nil {
-				return
-			}
 		}, gcDependencyMode_NoDependency)
 		if err != nil {
 			return fmt.Errorf("SaveHashes, error calling getManyCompressed: %w", err)
 		}
 		if addErr != nil {
-			return fmt.Errorf("SaveHashes, error calling gcc.addChunk: %w", addErr)
+			return fmt.Errorf("SaveHashes, error visiting chunk: %w", addErr)
 		}
 		if found != len(toVisit) {
 			return fmt.Errorf("dangling references requested during GC. GC not successful. %v", toVisit)
