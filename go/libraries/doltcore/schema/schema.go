@@ -336,10 +336,15 @@ func ComparePrimaryKeys(fromSchema, toSchema Schema) PrimaryKeyComparisonType {
 		if strings.ToLower(fromCol.Name) != strings.ToLower(toCol.Name) {
 			return PrimaryKeysDiffer
 		}
-		// MapSchemaBasedOnTagAndName matches target columns by tag first. A target
-		// column holding fromCol's tag under another name would get its values.
-		if tagCol, ok := toPrimaryKeyCols.GetByTag(fromCol.Tag); ok &&
+		// When a column holding fromCol's or toCol's tag exists under a different
+		// name in the other schema, the primary key moved to a different column
+		// and the indexes must be rekeyed.
+		if tagCol, ok := toSchema.GetAllCols().GetByTag(fromCol.Tag); ok &&
 			strings.ToLower(tagCol.Name) != strings.ToLower(fromCol.Name) {
+			return PrimaryKeysDiffer
+		}
+		if tagCol, ok := fromSchema.GetAllCols().GetByTag(toCol.Tag); ok &&
+			strings.ToLower(tagCol.Name) != strings.ToLower(toCol.Name) {
 			return PrimaryKeysDiffer
 		}
 		comparison = primaryKeysRetagged
@@ -361,7 +366,7 @@ func MapSchemaBasedOnTagAndName(inSch, outSch Schema) (val.OrdinalMapping, val.O
 
 	// if inSch or outSch is empty schema. This can be from added or dropped table.
 	if len(inSch.GetAllCols().cols) == 0 || len(outSch.GetAllCols().cols) == 0 {
-		return keyMapping, make([]int, inSch.GetNonPKCols().Size()), nil
+		return keyMapping, make([]int, inSch.GetNonPKCols().StoredSize()), nil
 	}
 
 	// Search for the PK by tag first; if not found, search by name, but ensure the type still matches
@@ -389,18 +394,19 @@ func MapSchemaBasedOnTagAndName(inSch, outSch Schema) (val.OrdinalMapping, val.O
 
 	inNonPKCols := inSch.GetNonPKCols()
 	outNonPKCols := outSch.GetNonPKCols()
-	valMapping := make([]int, inSch.GetNonPKCols().Size())
+	valMapping := make([]int, inNonPKCols.StoredSize())
 	err = inNonPKCols.Iter(func(tag uint64, col Column) (stop bool, err error) {
-		i := inNonPKCols.TagToIdx[col.Tag]
-		if col.Virtual {
-			valMapping[i] = -1
-		} else if col, ok := outNonPKCols.GetByName(col.Name); ok {
-			j := outNonPKCols.TagToIdx[col.Tag]
-			valMapping[i] = j
-		} else {
-			valMapping[i] = -1
+		i, ok := inNonPKCols.StoredIndexByTag(col.Tag)
+		if !ok {
+			return false, nil
 		}
-
+		if outCol, ok := outNonPKCols.GetByName(col.Name); ok {
+			if j, ok := outNonPKCols.StoredIndexByTag(outCol.Tag); ok {
+				valMapping[i] = j
+				return false, nil
+			}
+		}
+		valMapping[i] = -1
 		return false, nil
 	})
 	if err != nil {

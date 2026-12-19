@@ -15,12 +15,33 @@
 package schema
 
 import (
+	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema/typecompatibility"
 )
 
+// ErrPrimaryKeySetChanged reports that two table schemas cannot be rekeyed
+// onto the same primary key because a common key column changed to an
+// incompatible type.
+var ErrPrimaryKeySetChanged = errors.New("primary key set changed")
+
 var typeCompatChecker = typecompatibility.NewTypeCompatabilityChecker()
+
+// RekeyOptions configures [NewRekeyPlan] and [PlanCommonPrimaryKey]. The zero
+// value matches columns strictly by tag and validates secondary indexes for
+// table rekeying.
+type RekeyOptions struct {
+	// MatchColumnNames enables case-insensitive column-name matching when a
+	// target primary key column's tag is absent from |src| and the matched
+	// |src| column's tag is absent from |target|.
+	MatchColumnNames bool
+	// IgnoreSecondaryIndexes skips secondary-index validation and omits
+	// secondary indexes from the rekeyed schema. Callers that only rekey the
+	// primary row map (such as diff) do not rebuild secondary indexes.
+	IgnoreSecondaryIndexes bool
+}
 
 // RekeyPlan holds a validated source schema and its rekeyed target schema.
 //
@@ -41,33 +62,33 @@ func (p RekeyPlan) Target() Schema {
 	return p.target
 }
 
-// NewRekeyPlan returns a validated RekeyPlan rekeying |src| to the primary key
-// of |target|, or false if |src| cannot be rekeyed to |target|.
+// NewRekeyPlan returns a validated [RekeyPlan] rekeying |src| to the primary
+// key of |target| under |opts|, or false if |src| cannot be rekeyed.
 //
-// Primary-key columns in SQL cannot be NULL, so any column promoted into the
-// primary key gains an explicit NOT NULL constraint (matching ALTER TABLE ...
-// ADD PRIMARY KEY).
-//
-// Each primary-key column adopts |target|'s type so the rekeyed schema's key
-// types match |target| during diffs and merges.
-func NewRekeyPlan(src, target Schema) (RekeyPlan, bool, error) {
+// Columns promoted into the primary key gain a NOT NULL constraint and adopt
+// |target|'s type so key layouts match during diffs and merges. See
+// [RekeyOptions] for column-matching and secondary-index behavior.
+func NewRekeyPlan(src, target Schema, opts RekeyOptions) (RekeyPlan, bool, error) {
 	// Keyless value tuples start with a hidden cardinality field, so stored
 	// column ordinals do not align with tuple fields.
 	if IsKeyless(src) || IsKeyless(target) {
 		return RekeyPlan{}, false, nil
 	}
-	// Specialized indexes use auxiliary tables or non-standard layouts that
-	// table rekeying does not rebuild.
-	for _, index := range src.Indexes().AllIndexes() {
-		if index.IsFullText() || index.IsVector() || index.IsSpatial() {
-			return RekeyPlan{}, false, nil
+	if !opts.IgnoreSecondaryIndexes {
+		// Secondary-index rebuilding only supports standard B-tree indexes;
+		// FULLTEXT, VECTOR, and SPATIAL indexes use auxiliary tables or custom
+		// layouts.
+		for _, idx := range src.Indexes().AllIndexes() {
+			if idx.IsFullText() || idx.IsVector() || idx.IsSpatial() {
+				return RekeyPlan{}, false, nil
+			}
 		}
 	}
-	srcCols := src.GetAllCols()
+	srcCols, targetCols := src.GetAllCols(), target.GetAllCols()
 	targetPKColl := target.GetPKCols()
 	targetPKOrdinals := make([]int, targetPKColl.Size())
 	for i, tc := range targetPKColl.cols {
-		srcIdx, ok := sourceColumnIndex(srcCols, tc)
+		srcIdx, ok := opts.sourceColumnIndex(srcCols, targetCols, tc)
 		if !ok {
 			return RekeyPlan{}, false, nil
 		}
@@ -101,16 +122,92 @@ func NewRekeyPlan(src, target Schema) (RekeyPlan, bool, error) {
 	}
 	rekeyed.SetComment(src.GetComment())
 	rekeyed.SetTargetRowSize(src.GetTargetRowSize())
-	// Add indexes after NewSchema so each secondary index rebinds its trailing
-	// PK tags to the new primary key.
-	rekeyed.Indexes().AddIndex(src.Indexes().AllIndexes()...)
+	if !opts.IgnoreSecondaryIndexes {
+		// Add indexes after NewSchema so each secondary index rebinds its
+		// trailing PK tags to the new primary key.
+		rekeyed.Indexes().AddIndex(src.Indexes().AllIndexes()...)
+	}
 	return RekeyPlan{src: src, target: rekeyed}, true, nil
 }
 
-// sourceColumnIndex returns the ordinal of |targetCol| in |src| by tag.
-func sourceColumnIndex(src *ColCollection, targetCol Column) (int, bool) {
-	idx, ok := src.TagToIdx[targetCol.Tag]
-	return idx, ok
+// PlanCommonPrimaryKey chooses the minimal pair of [RekeyPlan] values that put
+// |from| and |to| on a common primary key under |opts|. A zero plan leaves
+// that side untouched, and ok is false when the keys are disjoint.
+//
+// It prefers [NewRekeyPlan] onto |to|, then |from|, to rewrite only one side;
+// if neither full key fits, it falls back to [primaryKeySubsetSchema].
+func PlanCommonPrimaryKey(from, to Schema, opts RekeyOptions) (fromPlan, toPlan RekeyPlan, ok bool, err error) {
+	if plan, ok, err := NewRekeyPlan(from, to, opts); err != nil || ok {
+		return plan, RekeyPlan{}, ok, err
+	}
+	if plan, ok, err := NewRekeyPlan(to, from, opts); err != nil || ok {
+		return RekeyPlan{}, plan, ok, err
+	}
+	keySch, err := primaryKeySubsetSchema(from, to, opts)
+	if err != nil || keySch == nil {
+		return RekeyPlan{}, RekeyPlan{}, false, err
+	}
+	fromPlan, ok, err = NewRekeyPlan(from, keySch, opts)
+	if err != nil || !ok {
+		return RekeyPlan{}, RekeyPlan{}, false, err
+	}
+	toPlan, ok, err = NewRekeyPlan(to, keySch, opts)
+	if err != nil || !ok {
+		return RekeyPlan{}, RekeyPlan{}, false, err
+	}
+	return fromPlan, toPlan, true, nil
+}
+
+// primaryKeySubsetSchema returns a schema keyed by the common
+// [isBinaryCoercible] primary key columns of |toSch| present in |fromSch|, nil
+// when none exist, or [ErrPrimaryKeySetChanged] via [checkCoercibleKeyCol].
+func primaryKeySubsetSchema(fromSch, toSch Schema, opts RekeyOptions) (Schema, error) {
+	fromCols, toCols := fromSch.GetAllCols(), toSch.GetAllCols()
+	var tags []uint64
+	for _, tc := range toSch.GetPKCols().GetColumns() {
+		idx, ok := opts.sourceColumnIndex(fromCols, toCols, tc)
+		if !ok {
+			continue
+		}
+		if err := checkCoercibleKeyCol(fromCols.GetByIndex(idx), tc); err != nil {
+			return nil, err
+		}
+		tags = append(tags, tc.Tag)
+	}
+	if len(tags) == 0 {
+		for _, sc := range fromSch.GetPKCols().GetColumns() {
+			idx, ok := opts.sourceColumnIndex(toCols, fromCols, sc)
+			if !ok {
+				continue
+			}
+			if err := checkCoercibleKeyCol(sc, toCols.GetByIndex(idx)); err != nil {
+				return nil, err
+			}
+		}
+		return nil, nil
+	}
+	cols := toCols.GetColumns()
+	newCols := make([]Column, len(cols))
+	for i, col := range cols {
+		col.IsPartOfPK = slices.Contains(tags, col.Tag)
+		newCols[i] = col
+	}
+	allCols := NewColCollection(newCols...)
+	ordinals := make([]int, len(tags))
+	for i, tag := range tags {
+		ordinals[i] = allCols.TagToIdx[tag]
+	}
+	return NewSchema(allCols, ordinals, toSch.GetCollation(), nil, nil)
+}
+
+// checkCoercibleKeyCol returns [ErrPrimaryKeySetChanged] if either |fromCol|
+// or |toCol| is virtual or they fail [isBinaryCoercible].
+func checkCoercibleKeyCol(fromCol, toCol Column) error {
+	if fromCol.Virtual || toCol.Virtual || !isBinaryCoercible(fromCol, toCol) {
+		return fmt.Errorf("%w: column %s is %s on the from side and %s on the to side, so rows cannot be paired across the change",
+			ErrPrimaryKeySetChanged, toCol.Name, fromCol.TypeInfo.ToSqlType().String(), toCol.TypeInfo.ToSqlType().String())
+	}
+	return nil
 }
 
 // isBinaryCoercible reports whether raw bytes of |src| can be reinterpreted as
@@ -125,4 +222,22 @@ func isBinaryCoercible(src, target Column) bool {
 	}
 	compat := typeCompatChecker.IsTypeChangeCompatible(src.TypeInfo, target.TypeInfo)
 	return compat.Compatible && !compat.RewriteRows && !compat.InvalidateSecondaryIndexes
+}
+
+// sourceColumnIndex resolves |targetCol|'s ordinal in |src| per [RekeyOptions].
+func (opt RekeyOptions) sourceColumnIndex(src, target *ColCollection, targetCol Column) (int, bool) {
+	if idx, ok := src.TagToIdx[targetCol.Tag]; ok {
+		return idx, true
+	}
+	if !opt.MatchColumnNames {
+		return 0, false
+	}
+	found, ok := src.GetByNameCaseInsensitive(targetCol.Name)
+	if !ok {
+		return 0, false
+	}
+	if _, ok := target.GetByTag(found.Tag); ok {
+		return 0, false
+	}
+	return src.TagToIdx[found.Tag], true
 }

@@ -1436,27 +1436,13 @@ func diffUserTable(
 			toColLen = toTableInfo.Sch.GetAllCols().Size()
 		}
 
-		// nil table is neither keyless nor keyed
-		if fromTableInfo == nil {
-			areTablesKeyless = toKeyless
-		} else if toTableInfo == nil {
-			areTablesKeyless = fromKeyless
-		} else {
-			if fromKeyless && toKeyless {
-				areTablesKeyless = true
-			} else if !fromKeyless && !toKeyless {
-				areTablesKeyless = false
-			} else {
-				return errhand.BuildDError("mismatched keyless and keyed schemas for table %s", tableName).Build()
-			}
-		}
-
 		var diffStats []diffStatistics
 		diffStats, err = getTableDiffStats(queryist, sqlCtx, tableName.Name, dArgs.fromRef, dArgs.toRef)
 		if err != nil {
 			return errhand.BuildDError("cannot retrieve diff stats between '%s' and '%s'", dArgs.fromRef, dArgs.toRef).AddCause(err).Build()
 		}
 
+		areTablesKeyless = fromKeyless || toKeyless
 		err = dw.WriteTableDiffStats(sqlCtx, diffStats, fromColLen, toColLen, areTablesKeyless)
 		if err != nil {
 			return errhand.VerboseErrorFromError(err)

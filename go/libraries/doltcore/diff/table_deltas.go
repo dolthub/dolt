@@ -16,6 +16,7 @@ package diff
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -83,6 +84,12 @@ type TableDeltaSummary struct {
 	FromTableName doltdb.TableName
 	ToTableName   doltdb.TableName
 	AlterStmts    []string
+	// Unmatched reports rows that could not be paired across a primary key
+	// change.
+	Unmatched UnmatchedFlags
+	// PrimaryKeyErr holds an [ErrPrimaryKeySetChanged] error when rows could
+	// not be aligned across a primary key change; DataChange is then true.
+	PrimaryKeyErr error
 }
 
 // IsAdd returns true if the table was added between the fromRoot and toRoot.
@@ -738,40 +745,64 @@ func (td TableDelta) HasChangesIgnoringColumnTags(ctx context.Context) (bool, er
 	return !schema.SchemasAreEqual(fromSchema, toSchema), nil
 }
 
+// HasDataChanged reports whether row data differs between the two sides of
+// |td|, pairing rows via [RekeyPrimaryIndexes] when primary keys differ.
 func (td TableDelta) HasDataChanged(ctx context.Context) (bool, error) {
+	changed, _, _, err := td.dataChange(ctx)
+	return changed, err
+}
+
+func (td TableDelta) dataChange(ctx context.Context) (changed bool, unmatched UnmatchedFlags, pkErr error, err error) {
 	// Database collation change is not a data change
 	if td.FromTable == nil && td.ToTable == nil && td.FromRootObject == nil && td.ToRootObject == nil {
-		return false, nil
+		return false, UnmatchedNone, nil, nil
 	}
 
 	if td.FromRootObject != nil || td.ToRootObject != nil {
-		return td.HasHashChanged()
+		changed, err = td.HasHashChanged()
+		return changed, UnmatchedNone, nil, err
 	}
 
 	if td.IsAdd() {
 		isEmpty, err := isTableDataEmpty(ctx, td.ToTable)
 		if err != nil {
-			return false, err
+			return false, UnmatchedNone, nil, err
 		}
-		return !isEmpty, nil
+		return !isEmpty, UnmatchedNone, nil, nil
 	}
 	if td.IsDrop() {
 		isEmpty, err := isTableDataEmpty(ctx, td.FromTable)
 		if err != nil {
-			return false, err
+			return false, UnmatchedNone, nil, err
 		}
-		return !isEmpty, nil
+		return !isEmpty, UnmatchedNone, nil, nil
 	}
 
-	fromRowDataHash, err := td.FromTable.GetRowDataHash(ctx)
-	if err != nil {
-		return false, err
+	if schema.ComparePrimaryKeys(td.FromSch, td.ToSch) != schema.PrimaryKeysDiffer {
+		fromRowDataHash, err := td.FromTable.GetRowDataHash(ctx)
+		if err != nil {
+			return false, UnmatchedNone, nil, err
+		}
+		toRowDataHash, err := td.ToTable.GetRowDataHash(ctx)
+		if err != nil {
+			return false, UnmatchedNone, nil, err
+		}
+		return !fromRowDataHash.Equal(toRowDataHash), UnmatchedNone, nil, nil
 	}
-	toRowDataHash, err := td.ToTable.GetRowDataHash(ctx)
+
+	fromRows, toRows, err := td.GetRowData(ctx)
 	if err != nil {
-		return false, err
+		return false, UnmatchedNone, nil, err
 	}
-	return !fromRowDataHash.Equal(toRowDataHash), nil
+	rekeyed, err := RekeyPrimaryIndexes(ctx, fromRows, toRows, td.FromSch, td.ToSch)
+	if errors.Is(err, ErrPrimaryKeySetChanged) {
+		return true, UnmatchedNone, err, nil
+	}
+	if err != nil {
+		return false, UnmatchedNone, nil, err
+	}
+	changed, err = rekeyed.hasDataChanged()
+	return changed, rekeyed.Unmatched, nil, err
 }
 
 func (td TableDelta) HasPrimaryKeySetChanged() bool {
@@ -874,7 +905,7 @@ func isTableDataEmpty(ctx context.Context, table *doltdb.Table) (bool, error) {
 
 // GetSummary returns a summary of the table delta.
 func (td TableDelta) GetSummary(ctx context.Context) (*TableDeltaSummary, error) {
-	dataChange, err := td.HasDataChanged(ctx)
+	dataChange, unmatched, pkErr, err := td.dataChange(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -910,6 +941,8 @@ func (td TableDelta) GetSummary(ctx context.Context) (*TableDeltaSummary, error)
 			DataChange:    dataChange,
 			SchemaChange:  true,
 			DiffType:      DiffTypeRenamed,
+			Unmatched:     unmatched,
+			PrimaryKeyErr: pkErr,
 		}, nil
 	}
 
@@ -925,6 +958,8 @@ func (td TableDelta) GetSummary(ctx context.Context) (*TableDeltaSummary, error)
 		DataChange:    dataChange,
 		SchemaChange:  schemaChange,
 		DiffType:      DiffTypeModified,
+		Unmatched:     unmatched,
+		PrimaryKeyErr: pkErr,
 	}, nil
 }
 
