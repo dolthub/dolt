@@ -16,7 +16,7 @@ expect_with_defaults_2 {Unknown command: \\notacommand\. Use} $prompt { }
 expect_with_defaults $prompt { send "  \\notacommand\r" }
 expect_with_defaults_2 {Unknown command: \\notacommand\. Use} $prompt { }
 expect_with_defaults $prompt { send "\r" }
-expect_with_defaults {-> } { send "\\ls\r" }
+expect_with_defaults $prompt { send "\\ls\r" }
 expect_with_defaults_2 {ables in working set} $prompt { send "select 3 as three;\r" }
 expect_with_defaults {1 row in set} { }
 # Backslash-led line inside a quoted string stays literal.
@@ -24,10 +24,12 @@ expect_with_defaults $prompt { send "select 'first\r" }
 expect_with_defaults {-> } { send "\\second\r" }
 expect_with_defaults {-> } { send "third' as v;\r" }
 expect_with_defaults_2 {second} {1 row in set} { }
-# \c and Ctrl-C discard buffered multiline input.
+# \c and Ctrl-C discard buffered multiline input. As in the mysql client, \c in
+# an open quote is text, so the quote is closed first.
 expect_with_defaults $prompt { send "select 'abc\r" }
 expect_with_defaults {-> } { send "\\second\r" }
 expect_with_defaults {-> } { send "\\c\r" }
+expect_with_defaults {-> } { send "'\\c\r" }
 expect_with_defaults $prompt { send "select 1 as one;\r" }
 expect_with_defaults {1 row in set} { }
 expect_with_defaults $prompt { send "select 'xyz\r" }
