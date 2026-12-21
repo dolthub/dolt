@@ -239,29 +239,38 @@ func newGeneratedColSchema() schema.Schema {
 
 func TestSqlRowAsTupleStringOutOfBandNonStringText(t *testing.T) {
 	// https://github.com/dolthub/doltgresql/issues/4227
-	sch := dtestutils.CreateSchema(
-		schema.Column{Name: "id", Tag: 0, Kind: types.IntKind, IsPartOfPK: true, TypeInfo: typeinfo.Int64Type},
-		schema.Column{Name: "vals", Tag: 1, Kind: types.ExtendedKind, TypeInfo: typeinfo.CreateExtendedTypeFromSqlType(dgArrayType{})},
-	)
-	row := sql.Row{int64(1), newOutOfBandArray(t, "1,2,3")}
+	for _, queryType := range []query.Type{sqltypes.Text, sqltypes.VarChar, sqltypes.Char} {
+		t.Run(queryType.String(), func(t *testing.T) {
+			arrType := dgArrayType{queryType: queryType}
+			sch := dtestutils.CreateSchema(
+				schema.Column{Name: "id", Tag: 0, Kind: types.IntKind, IsPartOfPK: true, TypeInfo: typeinfo.Int64Type},
+				schema.Column{Name: "vals", Tag: 1, Kind: types.ExtendedKind, TypeInfo: typeinfo.CreateExtendedTypeFromSqlType(arrType)},
+			)
+			row := sql.Row{int64(1), newOutOfBandArray(t, arrType, "1,2,3")}
 
-	tuple, err := sqlfmt.SqlRowAsTupleString(sql.NewEmptyContext(), row, sch)
-	require.NoError(t, err)
-	assert.Equal(t, "(1,'{1,2,3}')", tuple)
+			tuple, err := sqlfmt.SqlRowAsTupleString(sql.NewEmptyContext(), row, sch)
+			require.NoError(t, err)
+			assert.Equal(t, "(1,'{1,2,3}')", tuple)
 
-	stmt, err := sqlfmt.SqlRowAsUpdateStmt(sql.NewEmptyContext(), row, "t", sch, set.NewStrSet([]string{"vals"}))
-	require.NoError(t, err)
-	assert.Equal(t, "UPDATE `t` SET `vals`='{1,2,3}' WHERE `id`=1;", stmt)
+			stmt, err := sqlfmt.SqlRowAsUpdateStmt(sql.NewEmptyContext(), row, "t", sch, set.NewStrSet([]string{"vals"}))
+			require.NoError(t, err)
+			assert.Equal(t, "UPDATE `t` SET `vals`='{1,2,3}' WHERE `id`=1;", stmt)
+		})
+	}
 }
 
 // dgArrayType mimics a Doltgres array type, which reports itself as TEXT and holds []interface{} values.
 type dgArrayType struct {
 	sql.ExtendedType
+	queryType query.Type
 }
 
 var _ val.TupleTypeHandler = dgArrayType{}
 
-func (dgArrayType) Type() query.Type {
+func (t dgArrayType) Type() query.Type {
+	if t.queryType != 0 {
+		return t.queryType
+	}
 	return sqltypes.Text
 }
 
@@ -335,13 +344,13 @@ func (s *arrayValueStore) ReadBytes(_ context.Context, addr hash.Hash) ([]byte, 
 }
 
 // newOutOfBandArray returns |elements| as the value an out-of-band dgArrayType column is read as.
-func newOutOfBandArray(t *testing.T, elements string) any {
+func newOutOfBandArray(t *testing.T, typ dgArrayType, elements string) any {
 	ctx := context.Background()
 	data := []byte(elements)
 	addr := hash.Of(data)
 	store := &arrayValueStore{values: map[hash.Hash][]byte{addr: data}}
 	adaptive := val.NewOutOfBandAdaptiveValueWithAddr(uint64(len(data)), addr)
-	v, err := val.NewAdaptiveTypeHandler(store, dgArrayType{}).DeserializeValue(ctx, adaptive)
+	v, err := val.NewAdaptiveTypeHandler(store, typ).DeserializeValue(ctx, adaptive)
 	require.NoError(t, err)
 	require.IsType(t, &val.ExtendedValueWrapper{}, v)
 	return v

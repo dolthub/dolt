@@ -484,7 +484,7 @@ func interfaceValueAsSqlString(ctx *sql.Context, ti typeinfo.TypeInfo, value int
 		default:
 			return "", fmt.Errorf("unexpected type for binary value: %T (SQL type info: %v)", value, ti)
 		}
-	case querypb.Type_TEXT:
+	case querypb.Type_TEXT, querypb.Type_VARCHAR, querypb.Type_CHAR:
 		// Out-of-band values report themselves as string wrappers even when they hold non-string values (such as
 		// Doltgres arrays), so unwrap without asserting the type.
 		value, err := sql.UnwrapAny(ctx, value)
@@ -498,12 +498,6 @@ func interfaceValueAsSqlString(ctx *sql.Context, ti typeinfo.TypeInfo, value int
 		return quoteAndEscapeString(str), nil
 	case querypb.Type_JSON, querypb.Type_ENUM, querypb.Type_SET, querypb.Type_BLOB, querypb.Type_GEOMETRY:
 		return quoteAndEscapeString(str), nil
-	case querypb.Type_VARCHAR, querypb.Type_CHAR:
-		s, ok := value.(string)
-		if !ok {
-			return "", fmt.Errorf("expected string, got %T", value)
-		}
-		return quoteAndEscapeString(s), nil
 	default:
 		return str, nil
 	}
