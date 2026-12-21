@@ -485,12 +485,14 @@ func interfaceValueAsSqlString(ctx *sql.Context, ti typeinfo.TypeInfo, value int
 			return "", fmt.Errorf("unexpected type for binary value: %T (SQL type info: %v)", value, ti)
 		}
 	case querypb.Type_TEXT:
-		value, ok, err := sql.Unwrap[string](ctx, value)
+		// Out-of-band values report themselves as string wrappers even when they hold non-string values (such as
+		// Doltgres arrays), so unwrap without asserting the type.
+		value, err := sql.UnwrapAny(ctx, value)
 		if err != nil {
 			return "", err
 		}
-		if ok {
-			return quoteAndEscapeString(value), nil
+		if s, ok := value.(string); ok {
+			return quoteAndEscapeString(s), nil
 		}
 		// Fall back to the pre-computed string representation from SqlColToStr.
 		return quoteAndEscapeString(str), nil

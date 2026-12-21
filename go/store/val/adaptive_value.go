@@ -467,7 +467,11 @@ func (e *ExtendedValueWrapper) Unwrap(ctx context.Context) (result string, err e
 	if err != nil {
 		return "", err
 	}
-	return b.(string), nil
+	s, ok := b.(string)
+	if !ok {
+		return "", fmt.Errorf("extended value is %T, not string", b)
+	}
+	return s, nil
 }
 
 func (e *ExtendedValueWrapper) UnwrapAny(ctx context.Context) (interface{}, error) {
