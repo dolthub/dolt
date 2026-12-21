@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -449,7 +448,7 @@ func fsckOnChunkStore(ctx context.Context, gs *nbs.GenerationalNBS, report *Fsck
 
 		vs := types.NewValueStore(gs)
 
-		commitReachableChunks, err := validateCommitTrees(ctx, vs, gs, &reachableCommits, stashRoots, workingSetRoots, progress, &report.CommitErrs)
+		commitReachableChunks, err := validateCommitTrees(ctx, vs, &reachableCommits, stashRoots, workingSetRoots, progress, &report.CommitErrs)
 		if err != nil {
 			return fmt.Errorf("commit tree validation failed: %w", err)
 		}
@@ -632,7 +631,6 @@ func (rt *roundTripper) decodeMsg(chk chunks.Chunk) string {
 func validateCommitTrees(
 	ctx context.Context,
 	vs *types.ValueStore,
-	cs chunks.ChunkStore,
 	reachableCommits *hash.HashSet,
 	stashRoots hash.HashSet,
 	workingSetRoots map[hash.Hash][]string,
@@ -641,8 +639,7 @@ func validateCommitTrees(
 ) (*hash.HashSet, error) {
 
 	reachableChunks := &hash.HashSet{}
-	ns := tree.NewNodeStore(cs)
-	treeScnr := newTreeScanner(vs, ns, reachableChunks, errs, progress)
+	treeScnr := newTreeScanner(vs, reachableChunks, errs, progress)
 
 	totalCommits := len(*reachableCommits)
 	processedCommits := 0
@@ -718,7 +715,6 @@ func isGhostCommit(ctx context.Context, vs *types.ValueStore, commitHash hash.Ha
 // treeScanner walks and validates prolly tree structures.
 type treeScanner struct {
 	vs *types.ValueStore
-	ns tree.NodeStore
 	// visited tracks every chunk hash that has been enqueued for processing (or already processed).
 	// A hash present here means we've already visited it; skip it to avoid redundant validation and duplicate error messages.
 	visited         hash.HashSet
@@ -729,17 +725,18 @@ type treeScanner struct {
 	// themselves reachable. Each such commit is gathered here rather than reported once per referencing ancestor,
 	// to avoid a flood of duplicate messages.
 	unreachableClosureCommits hash.HashSet
+	visitedClosureNodes       hash.HashSet
 }
 
-func newTreeScanner(vs *types.ValueStore, ns tree.NodeStore, reachableChunks *hash.HashSet, errs *Errs, progress chan FsckProgressMessage) *treeScanner {
+func newTreeScanner(vs *types.ValueStore, reachableChunks *hash.HashSet, errs *Errs, progress chan FsckProgressMessage) *treeScanner {
 	return &treeScanner{
 		vs:                        vs,
-		ns:                        ns,
 		visited:                   make(hash.HashSet),
 		errs:                      errs,
 		reachableChunks:           reachableChunks,
 		progress:                  progress,
 		unreachableClosureCommits: make(hash.HashSet),
+		visitedClosureNodes:       make(hash.HashSet),
 	}
 }
 
@@ -802,42 +799,8 @@ func (ts *treeScanner) processCommitContent(
 		if !parentClosureHash.IsEmpty() {
 			ts.reachableChunks.Insert(parentClosureHash) // Mark parent closure as reachable
 
-			// Closure will be a single object
-			value, err := ts.vs.ReadValue(ctx, parentClosureHash)
-			if err != nil {
-				_ = ts.errs.CmtAppendF(commitHash, "missing data. failed to read commit closure %s: %w", parentClosureHash.String(), err)
-			} else if value == nil {
-				_ = ts.errs.CmtAppendF(commitHash, "missing data. failed to read commit closure %s", parentClosureHash.String())
-			} else {
-				// All hashes in the closure should be reachable commits.
-				// Use the proper commit closure approach instead of WalkAddrs
-				closure, err := datas.NewParentsClosure(ctx, nil, serialMsg, ts.vs, ts.ns)
-				if err != nil {
-					_ = ts.errs.CmtAppendF(commitHash, "failed to load parent closure %s: %w", parentClosureHash.String(), err)
-				} else if !closure.IsEmpty() {
-					// Verify all commits in the closure are things we expect to see.
-					iter, err := closure.IterAllReverse(ctx)
-					if err != nil {
-						_ = ts.errs.CmtAppendF(commitHash, "failed to get iterator for parent closure %s: %w", parentClosureHash.String(), err)
-					} else {
-						for {
-							key, _, err := iter.Next(ctx)
-							if err == io.EOF {
-								break
-							}
-							if err != nil {
-								_ = ts.errs.CmtAppendF(commitHash, "failure iterating parent closure %s: %w", parentClosureHash.String(), err)
-								break
-							}
-
-							closureCommitAddr := key.Addr()
-							if !reachableCommits.Has(closureCommitAddr) {
-								ts.unreachableClosureCommits.Insert(closureCommitAddr)
-							}
-						}
-					}
-				}
-			}
+			// Closures of neighboring commits share most of their nodes, so each node is checked only once.
+			ts.validateClosureNodes(ctx, commitHash, parentClosureHash, reachableCommits)
 		} else if len(parentAddrs) != 0 {
 			// Empty closure should happen only for root commits. Make sure there are no parents.
 			_ = ts.errs.CmtAppendF(commitHash, "has empty parent closure but has %d parents", len(parentAddrs))
@@ -852,6 +815,93 @@ func (ts *treeScanner) processCommitContent(
 
 	return nil
 }
+
+// validateClosureNodes records every commit in the parent closure at |root| that is not in |reachableCommits|,
+// appending any corrupt or missing closure node errors for |commitHash| and continuing so sibling subtrees are
+// still checked. Nodes already checked for another commit's closure are skipped, which keeps the total work linear
+// in the number of closure nodes rather than quadratic in the number of commits.
+func (ts *treeScanner) validateClosureNodes(ctx context.Context, commitHash, root hash.Hash, reachableCommits *hash.HashSet) {
+	stack := []hash.Hash{root}
+	for len(stack) > 0 {
+		nodeHash := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if ts.visitedClosureNodes.Has(nodeHash) {
+			continue
+		}
+		ts.visitedClosureNodes.Insert(nodeHash)
+
+		value, err := ts.vs.ReadValue(ctx, nodeHash)
+		if err != nil {
+			if nodeHash == root {
+				_ = ts.errs.CmtAppendF(commitHash, "missing data. failed to read commit closure %s: %w", root.String(), err)
+			} else {
+				_ = ts.errs.CmtAppendF(commitHash, "failure iterating parent closure %s: %w", root.String(), err)
+			}
+			continue
+		}
+		if value == nil {
+			if nodeHash == root {
+				_ = ts.errs.CmtAppendF(commitHash, "missing data. failed to read commit closure %s", root.String())
+			} else {
+				_ = ts.errs.CmtAppendF(commitHash, "failure iterating parent closure %s: %w", root.String(), chunks.NewMissingChunkError(nodeHash))
+			}
+			continue
+		}
+		msg, ok := value.(types.SerialMessage)
+		if !ok {
+			_ = ts.errs.CmtAppendF(commitHash, "failure iterating parent closure %s: closure node %s has type %T", root.String(), nodeHash.String(), value)
+			continue
+		}
+		if fileID := serial.GetFileID(msg); fileID != serial.CommitClosureFileID {
+			_ = ts.errs.CmtAppendF(commitHash, "failure iterating parent closure %s: unexpected file ID for commit closure node %s, expected %s, found %s", root.String(), nodeHash.String(), serial.CommitClosureFileID, fileID)
+			continue
+		}
+		closureNode, err := serial.TryGetRootAsCommitClosure([]byte(msg), serial.MessagePrefixSz)
+		if err != nil {
+			_ = ts.errs.CmtAppendF(commitHash, "failure iterating parent closure %s: %w", root.String(), err)
+			continue
+		}
+
+		// The node is parsed here rather than with WalkAddrs, which trusts the array lengths in the message and so
+		// can panic on a partial key or silently skip children when the address array is short.
+		keyBytes := closureNode.KeyItemsBytes()
+		if len(keyBytes)%commitClosureKeySize != 0 {
+			_ = ts.errs.CmtAppendF(commitHash, "failure iterating parent closure %s: closure node %s has %d bytes of keys, not a multiple of the %d byte key size", root.String(), nodeHash.String(), len(keyBytes), commitClosureKeySize)
+			continue
+		}
+		keyCount := len(keyBytes) / commitClosureKeySize
+		addrBytes := closureNode.AddressArrayBytes()
+
+		if closureNode.TreeLevel() == 0 {
+			if len(addrBytes) != 0 {
+				_ = ts.errs.CmtAppendF(commitHash, "failure iterating parent closure %s: leaf closure node %s has %d bytes of child addresses", root.String(), nodeHash.String(), len(addrBytes))
+				continue
+			}
+			for i := 0; i < keyCount; i++ {
+				addrStart := i*commitClosureKeySize + commitClosureKeyHeightSize
+				closureCommitAddr := hash.New(keyBytes[addrStart : addrStart+hash.ByteLen])
+				if !reachableCommits.Has(closureCommitAddr) {
+					ts.unreachableClosureCommits.Insert(closureCommitAddr)
+				}
+			}
+			continue
+		}
+
+		if len(addrBytes) != keyCount*hash.ByteLen {
+			_ = ts.errs.CmtAppendF(commitHash, "failure iterating parent closure %s: closure node %s has %d keys but %d bytes of child addresses, expected %d", root.String(), nodeHash.String(), keyCount, len(addrBytes), keyCount*hash.ByteLen)
+			continue
+		}
+		for i := 0; i < keyCount; i++ {
+			stack = append(stack, hash.New(addrBytes[i*hash.ByteLen:(i+1)*hash.ByteLen]))
+		}
+	}
+}
+
+// A commit closure key is a commit's height followed by its address.
+const (
+	commitClosureKeyHeightSize = 8
+	commitClosureKeySize       = commitClosureKeyHeightSize + hash.ByteLen
+)
 
 // validateTreeRoot performs breadth-first validation of a tree structure and tracks all reachable chunks in |ts.reachableChunks|.
 // |ownerKind| and |ownerHash| identify the object (e.g. a commit or stash) that the tree hangs off of, and are used only
