@@ -557,3 +557,70 @@ func buildTestStashList(t *testing.T, ctx context.Context, ns tree.NodeStore, ke
 	serial.StashListAddAddressMap(b, amOff)
 	return []byte(serial.FinishMessage(b, serial.StashListEnd(b), []byte(serial.StashListFileID)))
 }
+
+func TestValidateClosureNodes(t *testing.T) {
+	ctx := context.Background()
+
+	buildClosure := func(t *testing.T, ns tree.NodeStore, commits []hash.Hash) prolly.CommitClosure {
+		closure, err := prolly.NewEmptyCommitClosure(ns)
+		require.NoError(t, err)
+		editor := closure.Editor()
+		for i, commit := range commits {
+			require.NoError(t, editor.Add(ctx, prolly.NewCommitClosureKey(ns.Pool(), uint64(i+1), commit)))
+		}
+		closure, err = editor.Flush(ctx)
+		require.NoError(t, err)
+		return closure
+	}
+
+	t.Run("reports unreachable commits in every level of a shared closure", func(t *testing.T) {
+		cs, ns := newTestChunkStore(t)
+		vs := types.NewValueStore(cs)
+
+		const commitCount = 5000
+		commits := make([]hash.Hash, commitCount)
+		reachable := hash.HashSet{}
+		wantUnreachable := hash.HashSet{}
+		for i := range commits {
+			commits[i] = hash.Of([]byte(fmt.Sprintf("commit %d", i)))
+			if i%7 == 0 {
+				wantUnreachable.Insert(commits[i])
+			} else {
+				reachable.Insert(commits[i])
+			}
+		}
+		older := buildClosure(t, ns, commits[:commitCount-1])
+		newer := buildClosure(t, ns, commits)
+		require.Greater(t, newer.Height(), 1)
+
+		var errs Errs
+		ts := newTreeScanner(vs, ns, &hash.HashSet{}, &errs, nil)
+		require.NoError(t, ts.validateClosureNodes(ctx, older.HashOf(), &reachable))
+		visitedAfterOlder := ts.visitedClosureNodes.Size()
+		require.NoError(t, ts.validateClosureNodes(ctx, newer.HashOf(), &reachable))
+
+		require.Empty(t, errs)
+		require.Equal(t, wantUnreachable, ts.unreachableClosureCommits)
+		require.Less(t, ts.visitedClosureNodes.Size()-visitedAfterOlder, visitedAfterOlder)
+	})
+
+	t.Run("reports a closure node of the wrong type", func(t *testing.T) {
+		cs, ns := newTestChunkStore(t)
+		vs := types.NewValueStore(cs)
+		notAClosure := writeTestChunk(t, ctx, cs, buildTestStash(mkTestHash(1), mkTestHash(2)))
+
+		var errs Errs
+		ts := newTreeScanner(vs, ns, &hash.HashSet{}, &errs, nil)
+		err := ts.validateClosureNodes(ctx, notAClosure, &hash.HashSet{})
+		require.ErrorContains(t, err, "unexpected file ID for commit closure node")
+	})
+
+	t.Run("reports a missing closure node", func(t *testing.T) {
+		cs, ns := newTestChunkStore(t)
+		vs := types.NewValueStore(cs)
+
+		var errs Errs
+		ts := newTreeScanner(vs, ns, &hash.HashSet{}, &errs, nil)
+		require.Error(t, ts.validateClosureNodes(ctx, mkTestHash(3), &hash.HashSet{}))
+	})
+}

@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -729,6 +728,7 @@ type treeScanner struct {
 	// themselves reachable. Each such commit is gathered here rather than reported once per referencing ancestor,
 	// to avoid a flood of duplicate messages.
 	unreachableClosureCommits hash.HashSet
+	visitedClosureNodes       hash.HashSet
 }
 
 func newTreeScanner(vs *types.ValueStore, ns tree.NodeStore, reachableChunks *hash.HashSet, errs *Errs, progress chan FsckProgressMessage) *treeScanner {
@@ -740,6 +740,7 @@ func newTreeScanner(vs *types.ValueStore, ns tree.NodeStore, reachableChunks *ha
 		reachableChunks:           reachableChunks,
 		progress:                  progress,
 		unreachableClosureCommits: make(hash.HashSet),
+		visitedClosureNodes:       make(hash.HashSet),
 	}
 }
 
@@ -809,33 +810,9 @@ func (ts *treeScanner) processCommitContent(
 			} else if value == nil {
 				_ = ts.errs.CmtAppendF(commitHash, "missing data. failed to read commit closure %s", parentClosureHash.String())
 			} else {
-				// All hashes in the closure should be reachable commits.
-				// Use the proper commit closure approach instead of WalkAddrs
-				closure, err := datas.NewParentsClosure(ctx, nil, serialMsg, ts.vs, ts.ns)
-				if err != nil {
-					_ = ts.errs.CmtAppendF(commitHash, "failed to load parent closure %s: %w", parentClosureHash.String(), err)
-				} else if !closure.IsEmpty() {
-					// Verify all commits in the closure are things we expect to see.
-					iter, err := closure.IterAllReverse(ctx)
-					if err != nil {
-						_ = ts.errs.CmtAppendF(commitHash, "failed to get iterator for parent closure %s: %w", parentClosureHash.String(), err)
-					} else {
-						for {
-							key, _, err := iter.Next(ctx)
-							if err == io.EOF {
-								break
-							}
-							if err != nil {
-								_ = ts.errs.CmtAppendF(commitHash, "failure iterating parent closure %s: %w", parentClosureHash.String(), err)
-								break
-							}
-
-							closureCommitAddr := key.Addr()
-							if !reachableCommits.Has(closureCommitAddr) {
-								ts.unreachableClosureCommits.Insert(closureCommitAddr)
-							}
-						}
-					}
+				// Closures of neighboring commits share most of their nodes, so each node is checked only once.
+				if err := ts.validateClosureNodes(ctx, parentClosureHash, reachableCommits); err != nil {
+					_ = ts.errs.CmtAppendF(commitHash, "failure iterating parent closure %s: %w", parentClosureHash.String(), err)
 				}
 			}
 		} else if len(parentAddrs) != 0 {
@@ -850,6 +827,51 @@ func (ts *treeScanner) processCommitContent(
 	// TODO: Validate commit signatures.
 	// commit.Signature()
 
+	return nil
+}
+
+// validateClosureNodes records every commit in the parent closure at |root| that is not in |reachableCommits|.
+// Nodes already checked for another commit's closure are skipped, which keeps the total work linear in the number of
+// closure nodes rather than quadratic in the number of commits.
+func (ts *treeScanner) validateClosureNodes(ctx context.Context, root hash.Hash, reachableCommits *hash.HashSet) error {
+	stack := []hash.Hash{root}
+	for len(stack) > 0 {
+		nodeHash := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if ts.visitedClosureNodes.Has(nodeHash) {
+			continue
+		}
+		ts.visitedClosureNodes.Insert(nodeHash)
+
+		value, err := ts.vs.MustReadValue(ctx, nodeHash)
+		if err != nil {
+			return err
+		}
+		msg, ok := value.(types.SerialMessage)
+		if !ok {
+			return fmt.Errorf("closure node %s has type %T", nodeHash.String(), value)
+		}
+		if fileID := serial.GetFileID(msg); fileID != serial.CommitClosureFileID {
+			return fmt.Errorf("unexpected file ID for commit closure node %s, expected %s, found %s", nodeHash.String(), serial.CommitClosureFileID, fileID)
+		}
+		closureNode, err := serial.TryGetRootAsCommitClosure([]byte(msg), serial.MessagePrefixSz)
+		if err != nil {
+			return err
+		}
+		isLeaf := closureNode.TreeLevel() == 0
+		// For interior nodes WalkAddrs yields child nodes; for leaves it yields the commits in the closure.
+		err = msg.WalkAddrs(ts.vs.Format(), func(addr hash.Hash) error {
+			if !isLeaf {
+				stack = append(stack, addr)
+			} else if !reachableCommits.Has(addr) {
+				ts.unreachableClosureCommits.Insert(addr)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
