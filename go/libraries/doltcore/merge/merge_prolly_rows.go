@@ -921,29 +921,29 @@ func newCheckValidator(ctx *sql.Context, tm *TableMerger, vm *valueMerger, sch s
 // resolveVirtualColumns returns the virtual generated columns of |sch| with their expressions, resolved against a row
 // of all of |sch|'s columns.
 func resolveVirtualColumns(ctx *sql.Context, tableName string, sch schema.Schema) ([]virtualColumn, error) {
-	var cols []schema.Column
+	var virtualColumns []schema.Column
 	for _, col := range sch.GetAllCols().GetColumns() {
 		if col.Virtual && col.Generated != "" {
-			cols = append(cols, col)
+			virtualColumns = append(virtualColumns, col)
 		}
 	}
-	if len(cols) == 0 {
+	if len(virtualColumns) == 0 {
 		return nil, nil
 	}
 
-	resolved, err := expranalysis.ResolveSchema(ctx, tableName, sch)
+	resolvedSchema, err := expranalysis.ResolveSchema(ctx, tableName, sch)
 	if err != nil {
 		return nil, err
 	}
-	virtualColumns := make([]virtualColumn, 0, len(cols))
-	for _, col := range cols {
-		idx := resolved.IndexOfColName(col.Name)
-		if idx < 0 || resolved[idx].Generated == nil {
+	resolvedColumns := make([]virtualColumn, 0, len(virtualColumns))
+	for _, col := range virtualColumns {
+		resolvedIdx := resolvedSchema.IndexOfColName(col.Name)
+		if resolvedIdx < 0 || resolvedSchema[resolvedIdx].Generated == nil {
 			return nil, fmt.Errorf("unable to resolve generated expression of virtual column %s", col.Name)
 		}
-		virtualColumns = append(virtualColumns, virtualColumn{col: col, expr: resolved[idx].Generated})
+		resolvedColumns = append(resolvedColumns, virtualColumn{col: col, expr: resolvedSchema[resolvedIdx].Generated})
 	}
-	return virtualColumns, nil
+	return resolvedColumns, nil
 }
 
 // validateDiff inspects the three-way diff event |diff| and evaluates any check constraint expressions that need to
