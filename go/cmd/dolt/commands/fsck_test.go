@@ -35,6 +35,7 @@ import (
 	"github.com/dolthub/dolt/go/store/hash"
 	"github.com/dolthub/dolt/go/store/nbs"
 	"github.com/dolthub/dolt/go/store/prolly"
+	"github.com/dolthub/dolt/go/store/prolly/message"
 	"github.com/dolthub/dolt/go/store/prolly/tree"
 	"github.com/dolthub/dolt/go/store/types"
 )
@@ -583,7 +584,7 @@ func TestValidateClosureNodes(t *testing.T) {
 		wantUnreachable := hash.HashSet{}
 		for i := range commits {
 			commits[i] = hash.Of([]byte(fmt.Sprintf("commit %d", i)))
-			if i%7 == 0 {
+			if i%7 == 0 || i == commitCount-1 {
 				wantUnreachable.Insert(commits[i])
 			} else {
 				reachable.Insert(commits[i])
@@ -594,33 +595,82 @@ func TestValidateClosureNodes(t *testing.T) {
 		require.Greater(t, newer.Height(), 1)
 
 		var errs Errs
-		ts := newTreeScanner(vs, ns, &hash.HashSet{}, &errs, nil)
-		require.NoError(t, ts.validateClosureNodes(ctx, older.HashOf(), &reachable))
+		ts := newTreeScanner(vs, &hash.HashSet{}, &errs, nil)
+		ts.validateClosureNodes(ctx, mkTestHash(10), older.HashOf(), &reachable)
 		visitedAfterOlder := ts.visitedClosureNodes.Size()
-		require.NoError(t, ts.validateClosureNodes(ctx, newer.HashOf(), &reachable))
+		require.False(t, ts.unreachableClosureCommits.Has(commits[commitCount-1]))
+		ts.validateClosureNodes(ctx, mkTestHash(11), newer.HashOf(), &reachable)
 
 		require.Empty(t, errs)
 		require.Equal(t, wantUnreachable, ts.unreachableClosureCommits)
+		require.Greater(t, ts.visitedClosureNodes.Size(), visitedAfterOlder)
 		require.Less(t, ts.visitedClosureNodes.Size()-visitedAfterOlder, visitedAfterOlder)
 	})
 
-	t.Run("reports a closure node of the wrong type", func(t *testing.T) {
+	t.Run("continues checking sibling subtrees when a shared interior node has a missing child", func(t *testing.T) {
 		cs, ns := newTestChunkStore(t)
+		vs := types.NewValueStore(cs)
+		ser := message.NewCommitClosureSerializer(ns.Pool())
+
+		unreachable := mkTestHash(20)
+		missingLeaf := mkTestHash(21)
+
+		leafKey := prolly.NewCommitClosureKey(ns.Pool(), 1, unreachable)
+		leafAddr := writeTestChunk(t, ctx, cs, ser.Serialize([][]byte{leafKey}, nil, nil, 0))
+
+		// The missing leaf is placed second so the LIFO stack pops it before |leafAddr|.
+		missingKey := prolly.NewCommitClosureKey(ns.Pool(), 2, mkTestHash(22))
+		sharedInterior := writeTestChunk(t, ctx, cs, ser.Serialize(
+			[][]byte{leafKey, missingKey},
+			[][]byte{leafAddr[:], missingLeaf[:]},
+			[]uint64{1, 1},
+			1,
+		))
+		otherCommit := mkTestHash(23)
+		otherKey := prolly.NewCommitClosureKey(ns.Pool(), 3, otherCommit)
+		otherLeaf := writeTestChunk(t, ctx, cs, ser.Serialize([][]byte{otherKey}, nil, nil, 0))
+		root1 := writeTestChunk(t, ctx, cs, ser.Serialize(
+			[][]byte{missingKey},
+			[][]byte{sharedInterior[:]},
+			[]uint64{2},
+			2,
+		))
+		root2 := writeTestChunk(t, ctx, cs, ser.Serialize(
+			[][]byte{missingKey, otherKey},
+			[][]byte{sharedInterior[:], otherLeaf[:]},
+			[]uint64{2, 1},
+			2,
+		))
+
+		var errs Errs
+		reachable := hash.NewHashSet(otherCommit)
+		ts := newTreeScanner(vs, &hash.HashSet{}, &errs, nil)
+		ts.validateClosureNodes(ctx, mkTestHash(30), root1, &reachable)
+		ts.validateClosureNodes(ctx, mkTestHash(31), root2, &reachable)
+
+		require.Len(t, errs, 1)
+		requireErrContains(t, errs, missingLeaf.String())
+		require.Equal(t, hash.NewHashSet(unreachable), ts.unreachableClosureCommits)
+	})
+
+	t.Run("reports a closure node of the wrong type", func(t *testing.T) {
+		cs, _ := newTestChunkStore(t)
 		vs := types.NewValueStore(cs)
 		notAClosure := writeTestChunk(t, ctx, cs, buildTestStash(mkTestHash(1), mkTestHash(2)))
 
 		var errs Errs
-		ts := newTreeScanner(vs, ns, &hash.HashSet{}, &errs, nil)
-		err := ts.validateClosureNodes(ctx, notAClosure, &hash.HashSet{})
-		require.ErrorContains(t, err, "unexpected file ID for commit closure node")
+		ts := newTreeScanner(vs, &hash.HashSet{}, &errs, nil)
+		ts.validateClosureNodes(ctx, mkTestHash(10), notAClosure, &hash.HashSet{})
+		requireErrContains(t, errs, "unexpected file ID for commit closure node")
 	})
 
 	t.Run("reports a missing closure node", func(t *testing.T) {
-		cs, ns := newTestChunkStore(t)
+		cs, _ := newTestChunkStore(t)
 		vs := types.NewValueStore(cs)
 
 		var errs Errs
-		ts := newTreeScanner(vs, ns, &hash.HashSet{}, &errs, nil)
-		require.Error(t, ts.validateClosureNodes(ctx, mkTestHash(3), &hash.HashSet{}))
+		ts := newTreeScanner(vs, &hash.HashSet{}, &errs, nil)
+		ts.validateClosureNodes(ctx, mkTestHash(10), mkTestHash(3), &hash.HashSet{})
+		requireErrContains(t, errs, "missing data. failed to read commit closure", mkTestHash(3).String())
 	})
 }
