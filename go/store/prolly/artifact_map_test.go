@@ -16,7 +16,9 @@ package prolly
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"testing"
 
 	"github.com/dolthub/go-mysql-server/sql"
@@ -329,4 +331,83 @@ func TestDiffIntroducesArtifacts(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, hasConf)
 	assert.True(t, hasCV)
+}
+
+func TestDeleteConstraintViolation(t *testing.T) {
+	ctx := context.Background()
+	ns := tree.NewTestNodeStore()
+	srcKd := val.NewTupleDescriptor(val.Type{Enc: val.Int16Enc})
+	kb := val.NewTupleBuilder(srcKd, ns)
+
+	buildKey := func(v int16) val.Tuple {
+		kb.PutInt16(0, v)
+		k, err := kb.Build(ctx, sharedPool)
+		require.NoError(t, err)
+		return k
+	}
+
+	k1 := buildKey(1)
+	k2 := buildKey(2)
+	addr1 := hash.Of([]byte("theirs1"))
+	addr2 := hash.Of([]byte("theirs2"))
+	vInfo1 := []byte(`{"Columns":["u1"],"Name":"uq1"}`)
+	vInfo2 := []byte(`{"Columns":["u2"],"Name":"uq2"}`)
+	vInfo3 := []byte(`{"Columns":["u3"],"Name":"uq3"}`)
+
+	empty, err := NewArtifactMapFromTuples(ctx, ns, srcKd)
+	require.NoError(t, err)
+
+	edt := empty.Editor()
+	// k1 has two unique violations (uq1 across two rootish hashes, uq2), a check violation with vInfo1, and a conflict.
+	require.NoError(t, edt.ReplaceConstraintViolation(ctx, k1, addr1, ArtifactTypeUniqueKeyViol, ConstraintViolationMeta{VInfo: vInfo1, Value: []byte("v1")}))
+	require.NoError(t, edt.ReplaceConstraintViolation(ctx, k1, addr2, ArtifactTypeUniqueKeyViol, ConstraintViolationMeta{VInfo: vInfo1, Value: []byte("v1-updated")}))
+	require.NoError(t, edt.ReplaceConstraintViolation(ctx, k1, addr1, ArtifactTypeUniqueKeyViol, ConstraintViolationMeta{VInfo: vInfo2, Value: []byte("v1")}))
+	require.NoError(t, edt.ReplaceConstraintViolation(ctx, k1, addr1, ArtifactTypeChkConsViol, ConstraintViolationMeta{VInfo: vInfo1, Value: []byte("v1")}))
+	require.NoError(t, edt.Add(ctx, k1, addr1, ArtifactTypeConflict, []byte("{}"), nil))
+	// k2 also has a uq1 violation that must not be touched when deleting for k1.
+	require.NoError(t, edt.ReplaceConstraintViolation(ctx, k2, addr1, ArtifactTypeUniqueKeyViol, ConstraintViolationMeta{VInfo: vInfo1, Value: []byte("v2")}))
+
+	// Deleting a non-matching VInfo deletes nothing.
+	n, err := edt.DeleteConstraintViolation(ctx, k1, ArtifactTypeUniqueKeyViol, vInfo3)
+	require.NoError(t, err)
+	assert.Equal(t, 0, n)
+
+	// Deleting uq1 for k1 removes both rootish entries for (k1, UniqueKeyViol, uq1) and nothing else.
+	n, err = edt.DeleteConstraintViolation(ctx, k1, ArtifactTypeUniqueKeyViol, vInfo1)
+	require.NoError(t, err)
+	assert.Equal(t, 2, n)
+
+	m, err := edt.Flush(ctx)
+	require.NoError(t, err)
+
+	itr, err := m.IterAllArtifacts(ctx)
+	require.NoError(t, err)
+	type artSummary struct {
+		pk      int16
+		artType ArtifactType
+		vInfo   string
+	}
+	var got []artSummary
+	for {
+		art, err := itr.Next(ctx)
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		pk, _ := srcKd.GetInt16(0, art.SourceKey)
+		var vInfo string
+		if art.ArtType != ArtifactTypeConflict {
+			var cvm ConstraintViolationMeta
+			require.NoError(t, json.Unmarshal(art.Metadata, &cvm))
+			vInfo = string(cvm.VInfo)
+		}
+		got = append(got, artSummary{pk: pk, artType: art.ArtType, vInfo: vInfo})
+	}
+
+	assert.Equal(t, []artSummary{
+		{pk: 1, artType: ArtifactTypeConflict, vInfo: ""},
+		{pk: 1, artType: ArtifactTypeUniqueKeyViol, vInfo: string(vInfo2)},
+		{pk: 1, artType: ArtifactTypeChkConsViol, vInfo: string(vInfo1)},
+		{pk: 2, artType: ArtifactTypeUniqueKeyViol, vInfo: string(vInfo1)},
+	}, got)
 }
