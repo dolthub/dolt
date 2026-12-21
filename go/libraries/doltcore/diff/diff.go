@@ -102,6 +102,7 @@ func ValuesEqual(ctx *sql.Context, typ sql.Type, fromValue, toValue interface{})
 		if fromOK && toOK {
 			return fromText == toText, nil
 		}
+		fromValue, toValue = fromUnwrapped, toUnwrapped
 	}
 	cmp, err := typ.Compare(ctx, fromValue, toValue)
 	return cmp == 0, err

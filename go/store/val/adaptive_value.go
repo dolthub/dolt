@@ -502,4 +502,10 @@ func (e ExtendedValueWrapper) Hash() interface{} {
 	return e.ImmutableValue.Addr
 }
 
+// SameContentAddress reports whether |other| is an *ExtendedValueWrapper with the same non-empty content address.
+func (e *ExtendedValueWrapper) SameContentAddress(other interface{}) bool {
+	otherExt, ok := other.(*ExtendedValueWrapper)
+	return ok && e != nil && otherExt != nil && !e.Addr.IsEmpty() && e.Addr == otherExt.Addr
+}
+
 var _ sql.Wrapper[string] = &ExtendedValueWrapper{}

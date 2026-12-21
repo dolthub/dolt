@@ -147,20 +147,47 @@ func TestValuesEqual(t *testing.T) {
 func TestValuesEqualOutOfBandNonStringText(t *testing.T) {
 	// https://github.com/dolthub/doltgresql/issues/4227
 	ctx := sql.NewEmptyContext()
-	from := newOutOfBandArray(t, "1,2,3")
 
-	equal, err := ValuesEqual(ctx, dgArrayType{}, from, newOutOfBandArray(t, "1,2,3"))
-	require.NoError(t, err)
-	require.True(t, equal)
+	t.Run("equal content addresses match without reads", func(t *testing.T) {
+		addr := hash.Of([]byte("1,2,3"))
+		store := &textValueStore{err: errors.New("unexpected read")}
+		handler := val.NewAdaptiveTypeHandler(store, dgArrayType{})
+		adaptive := val.NewOutOfBandAdaptiveValueWithAddr(5, addr)
+		from, err := handler.DeserializeValue(ctx, adaptive)
+		require.NoError(t, err)
+		to, err := handler.DeserializeValue(ctx, adaptive)
+		require.NoError(t, err)
 
-	equal, err = ValuesEqual(ctx, dgArrayType{}, from, newOutOfBandArray(t, "7,2,3"))
-	require.NoError(t, err)
-	require.False(t, equal)
+		equal, err := ValuesEqual(ctx, dgArrayType{}, from, to)
+		require.NoError(t, err)
+		require.True(t, equal)
+		require.Zero(t, store.reads)
+	})
+
+	t.Run("different content addresses deserialize each value once", func(t *testing.T) {
+		var deserializations int
+		typ := dgArrayType{onDeserialize: func() { deserializations++ }}
+		fromData, toData := []byte("1,2,3"), []byte("7,2,3")
+		fromHash, toHash := hash.Of(fromData), hash.Of(toData)
+		store := &textValueStore{values: map[hash.Hash][]byte{fromHash: fromData, toHash: toData}}
+		handler := val.NewAdaptiveTypeHandler(store, typ)
+		from, err := handler.DeserializeValue(ctx, val.NewOutOfBandAdaptiveValueWithAddr(uint64(len(fromData)), fromHash))
+		require.NoError(t, err)
+		to, err := handler.DeserializeValue(ctx, val.NewOutOfBandAdaptiveValueWithAddr(uint64(len(toData)), toHash))
+		require.NoError(t, err)
+
+		equal, err := ValuesEqual(ctx, typ, from, to)
+		require.NoError(t, err)
+		require.False(t, equal)
+		require.Equal(t, 2, store.reads)
+		require.Equal(t, 2, deserializations)
+	})
 }
 
 // dgArrayType mimics a Doltgres array type, which reports itself as TEXT and holds []interface{} values.
 type dgArrayType struct {
 	sql.ExtendedType
+	onDeserialize func()
 }
 
 var _ val.TupleTypeHandler = dgArrayType{}
@@ -185,7 +212,10 @@ func (dgArrayType) MaxSerializedWidth() sql.ExtendedTypeSerializedWidth {
 	return sql.ExtendedTypeSerializedWidth_Unbounded
 }
 
-func (dgArrayType) DeserializeValue(_ context.Context, b []byte) (any, error) {
+func (t dgArrayType) DeserializeValue(_ context.Context, b []byte) (any, error) {
+	if t.onDeserialize != nil {
+		t.onDeserialize()
+	}
 	var elements []interface{}
 	for _, s := range strings.Split(string(b), ",") {
 		elements = append(elements, s)
@@ -227,26 +257,4 @@ func (t dgArrayType) Compare(ctx context.Context, a, b any) (int, error) {
 		return 0, err
 	}
 	return strings.Compare(aStr, bStr), nil
-}
-
-type arrayValueStore struct {
-	val.ValueStore
-	values map[hash.Hash][]byte
-}
-
-func (s *arrayValueStore) ReadBytes(_ context.Context, addr hash.Hash) ([]byte, error) {
-	return s.values[addr], nil
-}
-
-// newOutOfBandArray returns |elements| as the value an out-of-band dgArrayType column is read as.
-func newOutOfBandArray(t *testing.T, elements string) any {
-	ctx := context.Background()
-	data := []byte(elements)
-	addr := hash.Of(data)
-	store := &arrayValueStore{values: map[hash.Hash][]byte{addr: data}}
-	adaptive := val.NewOutOfBandAdaptiveValueWithAddr(uint64(len(data)), addr)
-	v, err := val.NewAdaptiveTypeHandler(store, dgArrayType{}).DeserializeValue(ctx, adaptive)
-	require.NoError(t, err)
-	require.IsType(t, &val.ExtendedValueWrapper{}, v)
-	return v
 }
