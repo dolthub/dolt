@@ -591,6 +591,54 @@ func ConstraintViolationInfoHash(violationInfo []byte) []byte {
 	return out
 }
 
+// DeleteConstraintViolation deletes every constraint-violation artifact for the row |srcKey| with type |artType|
+// whose metadata VInfo equals |vInfo|. It returns the number of artifacts deleted.
+func (wr *ArtifactsEditor) DeleteConstraintViolation(ctx context.Context, srcKey val.Tuple, artType ArtifactType, vInfo []byte) (int, error) {
+	rng, err := PrefixRange(ctx, srcKey, wr.srcKeyDesc)
+	if err != nil {
+		return 0, err
+	}
+	itr, err := wr.mut.IterRange(ctx, rng)
+	if err != nil {
+		return 0, err
+	}
+	aItr := artifactIterImpl{
+		itr:    itr,
+		artKD:  wr.mut.keyDesc,
+		artVD:  wr.mut.valDesc,
+		pool:   wr.pool,
+		tb:     val.NewTupleBuilder(wr.srcKeyDesc, wr.NodeStore()),
+		numPks: wr.srcKeyDesc.Count(),
+	}
+	var toDelete []val.Tuple
+	for {
+		art, err := aItr.Next(ctx)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return 0, err
+		}
+		if art.ArtType != artType {
+			continue
+		}
+		var currMeta ConstraintViolationMeta
+		if err := json.Unmarshal(art.Metadata, &currMeta); err != nil {
+			return 0, err
+		}
+		if !bytes.Equal(currMeta.VInfo, vInfo) {
+			continue
+		}
+		toDelete = append(toDelete, art.ArtKey)
+	}
+	for i, k := range toDelete {
+		if err := wr.mut.Delete(ctx, k); err != nil {
+			return i, err
+		}
+	}
+	return len(toDelete), nil
+}
+
 // DeleteConstraintViolationsForRow deletes every constraint-violation artifact for the row |srcKey| with type
 // |artType|. It returns the number of artifacts deleted. Used when resolving all violations for a row.
 func (wr *ArtifactsEditor) DeleteConstraintViolationsForRow(ctx context.Context, srcKey val.Tuple, artType ArtifactType) (int, error) {
