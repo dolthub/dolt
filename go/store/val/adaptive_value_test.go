@@ -210,3 +210,45 @@ func TestAdaptiveValueOutOfBandSize(t *testing.T) {
 		require.Equal(t, int64(len(oob)), oob.outOfBandSize(), "payload length %d", n)
 	}
 }
+
+type sliceTupleTypeHandler struct {
+	mockTupleTypeHandler
+}
+
+func (m sliceTupleTypeHandler) DeserializeValue(ctx context.Context, val []byte) (any, error) {
+	return []interface{}{string(val)}, nil
+}
+
+func TestExtendedValueWrapper_Unwrap(t *testing.T) {
+	// https://github.com/dolthub/doltgresql/issues/4227
+	ctx := context.Background()
+	outOfBand := NewOutOfBandAdaptiveValueWithAddr(1000, hash.Hash{1})
+
+	t.Run("string value", func(t *testing.T) {
+		wrapped, err := NewAdaptiveTypeHandler(&mockValueStore{}, mockTupleTypeHandler{}).DeserializeValue(ctx, outOfBand)
+		require.NoError(t, err)
+		require.IsType(t, &ExtendedValueWrapper{}, wrapped)
+
+		s, err := wrapped.(*ExtendedValueWrapper).Unwrap(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "", s)
+	})
+
+	t.Run("non-string value is an error", func(t *testing.T) {
+		wrapped, err := NewAdaptiveTypeHandler(&mockValueStore{}, sliceTupleTypeHandler{}).DeserializeValue(ctx, outOfBand)
+		require.NoError(t, err)
+		require.IsType(t, &ExtendedValueWrapper{}, wrapped)
+		wrapper := wrapped.(*ExtendedValueWrapper)
+
+		_, err = wrapper.Unwrap(ctx)
+		require.EqualError(t, err, "extended value is []interface {}, not string")
+
+		_, ok, err := sql.Unwrap[string](ctx, wrapper)
+		require.True(t, ok)
+		require.Error(t, err)
+
+		unwrapped, err := wrapper.UnwrapAny(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, []interface{}{""}, unwrapped)
+	})
+}
