@@ -111,14 +111,13 @@ func TestAbortIncompleteCloneKeepsUsersDir(t *testing.T) {
 	require.False(t, env.IsIncompleteDatabaseDir(clonedFs), "an aborted clone must not leave a directory nothing can use")
 }
 
-func TestEnvForCloneCleansUpAfterFailure(t *testing.T) {
-	// EnvForClone writes the marker before it can fail, so a failure inside it must take the directory with it.
+func TestEnvForClonePreservesInvalidDestination(t *testing.T) {
 	ctx := context.Background()
 	fs, err := filesys.LocalFilesysWithWorkingDir(t.TempDir())
 	require.NoError(t, err)
 	hdp := func() (string, error) { return fs.TempDir(), nil }
 
-	// A file where the .dolt directory belongs fails the clone after the marker has been written.
+	// Clone must preserve an existing file where the .dolt directory would go.
 	require.NoError(t, fs.MkDirs("cloned"))
 	require.NoError(t, fs.WriteFile(filepath.Join("cloned", dbfactory.DoltDir), []byte("not a directory"), 0o644))
 
@@ -128,6 +127,9 @@ func TestEnvForCloneCleansUpAfterFailure(t *testing.T) {
 	clonedFs, err := fs.WithWorkingDir("cloned")
 	require.NoError(t, err)
 	require.False(t, dbfactory.IsDatabaseInProgress(clonedFs), "a failed EnvForClone must not leave its marker behind")
+	contents, err := clonedFs.ReadFile(dbfactory.DoltDir)
+	require.NoError(t, err)
+	require.Equal(t, "not a directory", string(contents))
 }
 
 func TestEnvForCloneOfConfiguresBeforeCreating(t *testing.T) {

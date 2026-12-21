@@ -134,6 +134,9 @@ func renameBranch(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *argpar
 	if err := branch_control.CanDeleteBranch(ctx, oldBranchName); err != nil {
 		return err
 	}
+	if err := dsess.CheckWritePrivilege(ctx); err != nil {
+		return err
+	}
 	if err := branch_control.CanCreateBranch(ctx, newBranchName); err != nil {
 		return err
 	}
@@ -247,6 +250,9 @@ func deleteBranches(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *argp
 		if err = branch_control.CanDeleteBranch(ctx, branchName); err != nil {
 			return err
 		}
+	}
+	if err = dsess.CheckWritePrivilege(ctx); err != nil {
+		return err
 	}
 
 	dSess := dsess.DSessFromSess(ctx.Session)
@@ -484,7 +490,10 @@ func checkCanCreateBranch(ctx *sql.Context, branchName string, force bool) error
 	// Force can overwrite an existing branch, so it needs the permission to delete one. The check runs even if the
 	// branch does not exist: an unauthorized user could simply rerun the command without the force flag.
 	if force {
-		return branch_control.CanDeleteBranch(ctx, branchName)
+		if err := branch_control.CanDeleteBranch(ctx, branchName); err != nil {
+			return err
+		}
+		return dsess.CheckWritePrivilege(ctx)
 	}
 	return nil
 }

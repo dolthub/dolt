@@ -67,6 +67,8 @@ func PrettyPrintResultsExtended(ctx *sql.Context, resultFormat PrintResultFormat
 	return prettyPrintResultsWithSummary(ctx, resultFormat, sqlSch, rowIter, PrintRowCountAndTiming, pageResults, showWarnings, printOkResult, binaryAsHex)
 }
 
+// prettyPrintResultsWithSummary formats and writes |rowIter| using
+// |resultFormat| and |summary|, closing |rowIter| before returning.
 func prettyPrintResultsWithSummary(ctx *sql.Context, resultFormat PrintResultFormat, sqlSch sql.Schema, rowIter sql.RowIter, summary PrintSummaryBehavior, pageResults, showWarnings, printOkResult, binaryAsHex bool) (rerr error) {
 	defer func() {
 		closeErr := rowIter.Close(ctx)
@@ -133,9 +135,8 @@ func prettyPrintResultsWithSummary(ctx *sql.Context, resultFormat PrintResultFor
 			}
 		}
 
-		// Wrap iterator with binary-to-hex transformation if needed
 		if binaryAsHex {
-			rowIter = newBinaryHexIterator(rowIter, sqlSch)
+			rowIter = newHexLiteralRowIter(rowIter, sqlSch)
 		}
 
 		numRows, err = writeResultSet(ctx, rowIter, wr)
@@ -209,51 +210,66 @@ func printResultSetSummary(numRows int, numWarnings uint16, warningsList string,
 	return nil
 }
 
-// binaryHexIterator wraps a row iterator and transforms binary data to hex format
-type binaryHexIterator struct {
-	inner  sql.RowIter
+// hexLiteralRowIter wraps a [sql.RowIter] to replace binary and BIT values with
+// [sqlutil.HexLiteral] values before downstream result writers run so raw bytes
+// do not corrupt output.
+type hexLiteralRowIter struct {
+	// inner supplies the underlying result rows.
+	inner sql.RowIter
+	// schema holds the column definitions for inner's rows.
 	schema sql.Schema
+	// colIdxs lists the offsets in schema of binary and BIT columns.
+	colIdxs []int
 }
 
-var _ sql.RowIter = (*binaryHexIterator)(nil)
+var _ sql.RowIter = (*hexLiteralRowIter)(nil)
 
-// newBinaryHexIterator creates a new iterator that transforms binary data to hex format
-func newBinaryHexIterator(inner sql.RowIter, schema sql.Schema) sql.RowIter {
-	return &binaryHexIterator{
-		inner:  inner,
-		schema: schema,
+// newHexLiteralRowIter wraps |inner| in a hexLiteralRowIter for the binary and
+// BIT columns in |schema|. It returns |inner| unchanged when no columns match
+// so queries without binary data pay no extra per-row Next dispatch.
+func newHexLiteralRowIter(inner sql.RowIter, schema sql.Schema) sql.RowIter {
+	var colIdxs []int
+	for i, col := range schema {
+		switch col.Type.Type() {
+		case sqltypes.Binary, sqltypes.VarBinary, sqltypes.Bit:
+			colIdxs = append(colIdxs, i)
+		}
+	}
+	if len(colIdxs) == 0 {
+		return inner
+	}
+	return &hexLiteralRowIter{
+		inner:   inner,
+		schema:  schema,
+		colIdxs: colIdxs,
 	}
 }
 
-// Next returns the next row with binary data transformed to hex format
-func (iter *binaryHexIterator) Next(ctx *sql.Context) (sql.Row, error) {
+// Next implements [sql.RowIter], replacing each non-nil column at colIdxs via
+// [sqlutil.NewHexLiteral] and [sql.Type.SQL] using |ctx|.
+func (iter *hexLiteralRowIter) Next(ctx *sql.Context) (sql.Row, error) {
 	rowData, err := iter.inner.Next(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	// TODO: Add support for BLOB types (TINYBLOB, BLOB, MEDIUMBLOB, LONGBLOB) and BIT type
-	for i, val := range rowData {
-		if val != nil && i < len(iter.schema) {
-			switch iter.schema[i].Type.Type() {
-			case sqltypes.Binary, sqltypes.VarBinary:
-				switch v := val.(type) {
-				case []byte: // hex fmt is explicitly upper case
-					rowData[i] = sqlutil.BinaryAsHexDisplayValue(fmt.Sprintf("0x%X", v))
-				case string: // handles results from sql-server; MySQL wire protocol returns strings
-					rowData[i] = sqlutil.BinaryAsHexDisplayValue(fmt.Sprintf("0x%X", []byte(v)))
-				default:
-					return nil, fmt.Errorf("unexpected type %T for binary column %s", val, iter.schema[i].Name)
-				}
-			}
+	for _, idx := range iter.colIdxs {
+		if idx >= len(rowData) || rowData[idx] == nil {
+			continue
 		}
+		col := iter.schema[idx]
+		res, sqlErr := col.Type.SQL(ctx, nil, rowData[idx])
+		if sqlErr != nil {
+			return nil, fmt.Errorf("unexpected value %v for column %s: %w", rowData[idx], col.Name, sqlErr)
+		}
+		rowData[idx] = sqlutil.NewHexLiteral(res.Raw())
 	}
 
 	return rowData, nil
 }
 
 // Close closes the wrapped iterator and releases any resources.
-func (iter *binaryHexIterator) Close(ctx *sql.Context) error {
+func (iter *hexLiteralRowIter) Close(ctx *sql.Context) error {
 	return iter.inner.Close(ctx)
 }
 

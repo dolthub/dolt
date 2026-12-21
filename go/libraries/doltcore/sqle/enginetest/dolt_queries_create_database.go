@@ -148,6 +148,27 @@ var DoltCreateDatabaseScripts = []queries.ScriptTest{
 				ExpectedErrStr: "Incorrect database name 'mydb/too'",
 			},
 			{
+				Query:          "CREATE DATABASE `my\\db`",
+				ExpectedErr:    sql.ErrWrongDBName,
+				ExpectedErrStr: `Incorrect database name 'my\db'`,
+			},
+			{
+				Query:       "CREATE DATABASE `..`",
+				ExpectedErr: sql.ErrWrongDBName,
+			},
+			{
+				Query:       "CREATE DATABASE `.`",
+				ExpectedErr: sql.ErrWrongDBName,
+			},
+			{
+				Query:       "CREATE DATABASE ``",
+				ExpectedErr: sql.ErrWrongDBName,
+			},
+			{
+				Query:    "CREATE DATABASE `my.db`",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
 				Query:    "START TRANSACTION",
 				Expected: []sql.Row{},
 			},

@@ -45,7 +45,7 @@ func TestValctxEnabled(t *testing.T) {
 		Args:        []string{"-P", `{{get_port "server_port"}}`},
 		DynamicPort: "server_port",
 		LogMatches:  []string{
-			"mysql_server caught panic:",
+			"mysql_server caught panic on connection",
 		},
 	}
 	server := MakeServer(t, repo, srvSettings, &ports)

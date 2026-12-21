@@ -17,8 +17,19 @@ package doltdb
 import (
 	"testing"
 
+	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/stretchr/testify/assert"
 )
+
+func TestValidateDatabaseName(t *testing.T) {
+	for _, name := range []string{"mydb", "my_db", "my-db", "my.db", "...", ".mydb", "mydb..", "My Db"} {
+		assert.NoError(t, ValidateDatabaseName(name), name)
+	}
+	for _, name := range []string{"", ".", "..", "mydb/main", "mydb@main", `my\db`, "/tmp/x", "../x", `..\x`, `C:\x`} {
+		err := ValidateDatabaseName(name)
+		assert.True(t, sql.ErrWrongDBName.Is(err), "%s: %v", name, err)
+	}
+}
 
 func TestQualifiedDbName(t *testing.T) {
 	tests := []struct {

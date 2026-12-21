@@ -135,13 +135,18 @@ func Push(ctx context.Context, tempTableDir string, mode ref.UpdateMode, destRef
 		err = srcDB.SetHeadToCommit(ctx, remoteRef, commit)
 	case ref.FastForwardOnly:
 		// Working sets with only ignored tables are allowed through
-		// fast-forward updates without failing the workspace check.
-		onlyIgnored := false
+		// fast-forward updates, and the ignored tables are kept.
+		var newWorking doltdb.RootValue
 		roots, err := destDB.ResolveBranchRoots(ctx, destRef)
 		if err == nil {
-			onlyIgnored, _ = diff.WorkingSetContainsOnlyIgnoredTables(ctx, roots)
+			if onlyIgnored, _ := diff.WorkingSetContainsOnlyIgnoredTables(ctx, roots); onlyIgnored {
+				newWorking, err = workingRootKeepingIgnoredTables(ctx, roots, commit)
+				if err != nil {
+					return nil, err
+				}
+			}
 		}
-		err = destDB.FastForwardWithWorkspaceCheck(ctx, destRef, commit, onlyIgnored)
+		err = destDB.FastForwardWithWorkspaceCheck(ctx, destRef, commit, roots.Working, newWorking)
 		if err != nil {
 			return nil, err
 		}
@@ -277,6 +282,23 @@ func buildReturnMsg(success, setUpstream, failed []string, remoteUrl string, err
 		retMsg = fmt.Sprintf("%s\n%s", retMsg, uMsg)
 	}
 	return retMsg, err
+}
+
+// workingRootKeepingIgnoredTables returns the root of |commit| with the ignored tables of
+// |roots.Working| added. It returns datas.ErrDirtyWorkspace if any of them cannot be added.
+func workingRootKeepingIgnoredTables(ctx context.Context, roots doltdb.Roots, commit *doltdb.Commit) (doltdb.RootValue, error) {
+	commitRoot, err := commit.GetRootValue(ctx)
+	if err != nil {
+		return nil, err
+	}
+	newWorking, notMoved, err := MoveUntrackedTables(ctx, roots.Working, roots.Staged, commitRoot)
+	if err != nil {
+		return nil, err
+	}
+	if len(notMoved) > 0 {
+		return nil, datas.ErrDirtyWorkspace
+	}
+	return newWorking, nil
 }
 
 // PushTag pushes a commit tag and all underlying data from a local source database to a remote destination database.

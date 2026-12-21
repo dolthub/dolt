@@ -181,7 +181,11 @@ func newCommitForValue(ctx context.Context, cs chunks.ChunkStore, vrw types.Valu
 		return nil, err
 	}
 	for i := range heights {
-		parents[i], err = serial.TryGetRootAsCommit([]byte(parentValues[i].(types.SerialMessage)), serial.MessagePrefixSz)
+		sm, ok := parentValues[i].(types.SerialMessage)
+		if !ok {
+			return nil, fmt.Errorf("newCommitForValue: could not load parent commit %s", opts.Parents[i].String())
+		}
+		parents[i], err = serial.TryGetRootAsCommit([]byte(sm), serial.MessagePrefixSz)
 		if err != nil {
 			return nil, err
 		}

@@ -611,13 +611,13 @@ var DoltScripts = []queries.ScriptTest{
 		},
 	},
 	{
-		Name: "dolt_commit with only ignored table changes closes the transaction",
+		Name: "dolt_commit with only ignored table changes leaves transaction open unless --skip-empty",
 		SetUpScript: []string{
 			"INSERT INTO dolt_ignore VALUES ('ignored_*', true)",
 			"CALL dolt_add('dolt_ignore')",
 			"CALL dolt_commit('-m', 'set up ignore rules')",
-			"START TRANSACTION",
 			"CREATE TABLE ignored_t1 (pk int primary key)",
+			"START TRANSACTION",
 			"INSERT INTO ignored_t1 VALUES (42)",
 		},
 		Assertions: []queries.ScriptTestAssertion{
@@ -626,8 +626,28 @@ var DoltScripts = []queries.ScriptTest{
 				ExpectedErrStr: "nothing to commit",
 			},
 			{
-				// Even though there was nothing to commit, the SQL transaction should be committed and
-				// a new session should be able to see the new data in the table.
+				// Because dolt_commit failed with nothing to commit, the SQL transaction must remain open.
+				Query:    "ROLLBACK",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "SELECT * FROM ignored_t1 ORDER BY pk",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "START TRANSACTION",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:            "INSERT INTO ignored_t1 VALUES (42)",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "CALL dolt_commit('-Am', 'commit ignored changes', '--skip-empty')",
+				Expected: []sql.Row{},
+			},
+			{
+				// With --skip-empty, dolt_commit succeeds and commits the SQL transaction so a new session sees it.
 				NewSession: true,
 				Query:      "SELECT * FROM ignored_t1 ORDER BY pk",
 				Expected:   []sql.Row{{42}},
@@ -2091,6 +2111,117 @@ var DoltScripts = []queries.ScriptTest{
 			{
 				Query:    "SELECT a, b FROM t WHERE a IN (20, 30) ORDER BY a, b DESC",
 				Expected: []sql.Row{{20, 6}, {20, 2}, {30, 3}, {30, nil}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/11900
+		Name: "primary key table uses random sample plan",
+		SetUpScript: []string{
+			"CREATE TABLE t (id INT PRIMARY KEY, val VARCHAR(32))",
+			`INSERT INTO t
+WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 100)
+SELECT n, CONCAT('val-', n) FROM seq`,
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT COUNT(DISTINCT id), COUNT(*) FROM (SELECT id, val FROM t ORDER BY RAND() LIMIT 5) s",
+				Expected: []sql.Row{{int64(5), int64(5)}},
+				ExpectedPlan: "Project\n" +
+					" ├─ columns: [count(distinct s.id):1!null->COUNT(DISTINCT id):0, count(1):0!null->COUNT(*):0]\n" +
+					" └─ GroupBy\n" +
+					"     ├─ select: COUNT(1 (bigint)), COUNT(DISTINCT s.id)\n" +
+					"     ├─ group: \n" +
+					"     └─ SubqueryAlias\n" +
+					"         ├─ name: s\n" +
+					"         ├─ outerVisibility: false\n" +
+					"         ├─ isLateral: false\n" +
+					"         ├─ cacheable: false\n" +
+					"         ├─ colSet: (4,5)\n" +
+					"         ├─ tableId: 2\n" +
+					"         └─ RandomSample(t, PRIMARY, 5)\n" +
+					"",
+			},
+			{
+				Query:    "SELECT COUNT(*) FROM (SELECT a.id, a.val FROM t AS a ORDER BY RAND() LIMIT 5) s WHERE val = CONCAT('val-', id)",
+				Expected: []sql.Row{{int64(5)}},
+			},
+			{
+				Query:    "SELECT COUNT(DISTINCT id) FROM (SELECT id, val FROM t ORDER BY RAND() LIMIT 10) s",
+				Expected: []sql.Row{{int64(10)}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/11900
+		Name: "limit exceeding table size returns all rows",
+		SetUpScript: []string{
+			"CREATE TABLE t3 (id INT PRIMARY KEY, val VARCHAR(32))",
+			"INSERT INTO t3 VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT COUNT(DISTINCT id), COUNT(*) FROM (SELECT id FROM t3 ORDER BY RAND() LIMIT 10) s",
+				Expected: []sql.Row{{int64(3), int64(3)}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/11900
+		Name: "keyless table keeps topn plan",
+		SetUpScript: []string{
+			"CREATE TABLE kl (id INT, val VARCHAR(32))",
+			"INSERT INTO kl VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT COUNT(*) FROM (SELECT id FROM kl ORDER BY RAND() LIMIT 1) s",
+				Expected: []sql.Row{{int64(1)}},
+				ExpectedPlan: "Project\n" +
+					" ├─ columns: [count(1):0!null->COUNT(*):0]\n" +
+					" └─ GroupBy\n" +
+					"     ├─ select: COUNT(1 (bigint))\n" +
+					"     ├─ group: \n" +
+					"     └─ SubqueryAlias\n" +
+					"         ├─ name: s\n" +
+					"         ├─ outerVisibility: false\n" +
+					"         ├─ isLateral: false\n" +
+					"         ├─ cacheable: false\n" +
+					"         ├─ colSet: (4)\n" +
+					"         ├─ tableId: 2\n" +
+					"         └─ TopN(Limit: [1 (bigint)]; rand() ASC nullsFirst)\n" +
+					"             └─ Table\n" +
+					"                 ├─ name: kl\n" +
+					"                 ├─ columns: [id]\n" +
+					"                 ├─ colSet: (1)\n" +
+					"                 └─ tableId: 1\n" +
+					"",
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/11900
+		Name: "uncommitted transaction edits fall back to topn",
+		SetUpScript: []string{
+			"CREATE TABLE tx_t (id INT PRIMARY KEY, val VARCHAR(32))",
+			"INSERT INTO tx_t VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "BEGIN",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "INSERT INTO tx_t VALUES (4, 'd'), (5, 'e')",
+				Expected: []sql.Row{{types.NewOkResult(2)}},
+			},
+			{
+				Query:    "SELECT COUNT(DISTINCT id), COUNT(*) FROM (SELECT id FROM tx_t ORDER BY RAND() LIMIT 5) s",
+				Expected: []sql.Row{{int64(5), int64(5)}},
+			},
+			{
+				Query:    "COMMIT",
+				Expected: []sql.Row{},
 			},
 		},
 	},
@@ -7460,6 +7591,48 @@ var DoltAutoIncrementTests = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "a new auto-increment column starts fresh after removing auto-increment from another column",
+		SetUpScript: []string{
+			"create table t (id int primary key auto_increment)",
+			"insert into t values (10)",
+			"alter table t auto_increment = 500",
+			"alter table t modify id int not null",
+			"alter table t add column seq tinyint unsigned not null auto_increment unique",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "insert into t (id) values (20)",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, InsertID: 2}}},
+			},
+			{
+				Query:    "select id, seq from t order by id",
+				Expected: []sql.Row{{10, uint64(1)}, {20, uint64(2)}},
+			},
+		},
+	},
+	{
+		Name: "add an auto-increment column on a branch-qualified table",
+		SetUpScript: []string{
+			"call dolt_branch('side')",
+			"create table `mydb/side`.t (id varchar(8) primary key)",
+			"insert into `mydb/side`.t values ('a'), ('b')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:            "alter table `mydb/side`.t add column row_index int not null auto_increment unique",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "insert into `mydb/side`.t (id) values ('c')",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, InsertID: 3}}},
+			},
+			{
+				Query:    "select id, row_index from `mydb/side`.t order by id",
+				Expected: []sql.Row{{"a", 1}, {"b", 2}, {"c", 3}},
+			},
+		},
+	},
+	{
 		Name: "drop table",
 		SetUpScript: []string{
 			"create table t (a int primary key auto_increment, b int)",
@@ -7657,6 +7830,39 @@ var DoltAutoIncrementTests = []queries.ScriptTest{
 					{22, 5},
 					{23, 6},
 				},
+			},
+		},
+	},
+	{
+		Name: "preserve auto-increment when rewriting an empty table",
+		SetUpScript: []string{
+			"create table t (id int primary key auto_increment, n int)",
+			"alter table t auto_increment = 500",
+			"alter table t drop column n",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select auto_increment from information_schema.tables where table_schema = database() and table_name = 't'",
+				Expected: []sql.Row{{uint64(500)}},
+			},
+		},
+	},
+	{
+		Name: "preserve auto-increment when rewriting a table with a full-text index",
+		SetUpScript: []string{
+			"create table t (id int auto_increment primary key, txt text, n int, fulltext index (txt))",
+			"insert into t (txt) values ('before')",
+			"alter table t auto_increment = 500",
+			"alter table t drop column n",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "insert into t (txt) values ('after')",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, InsertID: 500}}},
+			},
+			{
+				Query:    "select id, txt from t order by id",
+				Expected: []sql.Row{{1, "before"}, {500, "after"}},
 			},
 		},
 	},
@@ -8052,6 +8258,95 @@ var DoltAutoIncrementTests = []queries.ScriptTest{
 					{2, 2},
 					{101, 101},
 				},
+			},
+		},
+	},
+	{
+		Name: "dolt_pull updates the auto_increment counter",
+		SetUpScript: []string{
+			"call dolt_remote('add', 'origin', 'file://../remote-ai-pull')",
+			"create table t (a int primary key auto_increment, b int)",
+			"call dolt_commit('-Am', 'create t')",
+			"call dolt_push('origin', 'main')",
+			"create database other",
+			"use other",
+			"call dolt_remote('add', 'origin', 'file://../remote-ai-pull')",
+			"call dolt_fetch('origin')",
+			"call dolt_reset('--hard', 'origin/main')",
+			"insert into t (b) values (1)",
+			"call dolt_commit('-am', 'insert into t')",
+			"call dolt_push('origin', 'main')",
+			"use mydb",
+			"call dolt_pull('origin', 'main')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "insert into t (b) values (2)",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, InsertID: 2}}},
+			},
+			{
+				Query:    "select * from t order by a",
+				Expected: []sql.Row{{1, 1}, {2, 2}},
+			},
+		},
+	},
+	{
+		Name: "fast-forward dolt_merge of a fetched branch updates the auto_increment counter",
+		SetUpScript: []string{
+			"call dolt_remote('add', 'origin', 'file://../remote-ai-ff-merge')",
+			"create table t (a int primary key auto_increment, b int)",
+			"call dolt_commit('-Am', 'create t')",
+			"call dolt_push('origin', 'main')",
+			"create database other",
+			"use other",
+			"call dolt_remote('add', 'origin', 'file://../remote-ai-ff-merge')",
+			"call dolt_fetch('origin')",
+			"call dolt_reset('--hard', 'origin/main')",
+			"insert into t (b) values (1)",
+			"call dolt_commit('-am', 'insert into t')",
+			"call dolt_push('origin', 'main')",
+			"use mydb",
+			"call dolt_fetch('origin')",
+			"call dolt_merge('origin/main')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "insert into t (b) values (2)",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, InsertID: 2}}},
+			},
+			{
+				Query:    "select * from t order by a",
+				Expected: []sql.Row{{1, 1}, {2, 2}},
+			},
+		},
+	},
+	{
+		Name: "no-ff dolt_merge of a fetched branch updates the auto_increment counter",
+		SetUpScript: []string{
+			"call dolt_remote('add', 'origin', 'file://../remote-ai-noff-merge')",
+			"create table t (a int primary key auto_increment, b int)",
+			"call dolt_commit('-Am', 'create t')",
+			"call dolt_push('origin', 'main')",
+			"create database other",
+			"use other",
+			"call dolt_remote('add', 'origin', 'file://../remote-ai-noff-merge')",
+			"call dolt_fetch('origin')",
+			"call dolt_reset('--hard', 'origin/main')",
+			"insert into t (b) values (1)",
+			"call dolt_commit('-am', 'insert into t')",
+			"call dolt_push('origin', 'main')",
+			"use mydb",
+			"call dolt_fetch('origin')",
+			"call dolt_merge('--no-ff', 'origin/main')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "insert into t (b) values (2)",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, InsertID: 2}}},
+			},
+			{
+				Query:    "select * from t order by a",
+				Expected: []sql.Row{{1, 1}, {2, 2}},
 			},
 		},
 	},

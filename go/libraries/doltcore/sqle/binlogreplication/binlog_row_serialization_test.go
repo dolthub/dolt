@@ -64,9 +64,9 @@ func TestBinlogFullGeneratedColumns(t *testing.T) {
 					schema.NewColumn("g2", 4, types.IntKind, false),
 					schema.NewColumn("hidden_expr", 5, types.IntKind, false),
 				}
-				cols[2].Generated, cols[2].Virtual = "a + z", virtual
-				cols[4].Generated, cols[4].Virtual = "g + 1", virtual
-				cols[5].Generated, cols[5].Virtual, cols[5].SystemHidden = "a + 2", true, true
+				cols[2].Generated, cols[2].Virtual = "(a + z)", virtual
+				cols[4].Generated, cols[4].Virtual = "(g + 1)", virtual
+				cols[5].Generated, cols[5].Virtual, cols[5].SystemHidden = "(a + 2)", true, true
 				sch := schema.MustSchemaFromCols(schema.NewColCollection(cols...))
 				empty := binlogTestTable(t, ctx, sch, nil)
 				before := binlogTestTable(t, ctx, sch, []sql.Row{{int64(1), int64(10), int64(13), int64(3), int64(14), nil}})
@@ -188,12 +188,12 @@ func TestBinlogFullGeneratedColumnTypes(t *testing.T) {
 	require.NoError(t, err)
 	cols[4].TypeInfo, cols[4].Kind = blobType, types.BlobKind
 	cols[6].TypeInfo, cols[6].Kind = typeinfo.JSONType, types.JSONKind
-	cols[2].Generated, cols[2].Virtual = "length(txt)", true
-	cols[3].Generated, cols[3].Virtual, cols[3].SystemHidden = "id + 1", true, true
-	cols[5].Generated, cols[5].Virtual = "length(b)", true
-	cols[7].Generated, cols[7].Virtual = "json_extract(j, '$.n') + 1", true
-	cols[8].Generated, cols[8].Virtual = "j_num + 1", true
-	cols[9].Generated, cols[9].Virtual = "nullif(id, 1)", true
+	cols[2].Generated, cols[2].Virtual = "(length(txt))", true
+	cols[3].Generated, cols[3].Virtual, cols[3].SystemHidden = "(id + 1)", true, true
+	cols[5].Generated, cols[5].Virtual = "(length(b))", true
+	cols[7].Generated, cols[7].Virtual = "(json_extract(j, '$.n') + 1)", true
+	cols[8].Generated, cols[8].Virtual = "(j_num + 1)", true
+	cols[9].Generated, cols[9].Virtual = "(nullif(id, 1))", true
 	sch := schema.MustSchemaFromCols(schema.NewColCollection(cols...))
 	empty := binlogTestTable(t, ctx, sch, nil)
 	table := binlogTestTable(t, ctx, sch, []sql.Row{{int64(1), strings.Repeat("x", 4000), nil, nil, []byte(strings.Repeat("y", 4000)), nil, gmstypes.JSONDocument{Val: map[string]interface{}{"n": float64(41)}}, nil, nil, nil}})
@@ -232,8 +232,8 @@ func TestBinlogFullGeneratedColumnTime(t *testing.T) {
 	timeType, err := typeinfo.FromSqlType(gmstypes.TimeMaxPrecision)
 	require.NoError(t, err)
 	cols[1].TypeInfo, cols[2].TypeInfo = timeType, timeType
-	cols[2].Generated, cols[2].Virtual = "t", true
-	cols[3].Generated, cols[3].Virtual = "hour(t)", true
+	cols[2].Generated, cols[2].Virtual = "(t)", true
+	cols[3].Generated, cols[3].Virtual = "(hour(t))", true
 	sch := schema.MustSchemaFromCols(schema.NewColCollection(cols...))
 	for _, duration := range []string{"27:01:02.123456", "-27:01:02.123456"} {
 		t.Run(duration, func(t *testing.T) {

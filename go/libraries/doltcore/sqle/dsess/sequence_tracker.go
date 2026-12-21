@@ -335,18 +335,62 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) deepSet(ctx *sql.C
 		return relation, nil
 	}
 
-	// Now that we have established the current max for this table, reset the global max accordingly
-	maxAutoInc := newAutoIncVal
-	doltdbs := db.DoltDatabases()
+	maxAutoInc, err := a.stateAcrossOtherBranches(ctx, relationName, ws, newAutoIncVal, db.DoltDatabases()...)
+	if err != nil {
+		return newRelation, err
+	}
+
+	if a.validateBounds(ctx, relationName, maxAutoInc, false) {
+		a.sequences.Store(relationName, maxAutoInc)
+	}
+	return relation, nil
+}
+
+// InitSequenceForRewrite starts a newly added sequence from the other branches and the given initial state.
+// The current branch may still have a counter from an auto-increment column it no longer has.
+// TODO: Account for IDs allocated by uncommitted transactions on other branches when adding a sequence.
+func (a *SequenceTracker[RelationType, StateType, ValueType]) InitSequenceForRewrite(
+	ctx *sql.Context,
+	relationName doltdb.TableName,
+	db *doltdb.DoltDB,
+	ws ref.WorkingSetRef,
+	initial StateType,
+) error {
+	if err := a.awaitInit(ctx); err != nil {
+		return err
+	}
+	relationName = relationName.ToLower()
+	release, err := a.mm.Lock(ctx, relationName)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	state, err := a.stateAcrossOtherBranches(ctx, relationName, ws, initial, db)
+	if err != nil {
+		return err
+	}
+	a.sequences.Store(relationName, state)
+	return nil
+}
+
+// stateAcrossOtherBranches merges the local and remote branch states, excluding the working set being updated.
+func (a *SequenceTracker[RelationType, StateType, ValueType]) stateAcrossOtherBranches(
+	ctx *sql.Context,
+	relationName doltdb.TableName,
+	ws ref.WorkingSetRef,
+	state StateType,
+	doltdbs ...*doltdb.DoltDB,
+) (StateType, error) {
 	for _, db := range doltdbs {
 		branches, err := db.GetBranches(ctx)
 		if err != nil {
-			return newRelation, err
+			return state, err
 		}
 
 		remotes, err := db.GetRemoteRefs(ctx)
 		if err != nil {
-			return newRelation, err
+			return state, err
 		}
 
 		rootRefs := make([]ref.DoltRef, 0, len(branches)+len(remotes))
@@ -359,7 +403,7 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) deepSet(ctx *sql.C
 			case ref.BranchRefType:
 				wsRef, err := ref.WorkingSetRefForHead(b)
 				if err != nil {
-					return newRelation, err
+					return state, err
 				}
 
 				if wsRef == ws {
@@ -372,30 +416,30 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) deepSet(ctx *sql.C
 					// use the branch head if there isn't a working set for it
 					cm, err := db.ResolveCommitRef(ctx, b)
 					if err != nil {
-						return newRelation, err
+						return state, err
 					}
 					rootish = cm
 				} else if err != nil {
-					return newRelation, err
+					return state, err
 				} else {
 					rootish = ws
 				}
 			case ref.RemoteRefType:
 				cm, err := db.ResolveCommitRef(ctx, b)
 				if err != nil {
-					return newRelation, err
+					return state, err
 				}
 				rootish = cm
 			}
 
 			root, err := rootish.ResolveRootValue(ctx)
 			if err != nil {
-				return newRelation, err
+				return state, err
 			}
 
 			table, _, ok, err := a.relationSource.GetRelation(ctx, root, relationName)
 			if err != nil {
-				return newRelation, err
+				return state, err
 			}
 			if !ok {
 				continue
@@ -403,7 +447,7 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) deepSet(ctx *sql.C
 
 			hasAutoIncrement, err := table.HasSequenceState(ctx)
 			if err != nil {
-				return newRelation, err
+				return state, err
 			}
 
 			if !hasAutoIncrement {
@@ -412,17 +456,14 @@ func (a *SequenceTracker[RelationType, StateType, ValueType]) deepSet(ctx *sql.C
 
 			seq, err := table.GetSequenceState(ctx)
 			if err != nil {
-				return newRelation, err
+				return state, err
 			}
 
-			maxAutoInc = maxAutoInc.Merge(seq)
+			state = state.Merge(seq)
 		}
 	}
 
-	if a.validateBounds(ctx, relationName, maxAutoInc, false) {
-		a.sequences.Store(relationName, maxAutoInc)
-	}
-	return relation, nil
+	return state, nil
 }
 
 // AddNewRelation initializes a new table with an auto increment column to the tracker, as necessary

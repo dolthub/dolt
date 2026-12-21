@@ -75,47 +75,95 @@ func TestBranchAdmins(t *testing.T) {
 		assert.Empty(t, branchUsers(controller, "mydb", "feat"))
 	})
 
-	t.Run("RemoveBranchAdmins removes the admin entries scoped to exactly the branch", func(t *testing.T) {
+	t.Run("RemoveBranchEntries removes every entry for exactly the branch", func(t *testing.T) {
 		controller, alice := newTest()
 		require.NoError(t, AddBranchAdmin(alice, "mydb", "feat"))
 		controller.Access.RWMutex.Lock()
 		controller.Access.Insert("mydb", "FEAT", "bob", "%", Permissions_Admin)
+		controller.Access.Insert("mydb", "feat", "carol", "localhost", Permissions_Write)
+		controller.Access.Insert("mydb", `fe\at`, "dave", "localhost", Permissions_Read)
 		controller.Access.RWMutex.Unlock()
-		require.NoError(t, RemoveBranchAdmins(alice, "MyDB", "Feat"))
+		require.NoError(t, RemoveBranchEntries(alice, "MyDB", "Feat"))
 		assert.Empty(t, branchUsers(controller, "mydb", "feat"))
+		assert.Empty(t, branchUsers(controller, "mydb", `fe\at`))
 	})
 
-	t.Run("RemoveBranchAdmins removes escaped and unescaped entries for names with wildcard characters", func(t *testing.T) {
+	t.Run("RemoveBranchEntries removes escaped and unescaped entries for names with wildcard characters", func(t *testing.T) {
 		controller, alice := newTest()
 		require.NoError(t, AddBranchAdmin(alice, "my_db", "feat_1"))
 		controller.Access.RWMutex.Lock()
 		controller.Access.Insert("my_db", "feat_1", "bob", "%", Permissions_Admin)
 		controller.Access.Insert(`my\_db`, "feat-1", "carol", "%", Permissions_Admin)
 		controller.Access.Insert("my_db", "feat_%", "dave", "%", Permissions_Admin)
+		controller.Access.Insert(`my\_db`, `feat\_1`, "erin", "%", Permissions_Write)
+		controller.Access.Insert("my_db", "feat_1", "frank", "%", Permissions_Write)
 		controller.Access.RWMutex.Unlock()
-		require.NoError(t, RemoveBranchAdmins(alice, "my_db", "feat_1"))
+		require.NoError(t, RemoveBranchEntries(alice, "my_db", "feat_1"))
 		assert.Empty(t, branchUsers(controller, `my\_db`, `feat\_1`))
-		assert.Empty(t, branchUsers(controller, "my_db", "feat_1"))
+		// An admin entry for the names themselves is how AddBranchAdmin added them before it escaped names, but other
+		// entries for them are patterns.
+		assert.Equal(t, []string{"frank"}, branchUsers(controller, "my_db", "feat_1"))
 		assert.Equal(t, []string{"carol"}, branchUsers(controller, `my\_db`, "feat-1"))
 		assert.Equal(t, []string{"dave"}, branchUsers(controller, "my_db", "feat_%"))
 	})
 
-	t.Run("RemoveBranchAdmins keeps other entries", func(t *testing.T) {
+	t.Run("RemoveBranchEntries keeps other entries", func(t *testing.T) {
 		controller, alice := newTest()
 		controller.Access.RWMutex.Lock()
-		controller.Access.Insert("mydb", "feat", "bob", "localhost", Permissions_Write)
 		controller.Access.Insert("%", "feat", "carol", "localhost", Permissions_Admin)
 		controller.Access.Insert("mydb", "feat%", "dave", "localhost", Permissions_Admin)
 		controller.Access.Insert("otherdb", "feat", "erin", "localhost", Permissions_Admin)
 		controller.Access.Insert("mydb", "feat2", "frank", "localhost", Permissions_Admin)
 		controller.Access.RWMutex.Unlock()
-		require.NoError(t, RemoveBranchAdmins(alice, "mydb", "feat"))
-		assert.Equal(t, []string{"bob"}, branchUsers(controller, "mydb", "feat"))
+		require.NoError(t, RemoveBranchEntries(alice, "mydb", "feat"))
+		assert.Empty(t, branchUsers(controller, "mydb", "feat"))
 		assert.Equal(t, []string{"carol"}, branchUsers(controller, "%", "feat"))
 		assert.Equal(t, []string{"dave"}, branchUsers(controller, "mydb", "feat%"))
 		assert.Equal(t, []string{"erin"}, branchUsers(controller, "otherdb", "feat"))
 		assert.Equal(t, []string{"frank"}, branchUsers(controller, "mydb", "feat2"))
 	})
+	t.Run("RemoveDatabaseEntries removes every entry for exactly the database", func(t *testing.T) {
+		controller, alice := newTest()
+		require.NoError(t, AddBranchAdmin(alice, "mydb", "feat"))
+		require.NoError(t, AddBranchAdmin(alice, "my_db", "feat"))
+		controller.Access.RWMutex.Lock()
+		controller.Access.Insert("mydb", "%", "bob", "localhost", Permissions_Write)
+		controller.Access.Insert(`my\db`, "main", "carol", "localhost", Permissions_Read)
+		controller.Access.Insert("my_db", "%", "dave", "localhost", Permissions_Admin)
+		controller.Access.Insert("my_db", "main", "erin", "localhost", Permissions_Write)
+		controller.Access.Insert("mydb%", "main", "frank", "localhost", Permissions_Admin)
+		controller.Access.Insert("otherdb", "feat", "grace", "localhost", Permissions_Admin)
+		controller.Access.RWMutex.Unlock()
+		assert.True(t, RemoveDatabaseEntries(alice, "MyDB"))
+		assert.False(t, RemoveDatabaseEntries(alice, "MyDB"))
+		assert.Empty(t, branchUsers(controller, "mydb", "feat"))
+		assert.Empty(t, branchUsers(controller, "mydb", "%"))
+		assert.Empty(t, branchUsers(controller, `my\db`, "main"))
+		assert.Equal(t, []string{"frank"}, branchUsers(controller, "mydb%", "main"))
+		assert.Equal(t, []string{"grace"}, branchUsers(controller, "otherdb", "feat"))
+
+		// Escaped entries go, as do admin entries for the name itself as from before names were escaped, but other
+		// entries for the name itself are patterns.
+		assert.True(t, RemoveDatabaseEntries(alice, "my_db"))
+		assert.Empty(t, branchUsers(controller, `my\_db`, "feat"))
+		assert.Empty(t, branchUsers(controller, "my_db", "%"))
+		assert.Equal(t, []string{"erin"}, branchUsers(controller, "my_db", "main"))
+	})
+}
+
+func TestIsExactExpression(t *testing.T) {
+	for _, expr := range []string{"", "main", `feat\_1`, `50\%\\off`, `fe\at`} {
+		assert.True(t, IsExactExpression(expr), expr)
+	}
+	for _, expr := range []string{"%", "feat_1", `feat\\_1`, `50%`, `feat\_%`} {
+		assert.False(t, IsExactExpression(expr), expr)
+	}
+	assert.Equal(t, "feat_1", UnescapeExpression(`feat\_1`))
+	assert.Equal(t, `50%\off`, UnescapeExpression(`50\%\\off`))
+	assert.Equal(t, "feat", UnescapeExpression(`fe\at`))
+	for _, name := range []string{"main", "feat_1", `50%\off`} {
+		assert.Equal(t, name, UnescapeExpression(EscapeExpression(name)))
+	}
 }
 
 func TestEscapeExpression(t *testing.T) {

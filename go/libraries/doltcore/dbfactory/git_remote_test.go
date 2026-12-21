@@ -183,6 +183,11 @@ func TestGitRemoteFactory_GitFile_CachesUnderRepoDoltDirAndCanWrite(t *testing.T
 
 	require.NoError(t, db.Close())
 
+	// Closing the only active lease releases the spool files right away.
+	spools, err = filepath.Glob(filepath.Join(cacheBase, GitRemoteSpoolDirName, "*", "nbs-spool-*"))
+	require.NoError(t, err)
+	require.Empty(t, spools)
+
 	// Remote should now have refs/dolt/data.
 	cmd := exec.CommandContext(ctx, "git", "--git-dir", remoteRepo.GitDir, "rev-parse", "--verify", "--quiet", "refs/dolt/data^{commit}")
 	out, err := cmd.CombinedOutput()
@@ -408,6 +413,127 @@ func TestGitRemoteStores_GiveUpSpoolDirOnClose(t *testing.T) {
 	require.Empty(t, entries, "closing the root's stores gives up the spool directory")
 }
 
+func TestGitRemoteFactory_ReleasesSpoolsWhenLastLeaseCloses(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found on PATH")
+	}
+
+	ctx := context.Background()
+	t.Cleanup(func() { TeardownGitRemotes(ctx) })
+
+	remoteRepo, err := gitrepo.InitBare(ctx, filepath.Join(shortTempDir(t), "remote.git"))
+	require.NoError(t, err)
+	_, err = remoteRepo.SetRefToTree(ctx, "refs/heads/main", map[string][]byte{"README": []byte("seed\n")}, "seed")
+	require.NoError(t, err)
+
+	root := shortTempDir(t)
+	cacheBase := filepath.Join(root, DoltDir, GitRemoteCacheDirName)
+	urlStr := "git+file://" + filepath.ToSlash(remoteRepo.GitDir)
+	params := map[string]interface{}{GitCacheRootParam: cacheBase}
+
+	spools := func() []string {
+		matches, err := filepath.Glob(filepath.Join(cacheBase, GitRemoteSpoolDirName, "*", "nbs-spool-*"))
+		require.NoError(t, err)
+		return matches
+	}
+
+	// Open two concurrent leases sharing the same cached store.
+	db1, vrw1, _, err := CreateDB(ctx, types.Format_DOLT, urlStr, params)
+	require.NoError(t, err)
+	db2, vrw2, _, err := CreateDB(ctx, types.Format_DOLT, urlStr, params)
+	require.NoError(t, err)
+	require.True(t, datas.ChunkStoreFromDatabase(db1) == datas.ChunkStoreFromDatabase(db2))
+
+	cs1 := vrw1.(*types.ValueStore).ChunkStore()
+	c := chunks.NewChunk([]byte("leased spool chunk\n"))
+	require.NoError(t, cs1.Put(ctx, c, func(chunks.Chunk) chunks.InsertAddrsCb {
+		return func(context.Context, hash.HashSet, chunks.PendingRefExists) error { return nil }
+	}))
+	last, err := cs1.Root(ctx)
+	require.NoError(t, err)
+	ok, err := cs1.Commit(ctx, c.Hash(), last)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Len(t, spools(), 1)
+
+	// Closing lease 1 (even twice) must keep spools alive while lease 2 is open.
+	require.NoError(t, db1.Close())
+	require.NoError(t, db1.Close())
+	require.Len(t, spools(), 1)
+
+	// Closing lease 2 drops active leases to zero and deletes the spool files.
+	require.NoError(t, db2.Close())
+	require.Empty(t, spools())
+
+	// Reopening still reuses the cached store and lazily re-spools on read, then cleans up on close.
+	db3, vrw3, _, err := CreateDB(ctx, types.Format_DOLT, urlStr, params)
+	require.NoError(t, err)
+	require.True(t, datas.ChunkStoreFromDatabase(db3) == datas.ChunkStoreFromDatabase(db2))
+	got, err := vrw3.(*types.ValueStore).ChunkStore().Get(ctx, c.Hash())
+	require.NoError(t, err)
+	require.Equal(t, c.Data(), got.Data())
+	require.Len(t, spools(), 1)
+
+	require.NoError(t, db3.Close())
+	require.Empty(t, spools())
+	_ = vrw2
+}
+
+func TestGitRemoteFactory_LongLivedHandleHoldsSpoolsOnlyDuringUse(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found on PATH")
+	}
+
+	ctx := context.Background()
+	t.Cleanup(func() { TeardownGitRemotes(ctx) })
+
+	remoteRepo, err := gitrepo.InitBare(ctx, filepath.Join(shortTempDir(t), "remote.git"))
+	require.NoError(t, err)
+	_, err = remoteRepo.SetRefToTree(ctx, "refs/heads/main", map[string][]byte{"README": []byte("seed\n")}, "seed")
+	require.NoError(t, err)
+
+	cacheBase := filepath.Join(shortTempDir(t), DoltDir, GitRemoteCacheDirName)
+	urlStr := "git+file://" + filepath.ToSlash(remoteRepo.GitDir)
+	requireSpools := func(n int) {
+		t.Helper()
+		matches, err := filepath.Glob(filepath.Join(cacheBase, GitRemoteSpoolDirName, "*", "nbs-spool-*"))
+		require.NoError(t, err)
+		require.Len(t, matches, n)
+	}
+
+	longLived, _, _, err := CreateDB(ctx, types.Format_DOLT, urlStr, map[string]interface{}{GitCacheRootParam: cacheBase, LongLivedHandleParam: "true"})
+	require.NoError(t, err)
+	op, vrw, _, err := CreateDB(ctx, types.Format_DOLT, urlStr, map[string]interface{}{GitCacheRootParam: cacheBase})
+	require.NoError(t, err)
+
+	cs := vrw.(*types.ValueStore).ChunkStore()
+	c := chunks.NewChunk([]byte("long lived handle chunk\n"))
+	require.NoError(t, cs.Put(ctx, c, func(chunks.Chunk) chunks.InsertAddrsCb {
+		return func(context.Context, hash.HashSet, chunks.PendingRefExists) error { return nil }
+	}))
+	last, err := cs.Root(ctx)
+	require.NoError(t, err)
+	ok, err := cs.Commit(ctx, c.Hash(), last)
+	require.NoError(t, err)
+	require.True(t, ok)
+	requireSpools(1)
+
+	end := longLived.(LongLivedHandle).BeginUse()
+	require.NoError(t, op.Close())
+	requireSpools(1)
+	require.NoError(t, end())
+	require.NoError(t, end())
+	requireSpools(0)
+
+	// The handle still works outside of a use.
+	got, err := datas.ChunkStoreFromDatabase(longLived).Get(ctx, c.Hash())
+	require.NoError(t, err)
+	require.Equal(t, c.Data(), got.Data())
+	require.NoError(t, longLived.(LongLivedHandle).BeginUse()())
+	requireSpools(0)
+	require.NoError(t, longLived.Close())
+}
+
 // sql-server does not load its databases in runMain, so opening a git remote is what must
 // clean up the spools of a server that was killed.
 func TestGitRemoteFactory_CleansDeadSpoolDirs(t *testing.T) {
@@ -476,16 +602,16 @@ func TestCloseGitRemotesUnderRoot(t *testing.T) {
 
 	rootA, rootB := shortTempDir(t), shortTempDir(t)
 	dbA, dbB := open(rootA), open(rootB)
-	require.True(t, open(rootA) == dbA, "opens under the same root share one cached store")
+	require.True(t, datas.ChunkStoreFromDatabase(open(rootA)) == datas.ChunkStoreFromDatabase(dbA), "opens under the same root share one cached store")
 
 	require.NoError(t, CloseGitRemotesUnderRoot(rootA))
 
-	require.True(t, open(rootB) == dbB, "closing one root's remotes must leave the others cached")
+	require.True(t, datas.ChunkStoreFromDatabase(open(rootB)) == datas.ChunkStoreFromDatabase(dbB), "closing one root's remotes must leave the others cached")
 
 	// Deleting the cache repository is what eviction is for: an entry left behind would hand the next open
 	// of this remote a store backed by files that are no longer there.
 	require.NoError(t, os.RemoveAll(rootA))
-	require.True(t, open(rootA) != dbA, "the open after eviction must build a new store")
+	require.True(t, datas.ChunkStoreFromDatabase(open(rootA)) != datas.ChunkStoreFromDatabase(dbA), "the open after eviction must build a new store")
 }
 
 func TestGitRemoteFactory_ReopenSeesOtherCacheRootsPush(t *testing.T) {
@@ -542,7 +668,7 @@ func TestGitRemoteFactory_ReopenSeesOtherCacheRootsPush(t *testing.T) {
 	require.True(t, okCommit)
 
 	dbA2, csA2 := open(rootA)
-	require.True(t, dbA2 == dbA, "reopen under the same root returns the cached store")
+	require.True(t, datas.ChunkStoreFromDatabase(dbA2) == datas.ChunkStoreFromDatabase(dbA), "reopen under the same root returns the cached store")
 	rootA2, err := csA2.Root(ctx)
 	require.NoError(t, err)
 	require.Equal(t, cB.Hash(), rootA2, "reopen must see the root pushed through cache root B")

@@ -15,6 +15,7 @@
 package val
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
@@ -192,5 +193,62 @@ func TestAdaptiveValue_OutOfBandAddr(t *testing.T) {
 		addr, err := v.OutOfBandAddr()
 		require.NoError(t, err)
 		assert.False(t, addr.IsEmpty())
+	})
+}
+
+// TestAdaptiveValueOutOfBandSize checks that outOfBandSize matches the length of the value actually produced when an
+// inline value is moved out of band, including payloads whose length varint takes more than one byte (>= 241 bytes).
+// See https://github.com/dolthub/dolt/issues/12952
+func TestAdaptiveValueOutOfBandSize(t *testing.T) {
+	ctx := context.Background()
+	vs := &mockValueStore{}
+	for _, n := range []int{1, 20, 240, 241, 1500, 2287, 2288, 10000, 67823, 67824} {
+		inline := AdaptiveValue(AdaptiveValueInlineBytes(bytes.Repeat([]byte("a"), n)))
+		oob, err := inline.convertToOutOfBand(ctx, vs, nil)
+		require.NoError(t, err)
+		require.Equal(t, int64(len(oob)), inline.outOfBandSize(), "payload length %d", n)
+		require.Equal(t, int64(len(oob)), oob.outOfBandSize(), "payload length %d", n)
+	}
+}
+
+type sliceTupleTypeHandler struct {
+	mockTupleTypeHandler
+}
+
+func (m sliceTupleTypeHandler) DeserializeValue(ctx context.Context, val []byte) (any, error) {
+	return []interface{}{string(val)}, nil
+}
+
+func TestExtendedValueWrapper_Unwrap(t *testing.T) {
+	// https://github.com/dolthub/doltgresql/issues/4227
+	ctx := context.Background()
+	outOfBand := NewOutOfBandAdaptiveValueWithAddr(1000, hash.Hash{1})
+
+	t.Run("string value", func(t *testing.T) {
+		wrapped, err := NewAdaptiveTypeHandler(&mockValueStore{}, mockTupleTypeHandler{}).DeserializeValue(ctx, outOfBand)
+		require.NoError(t, err)
+		require.IsType(t, &ExtendedValueWrapper{}, wrapped)
+
+		s, err := wrapped.(*ExtendedValueWrapper).Unwrap(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, "", s)
+	})
+
+	t.Run("non-string value is an error", func(t *testing.T) {
+		wrapped, err := NewAdaptiveTypeHandler(&mockValueStore{}, sliceTupleTypeHandler{}).DeserializeValue(ctx, outOfBand)
+		require.NoError(t, err)
+		require.IsType(t, &ExtendedValueWrapper{}, wrapped)
+		wrapper := wrapped.(*ExtendedValueWrapper)
+
+		_, err = wrapper.Unwrap(ctx)
+		require.EqualError(t, err, "extended value is []interface {}, not string")
+
+		_, ok, err := sql.Unwrap[string](ctx, wrapper)
+		require.True(t, ok)
+		require.Error(t, err)
+
+		unwrapped, err := wrapper.UnwrapAny(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, []interface{}{""}, unwrapped)
 	})
 }

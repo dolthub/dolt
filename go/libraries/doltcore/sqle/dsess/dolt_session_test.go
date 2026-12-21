@@ -735,6 +735,10 @@ func (e emptyRevisionDatabaseProvider) TxLocks() keymutex.Keymutex {
 	return keymutex.NewMapped()
 }
 
+func (e emptyRevisionDatabaseProvider) WithDatabaseLocked(ctx *sql.Context, name string, f func(db SqlDatabase) error) error {
+	return f(nil)
+}
+
 func (e emptyRevisionDatabaseProvider) BranchOps() *BranchOps {
 	return NewBranchOps()
 }

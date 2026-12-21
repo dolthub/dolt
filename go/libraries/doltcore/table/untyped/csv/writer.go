@@ -125,9 +125,17 @@ func (csvw *CSVWriter) WriteSqlRow(ctx *sql.Context, r sql.Row) error {
 	return csvw.write(colValStrs)
 }
 
+// toCsvString formats |val| as a CSV field string for |colType| using |ctx|,
+// delegating non-BIT types to [sqlutil.SqlColToStr].
+//
+// BIT values are formatted as base-10 integers for numeric CSV exports unless
+// already wrapped in a [sqlutil.HexLiteral].
 func toCsvString(ctx *sql.Context, colType sql.Type, val interface{}) (string, error) {
 	// For BIT, emit base-10 int, instead of bytes
 	if _, ok := colType.(types.BitType); ok {
+		if hexVal, ok := val.(sqlutil.HexLiteral); ok {
+			return string(hexVal), nil
+		}
 		// Normalize to handle UNION type generalization (e.g., int64 -> uint64)
 		norm, _, err := colType.Convert(ctx, val)
 		if err != nil {
@@ -176,9 +184,12 @@ func (csvw *CSVWriter) processRowWithSqlSchema(ctx *sql.Context, r sql.Row) ([]*
 // Close should flush all writes, release resources being held
 func (csvw *CSVWriter) Close(ctx context.Context) error {
 	if csvw.wr != nil {
-		_ = csvw.wr.Flush()
+		errFl := csvw.wr.Flush()
 		errCl := csvw.closer.Close()
 		csvw.wr = nil
+		if errFl != nil {
+			return errFl
+		}
 		return errCl
 	} else {
 		return errors.New("Already closed.")

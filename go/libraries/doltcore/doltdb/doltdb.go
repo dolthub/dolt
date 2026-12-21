@@ -357,6 +357,22 @@ func (ddb *DoltDB) Close() error {
 	return errors.Join(ddb.db.Close(), hooksErr)
 }
 
+// BeginUse marks the start of an operation on a DoltDB opened with
+// [dbfactory.LongLivedHandleParam]. The caller must call |end| when the operation is over. It
+// does nothing for any other DoltDB.
+func (ddb *DoltDB) BeginUse() (end func()) {
+	handle, ok := ddb.db.Database.(dbfactory.LongLivedHandle)
+	if !ok {
+		return func() {}
+	}
+	endUse := handle.BeginUse()
+	return func() {
+		if err := endUse(); err != nil {
+			logrus.Warnf("failed to remove temporary files of remote database: %v", err)
+		}
+	}
+}
+
 func (ddb *DoltDB) Teardown(ctx context.Context) error {
 	return datas.ChunkStoreFromDatabase(ddb.db).Teardown(ctx)
 }
@@ -982,8 +998,9 @@ func (ddb *DoltDB) Commit(ctx context.Context, valHash hash.Hash, dref ref.DoltR
 // working set is in sync with its HEAD, then updates the working set to match the new HEAD.
 // This is used when pushing to a remote. If the remote does not maintain a working set, no working
 // set update is performed.
-// When |allowDirtyWorking| is true, the working set may have unstaged changes, such as ignored tables.
-func (ddb *DoltDB) FastForwardWithWorkspaceCheck(ctx context.Context, branch ref.DoltRef, commit *Commit, allowDirtyWorking bool) error {
+// If |newWorking| is non-nil, the remote working root may have unstaged changes, such as ignored
+// tables, provided it is still |currWorking|. It is then replaced with |newWorking|.
+func (ddb *DoltDB) FastForwardWithWorkspaceCheck(ctx context.Context, branch ref.DoltRef, commit *Commit, currWorking, newWorking RootValue) error {
 	ds, err := ddb.db.GetDataset(ctx, branch.String())
 	if err != nil {
 		return err
@@ -995,6 +1012,7 @@ func (ddb *DoltDB) FastForwardWithWorkspaceCheck(ctx context.Context, branch ref
 	}
 
 	ws := ""
+	var dirtyWorking *datas.DirtyWorkingRootUpdate
 	pushConcurrencyControl := chunks.GetPushConcurrencyControl(datas.ChunkStoreFromDatabase(ddb.db))
 	if pushConcurrencyControl == chunks.PushConcurrencyControl_AssertWorkingSet {
 		wsRef, err := ref.WorkingSetRefForHead(branch)
@@ -1002,9 +1020,20 @@ func (ddb *DoltDB) FastForwardWithWorkspaceCheck(ctx context.Context, branch ref
 			return err
 		}
 		ws = wsRef.String()
+		if newWorking != nil {
+			currWorkingHash, err := currWorking.HashOf()
+			if err != nil {
+				return err
+			}
+			_, newWorkingHash, err := ddb.WriteRootValue(ctx, newWorking)
+			if err != nil {
+				return err
+			}
+			dirtyWorking = &datas.DirtyWorkingRootUpdate{ExpectedWorkingRoot: currWorkingHash, NewWorkingRoot: newWorkingHash}
+		}
 	}
 
-	_, err = ddb.db.FastForward(ctx, ds, addr, ws, allowDirtyWorking)
+	_, err = ddb.db.FastForward(ctx, ds, addr, ws, dirtyWorking)
 
 	return err
 }
@@ -1026,7 +1055,7 @@ func (ddb *DoltDB) FastForwardToHash(ctx context.Context, branch ref.DoltRef, ha
 		return err
 	}
 
-	_, err = ddb.db.FastForward(ctx, ds, hash, "", false)
+	_, err = ddb.db.FastForward(ctx, ds, hash, "", nil)
 
 	return err
 }

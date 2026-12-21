@@ -148,6 +148,46 @@ func runRevisionDBPrivilegeTests(t *testing.T, scripts []queries.UserPrivilegeTe
 // performed with current db = mydb/b1, write scripts accordingly
 var DoltOnlyRevisionDbPrivilegeTests = []queries.UserPrivilegeTest{
 	{
+		Name: "Procedures check write privileges on the base database of a revision database",
+		SetUpScript: []string{
+			"use mydb",
+			"CREATE TABLE test (pk BIGINT PRIMARY KEY);",
+			"INSERT INTO test VALUES (1);",
+			"call dolt_commit('-Am', 'first commit')",
+			"call dolt_branch('b1')",
+			"use mydb/b1",
+			"INSERT INTO test VALUES (2);",
+			"CREATE USER tester@localhost;",
+			"GRANT SELECT, EXECUTE ON mydb.* TO tester@localhost;",
+		},
+		Assertions: []queries.UserPrivilegeTestAssertion{
+			{
+				User:        "tester",
+				Host:        "localhost",
+				Query:       "call dolt_reset('--hard');",
+				ExpectedErr: sql.ErrPrivilegeCheckFailed,
+			},
+			{
+				User:     "root",
+				Host:     "localhost",
+				Query:    "GRANT UPDATE ON mydb.* TO tester@localhost;",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				User:     "tester",
+				Host:     "localhost",
+				Query:    "call dolt_reset('--hard');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				User:     "root",
+				Host:     "localhost",
+				Query:    "SELECT * FROM test;",
+				Expected: []sql.Row{{1}},
+			},
+		},
+	},
+	{
 		Name: "Basic database and table name visibility",
 		SetUpScript: []string{
 			"use mydb",

@@ -1209,9 +1209,41 @@ expect eof
     [[ "$output" =~ "3,0x00000000000000000000" ]] || false
 }
 
+@test "sql-shell: BIT columns respect --binary-as-hex in tabular and csv output" {
+    # See https://github.com/dolthub/dolt/issues/10132
+    dolt sql -q "CREATE TABLE test_bit (id INT PRIMARY KEY, b BIT(8), b64 BIT(64));"
+    dolt sql -q "INSERT INTO test_bit VALUES (1, b'01000001', b'0'), (2, b'11111111', 18446744073709551615), (3, b'0', NULL);"
+
+    run dolt sql -q "SELECT * FROM test_bit" --binary-as-hex
+    [ "$status" -eq 0 ]
+    [[ $output =~ 1.*0x41.*0x0000000000000000 ]] || false
+    [[ $output =~ 2.*0xFF.*0xFFFFFFFFFFFFFFFF ]] || false
+    [[ $output =~ 3.*0x00.*NULL ]] || false
+
+    run dolt sql -q "SELECT * FROM test_bit" --skip-binary-as-hex
+    [ "$status" -eq 0 ]
+    [[ ! $output =~ 0x[0-9A-F]+ ]] || false
+
+    run dolt sql -r csv -q "SELECT * FROM test_bit WHERE id = 1;" --binary-as-hex
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "1,0x41,0x0000000000000000" ]] || false
+
+    run dolt sql -r csv -q "SELECT * FROM test_bit WHERE id = 1;"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "1,65,0" ]] || false
+}
+
 # bats test_tags=no_lambda
 @test "sql-shell: sql shell respects revision database as current database" {
     skiponwindows "Need to install expect and make this script work on windows."
     run expect "$BATS_TEST_DIRNAME"/sql-shell-revision-db.expect
+    [ "$status" -eq 0 ]
+}
+
+# bats test_tags=no_lambda
+@test "sql-shell: backslash commands are handled in the shell" {
+    skiponwindows "Need to install expect and make this script work on windows."
+    # https://github.com/dolthub/dolt/issues/12065
+    run $BATS_TEST_DIRNAME/sql-shell-backslash-commands.expect
     [ "$status" -eq 0 ]
 }

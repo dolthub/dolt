@@ -45,6 +45,10 @@ const (
 	CommitHashIndexId = "commit_hash"
 	ToCommitIndexId   = "to_commit"
 	FromCommitIndexId = "from_commit"
+	// ToCommitPksIndexId and FromCommitPksIndexId name the dolt_diff_<table> indexes on a commit column followed by
+	// the primary key columns of the same side of the diff.
+	ToCommitPksIndexId   = "to_commit_pks"
+	FromCommitPksIndexId = "from_commit_pks"
 )
 
 type DoltTableable interface {
@@ -127,6 +131,41 @@ func (p *CommitIndex) CanSupport(c *sql.Context, ranges ...sql.Range) bool {
 
 var _ DoltIndex = (*CommitIndex)(nil)
 
+// CommitPksIndex is a dolt_diff_<table> index on a commit column followed by the primary key columns. Like
+// CommitIndex, it supports only ranges on a single commit, since a lookup over a range of commits reads every commit
+// and is no cheaper than a table scan.
+type CommitPksIndex struct {
+	*doltIndex
+}
+
+// CanSupportOrderBy implements the interface sql.Index.
+func (p *CommitPksIndex) CanSupportOrderBy(_ sql.Expression) bool {
+	return false
+}
+
+// CanSupport implements the interface sql.Index.
+func (p *CommitPksIndex) CanSupport(ctx *sql.Context, ranges ...sql.Range) bool {
+	for _, r := range ranges {
+		mysqlRange, ok := r.(sql.MySQLRange)
+		if !ok || len(mysqlRange) == 0 {
+			return false
+		}
+
+		commitRange := mysqlRange[0]
+		if commitRange.Type() != sql.RangeType_ClosedClosed {
+			return false
+		}
+
+		lowerKey, isString := sql.GetMySQLRangeCutKey(commitRange.LowerBound).(string)
+		if !isString || lowerKey != sql.GetMySQLRangeCutKey(commitRange.UpperBound) {
+			return false
+		}
+	}
+	return true
+}
+
+var _ DoltIndex = (*CommitPksIndex)(nil)
+
 func DoltDiffIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Table) (indexes []sql.Index, err error) {
 	sch, err := t.GetSchema(ctx)
 	if err != nil {
@@ -173,6 +212,28 @@ func DoltDiffIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Tab
 		}
 
 		indexes = append(indexes, &keyIndex)
+
+		// A lookup on the commit column and primary key reads only the listed commits, and only the key ranges within
+		// each, so it is cheaper than a lookup on either the commit or the primary key alone. A commit can change a
+		// primary key's row once per parent, so this index is not unique.
+		commitKeyCols := make([]schema.Column, 0, len(keyCols)+1)
+		commitKeyCols = append(commitKeyCols, schema.NewColumn(toFrom+"_commit", schema.DiffCommitTag, types.StringKind, false))
+		commitKeyCols = append(commitKeyCols, keyCols...)
+		indexes = append(indexes, &CommitPksIndex{doltIndex: &doltIndex{
+			id:                            toFrom + "_commit_pks",
+			tblName:                       doltdb.DoltDiffTablePrefix + tbl,
+			dbName:                        db,
+			columns:                       commitKeyCols,
+			indexSch:                      sch,
+			tableSch:                      sch,
+			unique:                        false,
+			comment:                       "",
+			vrw:                           t.ValueReadWriter(),
+			ns:                            t.NodeStore(),
+			keyBld:                        keyBld,
+			order:                         sql.IndexOrderNone,
+			constrainedToLookupExpression: false,
+		}})
 	}
 
 	indexes = append(indexes, NewCommitIndex(&doltIndex{
@@ -344,7 +405,20 @@ func DoltCommitIndexes(dbName, tab string, db *doltdb.DoltDB, unique bool) (inde
 	}, nil
 }
 
-func DoltIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Table) (indexes []sql.Index, err error) {
+// IndexOption configures optional behavior on indexes returned by
+// [DoltIndexesFromTable].
+type IndexOption func(*doltIndex)
+
+// WithTable attaches |dt| to each constructed index so ordinal index methods
+// can read the table's live durable and pending state.
+func WithTable(dt DoltTableable) IndexOption {
+	return func(di *doltIndex) {
+		di.table = dt
+	}
+}
+
+// DoltIndexesFromTable returns the SQL indexes for |t|.
+func DoltIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Table, opts ...IndexOption) (indexes []sql.Index, err error) {
 	sch, err := t.GetSchema(ctx)
 	if err != nil {
 		return nil, err
@@ -355,6 +429,11 @@ func DoltIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Table) 
 		if err != nil {
 			return nil, err
 		}
+		if di, ok := idx.(*doltIndex); ok {
+			for _, opt := range opts {
+				opt(di)
+			}
+		}
 		indexes = append(indexes, idx)
 	}
 
@@ -362,6 +441,11 @@ func DoltIndexesFromTable(ctx context.Context, db, tbl string, t *doltdb.Table) 
 		idx, err := getSecondaryIndex(ctx, db, tbl, t, sch, definition)
 		if err != nil {
 			return nil, err
+		}
+		if di, ok := idx.(*doltIndex); ok {
+			for _, opt := range opts {
+				opt(di)
+			}
 		}
 		indexes = append(indexes, idx)
 	}
@@ -628,6 +712,7 @@ func (i *cachedDurableIndexes) store(v *durableIndexState) {
 }
 
 type doltIndex struct {
+	table       DoltTableable
 	ns          tree.NodeStore
 	vrw         types.ValueReadWriter
 	keyBld      *val.TupleBuilder
@@ -708,6 +793,39 @@ func GetStrictLookups(ctx *sql.Context, schCols *schema.ColCollection, indexes [
 var _ DoltIndex = (*doltIndex)(nil)
 var _ sql.ExtendedIndex = (*doltIndex)(nil)
 var _ sql.NullsNotDistinctIndex = (*doltIndex)(nil)
+var _ sql.OrdinalIndex = (*doltIndex)(nil)
+
+// OrdinalCount implements [sql.OrdinalIndex].
+func (di *doltIndex) OrdinalCount(ctx *sql.Context) (uint64, bool, error) {
+	if di.table == nil || schema.IsKeyless(di.tableSch) || di.spatial || di.fulltext || di.vector || di.predicate != "" {
+		return 0, false, nil
+	}
+	s, err := di.getDurableState(ctx, di.table)
+	if err != nil {
+		return 0, false, err
+	}
+	if s.pending != nil {
+		return 0, false, nil
+	}
+	m, ok := durable.MapFromIndex(s.Secondary).(prolly.Map)
+	if !ok {
+		return 0, false, nil
+	}
+	cnt, err := m.Count()
+	if err != nil {
+		return 0, false, err
+	}
+	return uint64(cnt), true, nil
+}
+
+// OrdinalLookup implements [sql.OrdinalIndex].
+func (di *doltIndex) OrdinalLookup(_ *sql.Context, ordinal uint64) (sql.IndexLookup, error) {
+	return sql.IndexLookup{
+		Index:           di,
+		Ordinal:         ordinal,
+		IsOrdinalLookup: true,
+	}, nil
+}
 
 func (di *doltIndex) String() string {
 	return di.dbName + "." + di.tblName + "." + di.id

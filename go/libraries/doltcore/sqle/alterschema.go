@@ -375,11 +375,10 @@ func indexForForeignKeyColumns(sch schema.Schema, tags []uint64) (schema.Index, 
 // backupFkcIndexesForKeyDrop finds backup indexes to cover foreign key references during a primary
 // key drop. If multiple indexes are valid, we sort by unique and select the first.
 // This will not work with a non-pk index drop without an additional index filter argument.
-func backupFkcIndexesForPkDrop(ctx *sql.Context, tbl string, sch schema.Schema, fkc *doltdb.ForeignKeyCollection) ([]doltdb.FkIndexUpdate, error) {
+func backupFkcIndexesForPkDrop(ctx *sql.Context, tbl doltdb.TableName, sch schema.Schema, fkc *doltdb.ForeignKeyCollection) ([]doltdb.FkIndexUpdate, error) {
 	fkUpdates := make([]doltdb.FkIndexUpdate, 0)
 
-	// TODO: schema names
-	declared, referenced := fkc.KeysForTable(doltdb.TableName{Name: tbl})
+	declared, referenced := fkc.KeysForTable(tbl)
 	for _, fk := range declared {
 		if fk.TableIndex == "" {
 			// pk used in fk definition on |tbl|

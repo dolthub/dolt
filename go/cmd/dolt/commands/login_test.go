@@ -15,12 +15,15 @@
 package commands
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	remotesapi "github.com/dolthub/dolt/go/gen/proto/dolt/services/remotesapi/v1alpha1"
 	"github.com/dolthub/dolt/go/libraries/doltcore/creds"
+	"github.com/dolthub/dolt/go/libraries/doltcore/dtestutils"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
 	"github.com/dolthub/dolt/go/libraries/utils/config"
 )
@@ -76,4 +79,48 @@ func TestLoginUpdateConfig(t *testing.T) {
 			})
 		}
 	})
+}
+
+// TestLoginInvalidInputStopsBeforeCreatingCreds checks that |dolt login| exits with an error, instead of creating
+// credentials and contacting the auth endpoint, when the auth endpoint or the doltlab.insecure config value is invalid.
+func TestLoginInvalidInputStopsBeforeCreatingCreds(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     []string
+		insecure string
+	}{
+		{name: "auth endpoint without a port", args: []string{"--auth-endpoint", "localhost"}},
+		{name: "invalid doltlab.insecure value", insecure: "maybe"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+
+			dEnv := dtestutils.CreateTestEnv()
+			defer dEnv.DoltDB(ctx).Close()
+			if tt.insecure != "" {
+				gcfg, ok := dEnv.Config.GetConfig(env.GlobalConfig)
+				require.True(t, ok)
+				require.NoError(t, gcfg.SetStrings(map[string]string{config.DoltLabInsecureKey: tt.insecure}))
+			}
+
+			// Without the early exit, login goes on to create credentials and then polls the (unreachable) auth
+			// endpoint indefinitely, so run it in the background and fail the test instead of hanging.
+			done := make(chan int, 1)
+			go func() {
+				done <- LoginCmd{}.Exec(ctx, "dolt login", tt.args, dEnv, nil)
+			}()
+			select {
+			case res := <-done:
+				require.Equal(t, 1, res)
+			case <-time.After(10 * time.Second):
+				require.FailNow(t, "dolt login did not stop after reporting the invalid input")
+			}
+
+			credsDir, err := dEnv.CredsDir()
+			require.NoError(t, err)
+			exists, _ := dEnv.FS.Exists(credsDir)
+			require.False(t, exists, "no credentials should have been created")
+		})
+	}
 }

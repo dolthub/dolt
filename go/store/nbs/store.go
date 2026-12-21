@@ -95,7 +95,11 @@ type CompressedChunkStoreForGC interface {
 }
 
 type NomsBlockStore struct {
-	tables    *tableSet
+	tables *tableSet
+	// pendingTableSetCloses counts table sets swapped out of |tables| whose
+	// sources are not yet closed, because unlocked reads still hold them.
+	pendingTableSetCloses sync.WaitGroup
+
 	manifest  manifest
 	persister tablePersister
 
@@ -378,6 +382,19 @@ func (nbs *NomsBlockStore) handleUnlockedRead(ctx context.Context, gcb gcBehavio
 	}
 }
 
+// retireTables drops nbs's reference to |old|, which the caller has just
+// swapped out of |nbs.tables| under |nbs.mu|. |then|, if non-nil, runs once the
+// sources of |old| are closed, which can be after unlocked reads of it finish.
+func (nbs *NomsBlockStore) retireTables(old *tableSet, then func(error)) {
+	nbs.pendingTableSetCloses.Add(1)
+	old.retire(func(err error) {
+		defer nbs.pendingTableSetCloses.Done()
+		if then != nil {
+			then(err)
+		}
+	})
+}
+
 func (nbs *NomsBlockStore) startConjoinIfRequired(ctx context.Context) error {
 	if nbs.conjoinOp != nil {
 		return nil
@@ -444,13 +461,14 @@ func (nbs *NomsBlockStore) finalizeConjoin(ctx context.Context, err error) {
 	oldTables := nbs.tables
 	nbs.tables = newTables
 	nbs.logger.WithField("new_upstream_len", len(nbs.tables.upstream)).Info("conjoin completed successfully")
-	err = oldTables.close()
-	if err != nil {
-		nbs.logger.WithError(err).Warn("during conjoin, closing old table files failed with error")
-		return
-	}
-
-	cleanup()
+	// The conjoined files can be deleted once nothing reads them.
+	nbs.retireTables(oldTables, func(err error) {
+		if err != nil {
+			nbs.logger.WithError(err).Warn("during conjoin, closing old table files failed with error")
+			return
+		}
+		cleanup()
+	})
 }
 
 func (nbs *NomsBlockStore) UpdateManifest(ctx context.Context, updates map[hash.Hash]uint32) (ManifestInfo, error) {
@@ -549,9 +567,7 @@ func (nbs *NomsBlockStore) updateManifestAddFiles(ctx context.Context, updates m
 				nbs.upstream = contents
 				oldTables := nbs.tables
 				nbs.tables = newTables
-				if rebErr = oldTables.close(); rebErr != nil {
-					return manifestContents{}, false, rebErr
-				}
+				nbs.retireTables(oldTables, nil)
 			}
 			return contents, false, nil
 		}
@@ -607,10 +623,7 @@ func (nbs *NomsBlockStore) updateManifestAddFiles(ctx context.Context, updates m
 		nbs.upstream = rebaseContents
 		oldTables := nbs.tables
 		nbs.tables = newTables
-		err = oldTables.close()
-		if err != nil {
-			return manifestContents{}, false, err
-		}
+		nbs.retireTables(oldTables, nil)
 		return rebaseContents, false, nil
 	}
 }
@@ -1639,7 +1652,8 @@ func (nbs *NomsBlockStore) rebase(ctx context.Context) error {
 		nbs.upstream = contents
 		oldTables := nbs.tables
 		nbs.tables = newTables
-		return oldTables.close()
+		nbs.retireTables(oldTables, nil)
+		return nil
 	}
 }
 
@@ -1671,15 +1685,6 @@ func (nbs *NomsBlockStore) commit(ctx context.Context, current, last hash.Hash, 
 	nbs.mu.Lock()
 	defer nbs.mu.Unlock()
 
-	if nbs.keeperFunc != nil {
-		if nbs.keeperFunc(current) {
-			err = nbs.waitForGC(ctx, nbs.gcCycleCounter)
-			if err != nil {
-				return false, err
-			}
-		}
-	}
-
 	anyPossiblyNovelChunks := nbs.memtable != nil || len(nbs.tables.novel) > 0
 
 	if !anyPossiblyNovelChunks && current == last {
@@ -1695,7 +1700,7 @@ func (nbs *NomsBlockStore) commit(ctx context.Context, current, last hash.Hash, 
 			return true, nil
 		} else if err == errOptimisticLockFailedRoot || err == errLastRootMismatch {
 			return false, nil
-		} else if err != errOptimisticLockFailedTables {
+		} else if err != errOptimisticLockFailedTables && err != errWaitedForGC {
 			return false, err
 		}
 	}
@@ -1706,12 +1711,24 @@ var (
 	errOptimisticLockFailedRoot   = fmt.Errorf("root moved")
 	errOptimisticLockFailedTables = fmt.Errorf("tables changed")
 	errReadOnlyManifest           = fmt.Errorf("cannot update manifest: database is read only")
+	errWaitedForGC                = fmt.Errorf("released lock to wait for gc")
 )
 
 // callers must acquire lock |nbs.mu|
 func (nbs *NomsBlockStore) updateManifest(ctx context.Context, current, last hash.Hash, checker refCheck) error {
 	if nbs.upstream.root != last {
 		return errLastRootMismatch
+	}
+
+	// The GC in progress must see |current| before it is published. Waiting
+	// for a GC releases |nbs.mu|, after which the root can have moved and a
+	// new GC can have started, so every wait below returns errWaitedForGC and
+	// the caller retries from the top.
+	if nbs.keeperFunc != nil && nbs.keeperFunc(current) {
+		if err := nbs.waitForGC(ctx, nbs.gcCycleCounter); err != nil {
+			return err
+		}
+		return errWaitedForGC
 	}
 
 	handleOptimisticLockFailure := func(upstream manifestContents) error {
@@ -1726,39 +1743,28 @@ func (nbs *NomsBlockStore) updateManifest(ctx context.Context, current, last has
 		nbs.upstream = upstream
 		oldTables := nbs.tables
 		nbs.tables = newTables
-		err = oldTables.close()
+		nbs.retireTables(oldTables, nil)
 
 		if last != upstream.root {
 			return errOptimisticLockFailedRoot
 		}
-
-		if err != nil {
-			return err
-		}
-
 		return errOptimisticLockFailedTables
 	}
 
-	for {
-		if nbs.memtable != nil {
-			if nbs.memtable.count() > 0 {
-				ts, gcb, err := nbs.tables.append(ctx, nbs.fatalBehavior, nbs.memtable, checker, nbs.keeperFunc, nbs.hasCache, nbs.stats)
-				if err != nil {
-					nbs.handlePossibleDanglingRefError(err)
-					return err
-				}
-				if gcb == gcBehavior_Block {
-					err = nbs.waitForGC(ctx, nbs.gcCycleCounter)
-					if err != nil {
-						return err
-					}
-					continue
-				}
-				nbs.addPendingRefsToHasCache()
-				nbs.tables, nbs.memtable = ts, nil
-			}
+	if nbs.memtable != nil && nbs.memtable.count() > 0 {
+		ts, gcb, err := nbs.tables.append(ctx, nbs.fatalBehavior, nbs.memtable, checker, nbs.keeperFunc, nbs.hasCache, nbs.stats)
+		if err != nil {
+			nbs.handlePossibleDanglingRefError(err)
+			return err
 		}
-		break
+		if gcb == gcBehavior_Block {
+			if err := nbs.waitForGC(ctx, nbs.gcCycleCounter); err != nil {
+				return err
+			}
+			return errWaitedForGC
+		}
+		nbs.addPendingRefsToHasCache()
+		nbs.tables, nbs.memtable = ts, nil
 	}
 
 	err := nbs.startConjoinIfRequired(ctx)
@@ -1880,6 +1886,9 @@ func (nbs *NomsBlockStore) Close() error {
 		err = errors.Join(err, dherrors.Fatalf(nbs.fatalBehavior, "%w: fatal error closing manifest", merr))
 	}
 	err = errors.Join(err, nbs.tables.close())
+	// So that Close returns with every source closed, wait for retired
+	// table sets as well, as their last unlocked reads finish.
+	nbs.pendingTableSetCloses.Wait()
 	return err
 }
 
@@ -2739,6 +2748,10 @@ func (i *markAndSweeper) SaveHashes(ctx context.Context, toVisit hash.HashSet) e
 				nextToVisit.Insert(h)
 				return nil
 			})
+			if addErr != nil {
+				// Keeping |c| without its children would drop them.
+				return
+			}
 
 			// To maintain the invariant that the destination only contains references to other chunks in
 			// the destination, we can only safely write leaf chunks into incremental chunk files.
@@ -2748,16 +2761,12 @@ func (i *markAndSweeper) SaveHashes(ctx context.Context, toVisit hash.HashSet) e
 				addErr = i.gcc.addChunk(ctx, tc)
 				i.visited.Insert(tc.Hash())
 			}
-
-			if addErr != nil {
-				return
-			}
 		}, gcDependencyMode_NoDependency)
 		if err != nil {
 			return fmt.Errorf("SaveHashes, error calling getManyCompressed: %w", err)
 		}
 		if addErr != nil {
-			return fmt.Errorf("SaveHashes, error calling gcc.addChunk: %w", addErr)
+			return fmt.Errorf("SaveHashes, error visiting chunk: %w", addErr)
 		}
 		if found != len(toVisit) {
 			return fmt.Errorf("dangling references requested during GC. GC not successful. %v", toVisit)
@@ -2902,6 +2911,16 @@ func (nbs *NomsBlockStore) TolerantIterateAllChunks(ctx context.Context, cb func
 }
 
 func (nbs *NomsBlockStore) swapTables(ctx context.Context, specs []tableSpec, mode chunks.GCMode, srcs chunkSourceSet) (err error) {
+	// Wait for the collected files to be closed, so the prune after GC can
+	// delete them. Done after releasing nbs.mu, which runs deferred below.
+	var oldTables *tableSet
+	defer func() {
+		if oldTables != nil {
+			if werr := oldTables.wait(); werr != nil {
+				err = errors.Join(err, fmt.Errorf("swapTables, closing old tables: %w", werr))
+			}
+		}
+	}()
 	nbs.mu.Lock()
 	defer nbs.mu.Unlock()
 	if nbs.closed {
@@ -2959,12 +2978,9 @@ func (nbs *NomsBlockStore) swapTables(ctx context.Context, specs []tableSpec, mo
 	if err != nil {
 		return fmt.Errorf("swapTables, rebase: %w", err)
 	}
-	oldTables := nbs.tables
+	oldTables = nbs.tables
 	nbs.tables, nbs.upstream = ts, upstream
-	err = oldTables.close()
-	if err != nil {
-		return fmt.Errorf("swapTables, oldTables.close(): %w", err)
-	}
+	nbs.retireTables(oldTables, nil)
 
 	// When this is called, we are at a safepoint in the GC process.
 	// We clear novel and the memtable, which are not coming with us
@@ -3009,10 +3025,20 @@ func CalcReads(nbs *NomsBlockStore, hashes hash.HashSet, blockSize uint64, keepe
 // The storageIds slice contains the hash IDs of the table files to conjoin. If the slice is empty, then all
 // files in oldgen are conjoined together.
 // Returns the hash of the newly created conjoined table file.
-func (nbs *NomsBlockStore) ConjoinTableFiles(ctx context.Context, storageIds []hash.Hash) (hash.Hash, error) {
+func (nbs *NomsBlockStore) ConjoinTableFiles(ctx context.Context, storageIds []hash.Hash) (conjoined hash.Hash, err error) {
 	if err := nbs.ensureLoad(ctx); err != nil {
 		return hash.Hash{}, err
 	}
+	// Wait for the original files to be closed and deleted before returning.
+	// Done after releasing nbs.mu, which runs deferred below.
+	var oldTables *tableSet
+	defer func() {
+		if oldTables != nil {
+			if werr := oldTables.wait(); werr != nil {
+				conjoined, err = hash.Hash{}, errors.Join(err, werr)
+			}
+		}
+	}()
 	nbs.mu.Lock()
 	defer nbs.mu.Unlock()
 
@@ -3052,17 +3078,16 @@ func (nbs *NomsBlockStore) ConjoinTableFiles(ctx context.Context, storageIds []h
 	if err != nil {
 		return hash.Hash{}, err
 	}
-	oldTables := nbs.tables
+	oldTables = nbs.tables
 	nbs.upstream = newUpstream
 	nbs.tables = newTables
 
-	err = oldTables.close()
-	if err != nil {
-		return hash.Hash{}, err
-	}
-
-	// Cleanup of original files.
-	finalCleanup()
+	// Delete the original files once nothing reads them.
+	nbs.retireTables(oldTables, func(err error) {
+		if err == nil {
+			finalCleanup()
+		}
+	})
 
 	return conjoinedSrc.hash(), nil
 }

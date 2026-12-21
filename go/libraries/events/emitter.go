@@ -51,6 +51,7 @@ const (
 
 const DefaultMetricsHost = "eventsapi.dolthub.com"
 const DefaultMetricsPort = "443"
+const defaultGrpcRequestTimeout = 5 * time.Second
 
 // Emitter is an interface used for processing a batch of events
 type Emitter interface {
@@ -170,6 +171,8 @@ func (em *GrpcEmitter) LogEvents(ctx context.Context, version string, evts []*ev
 }
 
 func (em *GrpcEmitter) LogEventsRequest(ctx context.Context, req *eventsapi.LogEventsRequest) error {
+	ctx, cancel := context.WithTimeout(ctx, defaultGrpcRequestTimeout)
+	defer cancel()
 	return em.sendLogEventsRequest(ctx, req)
 }
 

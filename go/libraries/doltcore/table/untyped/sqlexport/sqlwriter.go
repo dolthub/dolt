@@ -16,6 +16,7 @@ package sqlexport
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"strings"
 
@@ -100,6 +101,30 @@ func (w *SqlExportWriter) WriteSqlRow(ctx *sql.Context, r sql.Row) error {
 		return iohelp.WriteLine(w.wr, stmt)
 	}
 
+	// Special case for user functions table
+	if w.tableName == doltdb.UserFunctionsTableName {
+		stmtVal, err := sql.UnwrapAny(ctx, r[1])
+		if err != nil {
+			return err
+		}
+
+		stmtStr, ok := stmtVal.(string)
+		if !ok {
+			return fmt.Errorf("unexpected create_stmt type %T in dolt_user_functions", stmtVal)
+		}
+
+		var sqlMode string
+		if len(r) > 4 && r[4] != nil {
+			if s, ok, err := sql.Unwrap[string](ctx, r[4]); err != nil {
+				return err
+			} else if ok {
+				sqlMode = s
+			}
+		}
+
+		return sqlfmt.WriteFormattedUserFunction(ctx, w.wr, stmtStr, sqlMode)
+	}
+
 	if err := w.maybeWriteDropCreate(ctx); err != nil {
 		return err
 	}
@@ -117,8 +142,8 @@ func (w *SqlExportWriter) WriteSqlRow(ctx *sql.Context, r sql.Row) error {
 }
 
 func (w *SqlExportWriter) maybeWriteDropCreate(ctx context.Context) error {
-	// Never write create table for DoltSchemasTable
-	if w.tableName == doltdb.SchemasTableName || w.tableName == doltdb.ProceduresTableName {
+	// Never write create table for DoltSchemasTable, DoltProceduresTable, or DoltUserFunctionsTable
+	if w.tableName == doltdb.SchemasTableName || w.tableName == doltdb.ProceduresTableName || w.tableName == doltdb.UserFunctionsTableName {
 		return nil
 	}
 

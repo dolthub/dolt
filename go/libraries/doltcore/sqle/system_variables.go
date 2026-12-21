@@ -308,6 +308,13 @@ func newDoltSystemVariables() []sql.SystemVariable {
 			Default: int8(1),
 		},
 		&sql.MysqlSystemVariable{
+			Name:    dsess.DoltProceduresRequireWritePrivilege,
+			Dynamic: true,
+			Scope:   sql.GetMysqlScope(sql.SystemVariableScope_Global),
+			Type:    types.NewSystemBoolType(dsess.DoltProceduresRequireWritePrivilege),
+			Default: int8(1),
+		},
+		&sql.MysqlSystemVariable{
 			Name:    dsess.AllowCICreation,
 			Dynamic: true,
 			Scope:   sql.GetMysqlScope(sql.SystemVariableScope_Session),

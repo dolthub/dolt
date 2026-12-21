@@ -52,8 +52,8 @@ const skipPreparedFlag = "DOLT_SKIP_PREPARED_ENGINETESTS"
 var skipPrepared bool
 
 func init() {
-	sqle.MinRowsPerPartition = 8
-	sqle.MaxRowsPerPartition = 1024
+	// Scan tables in partitions of a few rows, to cover scans of several partitions.
+	sqle.MaxRowsPerPartition = 8
 
 	if v := os.Getenv(skipPreparedFlag); v != "" {
 		skipPrepared = true
@@ -560,6 +560,21 @@ func RunStoredProceduresTest(t *testing.T, h DoltEnginetestHarness) {
 
 	defer h.Close()
 	enginetest.TestStoredProcedures(t, h)
+}
+
+func RunStoredFunctionsTest(t *testing.T, h DoltEnginetestHarness) {
+	defer h.Close()
+	enginetest.TestStoredFunctions(t, h)
+}
+
+func RunDoltUserFunctionsTest(t *testing.T, h DoltEnginetestHarness) {
+	for _, script := range DoltUserFunctionTests {
+		func() {
+			h := h.NewHarness(t)
+			defer h.Close()
+			enginetest.TestScript(t, h, script)
+		}()
+	}
 }
 
 func RunDoltStoredProceduresTest(t *testing.T, h DoltEnginetestHarness) {
@@ -1166,6 +1181,7 @@ func RunDoltAutoIncrementTests(t *testing.T, h DoltEnginetestHarness) {
 		// doing commits on different branches is antagonistic to engine reuse, use a new engine on each script
 		func() {
 			h := h.NewHarness(t)
+			h.UseLocalFileSystem()
 			defer h.Close()
 			enginetest.TestScript(t, h, script)
 		}()
@@ -1177,6 +1193,7 @@ func RunDoltAutoIncrementPreparedTests(t *testing.T, h DoltEnginetestHarness) {
 		// doing commits on different branches is antagonistic to engine reuse, use a new engine on each script
 		func() {
 			h := h.NewHarness(t)
+			h.UseLocalFileSystem()
 			defer h.Close()
 			enginetest.TestScript(t, h, script)
 		}()

@@ -309,6 +309,7 @@ type PendingCommit struct {
 	Roots         Roots
 	Val           types.Value
 	CommitOptions datas.CommitOptions
+	Force         bool
 }
 
 // NewPendingCommit returns a new PendingCommit object to be written with doltdb.CommitHeadUpdates.

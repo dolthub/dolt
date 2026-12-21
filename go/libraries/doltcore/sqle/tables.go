@@ -22,7 +22,6 @@ import (
 	"io"
 	"math"
 	"os"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -58,31 +57,10 @@ import (
 	"github.com/dolthub/dolt/go/store/val"
 )
 
-const (
-	partitionMultiplier = 2.0
-)
-
+// MaxRowsPerPartition is the most rows in one partition of a table. Partitions are scanned one after another, and
+// each one costs a cursor seek and an iterator, so tables are split only to bound the size of a partition. Tests
+// lower it to scan tables in several partitions.
 var MaxRowsPerPartition uint64 = 32 * 1024
-var MinRowsPerPartition uint64 = 1024
-
-func init() {
-	isTest := false
-	for _, arg := range os.Args {
-		lwr := strings.ToLower(arg)
-		if lwr == "-test.v" ||
-			lwr == "-test.run" ||
-			strings.HasPrefix(lwr, "-test.testlogfile") ||
-			strings.HasPrefix(lwr, "-test.timeout") ||
-			strings.HasPrefix(lwr, "-test.count") {
-			isTest = true
-			break
-		}
-	}
-
-	if isTest {
-		MinRowsPerPartition = 2
-	}
-}
 
 var _ dtables.VersionableTable = (*DoltTable)(nil)
 
@@ -560,7 +538,7 @@ func (t *DoltTable) GetIndexes(ctx *sql.Context) ([]sql.Index, error) {
 		if err != nil {
 			return nil, err
 		}
-		return index.DoltIndexesFromTable(ctx, t.db.Name(), t.tableName, tbl)
+		return index.DoltIndexesFromTable(ctx, t.db.Name(), t.tableName, tbl, index.WithTable(t))
 	}
 
 	sess := dsess.DSessFromSess(ctx.Session)
@@ -583,7 +561,7 @@ func (t *DoltTable) GetIndexes(ctx *sql.Context) ([]sql.Index, error) {
 		return nil, err
 	}
 
-	indexes, err = index.DoltIndexesFromTable(ctx, t.db.Name(), t.tableName, tbl)
+	indexes, err = index.DoltIndexesFromTable(ctx, t.db.Name(), t.tableName, tbl, index.WithTable(t))
 	if err != nil {
 		return nil, err
 	}
@@ -1223,8 +1201,7 @@ func (t *WritableDoltTable) Truncate(ctx *sql.Context) (int, error) {
 	}
 	numOfRows := int(c)
 
-	sess := dsess.DSessFromSess(ctx.Session)
-	newTable, err := t.truncate(ctx, table, sch, sess)
+	newTable, err := emptyTableWithSchema(ctx, table, sch)
 	if err != nil {
 		return 0, err
 	}
@@ -1238,6 +1215,17 @@ func (t *WritableDoltTable) Truncate(ctx *sql.Context) (int, error) {
 		return 0, err
 	}
 
+	if schema.HasAutoIncrement(sch) {
+		ws, err := t.db.GetWorkingSet(ctx)
+		if err != nil {
+			return 0, err
+		}
+		err = t.db.removeTableFromAutoIncrementTracker(ctx, t.TableName(), t.db.GetDoltDB(), ws.Ref())
+		if err != nil {
+			return 0, err
+		}
+	}
+
 	err = t.setRoot(ctx, newRoot)
 	if err != nil {
 		return 0, err
@@ -1246,13 +1234,11 @@ func (t *WritableDoltTable) Truncate(ctx *sql.Context) (int, error) {
 	return numOfRows, nil
 }
 
-// truncate returns an empty copy of the table given by setting the rows and indexes to empty. The schema can be
-// updated at the same time.
-func (t *WritableDoltTable) truncate(
+// emptyTableWithSchema creates an empty table with the given schema and preserves the source table's artifacts.
+func emptyTableWithSchema(
 	ctx *sql.Context,
 	table *doltdb.Table,
 	sch schema.Schema,
-	sess *dsess.DoltSession,
 ) (*doltdb.Table, error) {
 	idxSet, err := table.GetIndexSet(ctx)
 	if err != nil {
@@ -1271,25 +1257,11 @@ func (t *WritableDoltTable) truncate(
 		}
 	}
 
-	ws, err := sess.WorkingSet(ctx, t.db.RevisionQualifiedName())
-	if err != nil {
-		return nil, err
-	}
-
-	if schema.HasAutoIncrement(sch) {
-		ddb, _ := sess.GetDoltDB(ctx, t.db.RevisionQualifiedName())
-		err = t.db.removeTableFromAutoIncrementTracker(ctx, t.TableName(), ddb, ws.Ref())
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	empty, err := durable.NewEmptyPrimaryIndex(ctx, table.ValueReadWriter(), table.NodeStore(), sch)
 	if err != nil {
 		return nil, err
 	}
 
-	// truncate table resets auto-increment value
 	newEmptyTable, err := doltdb.NewTable(ctx, table.ValueReadWriter(), table.NodeStore(), sch, empty, idxSet, nil)
 	if err != nil {
 		return nil, err
@@ -1430,6 +1402,9 @@ func checksInSchema(sch schema.Schema) []sql.CheckDefinition {
 
 // GetForeignKeyEditor implements sql.ForeignKeyTable
 func (t *WritableDoltTable) GetForeignKeyEditor(ctx *sql.Context) sql.ForeignKeyEditor {
+	if err := dsess.CheckAccessForDb(ctx, t.db, branch_control.Permissions_Write); err != nil {
+		return sqlutil.NewStaticErrorEditor(err)
+	}
 	te, err := t.getTableEditor(ctx)
 	if err != nil {
 		return sqlutil.NewStaticErrorEditor(err)
@@ -1652,35 +1627,30 @@ func partitionsFromTableRows(rows durable.Index) ([]doltTablePartition, error) {
 	if err != nil {
 		return nil, err
 	}
-	itemsPerPartition := MaxRowsPerPartition
-	numPartitions := (numElements / itemsPerPartition) + 1
-
-	if numPartitions < uint64(partitionMultiplier*runtime.NumCPU()) {
-		itemsPerPartition = numElements / uint64(partitionMultiplier*runtime.NumCPU())
-		if itemsPerPartition == 0 {
-			itemsPerPartition = numElements
-			numPartitions = 1
-		} else {
-			numPartitions = (numElements / itemsPerPartition) + 1
-		}
+	bounds := partitionBounds(numElements, MaxRowsPerPartition)
+	partitions := make([]doltTablePartition, len(bounds))
+	for i, b := range bounds {
+		partitions[i] = doltTablePartition{start: b[0], end: b[1], rowData: rows}
 	}
-
-	partitions := make([]doltTablePartition, numPartitions)
-	for i := uint64(0); i < numPartitions-1; i++ {
-		partitions[i] = doltTablePartition{
-			start:   i * itemsPerPartition,
-			end:     (i + 1) * itemsPerPartition,
-			rowData: rows,
-		}
-	}
-
-	partitions[numPartitions-1] = doltTablePartition{
-		start:   (numPartitions - 1) * itemsPerPartition,
-		end:     numElements,
-		rowData: rows,
-	}
-
 	return partitions, nil
+}
+
+// partitionBounds splits |numElements| rows into consecutive [start, end) ranges of at most |maxRows| rows each. It
+// returns one range for no rows.
+func partitionBounds(numElements, maxRows uint64) [][2]uint64 {
+	if maxRows == 0 {
+		maxRows = 1
+	}
+	numPartitions := (numElements + maxRows - 1) / maxRows
+	if numPartitions == 0 {
+		numPartitions = 1
+	}
+	bounds := make([][2]uint64, numPartitions)
+	for i := range bounds {
+		start := uint64(i) * maxRows
+		bounds[i] = [2]uint64{start, min(start+maxRows, numElements)}
+	}
+	return bounds
 }
 
 // Key returns the key for this partition, which must uniquely identity the partition.
@@ -1982,35 +1952,41 @@ func (t *AlterableDoltTable) RewriteInserter(
 		}
 	}
 
-	// If we have an auto increment column, we need to set it here before we begin the rewrite process (it may have changed)
-	err = newSch.GetAllCols().Iter(func(tag uint64, col schema.Column) (stop bool, err error) {
-		if col.AutoIncrement {
-			t.autoIncCol = col
-			return true, nil
-		}
-		return false, nil
-	})
+	rewrittenTable, err := emptyTableWithSchema(ctx, dt, newSch)
 	if err != nil {
 		return nil, err
 	}
 
-	// Grab the next auto_increment value before we call truncate, since truncate will delete the table
-	// and clear out the auto_increment tracking for this table.
-	var nextAutoIncValue uint64
+	ait, err := dsess.GetAutoIncrementTracker(ctx, t.db.gs)
+	if err != nil {
+		return nil, err
+	}
+
+	t.autoIncCol, _ = schema.GetAutoIncrementColumn(newSch)
 	if t.autoIncCol.AutoIncrement {
-		nextAutoIncValue, err = t.PeekNextAutoIncrementValue(ctx)
-		if err != nil {
-			return nil, err
+		if schema.HasAutoIncrement(oldSch) {
+			next, err := dt.GetAutoIncrementValue(ctx)
+			if err != nil {
+				return nil, err
+			}
+			rewrittenTable, err = rewrittenTable.SetAutoIncrementValue(ctx, next)
+			if err != nil {
+				return nil, err
+			}
+			// Keep any higher value already allocated on another branch.
+			err = ait.AddNewRelation(ctx, t.TableName(), next)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			err = ait.InitSequenceForRewrite(ctx, t.TableName(), t.db.GetDoltDB(), ws.Ref(), 1)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
-	// TODO: test for this when the table is auto increment and exists on another branch
-	dt, err = t.truncate(ctx, dt, newSch, sess)
-	if err != nil {
-		return nil, err
-	}
-
-	newRoot, err := ws.WorkingRoot().PutTable(ctx, t.TableName(), dt)
+	newRoot, err := ws.WorkingRoot().PutTable(ctx, t.TableName(), rewrittenTable)
 	if err != nil {
 		return nil, err
 	}
@@ -2023,7 +1999,7 @@ func (t *AlterableDoltTable) RewriteInserter(
 
 	isPrimaryKeyDrop := len(oldSchema.PkOrdinals) > 0 && len(newSchema.PkOrdinals) == 0
 	if isPrimaryKeyDrop {
-		newRoot, err = t.adjustForeignKeysForDroppedPk(ctx, t.Name(), newRoot)
+		newRoot, err = t.adjustForeignKeysForDroppedPk(ctx, t.TableName(), newRoot)
 		if err != nil {
 			return nil, err
 		}
@@ -2032,29 +2008,10 @@ func (t *AlterableDoltTable) RewriteInserter(
 	// We can't just call getTableEditor for this operation because it uses the session state, which we can't update
 	// until after the rewrite operation
 	if newSch.Indexes().ContainsFullTextIndex() {
-		return fullTextRewriteEditor(ctx, t, newSch, dt, ws, sess, dbState, newRoot)
-	}
-
-	// TODO: figure out locking. Other DBs automatically lock a table during this kind of operation, we should probably
-	//  do the same. We're messing with global auto-increment values here and it's not safe.
-	ait, err := dsess.GetAutoIncrementTracker(ctx, t.db.gs)
-	if err != nil {
-		return nil, err
+		return fullTextRewriteEditor(ctx, t, newSch, rewrittenTable, ws, sess, dbState, newRoot, ait)
 	}
 
 	newWs := ws.WithWorkingRoot(newRoot)
-
-	// Restore the next auto increment value, since it was cleared when we truncated the table
-	if t.autoIncCol.AutoIncrement {
-		setter := t.AutoIncrementSetter(ctx)
-		err = setter.SetAutoIncrementValue(ctx, nextAutoIncValue)
-		if closeErr := setter.Close(ctx); err == nil {
-			err = closeErr
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
 
 	if ws := dbState.WriteSession(); ws == nil {
 		return nil, fmt.Errorf("cannot rebuild index on a headless branch")
@@ -2083,6 +2040,7 @@ func fullTextRewriteEditor(
 	sess *dsess.DoltSession,
 	dbState dsess.SessionState,
 	workingRoot doltdb.RootValue,
+	ait *dsess.AutoIncrementTracker,
 ) (sql.RowInserter, error) {
 	// We need our own write session for the rewrite operation. The connection's session must continue to return rows of
 	// the table as it existed before the rewrite operation began until it completes, at which point we update the
@@ -2101,16 +2059,6 @@ func fullTextRewriteEditor(
 	}
 	newWs := ws.WithWorkingRoot(updatedRoot)
 
-	// TODO: figure out locking. Other DBs automatically lock a table during this kind of operation, we should probably
-	//  do the same. We're messing with global auto-increment values here and it's not safe.
-	ait, err := dsess.GetAutoIncrementTracker(ctx, t.db.gs)
-	if err != nil {
-		return nil, err
-	}
-
-	// We need our own write session for the rewrite operation. The connection's session must continue to return rows of
-	// the table as it existed before the rewrite operation began until it completes, at which point we update the
-	// session with the rewritten table.
 	opts := dbState.WriteSession().GetOptions()
 	owner, err := sess.ForkWorkingSet(ctx, t.db.RevisionQualifiedName(), newWs, opts.TargetStaging)
 	if err != nil {
@@ -2445,7 +2393,7 @@ func validateSchemaChange(
 	return nil
 }
 
-func (t *AlterableDoltTable) adjustForeignKeysForDroppedPk(ctx *sql.Context, tbl string, root doltdb.RootValue) (doltdb.RootValue, error) {
+func (t *AlterableDoltTable) adjustForeignKeysForDroppedPk(ctx *sql.Context, tbl doltdb.TableName, root doltdb.RootValue) (doltdb.RootValue, error) {
 	err := sql.ValidatePrimaryKeyDrop(ctx, t, t.PrimaryKeySchema(ctx))
 	if err != nil {
 		return nil, err
@@ -3244,6 +3192,9 @@ func (t *WritableDoltTable) UpdateForeignKey(ctx *sql.Context, fkName string, sq
 
 // CreateIndexForForeignKey implements sql.ForeignKeyTable
 func (t *AlterableDoltTable) CreateIndexForForeignKey(ctx *sql.Context, idx sql.IndexDef) error {
+	if err := dsess.CheckAccessForDb(ctx, t.db, branch_control.Permissions_Write); err != nil {
+		return err
+	}
 	if idx.Constraint != sql.IndexConstraint_None && idx.Constraint != sql.IndexConstraint_Unique && idx.Constraint != sql.IndexConstraint_Spatial {
 		return fmt.Errorf("only the following types of index constraints are supported for foreign keys: none, unique, spatial")
 	}
@@ -3324,7 +3275,7 @@ func (t *AlterableDoltTable) dropIndex(ctx *sql.Context, indexName string) (*dol
 	}
 	rebound := fkc.Builder()
 	for _, fk := range fkc.AllKeys() {
-		if fk.ReferencedTableIndex != oldIdx.Name() {
+		if !fk.ReferencedTableName.EqualFold(t.TableName()) || fk.ReferencedTableIndex != oldIdx.Name() {
 			continue
 		}
 		// get column names from tags in foreign key

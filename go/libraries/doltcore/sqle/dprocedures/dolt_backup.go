@@ -231,6 +231,12 @@ func doltBackupSyncUrl(ctx *sql.Context, dbData env.DbData[*sql.Context], dsess 
 // If the target database already exists, the restore operation fails unless the --force flag is provided, in which case
 // the existing database is dropped before cloning.
 func doltBackupRestore(ctx *sql.Context, dbData env.DbData[*sql.Context], dsess *dsess.DoltSession, apr *argparser.ArgParseResults) error {
+	// The name is also a path that --force deletes, so reject a bad one before anything touches disk.
+	lookupDbName := apr.Arg(2)
+	if err := doltdb.ValidateDatabaseName(lookupDbName); err != nil {
+		return err
+	}
+
 	remoteUrlScheme, remoteUrl, err := newAbsRemoteUrl(dsess, apr.Arg(1))
 	if err != nil {
 		return err
@@ -260,7 +266,6 @@ func doltBackupRestore(ctx *sql.Context, dbData env.DbData[*sql.Context], dsess 
 	// and follows the normal caching path.
 	defer remoteDb.Close()
 
-	lookupDbName := apr.Arg(2)
 	hasLookupDb := dsess.Provider().HasDatabase(ctx, lookupDbName)
 	// We can't only check the databases from memory since this command can be run from subdirectories.
 	fileSys := dsess.GetFileSystem()

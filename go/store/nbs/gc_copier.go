@@ -171,13 +171,25 @@ type newlyWrittenSources struct {
 }
 
 func (sl *newlyWrittenSources) append(ctx context.Context, specs []tableSpec, nbs *NomsBlockStore) error {
+	// Pin the current tableSet: a concurrent commit or conjoin can swap
+	// nbs.tables and close the sources we would clone from.
+	nbs.mu.RLock()
+	if nbs.closed {
+		nbs.mu.RUnlock()
+		return chunks.ErrStoreClosed
+	}
+	tables := nbs.tables
+	tables.acquire()
+	nbs.mu.RUnlock()
+	defer tables.release()
+
 	sl.mu.Lock()
 	defer sl.mu.Unlock()
 	sl.specs = append(sl.specs, specs...)
 	for _, spec := range specs {
 		// |specs| names table files GC has just written, so deep-validate
 		// them as they are opened for the first time.
-		err := nbs.tables.insertIntoChunkSourceSet(ctx, sl.sourceSet, spec, nil, openOpts{deepValidate: true}, nbs.stats)
+		err := tables.insertIntoChunkSourceSet(ctx, sl.sourceSet, spec, nil, openOpts{deepValidate: true}, nbs.stats)
 		if err != nil {
 			return err
 		}
@@ -194,6 +206,12 @@ func (sl *newlyWrittenSources) hasMany(ctx context.Context, toVisit hash.HashSet
 
 // rotatingGCCopier is a variant of gcCopier that writes to multiple output files. Once an output file exceeds
 // a threshold size, it finalizes the file and begins writing a new one.
+//
+// Lifecycle: addChunk (with waitForPendingChunkFiles between batches), then
+// optionally finalize, then cancel. finalize and cancel each wait for every
+// rotate goroutine, so nothing appends to |specs| after either one returns.
+// |specs| stays owned by the copier until cancel, which must always be
+// called, and which releases |specs.sourceSet|.
 type rotatingGCCopier struct {
 	gcCopier
 	maxFileSize  uint64
@@ -209,6 +227,9 @@ type rotatingGCCopier struct {
 	// This is useful for resuming GC if it gets interrupted, but only if the manifest isn't going to be swapped at the end.
 	// Thus, this should be true only when oldGen is being GCed, when not in full mode
 	incrementalUpdateManifest bool
+	// done is set once the writer is released and no rotate goroutine can
+	// be running, by whichever of finalize or cancel runs first.
+	done bool
 }
 
 func newRotatingGCCopier(archiveLevel chunks.GCArchiveLevel, tfp tableFilePersister, dest *NomsBlockStore, fileSizeLimit uint64, incrementalUpdateManifest bool) (*rotatingGCCopier, error) {
@@ -308,12 +329,16 @@ func (gcc *rotatingGCCopier) rotate(ctx context.Context) error {
 }
 
 func (gcc *rotatingGCCopier) finalize(ctx context.Context) (*newlyWrittenSources, error) {
+	if gcc.done {
+		return nil, errors.New("rotatingGCCopier: finalize called after finalize or cancel")
+	}
 	err := gcc.finalizeChildWriter(ctx, gcc.gcCopier)
 	// finalizeChildWriter took ownership of the writer and cancelled it.
 	gcc.writer = nil
 	// Wait even when the final writer failed, so that in-flight rotate
 	// goroutines finish cleaning up their own writers instead of outliving GC.
 	waitErr := gcc.eg.Wait()
+	gcc.done = true
 	if err != nil {
 		return nil, errors.Join(err, waitErr)
 	}
@@ -328,16 +353,24 @@ func (gcc *rotatingGCCopier) waitForPendingChunkFiles() error {
 }
 
 func (gcc *rotatingGCCopier) cancel(ctx context.Context) error {
-	gcc.specs.sourceSet.close()
 	var err error
-	if gcc.writer != nil {
-		err = gcc.writer.Cancel()
-		// Cleared unconditionally: Cancel always removes the temp file, and
-		// leaving a non-nil writer behind on error just invites a double
-		// Cancel from a later caller.
-		gcc.writer = nil
+	if !gcc.done {
+		if gcc.writer != nil {
+			err = gcc.writer.Cancel()
+			// Cleared unconditionally: Cancel always removes the temp file, and
+			// leaving a non-nil writer behind on error just invites a double
+			// Cancel from a later caller.
+			gcc.writer = nil
+		}
+		// Detached rotate goroutines own writers we cannot reach from here and
+		// append to |specs|. This wait must come before the close of
+		// |specs.sourceSet| below, or they could add sources to a closed set.
+		err = errors.Join(err, gcc.eg.Wait())
+		gcc.done = true
 	}
-	// Detached rotate goroutines own writers we cannot reach from here, so wait
-	// for them to finish cleaning up rather than letting them outlive the GC.
-	return errors.Join(err, gcc.eg.Wait())
+	gcc.specs.mu.Lock()
+	defer gcc.specs.mu.Unlock()
+	gcc.specs.sourceSet.close()
+	gcc.specs.sourceSet = nil
+	return err
 }

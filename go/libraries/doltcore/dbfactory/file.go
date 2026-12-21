@@ -27,6 +27,7 @@ import (
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/dconfig"
 	"github.com/dolthub/dolt/go/libraries/doltcore/memlimit"
+	"github.com/dolthub/dolt/go/libraries/utils/earl"
 	"github.com/dolthub/dolt/go/libraries/utils/filesys"
 	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/datas"
@@ -111,7 +112,12 @@ func CloseAllLocalDatabases() (err error) {
 // SingletonCacheKeyForDatabaseDir returns the key the singleton cache uses for the local database rooted at
 // |dbDir|, which must be an absolute path to the database directory (the one holding .dolt).
 func SingletonCacheKeyForDatabaseDir(dbDir string) string {
-	return filepath.ToSlash(filepath.Join(dbDir, DoltDataDir))
+	path := filepath.ToSlash(filepath.Join(dbDir, DoltDataDir))
+	u, err := earl.Parse(earl.FileUrlFromPath(path, os.PathSeparator))
+	if err != nil {
+		panic(err) // FileUrlFromPath always produces a valid file URL.
+	}
+	return u.Path
 }
 
 func DeleteFromSingletonCache(path string, closeIt bool) error {

@@ -35,6 +35,7 @@ import (
 	"github.com/dolthub/dolt/go/store/hash"
 	"github.com/dolthub/dolt/go/store/nbs"
 	"github.com/dolthub/dolt/go/store/prolly"
+	"github.com/dolthub/dolt/go/store/prolly/message"
 	"github.com/dolthub/dolt/go/store/prolly/tree"
 	"github.com/dolthub/dolt/go/store/types"
 )
@@ -556,4 +557,177 @@ func buildTestStashList(t *testing.T, ctx context.Context, ns tree.NodeStore, ke
 	serial.StashListStart(b)
 	serial.StashListAddAddressMap(b, amOff)
 	return []byte(serial.FinishMessage(b, serial.StashListEnd(b), []byte(serial.StashListFileID)))
+}
+
+func TestValidateClosureNodes(t *testing.T) {
+	ctx := context.Background()
+
+	buildClosure := func(t *testing.T, ns tree.NodeStore, commits []hash.Hash) prolly.CommitClosure {
+		closure, err := prolly.NewEmptyCommitClosure(ns)
+		require.NoError(t, err)
+		editor := closure.Editor()
+		for i, commit := range commits {
+			require.NoError(t, editor.Add(ctx, prolly.NewCommitClosureKey(ns.Pool(), uint64(i+1), commit)))
+		}
+		closure, err = editor.Flush(ctx)
+		require.NoError(t, err)
+		return closure
+	}
+
+	t.Run("reports unreachable commits in every level of a shared closure", func(t *testing.T) {
+		cs, ns := newTestChunkStore(t)
+		vs := types.NewValueStore(cs)
+
+		const commitCount = 5000
+		commits := make([]hash.Hash, commitCount)
+		reachable := hash.HashSet{}
+		wantUnreachable := hash.HashSet{}
+		for i := range commits {
+			commits[i] = hash.Of([]byte(fmt.Sprintf("commit %d", i)))
+			if i%7 == 0 || i == commitCount-1 {
+				wantUnreachable.Insert(commits[i])
+			} else {
+				reachable.Insert(commits[i])
+			}
+		}
+		older := buildClosure(t, ns, commits[:commitCount-1])
+		newer := buildClosure(t, ns, commits)
+		require.Greater(t, newer.Height(), 1)
+
+		var errs Errs
+		ts := newTreeScanner(vs, &hash.HashSet{}, &errs, nil)
+		ts.validateClosureNodes(ctx, mkTestHash(10), older.HashOf(), &reachable)
+		visitedAfterOlder := ts.visitedClosureNodes.Size()
+		require.False(t, ts.unreachableClosureCommits.Has(commits[commitCount-1]))
+		ts.validateClosureNodes(ctx, mkTestHash(11), newer.HashOf(), &reachable)
+
+		require.Empty(t, errs)
+		require.Equal(t, wantUnreachable, ts.unreachableClosureCommits)
+		require.Greater(t, ts.visitedClosureNodes.Size(), visitedAfterOlder)
+		require.Less(t, ts.visitedClosureNodes.Size()-visitedAfterOlder, visitedAfterOlder)
+	})
+
+	t.Run("continues checking sibling subtrees when a shared interior node has a missing child", func(t *testing.T) {
+		cs, ns := newTestChunkStore(t)
+		vs := types.NewValueStore(cs)
+		ser := message.NewCommitClosureSerializer(ns.Pool())
+
+		unreachable := mkTestHash(20)
+		missingLeaf := mkTestHash(21)
+
+		leafKey := prolly.NewCommitClosureKey(ns.Pool(), 1, unreachable)
+		leafAddr := writeTestChunk(t, ctx, cs, ser.Serialize([][]byte{leafKey}, nil, nil, 0))
+
+		// The missing leaf is placed second so the LIFO stack pops it before |leafAddr|.
+		missingKey := prolly.NewCommitClosureKey(ns.Pool(), 2, mkTestHash(22))
+		sharedInterior := writeTestChunk(t, ctx, cs, ser.Serialize(
+			[][]byte{leafKey, missingKey},
+			[][]byte{leafAddr[:], missingLeaf[:]},
+			[]uint64{1, 1},
+			1,
+		))
+		otherCommit := mkTestHash(23)
+		otherKey := prolly.NewCommitClosureKey(ns.Pool(), 3, otherCommit)
+		otherLeaf := writeTestChunk(t, ctx, cs, ser.Serialize([][]byte{otherKey}, nil, nil, 0))
+		root1 := writeTestChunk(t, ctx, cs, ser.Serialize(
+			[][]byte{missingKey},
+			[][]byte{sharedInterior[:]},
+			[]uint64{2},
+			2,
+		))
+		root2 := writeTestChunk(t, ctx, cs, ser.Serialize(
+			[][]byte{missingKey, otherKey},
+			[][]byte{sharedInterior[:], otherLeaf[:]},
+			[]uint64{2, 1},
+			2,
+		))
+
+		var errs Errs
+		reachable := hash.NewHashSet(otherCommit)
+		ts := newTreeScanner(vs, &hash.HashSet{}, &errs, nil)
+		ts.validateClosureNodes(ctx, mkTestHash(30), root1, &reachable)
+		ts.validateClosureNodes(ctx, mkTestHash(31), root2, &reachable)
+
+		require.Len(t, errs, 1)
+		requireErrContains(t, errs, missingLeaf.String())
+		require.Equal(t, hash.NewHashSet(unreachable), ts.unreachableClosureCommits)
+	})
+
+	// checkBesideHealthySibling puts |corruptNode| under a root next to a healthy leaf listing an unreachable commit,
+	// validates the closure, and requires one error naming |corruptNode| and that the healthy leaf was still checked.
+	checkBesideHealthySibling := func(t *testing.T, cs chunks.ChunkStore, ns tree.NodeStore, corruptNode hash.Hash, wantErr string) {
+		ser := message.NewCommitClosureSerializer(ns.Pool())
+		unreachable := mkTestHash(40)
+		siblingKey := prolly.NewCommitClosureKey(ns.Pool(), 9, unreachable)
+		siblingLeaf := writeTestChunk(t, ctx, cs, ser.Serialize([][]byte{siblingKey}, nil, nil, 0))
+		corruptKey := prolly.NewCommitClosureKey(ns.Pool(), 1, mkTestHash(41))
+		root := writeTestChunk(t, ctx, cs, ser.Serialize(
+			[][]byte{corruptKey, siblingKey},
+			[][]byte{corruptNode[:], siblingLeaf[:]},
+			[]uint64{1, 1},
+			1,
+		))
+
+		var errs Errs
+		ts := newTreeScanner(types.NewValueStore(cs), &hash.HashSet{}, &errs, nil)
+		ts.validateClosureNodes(ctx, mkTestHash(42), root, &hash.HashSet{})
+
+		require.Len(t, errs, 1)
+		requireErrContains(t, errs, corruptNode.String(), wantErr)
+		require.Equal(t, hash.NewHashSet(unreachable), ts.unreachableClosureCommits)
+	}
+
+	t.Run("reports a leaf with a partial key and checks its siblings", func(t *testing.T) {
+		cs, ns := newTestChunkStore(t)
+		key := prolly.NewCommitClosureKey(ns.Pool(), 1, mkTestHash(50))
+		partialKey := prolly.NewCommitClosureKey(ns.Pool(), 2, mkTestHash(51))[:12]
+
+		// Built by hand because the serializer pads key data to whole keys.
+		b := flatbuffers.NewBuilder(256)
+		keysOff := b.CreateByteVector(append(append([]byte{}, key...), partialKey...))
+		serial.CommitClosureStart(b)
+		serial.CommitClosureAddKeyItems(b, keysOff)
+		serial.CommitClosureAddTreeCount(b, 2)
+		serial.CommitClosureAddTreeLevel(b, 0)
+		corruptLeaf := writeTestChunk(t, ctx, cs, serial.FinishMessage(b, serial.CommitClosureEnd(b), []byte(serial.CommitClosureFileID)))
+
+		checkBesideHealthySibling(t, cs, ns, corruptLeaf, "has 40 bytes of keys")
+	})
+
+	t.Run("reports an interior node with fewer child addresses than keys and checks its siblings", func(t *testing.T) {
+		cs, ns := newTestChunkStore(t)
+		ser := message.NewCommitClosureSerializer(ns.Pool())
+		firstKey := prolly.NewCommitClosureKey(ns.Pool(), 1, mkTestHash(60))
+		secondKey := prolly.NewCommitClosureKey(ns.Pool(), 2, mkTestHash(61))
+		firstLeaf := writeTestChunk(t, ctx, cs, ser.Serialize([][]byte{firstKey}, nil, nil, 0))
+		corruptInterior := writeTestChunk(t, ctx, cs, ser.Serialize(
+			[][]byte{firstKey, secondKey},
+			[][]byte{firstLeaf[:]},
+			[]uint64{1, 1},
+			1,
+		))
+
+		checkBesideHealthySibling(t, cs, ns, corruptInterior, "has 2 keys but 20 bytes of child addresses")
+	})
+
+	t.Run("reports a closure node of the wrong type", func(t *testing.T) {
+		cs, _ := newTestChunkStore(t)
+		vs := types.NewValueStore(cs)
+		notAClosure := writeTestChunk(t, ctx, cs, buildTestStash(mkTestHash(1), mkTestHash(2)))
+
+		var errs Errs
+		ts := newTreeScanner(vs, &hash.HashSet{}, &errs, nil)
+		ts.validateClosureNodes(ctx, mkTestHash(10), notAClosure, &hash.HashSet{})
+		requireErrContains(t, errs, "unexpected file ID for commit closure node")
+	})
+
+	t.Run("reports a missing closure node", func(t *testing.T) {
+		cs, _ := newTestChunkStore(t)
+		vs := types.NewValueStore(cs)
+
+		var errs Errs
+		ts := newTreeScanner(vs, &hash.HashSet{}, &errs, nil)
+		ts.validateClosureNodes(ctx, mkTestHash(10), mkTestHash(3), &hash.HashSet{})
+		requireErrContains(t, errs, "missing data. failed to read commit closure", mkTestHash(3).String())
+	})
 }

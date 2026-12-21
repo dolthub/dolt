@@ -24,7 +24,6 @@ import (
 	goerrors "gopkg.in/src-d/go-errors.v1"
 
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
-	"github.com/dolthub/dolt/go/libraries/doltcore/branch_control"
 	"github.com/dolthub/dolt/go/libraries/doltcore/dconfig"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
@@ -103,7 +102,7 @@ func doDoltMerge(ctx *sql.Context, args []string) (string, int, int, string, err
 	if len(dbName) == 0 {
 		return "", noConflictsOrViolations, threeWayMerge, "", fmt.Errorf("Empty database name.")
 	}
-	if err := branch_control.CheckAccess(ctx, branch_control.Permissions_Merge); err != nil {
+	if err := dsess.CheckMergeAccess(ctx); err != nil {
 		return "", noConflictsOrViolations, threeWayMerge, "", err
 	}
 
@@ -405,6 +404,11 @@ func executeFFMerge(ctx *sql.Context, dbName string, squash bool, ws *doltdb.Wor
 		}
 	}
 
+	sess := dsess.DSessFromSess(ctx.Session)
+	if err := sess.MergeGlobals(ctx, dbName, workingRoot); err != nil {
+		return ws, err
+	}
+
 	// TODO: This is all incredibly suspect, needs to be replaced with library code that is functional instead of
 	//  altering global state
 	if !squash {
@@ -424,7 +428,6 @@ func executeFFMerge(ctx *sql.Context, dbName string, squash bool, ws *doltdb.Wor
 	// Otherwise, we commit the transaction as well. This serves two purposes:
 	// 1) It marks the working set no longer dirty.
 	// 2) It starts a new transaction, so that the next statement sees the new HEAD we just merged.
-	sess := dsess.DSessFromSess(ctx.Session)
 	err = sess.SetWorkingSet(ctx, dbName, ws)
 	if err != nil {
 		return ws, err
@@ -620,6 +623,10 @@ func mergeRootToWorking(
 	ws = ws.WithWorkingRoot(working)
 	if !merged.HasMergeArtifacts() && !force {
 		ws = ws.WithStagedRoot(staged)
+	}
+
+	if err := dSess.MergeGlobals(ctx, dbName, working); err != nil {
+		return ws, err
 	}
 
 	err = dSess.SetWorkingSet(ctx, dbName, ws)

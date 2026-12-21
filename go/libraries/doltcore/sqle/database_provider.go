@@ -19,15 +19,16 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/go-mysql-server/sql/procedures"
 
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
+	"github.com/dolthub/dolt/go/libraries/doltcore/branch_control"
 	"github.com/dolthub/dolt/go/libraries/doltcore/dbfactory"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
@@ -43,7 +44,6 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqlserver"
 	"github.com/dolthub/dolt/go/libraries/doltcore/table/editor"
 	"github.com/dolthub/dolt/go/libraries/utils/concurrentmap"
-	"github.com/dolthub/dolt/go/libraries/utils/earl"
 	"github.com/dolthub/dolt/go/libraries/utils/filesys"
 	"github.com/dolthub/dolt/go/libraries/utils/keymutex"
 	"github.com/dolthub/dolt/go/libraries/utils/lockutil"
@@ -102,8 +102,6 @@ type DoltDatabaseProvider struct {
 	dbFactoryUrl      string
 	DropDatabaseHooks []DropDatabaseHook
 	InitDatabaseHooks []InitDatabaseHook
-	gitRemotes        map[string]*doltdb.DoltDB
-	gitRemotesMu      *sync.Mutex
 }
 
 // ProviderFactory creates a sql.DatabaseProvider for use as the engine's analyzer catalog
@@ -241,8 +239,6 @@ func NewDoltDatabaseProviderWithDatabases(defaultBranch string, fs filesys.Files
 		overrides:              overrides,
 		txLocks:                keymutex.NewMapped(),
 		branchOps:              dsess.NewBranchOps(),
-		gitRemotes:             map[string]*doltdb.DoltDB{},
-		gitRemotesMu:           &sync.Mutex{},
 	}, nil
 }
 
@@ -377,9 +373,6 @@ func (p *DoltDatabaseProvider) Close() {
 
 func (p *DoltDatabaseProvider) Teardown(ctx context.Context) {
 	dbfactory.TeardownGitRemotes(ctx)
-	p.gitRemotesMu.Lock()
-	p.gitRemotes = map[string]*doltdb.DoltDB{}
-	p.gitRemotesMu.Unlock()
 }
 
 // Installs an InitDatabaseHook which configures new databases--those
@@ -641,51 +634,7 @@ func (p *DoltDatabaseProvider) getRemoteDB(ctx context.Context, format *types.No
 		}
 	}
 
-	isGit := strings.HasPrefix(strings.ToLower(r.Url), "git+")
-	var key string
-
-	if isGit {
-		params, err := r.DBFactoryParams(dialer)
-		if err != nil {
-			return nil, err
-		}
-		u, err := earl.Parse(r.Url)
-		if err != nil {
-			return nil, err
-		}
-		key, err = dbfactory.GitRemoteCacheKey(u, params)
-		if err != nil {
-			return nil, err
-		}
-
-		p.gitRemotesMu.Lock()
-		cached, ok := p.gitRemotes[key]
-		p.gitRemotesMu.Unlock()
-		if ok {
-			return cached, nil
-		}
-	}
-
-	ddb, err := r.GetRemoteDBWithoutCaching(ctx, format, dialer)
-	if err != nil {
-		return nil, err
-	}
-
-	if isGit {
-		ddb = func() *doltdb.DoltDB {
-			p.gitRemotesMu.Lock()
-			defer p.gitRemotesMu.Unlock()
-			if existing, ok := p.gitRemotes[key]; ok {
-				// Lost a race; both wrap the same underlying datas.Database, so
-				// dropping ours is safe.
-				_ = ddb.Close()
-				return existing
-			}
-			p.gitRemotes[key] = ddb
-			return ddb
-		}()
-	}
-	return ddb, nil
+	return r.GetRemoteDBWithoutCaching(ctx, format, dialer)
 }
 
 func (p *DoltDatabaseProvider) CreateDatabase(ctx *sql.Context, name string) error {
@@ -747,7 +696,7 @@ func (p *DoltDatabaseProvider) createDatabase(ctx *sql.Context, name string, col
 	// registerNewDatabase errors out a directory with the exact name will be leftover due to a process lock. This then
 	// tricks GMS' call to HasDatabase on CREATE to believe a database already exists with |name|. We validate the name
 	// here to return the correct error, and avoid leftovers.
-	err = validateDBName(name)
+	err = doltdb.ValidateDatabaseName(name)
 	if err != nil {
 		return err
 	}
@@ -888,6 +837,7 @@ func (p *DoltDatabaseProvider) createDatabase(ctx *sql.Context, name string, col
 		return err
 	}
 
+	removedEntries := p.removeDatabaseEntries(ctx, name)
 	err = p.registerNewDatabase(ctx, name, newEnv)
 	if err != nil {
 		return err
@@ -900,6 +850,12 @@ func (p *DoltDatabaseProvider) createDatabase(ctx *sql.Context, name string, col
 	// We need to unlock the provider early to avoid a deadlock with the commit
 	needUnlock = false
 	p.mu.Unlock()
+
+	if removedEntries {
+		if err = branch_control.SaveData(ctx); err != nil {
+			return err
+		}
+	}
 
 	err = commitTransaction(ctx, sess, &rsc)
 	if err != nil {
@@ -933,15 +889,6 @@ func (p *DoltDatabaseProvider) createDatabase(ctx *sql.Context, name string, col
 		}
 	}
 
-	return nil
-}
-
-func validateDBName(dbName string) error {
-	for _, delimiter := range doltdb.DBRevisionDelimiters {
-		if strings.Contains(dbName, delimiter) {
-			return sql.ErrWrongDBName.New(dbName)
-		}
-	}
 	return nil
 }
 
@@ -1028,6 +975,10 @@ func (p *DoltDatabaseProvider) CloneDatabaseFromRemote(
 	depth int,
 	remoteParams map[string]string,
 ) (err error) {
+	// |dbName| is the directory the clone is written to, so it must be a valid name before anything touches disk.
+	if err := doltdb.ValidateDatabaseName(dbName); err != nil {
+		return err
+	}
 	if err := p.reserveCreatingDatabase(dbName); err != nil {
 		return err
 	}
@@ -1190,9 +1141,37 @@ func (p *DoltDatabaseProvider) cloneDatabaseFromRemote(
 		return err
 	}
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.registerNewDatabase(ctx, dbName, dEnv)
+	removedEntries, err := func() (bool, error) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		removed := p.removeDatabaseEntries(ctx, dbName)
+		return removed, p.registerNewDatabase(ctx, dbName, dEnv)
+	}()
+	if err != nil || !removedEntries {
+		return err
+	}
+	return branch_control.SaveData(ctx)
+}
+
+// removeDatabaseEntries removes the dolt_branch_control entries for exactly the database |name|, when it is dropped,
+// and again before a new database with the name is registered, in case some were left from before entries required
+// their database. Undropping a database does not remove entries, and does not restore the ones its drop removed. A
+// standby is left alone, as its branch control is replicated from the primary. Must be called with the provider's
+// mutex locked, so that WithDatabaseLocked cannot add an entry for a database that is being dropped. Returns whether
+// any entries were removed, which the caller saves with branch_control.SaveData after unlocking, as saving can wait for
+// standbys to acknowledge it.
+func (p *DoltDatabaseProvider) removeDatabaseEntries(ctx *sql.Context, name string) bool {
+	if *p.isStandby {
+		return false
+	}
+	return branch_control.RemoveDatabaseEntries(ctx, name)
+}
+
+// WithDatabaseLocked implements dsess.DoltDatabaseProvider.
+func (p *DoltDatabaseProvider) WithDatabaseLocked(ctx *sql.Context, name string, f func(db dsess.SqlDatabase) error) error {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return f(p.databases[doltdb.NewDbKey(name)])
 }
 
 // DropDatabase implements the sql.MutableDatabaseProvider interface
@@ -1206,6 +1185,7 @@ func (p *DoltDatabaseProvider) DropDatabase(ctx *sql.Context, name string) error
 	var dbLoc filesys.Filesys
 	var dbKey doltdb.DbKey
 	var dropDbLoc string
+	var removedEntries bool
 	err := func() error {
 		p.mu.Lock()
 		defer p.mu.Unlock()
@@ -1234,6 +1214,7 @@ func (p *DoltDatabaseProvider) DropDatabase(ctx *sql.Context, name string) error
 		for _, ddb := range db.DoltDatabases() {
 			delete(p.createdDBs, ddb)
 		}
+		removedEntries = p.removeDatabaseEntries(ctx, name)
 		return nil
 	}()
 	if err != nil {
@@ -1274,7 +1255,7 @@ func (p *DoltDatabaseProvider) DropDatabase(ctx *sql.Context, name string) error
 	}
 
 	// If this database is re-created, we don't want to return any cached results.
-	err = dbfactory.DeleteFromSingletonCache(filepath.ToSlash(dropDbLoc+"/.dolt/noms"), true)
+	err = dbfactory.DeleteFromSingletonCache(dbfactory.SingletonCacheKeyForDatabaseDir(dropDbLoc), true)
 	if err != nil {
 		retErr = errors.Join(retErr, err)
 	}
@@ -1282,6 +1263,12 @@ func (p *DoltDatabaseProvider) DropDatabase(ctx *sql.Context, name string) error
 	err = p.droppedDatabaseManager.DropDatabase(ctx, name, dropDbLoc)
 	if err != nil {
 		retErr = errors.Join(retErr, err)
+	}
+
+	if removedEntries {
+		if err = branch_control.SaveData(ctx); err != nil {
+			retErr = errors.Join(retErr, err)
+		}
 	}
 
 	return retErr
@@ -1328,7 +1315,7 @@ func (p *DoltDatabaseProvider) PurgeDroppedDatabases(ctx *sql.Context) error {
 func (p *DoltDatabaseProvider) registerNewDatabase(ctx *sql.Context, name string, newEnv *env.DoltEnv) (err error) {
 	// Creating normal database names with revision delimiters can create ambiguity in methods that do not have access
 	// to some sort database table (e.g., client-side evaluations through server queries).
-	err = validateDBName(name)
+	err = doltdb.ValidateDatabaseName(name)
 	if err != nil {
 		return err
 	}
@@ -1860,13 +1847,27 @@ func (p *DoltDatabaseProvider) SessionDatabase(ctx *sql.Context, name string) (d
 	return wrapForStandby(db, standby), true, nil
 }
 
-// Function implements the FunctionProvider interface
-func (p *DoltDatabaseProvider) Function(_ *sql.Context, schema, name string) (sql.Function, bool) {
+// BuiltinFunction returns a Dolt built-in function (e.g. dolt_version, dolt_hashof) for unqualified calls.
+func (p *DoltDatabaseProvider) BuiltinFunction(schema, name string) (sql.Function, bool) {
+	if schema != "" {
+		return nil, false
+	}
 	fn, ok := p.functions[strings.ToLower(name)]
 	if !ok {
 		return nil, false
 	}
 	return fn, true
+}
+
+// Function implements the sql.FunctionProvider interface.
+func (p *DoltDatabaseProvider) Function(ctx *sql.Context, schema, name string) (sql.Function, bool) {
+	if fn, ok := p.BuiltinFunction(schema, name); ok {
+		return fn, true
+	}
+	if p.overrides.Builder.FunctionProvider != nil {
+		return nil, false
+	}
+	return procedures.ResolveStoredFunction(ctx, p, schema, name)
 }
 
 func (p *DoltDatabaseProvider) Register(d sql.ExternalStoredProcedureDetails) {

@@ -77,7 +77,10 @@ func (v AdaptiveValue) outOfBandSize() int64 {
 	if v.IsOutOfBand() {
 		return int64(len(v))
 	}
-	_, lengthSize := uvarint.Uvarint(v)
+	// An inline value starts with a 0 marker byte, so the length varint must be computed from the payload length
+	// rather than decoded from |v|.
+	var buf [9]byte
+	lengthSize := uvarint.Encode(buf[:], uint64(len(v)-1))
 	return int64(lengthSize) + hash.ByteLen // variable length + address
 }
 
@@ -464,7 +467,11 @@ func (e *ExtendedValueWrapper) Unwrap(ctx context.Context) (result string, err e
 	if err != nil {
 		return "", err
 	}
-	return b.(string), nil
+	s, ok := b.(string)
+	if !ok {
+		return "", fmt.Errorf("extended value is %T, not string", b)
+	}
+	return s, nil
 }
 
 func (e *ExtendedValueWrapper) UnwrapAny(ctx context.Context) (interface{}, error) {
@@ -493,6 +500,12 @@ func (e ExtendedValueWrapper) Compare(ctx context.Context, other interface{}) (c
 
 func (e ExtendedValueWrapper) Hash() interface{} {
 	return e.ImmutableValue.Addr
+}
+
+// SameContentAddress reports whether |other| is an *ExtendedValueWrapper with the same non-empty content address.
+func (e *ExtendedValueWrapper) SameContentAddress(other interface{}) bool {
+	otherExt, ok := other.(*ExtendedValueWrapper)
+	return ok && e != nil && otherExt != nil && !e.Addr.IsEmpty() && e.Addr == otherExt.Addr
 }
 
 var _ sql.Wrapper[string] = &ExtendedValueWrapper{}
