@@ -122,6 +122,16 @@ func calculateViolations(ctx *sql.Context, dbName string, workingRoot, comparing
 	if err != nil {
 		return nil, nil, err
 	}
+	ddb, ok := dsess.DSessFromSess(ctx.Session).GetDoltDB(ctx, dbName)
+	if !ok {
+		return nil, nil, sql.ErrDatabaseNotFound.New(dbName)
+	}
+	// Constraint artifacts reference the working root by hash. Store the root
+	// without publishing it so rolling back cannot leave a dangling reference.
+	workingRoot, _, err = ddb.WriteRootValue(ctx, workingRoot)
+	if err != nil {
+		return nil, nil, err
+	}
 	mergeOpts := merge.MergeOpts{
 		IsCherryPick:              false,
 		KeepSchemaConflicts:       true,
