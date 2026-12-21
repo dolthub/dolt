@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package diff
+package diff_test
 
 import (
 	"context"
@@ -23,6 +23,8 @@ import (
 	"github.com/dolthub/go-mysql-server/sql/types"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
+	"github.com/dolthub/dolt/go/libraries/doltcore/dtestutils"
 	"github.com/dolthub/dolt/go/store/hash"
 	"github.com/dolthub/dolt/go/store/val"
 )
@@ -51,7 +53,7 @@ func TestValuesEqual(t *testing.T) {
 		store := &textValueStore{err: errors.New("unexpected read")}
 		from := val.NewTextStorage(lowerHash, store)
 		to := val.NewTextStorage(lowerHash, store)
-		equal, err := ValuesEqual(ctx, types.Text, from, to)
+		equal, err := diff.ValuesEqual(ctx, types.Text, from, to)
 		require.NoError(t, err)
 		require.True(t, equal)
 		require.Zero(t, store.reads)
@@ -61,7 +63,7 @@ func TestValuesEqual(t *testing.T) {
 		store := &textValueStore{values: map[hash.Hash][]byte{lowerHash: lower, upperHash: upper}}
 		from := val.NewTextStorage(lowerHash, store)
 		to := val.NewTextStorage(upperHash, store)
-		equal, err := ValuesEqual(ctx, types.Text, from, to)
+		equal, err := diff.ValuesEqual(ctx, types.Text, from, to)
 		require.NoError(t, err)
 		require.False(t, equal)
 		require.Equal(t, 2, store.reads)
@@ -72,7 +74,7 @@ func TestValuesEqual(t *testing.T) {
 		store := &textValueStore{err: readErr}
 		from := val.NewTextStorage(lowerHash, store)
 		to := val.NewTextStorage(upperHash, store)
-		_, err := ValuesEqual(ctx, types.Text, from, to)
+		_, err := diff.ValuesEqual(ctx, types.Text, from, to)
 		require.ErrorIs(t, err, readErr)
 	})
 
@@ -80,7 +82,7 @@ func TestValuesEqual(t *testing.T) {
 		store := &textValueStore{err: errors.New("unexpected read")}
 		from := val.NewByteArray(lowerHash, store)
 		to := val.NewByteArray(lowerHash, store)
-		equal, err := ValuesEqual(ctx, types.Blob, from, to)
+		equal, err := diff.ValuesEqual(ctx, types.Blob, from, to)
 		require.NoError(t, err)
 		require.True(t, equal)
 		require.Zero(t, store.reads)
@@ -91,7 +93,7 @@ func TestValuesEqual(t *testing.T) {
 		addr := hash.Of([]byte(`{"a":1}`))
 		from := val.NewJsonStorageOutOfBand(addr, store, 7)
 		to := val.NewJsonStorageOutOfBand(addr, store, 7)
-		equal, err := ValuesEqual(ctx, types.JSON, from, to)
+		equal, err := diff.ValuesEqual(ctx, types.JSON, from, to)
 		require.NoError(t, err)
 		require.True(t, equal)
 		require.Zero(t, store.reads)
@@ -101,7 +103,7 @@ func TestValuesEqual(t *testing.T) {
 		store := &textValueStore{err: errors.New("unexpected read")}
 		from := val.NewGeometryStorageOutOfBand(lowerHash, store, 1)
 		to := val.NewGeometryStorageOutOfBand(lowerHash, store, 1)
-		equal, err := ValuesEqual(ctx, types.GeometryType{}, from, to)
+		equal, err := diff.ValuesEqual(ctx, types.GeometryType{}, from, to)
 		require.NoError(t, err)
 		require.True(t, equal)
 		require.Zero(t, store.reads)
@@ -111,7 +113,7 @@ func TestValuesEqual(t *testing.T) {
 		store := &textValueStore{err: errors.New("read failed")}
 		from := val.NewTextStorage(lowerHash, store)
 		to := val.NewByteArray(lowerHash, store)
-		_, err := ValuesEqual(ctx, types.Blob, from, to)
+		_, err := diff.ValuesEqual(ctx, types.Blob, from, to)
 		require.Error(t, err)
 	})
 
@@ -119,7 +121,7 @@ func TestValuesEqual(t *testing.T) {
 		store := &textValueStore{}
 		from := val.NewTextStorage(hash.Hash{}, store)
 		to := val.NewTextStorage(hash.Hash{}, store)
-		equal, err := ValuesEqual(ctx, types.Text, from, to)
+		equal, err := diff.ValuesEqual(ctx, types.Text, from, to)
 		require.NoError(t, err)
 		require.True(t, equal)
 		require.NotNil(t, from.Buf)
@@ -133,9 +135,42 @@ func TestValuesEqual(t *testing.T) {
 		store := &textValueStore{values: map[hash.Hash][]byte{oneHash: one, decimalHash: oneDecimal}}
 		from := val.NewJsonStorageOutOfBand(oneHash, store, int64(len(one)))
 		to := val.NewJsonStorageOutOfBand(decimalHash, store, int64(len(oneDecimal)))
-		equal, err := ValuesEqual(ctx, types.JSON, from, to)
+		equal, err := diff.ValuesEqual(ctx, types.JSON, from, to)
 		require.NoError(t, err)
 		require.True(t, equal)
 		require.Equal(t, 2, store.reads)
+	})
+}
+
+func TestValuesEqualOutOfBandNonStringText(t *testing.T) {
+	// https://github.com/dolthub/doltgresql/issues/4227
+	ctx := sql.NewEmptyContext()
+
+	t.Run("equal content addresses match without reads", func(t *testing.T) {
+		data := []byte("1,2,3")
+		store := &textValueStore{err: errors.New("unexpected read")}
+		typ := dtestutils.ExtendedArrayType{}
+		from := dtestutils.NewOutOfBandExtendedValue(t, store, typ, data)
+		to := dtestutils.NewOutOfBandExtendedValue(t, store, typ, data)
+
+		equal, err := diff.ValuesEqual(ctx, typ, from, to)
+		require.NoError(t, err)
+		require.True(t, equal)
+		require.Zero(t, store.reads)
+	})
+
+	t.Run("different content addresses deserialize each value once", func(t *testing.T) {
+		var deserializations int
+		typ := dtestutils.ExtendedArrayType{OnDeserialize: func() { deserializations++ }}
+		fromData, toData := []byte("1,2,3"), []byte("7,2,3")
+		store := &textValueStore{values: map[hash.Hash][]byte{hash.Of(fromData): fromData, hash.Of(toData): toData}}
+		from := dtestutils.NewOutOfBandExtendedValue(t, store, typ, fromData)
+		to := dtestutils.NewOutOfBandExtendedValue(t, store, typ, toData)
+
+		equal, err := diff.ValuesEqual(ctx, typ, from, to)
+		require.NoError(t, err)
+		require.False(t, equal)
+		require.Equal(t, 2, store.reads)
+		require.Equal(t, 2, deserializations)
 	})
 }

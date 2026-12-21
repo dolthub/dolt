@@ -21,6 +21,8 @@ import (
 
 	"github.com/dolthub/go-mysql-server/sql"
 	gmstypes "github.com/dolthub/go-mysql-server/sql/types"
+	"github.com/dolthub/vitess/go/sqltypes"
+	"github.com/dolthub/vitess/go/vt/proto/query"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -228,4 +230,26 @@ func newGeneratedColSchema() schema.Schema {
 		schema.Column{Name: "a", Tag: 1, Kind: types.StringKind, TypeInfo: typeinfo.StringDefaultType},
 		schema.Column{Name: "c", Tag: 2, Kind: types.StringKind, TypeInfo: typeinfo.StringDefaultType, Generated: "(coalesce(`a`,'z'))", Virtual: true},
 	)
+}
+
+func TestSqlRowAsTupleStringOutOfBandNonStringText(t *testing.T) {
+	// https://github.com/dolthub/doltgresql/issues/4227
+	for _, queryType := range []query.Type{sqltypes.Text, sqltypes.VarChar, sqltypes.Char} {
+		t.Run(queryType.String(), func(t *testing.T) {
+			arrType := dtestutils.ExtendedArrayType{QueryType: queryType}
+			sch := dtestutils.CreateSchema(
+				schema.Column{Name: "id", Tag: 0, Kind: types.IntKind, IsPartOfPK: true, TypeInfo: typeinfo.Int64Type},
+				schema.Column{Name: "vals", Tag: 1, Kind: types.ExtendedKind, TypeInfo: typeinfo.CreateExtendedTypeFromSqlType(arrType)},
+			)
+			row := sql.Row{int64(1), dtestutils.NewOutOfBandExtendedValue(t, nil, arrType, []byte("1,2,3"))}
+
+			tuple, err := sqlfmt.SqlRowAsTupleString(sql.NewEmptyContext(), row, sch)
+			require.NoError(t, err)
+			assert.Equal(t, "(1,'{1,2,3}')", tuple)
+
+			stmt, err := sqlfmt.SqlRowAsUpdateStmt(sql.NewEmptyContext(), row, "t", sch, set.NewStrSet([]string{"vals"}))
+			require.NoError(t, err)
+			assert.Equal(t, "UPDATE `t` SET `vals`='{1,2,3}' WHERE `id`=1;", stmt)
+		})
+	}
 }
