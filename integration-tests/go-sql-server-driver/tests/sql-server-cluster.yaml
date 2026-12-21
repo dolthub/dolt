@@ -145,6 +145,61 @@ tests:
       result:
         columns: ["@@GLOBAL.dolt_cluster_role","@@GLOBAL.dolt_cluster_role_epoch"]
         rows: [["primary","13"]]
+- name: cluster procedures are admin only
+  multi_repos:
+  - name: server1
+    repos:
+    - name: repo1
+      with_remotes:
+      - name: standby
+        url: http://127.0.0.1:{{get_port "server2_cluster"}}/repo1
+    with_files:
+    - name: server.yaml
+      contents: |
+        log_level: trace
+        listener:
+          host: 0.0.0.0
+          port: {{get_port "server1"}}
+        cluster:
+          standby_remotes:
+          - name: standby
+            remote_url_template: http://127.0.0.1:{{get_port "server2_cluster"}}/{database}
+          bootstrap_role: primary
+          bootstrap_epoch: 10
+          remotesapi:
+            port: {{get_port "server1_cluster"}}
+    server:
+      args: ["--config", "server.yaml"]
+      dynamic_port: server1
+  connections:
+  - on: server1
+    queries:
+    - exec: 'create user "brian"@"%" IDENTIFIED BY "brianspassword"'
+    - exec: 'grant EXECUTE ON repo1.* to "brian"@"%"'
+  - on: server1
+    user: 'brian'
+    password: 'brianspassword'
+    queries:
+    - exec: "use repo1"
+    - query: "call dolt_assume_cluster_role('primary', '11')"
+      error_match: "command denied to user"
+    - query: "call dolt_cluster_transition_to_standby('11', '0')"
+      error_match: "command denied to user"
+  # An explicit grant on the procedure allows it.
+  - on: server1
+    queries:
+    - exec: 'grant EXECUTE ON PROCEDURE repo1.dolt_assume_cluster_role to "brian"@"%"'
+  - on: server1
+    user: 'brian'
+    password: 'brianspassword'
+    queries:
+    - exec: "use repo1"
+    - query: "call dolt_assume_cluster_role('primary', '11')"
+      result:
+        columns: ["status"]
+        rows: [["0"]]
+    - query: "call dolt_cluster_transition_to_standby('12', '0')"
+      error_match: "command denied to user"
 - name: create database makes a new remote
   multi_repos:
   - name: server1
