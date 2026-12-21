@@ -1174,7 +1174,7 @@ func (uv uniqValidator) validateDiff(ctx *sql.Context, diff tree.ThreeWayDiff) (
 		for _, idx := range uv.indexes {
 			err = idx.findCollisions(ctx, diff.Key, value, func(k, v val.Tuple) error {
 				violations++
-				return uv.insertArtifact(ctx, k, v, idx.meta)
+				return uv.insertArtifact(ctx, k, v, idx.vInfo)
 			})
 			if err != nil {
 				break
@@ -1231,54 +1231,48 @@ func (uv uniqValidator) leftRow(ctx *sql.Context, key val.Tuple) (val.Tuple, err
 	return uv.leftValue(ctx, key, value)
 }
 
-// deleteArtifact deletes all unique constraint violation artifacts for the row identified by |key| and returns whether
-// at least one was deleted.
-func (uv uniqValidator) deleteArtifact(ctx context.Context, key val.Tuple) (bool, error) {
-	n, err := uv.edits.DeleteConstraintViolationsForRow(ctx, key, prolly.ArtifactTypeUniqueKeyViol)
-	if err != nil {
-		return false, err
-	}
-	return n > 0, nil
+// deleteArtifact deletes unique constraint violation artifacts matching |vInfo| for the row identified by |key|
+// and returns the number deleted.
+func (uv uniqValidator) deleteArtifact(ctx context.Context, key val.Tuple, vInfo []byte) (int, error) {
+	return uv.edits.DeleteConstraintViolation(ctx, key, prolly.ArtifactTypeUniqueKeyViol, vInfo)
 }
 
-// clearArtifactsForValue deletes the unique constraint violation artifact for the row identified by |key| and |value|
-// and then checks to see if only one unique constraint violation artifact remains, and if so, deletes it as well,
-// since only a single row remaining for a unique constraint violation means that the violation has been fully
-// resolved and no other rows conflict with that unique value.
+// clearArtifact deletes unique constraint violation artifacts for the row identified by |key| and |prevValue|. For
+// each unique index where an artifact for |key| was removed, if exactly one other row remains with the same unique
+// prefix, its violation artifact for that index is removed too, since a single remaining row no longer violates
+// uniqueness.
 func (uv uniqValidator) clearArtifact(ctx *sql.Context, key val.Tuple, prevValue val.Tuple) (int, error) {
-	deleted, err := uv.deleteArtifact(ctx, key)
-	if err != nil || !deleted {
-		return 0, err
-	}
-
-	// Start the violation count at -1 to represent the artifact above that we just removed
-	violationCount := -1
-
+	violationCount := 0
 	for _, idx := range uv.indexes {
-		// TODO: Test with multiple unique indexes and constraint violations on different values
-		//       Multiple unique indexes won't work yet: https://github.com/dolthub/dolt/issues/6329
-		err := idx.findCollisions(ctx, key, prevValue, func(k, v val.Tuple) error {
-			deleted, err := uv.deleteArtifact(ctx, k)
-			if err != nil || !deleted {
-				return err
-			}
-			violationCount = violationCount - 1
-			return nil
-		})
+		deleted, err := uv.deleteArtifact(ctx, key, idx.vInfo)
 		if err != nil {
-			break
+			return violationCount, err
 		}
+		if deleted == 0 {
+			continue
+		}
+		violationCount -= deleted
+
+		otherKey, err := idx.soleRemainingCollision(ctx, key, prevValue)
+		if err != nil {
+			return violationCount, err
+		}
+		if otherKey == nil {
+			continue
+		}
+
+		partnerDeleted, err := uv.deleteArtifact(ctx, otherKey, idx.vInfo)
+		if err != nil {
+			return violationCount, err
+		}
+		violationCount -= partnerDeleted
 	}
 
 	return violationCount, nil
 }
 
-func (uv uniqValidator) insertArtifact(ctx context.Context, key, value val.Tuple, meta UniqCVMeta) error {
-	vinfo, err := json.Marshal(meta)
-	if err != nil {
-		return err
-	}
-	cvm := prolly.ConstraintViolationMeta{VInfo: vinfo, Value: value}
+func (uv uniqValidator) insertArtifact(ctx context.Context, key, value val.Tuple, vInfo []byte) error {
+	cvm := prolly.ConstraintViolationMeta{VInfo: vInfo, Value: value}
 	return uv.edits.ReplaceConstraintViolation(ctx, key, uv.srcHash, prolly.ArtifactTypeUniqueKeyViol, cvm)
 }
 
@@ -1289,7 +1283,7 @@ type uniqIndex struct {
 	clustered        *prolly.MutableMap
 	prefixDesc       *val.TupleDesc
 	clusteredKeyDesc *val.TupleDesc
-	meta             UniqCVMeta
+	vInfo            []byte
 	secondaryBld     index.SecondaryKeyBuilder
 	clusteredBld     index.ClusteredKeyBuilder
 	// predicate is the predicate of a partial index, resolved against |sch|. Rows that don't satisfy it are not in
@@ -1299,6 +1293,10 @@ type uniqIndex struct {
 
 func newUniqIndex(ctx *sql.Context, sch schema.Schema, tableName string, def schema.Index, clustered, secondary prolly.Map) (uniqIndex, error) {
 	meta, err := makeUniqViolMeta(sch, def)
+	if err != nil {
+		return uniqIndex{}, err
+	}
+	vInfo, err := json.Marshal(meta)
 	if err != nil {
 		return uniqIndex{}, err
 	}
@@ -1324,7 +1322,7 @@ func newUniqIndex(ctx *sql.Context, sch schema.Schema, tableName string, def sch
 		secondary:        secondary.Mutate(),
 		clustered:        clustered.Mutate(),
 		clusteredKeyDesc: clustered.KeyDesc(),
-		meta:             meta,
+		vInfo:            vInfo,
 		prefixDesc:       prefixDesc,
 		secondaryBld:     secondaryBld,
 		clusteredBld:     clusteredBld,
@@ -1372,10 +1370,9 @@ func (idx uniqIndex) removeRow(ctx *sql.Context, key, value val.Tuple) error {
 	return idx.clustered.Delete(ctx, clusteredIndexKey)
 }
 
-// findCollisions searches this unique index to find any rows that have the same values as |value| for the columns
-// included in the unique constraint. For any matching row, the specified callback, |cb|, is invoked with the key
-// and value for the primary index, representing the conflicting row identified from the unique index.
-func (idx uniqIndex) findCollisions(ctx *sql.Context, key, value val.Tuple, cb collisionFn) error {
+// iterOtherPrefixKeys invokes |cb| for every row in this index whose unique prefix matches row (|key|, |value|),
+// skipping |key| itself. Returning false from |cb| stops iteration early.
+func (idx uniqIndex) iterOtherPrefixKeys(ctx *sql.Context, key, value val.Tuple, cb func(clusteredKey val.Tuple) (bool, error)) error {
 	matches, err := idx.matchesPredicate(ctx, key, value)
 	if err != nil || !matches {
 		return err
@@ -1390,33 +1387,71 @@ func (idx uniqIndex) findCollisions(ctx *sql.Context, key, value val.Tuple, cb c
 		return nil // NULLs cannot cause unique violations, unless the index treats them as equal
 	}
 
-	// This code uses the secondary index to iterate over all rows (key/value pairs) that have the same prefix.
-	// The prefix here is all the value columns this index is set up to track
-	collisions := make([]val.Tuple, 0)
-	err = idx.secondary.GetPrefix(ctx, indexKey, idx.prefixDesc, func(k, _ val.Tuple) (err error) {
-		if k != nil {
-			collisions = append(collisions, k)
-		}
-		return
-	})
-	if err != nil || len(collisions) == 0 {
+	rng, err := prolly.PrefixRange(ctx, indexKey, idx.prefixDesc)
+	if err != nil {
+		return err
+	}
+	iter, err := idx.secondary.IterRange(ctx, rng)
+	if err != nil {
 		return err
 	}
 
-	collisionDetected := false
-	for _, collision := range collisions {
-		// Next find the key in the primary (aka clustered) index
-		clusteredKey, err := idx.clusteredBld.ClusteredKeyFromIndexKey(ctx, collision)
+	for {
+		k, _, err := iter.Next(ctx)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		if bytes.Equal(key, clusteredKey) {
+
+		clusteredKey, err := idx.clusteredBld.ClusteredKeyFromIndexKey(ctx, k)
+		if err != nil {
+			return err
+		}
+		cmp, err := idx.clusteredKeyDesc.Compare(ctx, key, clusteredKey)
+		if err != nil {
+			return err
+		}
+		if cmp == 0 {
 			continue // collided with ourselves
 		}
 
+		cont, err := cb(clusteredKey)
+		if err != nil || !cont {
+			return err
+		}
+	}
+}
+
+// soleRemainingCollision returns the primary key of the only other row in this index that shares the unique prefix of
+// row (|key|, |value|), or nil if zero or more than one other rows remain.
+func (idx uniqIndex) soleRemainingCollision(ctx *sql.Context, key, value val.Tuple) (val.Tuple, error) {
+	var soleKey val.Tuple
+	err := idx.iterOtherPrefixKeys(ctx, key, value, func(clusteredKey val.Tuple) (bool, error) {
+		if soleKey != nil {
+			// At least two other rows still share this prefix, so their violations remain unresolved.
+			soleKey = nil
+			return false, nil
+		}
+		soleKey = clusteredKey
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return soleKey, nil
+}
+
+// findCollisions searches this unique index to find any rows that have the same values as |value| for the columns
+// included in the unique constraint. For any matching row, the specified callback, |cb|, is invoked with the key
+// and value for the primary index, representing the conflicting row identified from the unique index.
+func (idx uniqIndex) findCollisions(ctx *sql.Context, key, value val.Tuple, cb collisionFn) error {
+	collisionDetected := false
+	err := idx.iterOtherPrefixKeys(ctx, key, value, func(clusteredKey val.Tuple) (bool, error) {
 		// |prefix| was non-unique, find the clustered index row that
 		// collided with row(|key|, |value|) and pass both to |cb|
-		err = idx.clustered.Get(ctx, clusteredKey, func(k val.Tuple, v val.Tuple) error {
+		err := idx.clustered.Get(ctx, clusteredKey, func(k val.Tuple, v val.Tuple) error {
 			if k == nil {
 				s := idx.clusteredKeyDesc.Format(ctx, clusteredKey)
 				return errors.New("failed to find key: " + s)
@@ -1424,15 +1459,15 @@ func (idx uniqIndex) findCollisions(ctx *sql.Context, key, value val.Tuple, cb c
 			collisionDetected = true
 			return cb(k, v)
 		})
-		if err != nil {
-			return err
-		}
+		return true, err
+	})
+	if err != nil {
+		return err
 	}
 	if collisionDetected {
 		return cb(key, value)
-	} else {
-		return nil
 	}
+	return nil
 }
 
 // nullValidator enforces NOT NULL constraints on merge
