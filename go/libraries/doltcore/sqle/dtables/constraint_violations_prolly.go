@@ -217,21 +217,22 @@ type prollyCVIter struct {
 	vd  *val.TupleDesc
 }
 
-// putValueFields puts the non-primary-key columns of |value|, whose stored fields start at |firstField|, in |r| from
-// |o|, and returns the index in |r| after them. Virtual columns are not stored, so their places are left empty.
-func (itr prollyCVIter) putValueFields(ctx *sql.Context, r sql.Row, o int, value val.Tuple, firstField int) (int, error) {
-	field := firstField
+// putValueFields puts the non-primary-key columns of |value|, whose stored fields start at |firstStoredField|, in
+// |row| from |rowIdx|, and returns the index in |row| after them. Virtual columns are not stored, so their places are
+// left empty.
+func (itr prollyCVIter) putValueFields(ctx *sql.Context, row sql.Row, rowIdx int, value val.Tuple, firstStoredField int) (int, error) {
+	storedField := firstStoredField
 	for _, col := range itr.sch.GetNonPKCols().GetColumns() {
 		if !col.Virtual {
 			var err error
-			if r[o], err = tree.GetField(ctx, itr.vd, field, value, itr.ns); err != nil {
+			if row[rowIdx], err = tree.GetField(ctx, itr.vd, storedField, value, itr.ns); err != nil {
 				return 0, err
 			}
-			field++
+			storedField++
 		}
-		o++
+		rowIdx++
 	}
-	return o, nil
+	return rowIdx, nil
 }
 
 func (itr prollyCVIter) Next(ctx *sql.Context) (sql.Row, error) {
