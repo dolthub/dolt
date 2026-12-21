@@ -795,6 +795,86 @@ var DoltVerifyConstraintsTestScripts = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		Name: "verify-constraints: check on a virtual generated column of a valid row",
+		SetUpScript: []string{
+			"create table t (id int primary key, a int not null, b int not null, c int generated always as (a + b) virtual, constraint chk_nn check (c is not null));",
+			"insert into t (id, a, b) values (1, 1, 1);",
+			"call dolt_commit('-Am', 'initial commit');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_verify_constraints('--all');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "select * from dolt_constraint_violations;",
+				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
+		Name: "verify-constraints: check on virtual generated columns that depend on each other",
+		SetUpScript: []string{
+			"create table t (id int primary key, a int not null, b int not null, c int generated always as (a + b) virtual, d int generated always as (a * 2) stored, e int generated always as (c + d) virtual, constraint chk_e check (e < 20));",
+			"insert into t (id, a, b) values (1, 1, 1), (2, 2, 2);",
+			"call dolt_commit('-Am', 'initial commit');",
+			"call dolt_branch('b2');",
+			"update t set a = 5 where id = 2;",
+			"call dolt_commit('-am', 'a = 5 on main');",
+			"call dolt_checkout('b2');",
+			"update t set b = 5 where id = 2;",
+			"call dolt_commit('-am', 'b = 5 on b2');",
+			"call dolt_checkout('main');",
+			"set @@autocommit=0;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_verify_constraints('--all');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "call dolt_merge('b2');",
+				Expected: []sql.Row{{"", 0, 1, "conflicts found"}},
+			},
+			{
+				Query:    "select id, c, d, e from t order by id;",
+				Expected: []sql.Row{{1, 2, 2, 4}, {2, 10, 10, 20}},
+			},
+			{
+				Query:    "select violation_type, id from dolt_constraint_violations_t;",
+				Expected: []sql.Row{{"check constraint", 2}},
+			},
+		},
+	},
+	{
+		Name: "verify-constraints: merge violates a check on a virtual generated column",
+		SetUpScript: []string{
+			"create table t (id int primary key, a int not null, b int not null, c int generated always as (a + b) virtual, constraint chk_small check (c < 10));",
+			"insert into t (id, a, b) values (1, 1, 1);",
+			"call dolt_commit('-Am', 'initial commit');",
+			"call dolt_branch('b2');",
+			"update t set a = 6 where id = 1;",
+			"call dolt_commit('-am', 'a = 6 on main');",
+			"call dolt_checkout('b2');",
+			"update t set b = 6 where id = 1;",
+			"call dolt_commit('-am', 'b = 6 on b2');",
+			"call dolt_checkout('main');",
+			"set @@autocommit=0;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('b2');",
+				Expected: []sql.Row{{"", 0, 1, "conflicts found"}},
+			},
+			{
+				Query: "select violation_type, id, a, b, c, cast(violation_info as char) as violation_info from dolt_constraint_violations_t;",
+				Expected: []sql.Row{
+					{"check constraint", 1, 6, 6, 12, "{\"Name\": \"chk_small\", \"Expression\": \"(`c` < 10)\"}"},
+				},
+			},
+		},
+	},
 	// NOTE: We can't check NOT NULL constraint violations, since there isn't a way to disable NOT NULL enforcement
 	//       (like there is for foreign keys), and merging in a NOT NULL schema change to a table that has NULL values
 	//       causes the NULL values to be removed and listed in the dolt_constraint_violation table, so running

@@ -841,6 +841,14 @@ type checkValidator struct {
 	// directly and skip the decode/re-encode remap entirely.
 	leftMatchesFinal  bool
 	rightMatchesFinal bool
+	// virtualColumns are the final schema's virtual generated columns, in schema order. Rows are stored without
+	// them, so they must be computed before a check constraint that references them can be evaluated.
+	virtualColumns []virtualColumn
+}
+
+type virtualColumn struct {
+	col  schema.Column
+	expr sql.Expression
 }
 
 // newCheckValidator creates a new checkValidator, ready to validate diff events. |tm| provides the overall information
@@ -866,6 +874,14 @@ func newCheckValidator(ctx *sql.Context, tm *TableMerger, vm *valueMerger, sch s
 	srcHash, err := tm.rightSrc.HashOf()
 	if err != nil {
 		return checkValidator{}, err
+	}
+
+	var virtualColumns []virtualColumn
+	if len(checkExpressions) > 0 {
+		virtualColumns, err = resolveVirtualColumns(ctx, tm.name.Name, sch)
+		if err != nil {
+			return checkValidator{}, err
+		}
 	}
 
 	// Precompute the default/generated column expressions used to remap a left- or right-side
@@ -898,7 +914,32 @@ func newCheckValidator(ctx *sql.Context, tm *TableMerger, vm *valueMerger, sch s
 		rightDefaults:     rightDefaults,
 		leftMatchesFinal:  leftMatchesFinal,
 		rightMatchesFinal: rightMatchesFinal,
+		virtualColumns:    virtualColumns,
 	}, nil
+}
+
+// resolveVirtualColumns returns the virtual generated columns of |sch| with their expressions, resolved against a row
+// of all of |sch|'s columns.
+func resolveVirtualColumns(ctx *sql.Context, tableName string, sch schema.Schema) ([]virtualColumn, error) {
+	var resolved sql.Schema
+	var virtualColumns []virtualColumn
+	for _, col := range sch.GetAllCols().GetColumns() {
+		if !col.Virtual || col.Generated == "" {
+			continue
+		}
+		if resolved == nil {
+			var err error
+			if resolved, err = expranalysis.ResolveSchema(ctx, tableName, sch); err != nil {
+				return nil, err
+			}
+		}
+		idx := resolved.IndexOfColName(col.Name)
+		if idx < 0 || resolved[idx].Generated == nil {
+			return nil, fmt.Errorf("unable to resolve generated expression of virtual column %s", col.Name)
+		}
+		virtualColumns = append(virtualColumns, virtualColumn{col: col, expr: resolved[idx].Generated})
+	}
+	return virtualColumns, nil
 }
 
 // validateDiff inspects the three-way diff event |diff| and evaluates any check constraint expressions that need to
@@ -973,6 +1014,11 @@ func (cv checkValidator) validateDiff(ctx *sql.Context, diff tree.ThreeWayDiff) 
 	row, err := index.BuildRow(ctx, diff.Key, newTuple, cv.sch, cv.valueMerger.ns)
 	if err != nil {
 		return 0, err
+	}
+	for _, vc := range cv.virtualColumns {
+		if _, err = evalColumnExpression(ctx, vc.expr, vc.col, row, cv.sch, cv.tableMerger.name.Name); err != nil {
+			return 0, err
+		}
 	}
 
 	for checkName, checkExpression := range cv.checkExpressions {

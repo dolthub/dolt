@@ -217,6 +217,23 @@ type prollyCVIter struct {
 	vd  *val.TupleDesc
 }
 
+// putValueFields puts the non-primary-key columns of |value|, whose stored fields start at |firstField|, in |r| from
+// |o|, and returns the index in |r| after them. Virtual columns are not stored, so their places are left empty.
+func (itr prollyCVIter) putValueFields(ctx *sql.Context, r sql.Row, o int, value val.Tuple, firstField int) (int, error) {
+	field := firstField
+	for _, col := range itr.sch.GetNonPKCols().GetColumns() {
+		if !col.Virtual {
+			var err error
+			if r[o], err = tree.GetField(ctx, itr.vd, field, value, itr.ns); err != nil {
+				return 0, err
+			}
+			field++
+		}
+		o++
+	}
+	return o, nil
+}
+
 func (itr prollyCVIter) Next(ctx *sql.Context) (sql.Row, error) {
 	art, err := itr.itr.Next(ctx)
 	if err != nil {
@@ -253,13 +270,9 @@ func (itr prollyCVIter) Next(ctx *sql.Context) (sql.Row, error) {
 		}
 		o += itr.kd.Count()
 
-		for i := 0; i < itr.vd.Count(); i++ {
-			r[o+i], err = tree.GetField(ctx, itr.vd, i, meta.Value, itr.ns)
-			if err != nil {
-				return nil, err
-			}
+		if o, err = itr.putValueFields(ctx, r, o, meta.Value, 0); err != nil {
+			return nil, err
 		}
-		o += itr.vd.Count()
 	} else {
 		// For a keyless table, we still need a key to uniquely identify the row in the constraint
 		// violation table, so we add in the unique hash for the row.
@@ -269,13 +282,10 @@ func (itr prollyCVIter) Next(ctx *sql.Context) (sql.Row, error) {
 		}
 		o += 1
 
-		for i := 0; i < itr.vd.Count()-1; i++ {
-			r[o+i], err = tree.GetField(ctx, itr.vd, i+1, meta.Value, itr.ns)
-			if err != nil {
-				return nil, err
-			}
+		// The first field of a keyless table's value is its cardinality.
+		if o, err = itr.putValueFields(ctx, r, o, meta.Value, 1); err != nil {
+			return nil, err
 		}
-		o += itr.vd.Count() - 1
 	}
 
 	switch art.ArtType {
