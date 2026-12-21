@@ -861,22 +861,47 @@ func (ts *treeScanner) validateClosureNodes(ctx context.Context, commitHash, roo
 			_ = ts.errs.CmtAppendF(commitHash, "failure iterating parent closure %s: %w", root.String(), err)
 			continue
 		}
-		isLeaf := closureNode.TreeLevel() == 0
-		// For interior nodes WalkAddrs yields child nodes; for leaves it yields the commits in the closure.
-		err = msg.WalkAddrs(ts.vs.Format(), func(addr hash.Hash) error {
-			if !isLeaf {
-				stack = append(stack, addr)
-			} else if !reachableCommits.Has(addr) {
-				ts.unreachableClosureCommits.Insert(addr)
-			}
-			return nil
-		})
-		if err != nil {
-			_ = ts.errs.CmtAppendF(commitHash, "failure iterating parent closure %s: %w", root.String(), err)
+
+		// The node is parsed here rather than with WalkAddrs, which trusts the array lengths in the message and so
+		// can panic on a partial key or silently skip children when the address array is short.
+		keyBytes := closureNode.KeyItemsBytes()
+		if len(keyBytes)%commitClosureKeySize != 0 {
+			_ = ts.errs.CmtAppendF(commitHash, "failure iterating parent closure %s: closure node %s has %d bytes of keys, not a multiple of the %d byte key size", root.String(), nodeHash.String(), len(keyBytes), commitClosureKeySize)
 			continue
+		}
+		keyCount := len(keyBytes) / commitClosureKeySize
+		addrBytes := closureNode.AddressArrayBytes()
+
+		if closureNode.TreeLevel() == 0 {
+			if len(addrBytes) != 0 {
+				_ = ts.errs.CmtAppendF(commitHash, "failure iterating parent closure %s: leaf closure node %s has %d bytes of child addresses", root.String(), nodeHash.String(), len(addrBytes))
+				continue
+			}
+			for i := 0; i < keyCount; i++ {
+				addrStart := i*commitClosureKeySize + commitClosureKeyHeightSize
+				closureCommitAddr := hash.New(keyBytes[addrStart : addrStart+hash.ByteLen])
+				if !reachableCommits.Has(closureCommitAddr) {
+					ts.unreachableClosureCommits.Insert(closureCommitAddr)
+				}
+			}
+			continue
+		}
+
+		if len(addrBytes) != keyCount*hash.ByteLen {
+			_ = ts.errs.CmtAppendF(commitHash, "failure iterating parent closure %s: closure node %s has %d keys but %d bytes of child addresses, expected %d", root.String(), nodeHash.String(), keyCount, len(addrBytes), keyCount*hash.ByteLen)
+			continue
+		}
+		for i := 0; i < keyCount; i++ {
+			stack = append(stack, hash.New(addrBytes[i*hash.ByteLen:(i+1)*hash.ByteLen]))
 		}
 	}
 }
+
+// A commit closure key is a commit's height followed by its address.
+const (
+	commitClosureKeyHeightSize = 8
+	commitClosureKeySize       = commitClosureKeyHeightSize + hash.ByteLen
+)
 
 // validateTreeRoot performs breadth-first validation of a tree structure and tracks all reachable chunks in |ts.reachableChunks|.
 // |ownerKind| and |ownerHash| identify the object (e.g. a commit or stash) that the tree hangs off of, and are used only
