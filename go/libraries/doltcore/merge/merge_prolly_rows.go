@@ -1107,8 +1107,13 @@ func newUniqValidator(ctx *sql.Context, sch schema.Schema, tm *TableMerger, vm *
 // of violations recorded along with any error encountered is returned. Processing |diff| may resolve existing unique
 // constraint violations, in which case the violations returned may be a negative number.
 func (uv uniqValidator) validateDiff(ctx *sql.Context, diff tree.ThreeWayDiff) (violations int, err error) {
+	if len(uv.indexes) == 0 {
+		return 0, nil
+	}
+
 	// |value| is the row as the merge writes it, and |prevValue| is the row it replaces in the unique indexes, if any.
 	var value, prevValue val.Tuple
+	var isDelete bool
 	switch diff.Op {
 	case tree.DiffOpRightAdd, tree.DiffOpRightModify:
 		// The right side's row is mapped to the merged schema as the primary index merge maps it, so that columns the
@@ -1129,9 +1134,21 @@ func (uv uniqValidator) validateDiff(ctx *sql.Context, diff tree.ThreeWayDiff) (
 			return 0, err
 		}
 	case tree.DiffOpRightDelete:
-		// If we see a row deletion event from the right side, we grab the original/base value so that we can update our
-		// local copy of the secondary index.
-		value = diff.Base
+		isDelete = true
+		prevValue, err = uv.leftRow(ctx, diff.Key)
+		if err != nil {
+			return 0, err
+		}
+	case tree.DiffOpDivergentDeleteResolved:
+		if diff.Left == nil {
+			// The left side already deleted this row, so it is not in the unique indexes.
+			return 0, nil
+		}
+		isDelete = true
+		prevValue, err = uv.leftRow(ctx, diff.Key)
+		if err != nil {
+			return 0, err
+		}
 	case tree.DiffOpDivergentModifyResolved:
 		value = diff.Merged
 		prevValue, err = uv.leftRow(ctx, diff.Key)
@@ -1142,8 +1159,8 @@ func (uv uniqValidator) validateDiff(ctx *sql.Context, diff tree.ThreeWayDiff) (
 		return
 	}
 
-	// A modified row leaves its previous entries in the unique indexes, which no later row may collide with, e.g. when
-	// the row moves out of a partial index and another row then takes its place.
+	// A modified or deleted row leaves its previous entries in the unique indexes, which no later row may collide with,
+	// and may resolve violations previously recorded against those entries.
 	if prevValue != nil {
 		for _, idx := range uv.indexes {
 			err = idx.removeRow(ctx, diff.Key, prevValue)
@@ -1151,23 +1168,17 @@ func (uv uniqValidator) validateDiff(ctx *sql.Context, diff tree.ThreeWayDiff) (
 				return 0, err
 			}
 		}
-	}
-
-	// For a row deletion... we need to remove any unique constraint violations that were previously recorded for
-	// this row.
-	if diff.Op == tree.DiffOpRightDelete {
-		// First update the unique indexes to remove this row.
-		for _, idx := range uv.indexes {
-			err := idx.removeRow(ctx, diff.Key, value)
+		if uv.tm.recordViolations {
+			cleared, err := uv.clearArtifact(ctx, diff.Key, prevValue)
 			if err != nil {
 				return violations, err
 			}
+			violations += cleared
 		}
+	}
 
-		// Then clear any unique constraint violation artifacts for this row. If there is only one unique constraint
-		// violation artifact left, it will also be cleared by this function (since unique constraint violations
-		// must always occur with at least two rows reported).
-		return uv.clearArtifact(ctx, diff.Key, diff.Base)
+	if isDelete {
+		return violations, nil
 	}
 
 	if uv.tm.recordViolations {
@@ -1177,27 +1188,25 @@ func (uv uniqValidator) validateDiff(ctx *sql.Context, diff tree.ThreeWayDiff) (
 				return uv.insertArtifact(ctx, k, v, idx.vInfo)
 			})
 			if err != nil {
-				break
-			}
-		}
-	}
-
-	// After detecting any unique constraint violations, we need to update our indexes with the updated row
-	if diff.Op != tree.DiffOpRightDelete {
-		for _, idx := range uv.indexes {
-			err := idx.insertRow(ctx, diff.Key, value)
-			if err != nil {
-				return violations, err
-			}
-
-			err = idx.clustered.Put(ctx, diff.Key, value)
-			if err != nil {
 				return violations, err
 			}
 		}
 	}
 
-	return violations, err
+	// After detecting any unique constraint violations, we need to update our indexes with the updated row.
+	for _, idx := range uv.indexes {
+		err := idx.insertRow(ctx, diff.Key, value)
+		if err != nil {
+			return violations, err
+		}
+
+		err = idx.clustered.Put(ctx, diff.Key, value)
+		if err != nil {
+			return violations, err
+		}
+	}
+
+	return violations, nil
 }
 
 // rightValue returns the right side's row |key|, |value| mapped to the merged schema. Rows that violate NOT NULL
