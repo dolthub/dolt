@@ -17,10 +17,14 @@ package diff
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/types"
+	"github.com/dolthub/vitess/go/sqltypes"
+	"github.com/dolthub/vitess/go/vt/proto/query"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dolthub/dolt/go/store/hash"
@@ -138,4 +142,111 @@ func TestValuesEqual(t *testing.T) {
 		require.True(t, equal)
 		require.Equal(t, 2, store.reads)
 	})
+}
+
+func TestValuesEqualOutOfBandNonStringText(t *testing.T) {
+	// https://github.com/dolthub/doltgresql/issues/4227
+	ctx := sql.NewEmptyContext()
+	from := newOutOfBandArray(t, "1,2,3")
+
+	equal, err := ValuesEqual(ctx, dgArrayType{}, from, newOutOfBandArray(t, "1,2,3"))
+	require.NoError(t, err)
+	require.True(t, equal)
+
+	equal, err = ValuesEqual(ctx, dgArrayType{}, from, newOutOfBandArray(t, "7,2,3"))
+	require.NoError(t, err)
+	require.False(t, equal)
+}
+
+// dgArrayType mimics a Doltgres array type, which reports itself as TEXT and holds []interface{} values.
+type dgArrayType struct {
+	sql.ExtendedType
+}
+
+var _ val.TupleTypeHandler = dgArrayType{}
+
+func (dgArrayType) Type() query.Type {
+	return sqltypes.Text
+}
+
+func (dgArrayType) String() string {
+	return "array"
+}
+
+func (dgArrayType) SerializationCompatible(other val.TupleTypeHandler) bool {
+	return false
+}
+
+func (dgArrayType) ConvertSerialized(_ context.Context, _ val.TupleTypeHandler, _ []byte) ([]byte, error) {
+	return nil, fmt.Errorf("unsupported")
+}
+
+func (dgArrayType) MaxSerializedWidth() sql.ExtendedTypeSerializedWidth {
+	return sql.ExtendedTypeSerializedWidth_Unbounded
+}
+
+func (dgArrayType) DeserializeValue(_ context.Context, b []byte) (any, error) {
+	var elements []interface{}
+	for _, s := range strings.Split(string(b), ",") {
+		elements = append(elements, s)
+	}
+	return elements, nil
+}
+
+func (dgArrayType) format(ctx context.Context, v any) (string, error) {
+	v, err := sql.UnwrapAny(ctx, v)
+	if err != nil {
+		return "", err
+	}
+	elements, ok := v.([]interface{})
+	if !ok {
+		return "", fmt.Errorf("unexpected array value %T", v)
+	}
+	strs := make([]string, len(elements))
+	for i, e := range elements {
+		strs[i] = e.(string)
+	}
+	return "{" + strings.Join(strs, ",") + "}", nil
+}
+
+func (t dgArrayType) SQL(ctx *sql.Context, _ []byte, v any) (sqltypes.Value, error) {
+	s, err := t.format(ctx, v)
+	if err != nil {
+		return sqltypes.Value{}, err
+	}
+	return sqltypes.MakeTrusted(sqltypes.Text, []byte(s)), nil
+}
+
+func (t dgArrayType) Compare(ctx context.Context, a, b any) (int, error) {
+	aStr, err := t.format(ctx, a)
+	if err != nil {
+		return 0, err
+	}
+	bStr, err := t.format(ctx, b)
+	if err != nil {
+		return 0, err
+	}
+	return strings.Compare(aStr, bStr), nil
+}
+
+type arrayValueStore struct {
+	val.ValueStore
+	values map[hash.Hash][]byte
+}
+
+func (s *arrayValueStore) ReadBytes(_ context.Context, addr hash.Hash) ([]byte, error) {
+	return s.values[addr], nil
+}
+
+// newOutOfBandArray returns |elements| as the value an out-of-band dgArrayType column is read as.
+func newOutOfBandArray(t *testing.T, elements string) any {
+	ctx := context.Background()
+	data := []byte(elements)
+	addr := hash.Of(data)
+	store := &arrayValueStore{values: map[hash.Hash][]byte{addr: data}}
+	adaptive := val.NewOutOfBandAdaptiveValueWithAddr(uint64(len(data)), addr)
+	v, err := val.NewAdaptiveTypeHandler(store, dgArrayType{}).DeserializeValue(ctx, adaptive)
+	require.NoError(t, err)
+	require.IsType(t, &val.ExtendedValueWrapper{}, v)
+	return v
 }
