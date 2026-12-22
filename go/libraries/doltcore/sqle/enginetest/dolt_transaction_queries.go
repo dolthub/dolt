@@ -3566,6 +3566,7 @@ var DoltConstraintViolationTransactionTests = []queries.TransactionTest{
 		},
 	},
 	{
+		// https://github.com/dolthub/dolt/issues/13036
 		Name: "a transaction commit that is a three-way merge violates a check on a virtual generated column",
 		SetUpScript: []string{
 			"CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, c INT GENERATED ALWAYS AS (a + b) VIRTUAL, CONSTRAINT chk_small CHECK (c < 10));",

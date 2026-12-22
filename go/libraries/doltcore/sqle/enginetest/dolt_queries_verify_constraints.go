@@ -796,6 +796,7 @@ var DoltVerifyConstraintsTestScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		// https://github.com/dolthub/dolt/issues/13036
 		Name: "verify-constraints: check on a virtual generated column of a valid row",
 		SetUpScript: []string{
 			"create table t (id int primary key, a int not null, b int not null, c int generated always as (a + b) virtual, constraint chk_nn check (c is not null));",
@@ -814,6 +815,7 @@ var DoltVerifyConstraintsTestScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		// https://github.com/dolthub/dolt/issues/13036
 		Name: "verify-constraints: check on virtual generated columns that depend on each other",
 		SetUpScript: []string{
 			"create table t (id int primary key, a int not null, b int not null, c int generated always as (a + b) virtual, d int generated always as (a * 2) stored, e int generated always as (c + d) virtual, constraint chk_e check (e < 20));",
@@ -848,6 +850,7 @@ var DoltVerifyConstraintsTestScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		// https://github.com/dolthub/dolt/issues/13036
 		Name: "verify-constraints: merge violates a check on a virtual generated column",
 		SetUpScript: []string{
 			"create table t (id int primary key, a int not null, b int not null, c int generated always as (a + b) virtual, constraint chk_small check (c < 10));",
