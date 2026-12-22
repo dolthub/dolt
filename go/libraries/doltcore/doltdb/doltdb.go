@@ -1861,9 +1861,10 @@ func (ddb *DoltDB) deleteRef(ctx context.Context, dref ref.DoltRef, replicationS
 func failOnLastBranch(ctx context.Context, datasets prolly.AddressMap, targetID string) error {
 	prefix, target := []byte(ref.PrefixForType(ref.BranchRefType)), []byte(targetID)
 	hasOther := false
-	err := datasets.IterAllBytes(ctx, func(name []byte, _ hash.Hash) error {
-		hasOther = hasOther || (bytes.HasPrefix(name, prefix) && !bytes.Equal(name, target))
-		return nil
+	// Names are sorted, so the first one that isn't |target| is another branch unless there are none.
+	err := datasets.IterKeyRangeBytes(ctx, prefix, nil, func(name []byte, _ hash.Hash) (bool, error) {
+		hasOther = bytes.HasPrefix(name, prefix) && !bytes.Equal(name, target)
+		return !bytes.Equal(name, target), nil
 	})
 	if err != nil {
 		return err
