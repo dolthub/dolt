@@ -97,11 +97,7 @@ func StatForTableDelta(ctx context.Context, ch chan DiffStatProgress, td TableDe
 }
 
 func diffProllyTrees(ctx context.Context, ch chan DiffStatProgress, keyless bool, from, to durable.Index, fromSch, toSch schema.Schema) error {
-	vMapping, err := storedValueMapping(fromSch, toSch)
-	if err != nil {
-		return err
-	}
-
+	var err error
 	var f, t prolly.Map
 	if from != nil {
 		f, err = durable.ProllyMapFromIndex(from)
@@ -120,9 +116,15 @@ func diffProllyTrees(ctx context.Context, ch chan DiffStatProgress, keyless bool
 	_, tVD := t.Descriptors()
 
 	var rpr prollyReporter
+	var vMapping val.OrdinalMapping
 	if keyless {
 		rpr = reportKeylessChanges
 	} else {
+		vMapping, err = storedValueMapping(fromSch, toSch)
+		if err != nil {
+			return err
+		}
+
 		var fc uint64
 		if from != nil {
 			fc, err = from.Count()
@@ -164,7 +166,9 @@ func diffProllyTrees(ctx context.Context, ch chan DiffStatProgress, keyless bool
 
 // storedValueMapping maps the fields of |fromSch| value tuples to the fields of
 // |toSch| value tuples. Fields with no counterpart map to -1. Virtual columns
-// are not stored in tuples, so they have no entry in the mapping.
+// are not stored in tuples, so they have no entry in the mapping. Both schemas
+// must be keyed: keyless value tuples start with a cardinality field, which the
+// mapping does not account for.
 func storedValueMapping(fromSch, toSch schema.Schema) (val.OrdinalMapping, error) {
 	_, columnMapping, err := schema.MapSchemaBasedOnTagAndName(fromSch, toSch)
 	if err != nil {
