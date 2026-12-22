@@ -34,6 +34,8 @@ const CommitVerificationFailedPrefix = "commit verification failed:"
 
 var ErrCommitVerificationFailed = goerrors.NewKind(CommitVerificationFailedPrefix + " %s")
 
+var ErrCommitVerificationUnstagedChanges = goerrors.NewKind("cannot run commit verification with unstaged changes; commit or stash them first, or use --skip-verification")
+
 // CommitStagedProps contains the parameters for a staged commit operation.
 type CommitStagedProps struct {
 	Message          string
@@ -162,7 +164,17 @@ func GetCommitStaged(
 				return nil, NewTblSchemaConflictError(schConflicts)
 			}
 		}
+	}
 
+	testGroups := getCommitRunTestGroups(ctx)
+	runVerification := !props.SkipVerification && len(testGroups) > 0
+	if runVerification {
+		if err := checkNoUnstagedChanges(ctx, roots); err != nil {
+			return nil, err
+		}
+	}
+
+	if !props.Force {
 		fkChecks, err := ctx.GetSessionVariable(ctx, "foreign_key_checks")
 		if err != nil {
 			return nil, err
@@ -176,13 +188,9 @@ func GetCommitStaged(
 		}
 	}
 
-	if !props.SkipVerification {
-		testGroups := getCommitRunTestGroups(ctx)
-		if len(testGroups) > 0 {
-			err := runCommitVerification(ctx, testGroups)
-			if err != nil {
-				return nil, err
-			}
+	if runVerification {
+		if err := runCommitVerification(ctx, testGroups); err != nil {
+			return nil, err
 		}
 	}
 
@@ -198,6 +206,32 @@ func GetCommitStaged(
 
 	pending.Force = props.Force
 	return pending, nil
+}
+
+// checkNoUnstagedChanges returns ErrCommitVerificationUnstagedChanges if |roots| has unstaged changes other than new
+// ignored tables. Verification tests read the working root, so it must hold what is being committed.
+func checkNoUnstagedChanges(ctx *sql.Context, roots doltdb.Roots) error {
+	stagedHash, err := roots.Staged.HashOf()
+	if err != nil {
+		return err
+	}
+	workingHash, err := roots.Working.HashOf()
+	if err != nil {
+		return err
+	}
+	if stagedHash == workingHash {
+		return nil
+	}
+
+	unstagedOnly := doltdb.Roots{Head: roots.Staged, Staged: roots.Staged, Working: roots.Working}
+	clean, err := diff.WorkingSetContainsOnlyIgnoredTables(ctx, unstagedOnly)
+	if err != nil {
+		return err
+	}
+	if !clean {
+		return ErrCommitVerificationUnstagedChanges.New()
+	}
+	return nil
 }
 
 // runCommitVerification runs the commit verification tests for the given test groups.

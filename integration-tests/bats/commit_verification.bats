@@ -468,3 +468,30 @@ SQL
     [ "$status" -eq 0 ]
     ! [[ "$output" =~ "rebase in progress" ]] || false
 }
+
+@test "commit_verification: revert refuses unstaged changes, then --skip-verification bypasses" {
+    dolt sql <<SQL
+CREATE TABLE notes (id INT PRIMARY KEY);
+INSERT INTO dolt_tests VALUES ('test_users_count', 'unit', 'SELECT COUNT(*) FROM users', 'expected_single_value', '>=', '1');
+CALL DOLT_COMMIT('-Am', 'Add notes and test');
+INSERT INTO users VALUES (2, 'Bob', 'bob@example.com');
+CALL DOLT_COMMIT('-am', 'Add Bob');
+SQL
+    dolt sql -q "SET @@PERSIST.dolt_commit_verification_groups = '*'"
+    dolt sql -q "INSERT INTO notes VALUES (1)"
+
+    run dolt revert HEAD
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "cannot run commit verification with unstaged changes" ]] || false
+
+    run dolt revert --skip-verification HEAD
+    [ "$status" -eq 0 ]
+
+    run dolt sql -r csv -q "SELECT count(*) FROM users"
+    [ "${lines[1]}" = "1" ]
+    run dolt log -n 1
+    [[ "$output" =~ 'Revert "Add Bob"' ]] || false
+
+    run dolt status
+    [[ "$output" =~ "notes" ]] || false
+}
