@@ -9784,7 +9784,7 @@ END`,
 			},
 			{
 				Query:    "CALL `mydb/other`.p1();",
-				Expected: []sql.Row{{30}},
+				Expected: []sql.Row{{20}},
 			},
 			{
 				Query:    "CALL p1() AS OF 'HEAD';",
@@ -9796,7 +9796,7 @@ END`,
 			},
 			{
 				Query:    "CALL `mydb/other`.p1() AS OF 'HEAD';",
-				Expected: []sql.Row{{30}},
+				Expected: []sql.Row{{20}},
 			},
 			{
 				Query:    "CALL p1() AS OF 'HEAD~1';",
@@ -9807,8 +9807,9 @@ END`,
 				Expected: []sql.Row{{200}},
 			},
 			{
-				Query:    "CALL `mydb/other`.p1() AS OF 'HEAD~1';",
-				Expected: []sql.Row{{20}},
+				// The procedure runs in mydb/other, so HEAD~1 is a commit of other's, from before test was created.
+				Query:       "CALL `mydb/other`.p1() AS OF 'HEAD~1';",
+				ExpectedErr: sql.ErrTableNotFound,
 			},
 		},
 	},
