@@ -382,6 +382,13 @@ func setBranchUpstream(ctx *sql.Context, dbName string, dbData env.DbData[*sql.C
 		}
 	}
 
+	if err := branch_control.CheckAccessForBranch(ctx, dbName, branchName, branch_control.Permissions_Write); err != nil {
+		return err
+	}
+	if err := dsess.CheckWritePrivilege(ctx); err != nil {
+		return err
+	}
+
 	if apr.NArg() > 2 {
 		return InvalidArgErr
 	}
