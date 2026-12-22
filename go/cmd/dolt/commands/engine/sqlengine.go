@@ -282,10 +282,15 @@ func NewSqlEngine(
 
 	configureBinlogPrimaryController(engine)
 
+	// The callback runs here with the current role, which the event scheduler created below starts from.
+	startAsStandby := false
 	config.ClusterController.SetIsStandbyCallback(func(isStandby bool) {
+		startAsStandby = isStandby
 		pro.SetIsStandby(isStandby)
 		// Standbys are read only, primaries respect the config.
 		engine.ReadOnly.Store(isStandby || config.IsReadOnly)
+		// A standby's events are replicated from the primary, which runs them.
+		engine.EventScheduler.SetSuspended(isStandby)
 	})
 
 	// Load in privileges from file, if it exists
@@ -393,7 +398,7 @@ func NewSqlEngine(
 	}
 
 	if engine.EventScheduler == nil {
-		err = configureEventScheduler(config, engine, engineVars, sqlEngine.ContextFactory, sessFactory, pro)
+		err = configureEventScheduler(config, engine, engineVars, sqlEngine.ContextFactory, sessFactory, pro, startAsStandby)
 		if err != nil {
 			return nil, err
 		}
@@ -639,8 +644,9 @@ func configureBinlogPrimaryController(engine *gms.Engine) *dblr.DoltBinlogPrimar
 }
 
 // configureEventScheduler configures the event scheduler with the |engine| for executing events, its variable bundle
-// |engineVars|, a |sessFactory| for creating sessions, and a DoltDatabaseProvider, |pro|.
-func configureEventScheduler(config *SqlEngineConfig, engine *gms.Engine, engineVars *sql.EngineVariables, ctxFactory sql.ContextFactory, sessFactory sessionFactory, pro *sqle.DoltDatabaseProvider) error {
+// |engineVars|, a |sessFactory| for creating sessions, and a DoltDatabaseProvider, |pro|. A cluster |standby| starts
+// with the event scheduler suspended.
+func configureEventScheduler(config *SqlEngineConfig, engine *gms.Engine, engineVars *sql.EngineVariables, ctxFactory sql.ContextFactory, sessFactory sessionFactory, pro *sqle.DoltDatabaseProvider, standby bool) error {
 	// getCtxFunc is used to create new session with a new context for event scheduler.
 	// The session's client is set to the event_scheduler superuser so that the event
 	// executor has access to all databases when privileges are enabled.
@@ -676,7 +682,13 @@ func configureEventScheduler(config *SqlEngineConfig, engine *gms.Engine, engine
 		}
 	}
 
-	err := engine.InitializeEventScheduler(getCtxFunc, config.EventSchedulerStatus, eventSchedulerPeriod)
+	// A cluster standby starts with the scheduler suspended, so that it doesn't load or run events, until it becomes
+	// the primary.
+	var opts []eventscheduler.Option
+	if standby {
+		opts = append(opts, eventscheduler.WithSuspended())
+	}
+	err := engine.InitializeEventScheduler(getCtxFunc, config.EventSchedulerStatus, eventSchedulerPeriod, opts...)
 	if err != nil {
 		return err
 	}
