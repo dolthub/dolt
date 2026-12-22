@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/vitess/go/mysql"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/buffer"
 
@@ -105,4 +106,25 @@ func TestDynamicHookReadsItsRegistry(t *testing.T) {
 	require.NoError(t, a.System.AssignValues(ctxA, map[string]interface{}{dsess.ReplicateToRemote: "missing"}))
 	_, err = hook.Execute(context.Background(), datas.Dataset{}, nil)
 	require.Error(t, err)
+}
+
+func TestTransactionIsolationWarningHook(t *testing.T) {
+	vars := NewEngineVariables()
+	ctx := sql.NewContextWithVariables(context.Background(), vars)
+
+	// Setting an unsupported isolation level emits a warning.
+	require.NoError(t, ctx.SetSessionVariable(ctx, "transaction_isolation", "SERIALIZABLE"))
+	require.Len(t, ctx.Warnings(), 1)
+	require.Equal(t, mysql.ERNotSupportedYet, ctx.Warnings()[0].Code)
+	require.Contains(t, ctx.Warnings()[0].Message, "SERIALIZABLE")
+
+	// Setting REPEATABLE-READ emits no warning.
+	ctx.ClearWarnings()
+	require.NoError(t, ctx.SetSessionVariable(ctx, "transaction_isolation", "REPEATABLE-READ"))
+	require.Empty(t, ctx.Warnings())
+
+	// transaction_isolation must not be added by AddDoltSystemVariablesToRegistry so Doltgres keeps its own parameter.
+	for _, def := range newDoltSystemVariables() {
+		require.NotEqual(t, "transaction_isolation", def.GetName())
+	}
 }
