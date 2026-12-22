@@ -1007,6 +1007,62 @@ func setTimers(t *testing.T, ctx *sql.Context, jobI, gcI time.Duration) {
 	}
 }
 
+func TestStatsProcedureArgs(t *testing.T) {
+	threads := sql.NewBackgroundThreads()
+	defer threads.Shutdown()
+	ctx, sqlEng, sc := emptySetup(t, threads, true, true)
+
+	for _, tt := range []struct {
+		query  string
+		expErr string
+	}{
+		{"call dolt_stats_restart('x')", "dolt_stats_restart takes no arguments"},
+		{"call dolt_stats_stop('x')", "dolt_stats_stop takes no arguments"},
+		{"call dolt_stats_purge('x')", "dolt_stats_purge takes no arguments"},
+		{"call dolt_stats_wait('x')", "dolt_stats_wait takes no arguments"},
+		{"call dolt_stats_flush('x')", "dolt_stats_flush takes no arguments"},
+		{"call dolt_stats_once('x')", "dolt_stats_once takes no arguments"},
+		{"call dolt_stats_gc('x')", "dolt_stats_gc takes no arguments"},
+		{"call dolt_stats_info('--long')", "unknown argument '--long'"},
+		{"call dolt_stats_info('--short', '--short')", "at most one argument"},
+		{"call dolt_stats_timers()", "expected timer arguments"},
+		{"call dolt_stats_timers(1)", "expected timer arguments"},
+		{"call dolt_stats_timers(0, 1000000000)", "invalid job interval '0'"},
+		{"call dolt_stats_timers(-1, 1000000000)", "invalid job interval '-1'"},
+		{"call dolt_stats_timers('x', 1000000000)", "invalid job interval 'x'"},
+		{"call dolt_stats_timers(1, 0)", "invalid gc interval '0'"},
+		{"call dolt_stats_timers(1, -1)", "invalid gc interval '-1'"},
+		{"call dolt_stats_timers(1, 999999999)", "invalid gc interval '999999999'"},
+		{"call dolt_stats_timers(1, '9223372036854775808')", "invalid gc interval '9223372036854775808'"},
+	} {
+		t.Run(tt.query, func(t *testing.T) {
+			require.ErrorContains(t, executeQuery(ctx, sqlEng, tt.query), tt.expErr)
+		})
+	}
+
+	require.NoError(t, executeQuery(ctx, sqlEng, "call dolt_stats_info()"))
+	require.NoError(t, executeQuery(ctx, sqlEng, "call dolt_stats_info('-s')"))
+	require.NoError(t, executeQuery(ctx, sqlEng, "call dolt_stats_timers(1000000, 2000000000)"))
+	require.Equal(t, 2*time.Second, sc.gcInterval)
+}
+
+func TestZeroGcIntervalUsesDefault(t *testing.T) {
+	threads := sql.NewBackgroundThreads()
+	defer threads.Shutdown()
+	ctx, _, sc := emptySetup(t, threads, true, true)
+	_, orig, _ := ctx.SystemVariables().GetGlobal(dsess.DoltStatsGCInterval)
+	require.NoError(t, ctx.SystemVariables().SetGlobal(ctx, dsess.DoltStatsGCInterval, int64(0)))
+	t.Cleanup(func() {
+		ctx.SystemVariables().SetGlobal(ctx, dsess.DoltStatsGCInterval, orig)
+	})
+
+	require.NoError(t, sc.Restart(ctx))
+	require.Equal(t, defaultGcInterval, sc.gcInterval)
+	waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	require.NoError(t, sc.WaitForSync(waitCtx))
+}
+
 func TestStatsGcConcurrency(t *testing.T) {
 	threads := sql.NewBackgroundThreads()
 	defer threads.Shutdown()

@@ -206,10 +206,15 @@ func (sc *StatsController) gcIsSet() bool {
 	return sc.doGc
 }
 
-// SetTimers can only be called after Init
+// SetTimers can only be called after Init. A non-positive |gc|, which the system variable allows, falls back to
+// the default, since time.NewTicker panics on it.
 func (sc *StatsController) SetTimers(job, gc int64) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
+	if gc <= 0 {
+		sc.logger.Warnf("invalid stats gc interval %d, using default %s", gc, defaultGcInterval)
+		gc = int64(defaultGcInterval)
+	}
 	sc.rateLimiter.setInterval(time.Duration(max(1, job)))
 	sc.gcInterval = time.Duration(gc)
 }

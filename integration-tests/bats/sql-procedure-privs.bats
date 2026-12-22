@@ -77,6 +77,8 @@ mike_blocked_check() {
     mike_blocked_check "dolt_purge_dropped_databases()"
     mike_blocked_check "dolt_remote('add','origin1','Dolthub/museum-collections')"
     mike_blocked_check "dolt_undrop('foo')"
+    mike_blocked_check "dolt_stats_info()"
+    mike_blocked_check "dolt_stats_timers(1000000000, 1000000000)"
 
     # Verify non-admin procedures are executable, not an exhaustive list tho.
     dolt -u mike -p pwd sql -q "call dolt_branch('br1')"

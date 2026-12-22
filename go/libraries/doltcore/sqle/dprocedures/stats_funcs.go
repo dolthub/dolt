@@ -37,6 +37,17 @@ var statsFuncSchema = []*sql.Column{
 
 const OkResult = "Ok"
 
+// minStatsGcInterval is the shortest GC interval dolt_stats_timers accepts. A stats GC rewrites all of the
+// stats storage, so a shorter interval would do little else.
+const minStatsGcInterval = time.Second
+
+func expectNoArgs(name string, args []string) error {
+	if len(args) != 0 {
+		return fmt.Errorf("%s takes no arguments, found %d", name, len(args))
+	}
+	return nil
+}
+
 func statsFunc(fn func(ctx *sql.Context, args ...string) (interface{}, error)) func(ctx *sql.Context, args ...string) (sql.RowIter, error) {
 	return func(ctx *sql.Context, args ...string) (iter sql.RowIter, err error) {
 		defer func() {
@@ -115,7 +126,10 @@ type BranchStatsProvider interface {
 }
 
 // statsRestart cancels any ongoing update thread and starts a new worker
-func statsRestart(ctx *sql.Context, _ ...string) (interface{}, error) {
+func statsRestart(ctx *sql.Context, args ...string) (interface{}, error) {
+	if err := expectNoArgs("dolt_stats_restart", args); err != nil {
+		return nil, err
+	}
 	dSess := dsess.DSessFromSess(ctx.Session)
 	statsPro := dSess.StatsProvider()
 
@@ -131,13 +145,19 @@ func statsRestart(ctx *sql.Context, _ ...string) (interface{}, error) {
 
 // statsInfo returns a coordinator state summary
 func statsInfo(ctx *sql.Context, args ...string) (interface{}, error) {
+	if len(args) > 1 {
+		return nil, fmt.Errorf("dolt_stats_info takes at most one argument, found %d", len(args))
+	}
+	var short bool
+	if len(args) == 1 {
+		if args[0] != "-s" && args[0] != "--short" {
+			return nil, fmt.Errorf("dolt_stats_info: unknown argument '%s', expected '--short'", args[0])
+		}
+		short = true
+	}
 	dSess := dsess.DSessFromSess(ctx.Session)
 	pro := dSess.StatsProvider()
 	if afp, ok := pro.(ExtendedStatsProvider); ok {
-		var short bool
-		if len(args) > 0 && (args[0] == "-s" || args[0] == "--short") {
-			short = true
-		}
 		info, err := afp.Info(ctx)
 		if err != nil {
 			return nil, err
@@ -150,7 +170,10 @@ func statsInfo(ctx *sql.Context, args ...string) (interface{}, error) {
 // statsWait blocks until the stats worker executes two full loops
 // of instructions. The second loop will include the most recent
 // committed session as of this function's execution.
-func statsWait(ctx *sql.Context, _ ...string) (interface{}, error) {
+func statsWait(ctx *sql.Context, args ...string) (interface{}, error) {
+	if err := expectNoArgs("dolt_stats_wait", args); err != nil {
+		return nil, err
+	}
 	dSess := dsess.DSessFromSess(ctx.Session)
 	pro := dSess.StatsProvider()
 	if afp, ok := pro.(ExtendedStatsProvider); ok {
@@ -166,7 +189,10 @@ func statsWait(ctx *sql.Context, _ ...string) (interface{}, error) {
 // testing and grabbing statistics while in the shell. Servers
 // should use `dolt_stats_wait` to avoid contending with the
 // background thread.
-func statsOnce(ctx *sql.Context, _ ...string) (interface{}, error) {
+func statsOnce(ctx *sql.Context, args ...string) (interface{}, error) {
+	if err := expectNoArgs("dolt_stats_once", args); err != nil {
+		return nil, err
+	}
 	dSess := dsess.DSessFromSess(ctx.Session)
 	pro := dSess.StatsProvider()
 	if afp, ok := pro.(ExtendedStatsProvider); ok {
@@ -180,7 +206,10 @@ func statsOnce(ctx *sql.Context, _ ...string) (interface{}, error) {
 }
 
 // statsFlush waits for the next stats flush to storage.
-func statsFlush(ctx *sql.Context, _ ...string) (interface{}, error) {
+func statsFlush(ctx *sql.Context, args ...string) (interface{}, error) {
+	if err := expectNoArgs("dolt_stats_flush", args); err != nil {
+		return nil, err
+	}
 	dSess := dsess.DSessFromSess(ctx.Session)
 	pro := dSess.StatsProvider()
 	if afp, ok := pro.(ExtendedStatsProvider); ok {
@@ -194,7 +223,10 @@ func statsFlush(ctx *sql.Context, _ ...string) (interface{}, error) {
 
 // statsGc sets the |doGc| flag and waits until a worker
 // performs an update/GC.
-func statsGc(ctx *sql.Context, _ ...string) (interface{}, error) {
+func statsGc(ctx *sql.Context, args ...string) (interface{}, error) {
+	if err := expectNoArgs("dolt_stats_gc", args); err != nil {
+		return nil, err
+	}
 	dSess := dsess.DSessFromSess(ctx.Session)
 	pro := dSess.StatsProvider()
 	if afp, ok := pro.(ExtendedStatsProvider); ok {
@@ -208,7 +240,10 @@ func statsGc(ctx *sql.Context, _ ...string) (interface{}, error) {
 
 // statsStop flushes the job queue and leaves the stats provider
 // in a paused state.
-func statsStop(ctx *sql.Context, _ ...string) (interface{}, error) {
+func statsStop(ctx *sql.Context, args ...string) (interface{}, error) {
+	if err := expectNoArgs("dolt_stats_stop", args); err != nil {
+		return nil, err
+	}
 	dSess := dsess.DSessFromSess(ctx.Session)
 	statsPro := dSess.StatsProvider()
 
@@ -225,7 +260,10 @@ func statsStop(ctx *sql.Context, _ ...string) (interface{}, error) {
 // statsPurge flushes the job queue, deletes the current caches
 // and storage targets, re-initializes the tracked database
 // states, and returns with stats collection paused.
-func statsPurge(ctx *sql.Context, _ ...string) (interface{}, error) {
+func statsPurge(ctx *sql.Context, args ...string) (interface{}, error) {
+	if err := expectNoArgs("dolt_stats_purge", args); err != nil {
+		return nil, err
+	}
 	dSess := dsess.DSessFromSess(ctx.Session)
 	pro, ok := dSess.StatsProvider().(ExtendedStatsProvider)
 	if !ok {
@@ -250,12 +288,12 @@ func statsTimers(ctx *sql.Context, args ...string) (interface{}, error) {
 		return nil, fmt.Errorf("expected timer arguments (ns): (job, gc)")
 	}
 	job, err := strconv.ParseInt(args[0], 10, 64)
-	if err != nil {
-		return nil, fmt.Errorf("interval timer must be positive intergers")
+	if err != nil || job <= 0 {
+		return nil, fmt.Errorf("invalid job interval '%s': must be a positive integer number of nanoseconds", args[0])
 	}
 	gc, err := strconv.ParseInt(args[1], 10, 64)
-	if err != nil {
-		return nil, fmt.Errorf("interval timer must be positive intergers")
+	if err != nil || gc < int64(minStatsGcInterval) {
+		return nil, fmt.Errorf("invalid gc interval '%s': must be an integer number of nanoseconds, at least %d (%s)", args[1], int64(minStatsGcInterval), minStatsGcInterval)
 	}
 
 	if afp, ok := statsPro.(ExtendedStatsProvider); ok {
