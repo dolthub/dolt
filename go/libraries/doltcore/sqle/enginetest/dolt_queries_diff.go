@@ -4227,6 +4227,35 @@ var DiffSummaryTableFunctionScriptTests = []queries.ScriptTest{
 				Query:    "SELECT * FROM dolt_diff_summary('HEAD~1', 'HEAD', 't');",
 				Expected: []sql.Row{{"t", "t", "modified", false, true}},
 			},
+			{
+				Query:    "SELECT table_name, rows_unmodified, rows_added, rows_deleted, rows_modified FROM dolt_diff_stat('HEAD', 'HEAD~1', 't');",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "SELECT * FROM dolt_diff_summary('HEAD', 'HEAD~1', 't');",
+				Expected: []sql.Row{{"t", "t", "modified", false, true}},
+			},
+		},
+	},
+	{
+		Name: "comparing inline TEXT against out-of-band adaptive TEXT written during rekey succeeds",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT PRIMARY KEY, txt TEXT);",
+			"INSERT INTO t VALUES (1, REPEAT('x', 1500));",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"ALTER TABLE t ADD COLUMN b VARCHAR(700) NOT NULL DEFAULT 'a';",
+			"ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (b);",
+			"UPDATE t SET b = REPEAT('b', 700);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT table_name, rows_unmodified, rows_added, rows_deleted, rows_modified, cells_added, cells_deleted, cells_modified FROM dolt_diff_stat('HEAD', 'WORKING', 't');",
+				Expected: []sql.Row{{"t", 0, 0, 0, 1, 1, 0, 1}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_diff_summary('HEAD', 'WORKING', 't');",
+				Expected: []sql.Row{{"t", "t", "modified", true, true}},
+			},
 		},
 	},
 	{

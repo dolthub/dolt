@@ -66,28 +66,27 @@ type RekeyedIndexes struct {
 	FromSch, ToSch             schema.Schema
 	Unmatched                  UnmatchedFlags
 
-	closers []io.Closer
+	closer io.Closer
 }
 
 var _ io.Closer = RekeyedIndexes{}
 
 // Close releases temporary resources owned by any rekeyed indexes in |r|.
 func (r RekeyedIndexes) Close() error {
-	var errs []error
-	for _, c := range r.closers {
-		if c != nil {
-			errs = append(errs, c.Close())
-		}
+	if r.closer == nil {
+		return nil
 	}
-	return errors.Join(errs...)
+	return r.closer.Close()
 }
+
+var errDiffFound = errors.New("diff found")
 
 // Equal reports whether both sides of |r| contain identical row data.
 //
-// Any unmatched row makes the sides unequal. Otherwise it compares the root
-// hashes of [RekeyedIndexes.From] and [RekeyedIndexes.To], treating a nil
-// index as empty.
-func (r RekeyedIndexes) Equal() (bool, error) {
+// Any unmatched row makes the sides unequal. Otherwise it returns true on
+// equal root hashes, falling back to a logical diff when hashes differ so rows
+// whose adaptive encodings differ (inline vs out-of-band) still compare equal.
+func (r RekeyedIndexes) Equal(ctx context.Context) (bool, error) {
 	if r.FromUnmatched != nil || r.ToUnmatched != nil {
 		return false, nil
 	}
@@ -108,7 +107,31 @@ func (r RekeyedIndexes) Equal() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return fromHash.Equal(toHash), nil
+	if fromHash.Equal(toHash) {
+		return true, nil
+	}
+	return indexesLogicallyEqual(ctx, r.From, r.To)
+}
+
+func indexesLogicallyEqual(ctx context.Context, from, to durable.Index) (bool, error) {
+	fromMap, err := durable.ProllyMapFromIndex(from)
+	if err != nil {
+		return false, err
+	}
+	toMap, err := durable.ProllyMapFromIndex(to)
+	if err != nil {
+		return false, err
+	}
+	err = prolly.DiffMaps(ctx, fromMap, toMap, false, func(context.Context, tree.Diff) error {
+		return errDiffFound
+	})
+	if errors.Is(err, errDiffFound) {
+		return false, nil
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, err
+	}
+	return true, nil
 }
 
 // RekeyPrimaryIndexes aligns |from| and |to| onto a common primary key via
@@ -134,28 +157,47 @@ func RekeyPrimaryIndexes(ctx context.Context, from, to durable.Index, fromSch, t
 		return unmatchedPrimaryIndexes(from, to, fromSch, toSch)
 	}
 
-	res := RekeyedIndexes{From: from, To: to, FromSch: fromSch, ToSch: toSch}
+	fromMap, err := durable.ProllyMapFromIndex(from)
+	if err != nil {
+		return RekeyedIndexes{}, err
+	}
+	// Share one overlay across both sides so tuple comparators on either side
+	// can read out-of-band adaptive chunks written while rekeying the other.
+	overlay := tree.NewOverlayNodeStore(fromMap.NodeStore())
+	res := RekeyedIndexes{FromSch: fromSch, ToSch: toSch, closer: overlay}
 	if fromPlan.Target() != nil {
-		var closer io.Closer
-		if res.From, res.FromUnmatched, closer, err = rekeyMap(ctx, from, fromPlan); err != nil {
+		if res.From, res.FromUnmatched, err = rekeyMap(ctx, overlay, from, fromPlan); err != nil {
+			_ = overlay.Close()
 			return RekeyedIndexes{}, err
 		}
-		res.closers = append(res.closers, closer)
 		res.FromSch = fromPlan.Target()
+	} else if res.From, err = wrapIndexNodeStore(from, fromSch, overlay); err != nil {
+		_ = overlay.Close()
+		return RekeyedIndexes{}, err
 	}
 	if toPlan.Target() != nil {
-		var closer io.Closer
-		if res.To, res.ToUnmatched, closer, err = rekeyMap(ctx, to, toPlan); err != nil {
-			_ = res.Close()
+		if res.To, res.ToUnmatched, err = rekeyMap(ctx, overlay, to, toPlan); err != nil {
+			_ = overlay.Close()
 			return RekeyedIndexes{}, err
 		}
-		res.closers = append(res.closers, closer)
 		res.ToSch = toPlan.Target()
+	} else if res.To, err = wrapIndexNodeStore(to, toSch, overlay); err != nil {
+		_ = overlay.Close()
+		return RekeyedIndexes{}, err
 	}
 	if res.FromUnmatched != nil || res.ToUnmatched != nil {
 		res.Unmatched = UnmatchedKeyConflict
 	}
 	return res, nil
+}
+
+func wrapIndexNodeStore(idx durable.Index, sch schema.Schema, ns tree.NodeStore) (durable.Index, error) {
+	m, err := durable.ProllyMapFromIndex(idx)
+	if err != nil {
+		return nil, err
+	}
+	kd, vd := sch.GetMapDescriptors(ns)
+	return durable.IndexFromProllyMap(prolly.NewMap(m.Node(), ns, kd, vd)), nil
 }
 
 // unmatchedPrimaryIndexes returns |from| and |to| directly as unmatched sides
@@ -198,27 +240,21 @@ const (
 // Order-preserving plans stream directly into a prolly chunker in O(N). General
 // plans presort via [sort.NewTupleRowSorter] so the target tree is built in one
 // pass and colliding keys are filtered as adjacent sorted entries.
-func rekeyMap(ctx context.Context, idx durable.Index, plan schema.RekeyPlan) (rekeyedIdx, unmatchedIdx durable.Index, closer io.Closer, err error) {
+func rekeyMap(ctx context.Context, ns tree.NodeStore, idx durable.Index, plan schema.RekeyPlan) (rekeyedIdx, unmatchedIdx durable.Index, err error) {
 	srcMap, err := durable.ProllyMapFromIndex(idx)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
-	ns := tree.NewOverlayNodeStore(srcMap.NodeStore())
-	defer func() {
-		if err != nil {
-			_ = ns.Close()
-		}
-	}()
 	rrk, ok := durable.NewRowRekeyer(ns, plan)
 	if !ok {
-		return nil, nil, nil, fmt.Errorf("internal error: could not build row rekeyer for plan")
+		return nil, nil, fmt.Errorf("internal error: could not build row rekeyer for plan")
 	}
 	targetKD, targetVD := plan.Target().GetMapDescriptors(ns)
 	srcKD, srcVD := srcMap.Descriptors()
 
 	rekeyCh, err := tree.NewEmptyChunker(ctx, ns, message.NewProllyMapSerializer(targetKD, targetVD, ns.Pool()))
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
 	var unmatchedMut *prolly.MutableMap
@@ -252,60 +288,60 @@ func rekeyMap(ctx context.Context, idx durable.Index, plan schema.RekeyPlan) (re
 
 	iter, err := srcMap.IterAll(ctx)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	for i := 0; ; i++ {
 		if i%cancelCheckInterval == 0 && ctx.Err() != nil {
-			return nil, nil, nil, ctx.Err()
+			return nil, nil, ctx.Err()
 		}
 		srcKey, srcVal, err := iter.Next(ctx)
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 		targetKey, err := rrk.KeyTuple(ctx, srcKey, srcVal)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 		if targetKD.HasNulls(targetKey) {
 			if err = putUnmatched(srcKey, srcVal); err != nil {
-				return nil, nil, nil, err
+				return nil, nil, err
 			}
 			continue
 		}
 		targetVal, err := rrk.ValTuple(ctx, srcKey, srcVal)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 		if rowSorter == nil {
 			if err = rekeyCh.AddPair(ctx, tree.Item(targetKey), tree.Item(targetVal)); err != nil {
-				return nil, nil, nil, err
+				return nil, nil, err
 			}
 			continue
 		}
 		if err = rowSorter.Insert(ctx, []val.Tuple{targetKey, targetVal, append(val.Tuple(nil), srcKey...)}); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 		if sortErr != nil {
-			return nil, nil, nil, sortErr
+			return nil, nil, sortErr
 		}
 	}
 
 	if rowSorter != nil {
 		sorted, err := rowSorter.Flush(ctx)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 		if sortErr != nil {
-			return nil, nil, nil, sortErr
+			return nil, nil, sortErr
 		}
 		defer sorted.Close()
 
 		sortedIter, err := sorted.IterAll(ctx)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 		defer sortedIter.Close()
 
@@ -313,24 +349,24 @@ func rekeyMap(ctx context.Context, idx durable.Index, plan schema.RekeyPlan) (re
 			return srcMap.Get(ctx, srcKey, putUnmatched)
 		}
 		if err = drainSortedRekey(ctx, sortedIter, targetKD, rekeyCh, onCollision); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 	}
 
 	root, err := rekeyCh.Done(ctx)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	rekeyed := prolly.NewMap(root, ns, targetKD, targetVD)
 
 	if unmatchedMut != nil {
 		unmatched, err := unmatchedMut.Map(ctx)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 		unmatchedIdx = durable.IndexFromProllyMap(unmatched)
 	}
-	return durable.IndexFromProllyMap(rekeyed), unmatchedIdx, ns, nil
+	return durable.IndexFromProllyMap(rekeyed), unmatchedIdx, nil
 }
 
 // drainSortedRekey streams unique entries from |iter| into |rekeyCh| and routes

@@ -784,5 +784,62 @@ SQL
     [ "$status" -eq 0 ]
     [[ "$output" =~ "change pk type and update good" ]] || false
     [[ "$output" =~ "init" ]] || false
+    [[ "$output" =~ "good" ]] || false
+    ! [[ "$output" =~ "bad |" ]] || false
     [[ "$output" =~ "Warning (Code 1105): failed to compute diff stat for table bad: primary key set changed: column a is int on the from side and bigint on the to side, so rows cannot be paired across the change" ]] || false
+
+    dolt diff --stat HEAD~1 HEAD > out.txt 2> err.txt
+    run cat out.txt
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "good" ]] || false
+    ! [[ "$output" =~ "No data changes" ]] || false
+    [ "$(cat err.txt)" = "Warning (Code 1105): failed to compute diff stat for table bad: primary key set changed: column a is int on the from side and bigint on the to side, so rows cannot be paired across the change" ]
+}
+
+@test "primary-key-changes: diff --summary prints warnings for all specified tables" {
+    dolt sql <<SQL
+CREATE TABLE bad (a INT PRIMARY KEY, b INT NOT NULL);
+INSERT INTO bad VALUES (1, 10), (2, 10);
+CREATE TABLE good (a INT PRIMARY KEY, v INT);
+INSERT INTO good VALUES (1, 10);
+SQL
+    dolt commit -Am "init"
+    dolt sql <<SQL
+UPDATE bad SET b = 20 WHERE a = 2;
+ALTER TABLE bad DROP PRIMARY KEY, ADD PRIMARY KEY (b);
+INSERT INTO good VALUES (2, 20);
+SQL
+
+    dolt diff --summary bad good >/dev/null 2> err.txt
+    [ "$(cat err.txt)" = "Warning (Code 1105): primary key changed between commits STAGED and WORKING: rows with NULL or duplicate key values are reported as removed and added" ]
+
+    dolt diff --summary good bad >/dev/null 2> err.txt
+    [ "$(cat err.txt)" = "Warning (Code 1105): primary key changed between commits STAGED and WORKING: rows with NULL or duplicate key values are reported as removed and added" ]
+}
+
+@test "primary-key-changes: diff --schema -r sql emits view changes and diff -r sql preserves table order" {
+    dolt sql <<SQL
+CREATE TABLE a (id INT PRIMARY KEY);
+CREATE TABLE b (id INT PRIMARY KEY, FOREIGN KEY (id) REFERENCES a(id));
+CREATE VIEW v AS SELECT 1;
+SQL
+    dolt commit -Am "base"
+
+    dolt sql <<SQL
+ALTER TABLE a ADD COLUMN v INT;
+INSERT INTO a VALUES (1, 2);
+INSERT INTO b VALUES (1);
+CREATE OR REPLACE VIEW v AS SELECT 2;
+SQL
+
+    run dolt diff --schema -r sql
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "DROP VIEW \`v\`;" ]] || false
+    [[ "$output" =~ "CREATE OR REPLACE VIEW v AS SELECT 2;" ]] || false
+
+    run dolt diff -r sql
+    [ "$status" -eq 0 ]
+    a_line=$(echo "$output" | grep -n "INSERT INTO \`a\`" | cut -d: -f1)
+    b_line=$(echo "$output" | grep -n "INSERT INTO \`b\`" | cut -d: -f1)
+    [ "$a_line" -lt "$b_line" ]
 }

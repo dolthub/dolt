@@ -292,7 +292,7 @@ func (k *itemMem[T]) flush(f *os.File, cmp func(T, T) bool) (*itemFile[T], error
 			return nil, err
 		}
 	}
-	if err := kf.buf.Flush(); err != nil {
+	if err := kf.finish(); err != nil {
 		return nil, err
 	}
 	return kf, nil
@@ -332,8 +332,11 @@ func (k *itemMem[T]) sort(cmp func(T, T) bool) {
 	})
 }
 
+const itemFileWriteBufSize = 64 * 1024
+
 func newItemFile[T any](f *os.File, batchSize int, codec itemCodec[T]) *itemFile[T] {
-	return &itemFile[T]{f: f, buf: bufio.NewWriterSize(f, batchSize), batchSize: batchSize, codec: codec}
+	bufSize := min(batchSize, itemFileWriteBufSize)
+	return &itemFile[T]{f: f, buf: bufio.NewWriterSize(f, bufSize), batchSize: batchSize, codec: codec}
 }
 
 type itemFile[T any] struct {
@@ -341,6 +344,17 @@ type itemFile[T any] struct {
 	buf       *bufio.Writer
 	codec     itemCodec[T]
 	batchSize int
+}
+
+// finish flushes buffered writes and releases the write buffer so spilled
+// files retained until k-way merge do not pin memory.
+func (f *itemFile[T]) finish() error {
+	if f.buf == nil {
+		return nil
+	}
+	err := f.buf.Flush()
+	f.buf = nil
+	return err
 }
 
 func (f *itemFile[T]) IterAll(ctx context.Context) (Iter[T], error) {
@@ -356,9 +370,12 @@ func (f *itemFile[T]) IterAll(ctx context.Context) (Iter[T], error) {
 }
 
 func (f *itemFile[T]) Close() {
-	if f != nil && f.f != nil {
-		f.f.Close()
-		os.Remove(f.f.Name())
+	if f != nil {
+		f.buf = nil
+		if f.f != nil {
+			f.f.Close()
+			os.Remove(f.f.Name())
+		}
 	}
 }
 
@@ -518,7 +535,7 @@ func newItemMerger[T any](ctx context.Context, less func(T, T) bool, target *ite
 func (m *itemMerger[T]) run(ctx context.Context) error {
 	for {
 		if m.mq.Len() == 0 {
-			return m.out.buf.Flush()
+			return m.out.finish()
 		}
 		reader := heap.Pop(m.mq).(*mergeReader[T])
 		if err := m.out.append(reader.head); err != nil {

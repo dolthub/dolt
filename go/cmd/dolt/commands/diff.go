@@ -39,6 +39,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema/typecompatibility"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema/typeinfo"
+	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dtables"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/overrides"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/sqlfmt"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/sqlutil"
@@ -793,49 +794,20 @@ func printDiffSummary(ctx *sql.Context, diffSummaries []diff.TableDeltaSummary, 
 	return nil
 }
 
-func deltasBetweenRefs(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs, warnings *cli.WarningPrinter) ([]diff.TableDeltaSummary, map[string][]diffStatistics, error) {
-	schemaSummaries, err := getSchemaDiffSummariesBetweenRefs(queryist, sqlCtx, dArgs.fromRef, dArgs.toRef)
+func deltasBetweenRefs(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs, warnings *cli.WarningPrinter) ([]diff.TableDeltaSummary, error) {
+	includeDataChange := dArgs.diffParts&Summary != 0 || dArgs.filter.filters != nil
+	var summaryWarnings *cli.WarningPrinter
+	if dArgs.diffParts&Summary != 0 {
+		summaryWarnings = warnings
+	}
+	diffSummaries, err := diffSummariesBetweenRefs(queryist, sqlCtx, dArgs.fromRef, dArgs.toRef, dArgs.tableNames, includeDataChange, summaryWarnings)
 	if err != nil {
-		return nil, nil, err
-	}
-	if dArgs.diffParts == SchemaOnlyDiff {
-		return schemaSummaries, nil, nil
-	}
-	// Query dolt_diff_stat directly so dolt diff --stat avoids calling
-	// dolt_diff_summary first and rekeying primary-key changes twice.
-	if dArgs.diffParts == Stat && dArgs.filter.filters == nil {
-		var allStats []diffStatistics
-		for _, tbl := range uniqueDiffTables(dArgs.tableNames) {
-			stats, err := getTableDiffStats(queryist, sqlCtx, dArgs.fromRef, dArgs.toRef, tbl)
-			if err != nil {
-				return nil, nil, err
-			}
-			warnings.Print(sqlCtx)
-			allStats = append(allStats, stats...)
-		}
-		inSchema := schemaTableNameSet(schemaSummaries)
-		statCache := make(map[string][]diffStatistics, len(allStats))
-		deltas := make([]diff.TableDeltaSummary, 0, len(allStats)+len(schemaSummaries))
-		for _, s := range allStats {
-			statCache[s.TableName] = append(statCache[s.TableName], s)
-			if !inSchema.Contains(s.TableName) {
-				deltas = append(deltas, modifiedTableDelta(s.TableName))
-			}
-		}
-		return append(deltas, schemaSummaries...), statCache, nil
+		return nil, err
 	}
 
-	var diffSummaries []diff.TableDeltaSummary
-	if dArgs.canUseWorkingSetDiff() {
-		diffSummaries, err = workingSetDiffSummaries(queryist, sqlCtx, dArgs.toRef, schemaSummaries)
-	} else {
-		diffSummaries, err = diffSummariesBetweenRefs(queryist, sqlCtx, dArgs.fromRef, dArgs.toRef, dArgs.tableNames)
-	}
+	schemaSummaries, err := getSchemaDiffSummariesBetweenRefs(queryist, sqlCtx, dArgs.fromRef, dArgs.toRef)
 	if err != nil {
-		return nil, nil, err
-	}
-	if dArgs.diffParts&Summary != 0 {
-		warnings.Print(sqlCtx)
+		return nil, err
 	}
 
 	allSummaries := []diff.TableDeltaSummary{}
@@ -858,7 +830,7 @@ func deltasBetweenRefs(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffAr
 		}
 	}
 
-	return allSummaries, nil, nil
+	return allSummaries, nil
 }
 
 func getSchemaDiffSummariesBetweenRefs(queryist cli.Queryist, sqlCtx *sql.Context, fromRef, toRef string) ([]diff.TableDeltaSummary, error) {
@@ -930,10 +902,10 @@ func getSchemaDiffSummariesBetweenRefs(queryist cli.Queryist, sqlCtx *sql.Contex
 	return summaries, nil
 }
 
-func diffSummariesBetweenRefs(queryist cli.Queryist, sqlCtx *sql.Context, fromRef, toRef string, tableNames []string) ([]diff.TableDeltaSummary, error) {
+func diffSummariesBetweenRefs(queryist cli.Queryist, sqlCtx *sql.Context, fromRef, toRef string, tableNames []string, includeDataChange bool, warnings *cli.WarningPrinter) ([]diff.TableDeltaSummary, error) {
 	var dataDiffRows []sql.Row
 	for _, tbl := range uniqueDiffTables(tableNames) {
-		q, err := diffTableFuncQuery("dolt_diff_summary", fromRef, toRef, tbl)
+		q, err := diffSummaryQuery(fromRef, toRef, tbl, includeDataChange)
 		if err != nil {
 			return nil, fmt.Errorf("error: unable to interpolate query: %w", err)
 		}
@@ -941,6 +913,7 @@ func diffSummariesBetweenRefs(queryist cli.Queryist, sqlCtx *sql.Context, fromRe
 		if err != nil {
 			return nil, fmt.Errorf("error: unable to get diff summary from %s to %s: %w", fromRef, toRef, err)
 		}
+		warnings.Print(sqlCtx)
 		dataDiffRows = append(dataDiffRows, rows...)
 	}
 
@@ -957,13 +930,17 @@ func diffSummariesBetweenRefs(queryist cli.Queryist, sqlCtx *sql.Context, fromRe
 		seenPairs[pair] = struct{}{}
 		summary.DiffType = row[2].(string)
 		var err error
-		summary.DataChange, err = cli.QueryValueAsBool(row[3])
-		if err != nil {
-			return nil, fmt.Errorf("error: unable to parse data change value '%s': %w", row[3], err)
+		schemaCol := 3
+		if includeDataChange {
+			summary.DataChange, err = cli.QueryValueAsBool(row[3])
+			if err != nil {
+				return nil, fmt.Errorf("error: unable to parse data change value '%s': %w", row[3], err)
+			}
+			schemaCol = 4
 		}
-		summary.SchemaChange, err = cli.QueryValueAsBool(row[4])
+		summary.SchemaChange, err = cli.QueryValueAsBool(row[schemaCol])
 		if err != nil {
-			return nil, fmt.Errorf("error: unable to parse schema change value '%s': %w", row[4], err)
+			return nil, fmt.Errorf("error: unable to parse schema change value '%s': %w", row[schemaCol], err)
 		}
 
 		switch summary.DiffType {
@@ -987,7 +964,7 @@ func diffSummariesBetweenRefs(queryist cli.Queryist, sqlCtx *sql.Context, fromRe
 
 func diffUserTables(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs) errhand.VerboseError {
 	var warnings cli.WarningPrinter
-	deltas, statCache, err := deltasBetweenRefs(queryist, sqlCtx, dArgs, &warnings)
+	deltas, err := deltasBetweenRefs(queryist, sqlCtx, dArgs, &warnings)
 	if err != nil {
 		return errhand.BuildDError("error: unable to get diff summary").AddCause(err).Build()
 	}
@@ -1001,6 +978,21 @@ func diffUserTables(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs)
 
 	if dArgs.diffParts&Summary != 0 {
 		return printDiffSummary(sqlCtx, deltas, dArgs)
+	}
+
+	var statCache map[string][]diffStatistics
+	var failedStats *set.StrSet
+	if dArgs.diffParts&Stat != 0 && len(dArgs.tableNames) == 0 {
+		allStats, err := getTableDiffStats(queryist, sqlCtx, dArgs.fromRef, dArgs.toRef, "")
+		if err != nil {
+			return errhand.BuildDError("cannot retrieve diff stats between '%s' and '%s'", dArgs.fromRef, dArgs.toRef).AddCause(err).Build()
+		}
+		failedStats = failedDiffStatTables(sqlCtx.Session.Warnings())
+		warnings.Print(sqlCtx)
+		statCache = make(map[string][]diffStatistics, len(allStats))
+		for _, s := range allStats {
+			statCache[s.TableName] = append(statCache[s.TableName], s)
+		}
 	}
 
 	// Ignore patterns govern the staging of untracked tables and do not apply to committed history,
@@ -1065,6 +1057,11 @@ func diffUserTables(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs)
 				hasdiffErrors = true
 			}
 		} else {
+			if failedStats != nil && (failedStats.Contains(delta.TableName.Name) ||
+				failedStats.Contains(delta.ToTableName.Name) ||
+				failedStats.Contains(delta.FromTableName.Name)) {
+				continue
+			}
 			verr := diffUserTable(queryist, sqlCtx, delta, dArgs, dw, &warnings, statCache)
 			if verr != nil {
 				cli.PrintErrln(verr.Verbose())
@@ -1093,38 +1090,6 @@ func diffUserTables(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs)
 	return nil
 }
 
-// canUseWorkingSetDiff reports whether |dArgs| diffs STAGED..WORKING or
-// HEAD..STAGED without needing summary data-change flags or diff filters.
-func (dArgs *diffArgs) canUseWorkingSetDiff() bool {
-	if dArgs.diffParts&Summary != 0 || dArgs.filter.filters != nil {
-		return false
-	}
-	return (dArgs.fromRef == doltdb.Staged && dArgs.toRef == doltdb.Working) ||
-		(dArgs.fromRef == "HEAD" && dArgs.toRef == doltdb.Staged)
-}
-
-// workingSetDiffSummaries lists data-changed tables for STAGED..WORKING or
-// HEAD..STAGED via dolt_diff without rekeying across primary key changes.
-func workingSetDiffSummaries(queryist cli.Queryist, sqlCtx *sql.Context, commitHash string, schemaSummaries []diff.TableDeltaSummary) ([]diff.TableDeltaSummary, error) {
-	q, err := dbr.InterpolateForDialect("select table_name from dolt_diff where commit_hash = ?", []interface{}{commitHash}, dialect.MySQL)
-	if err != nil {
-		return nil, fmt.Errorf("error: unable to interpolate query: %w", err)
-	}
-	rows, err := cli.GetRowsForSql(queryist, sqlCtx, q)
-	if err != nil {
-		return nil, err
-	}
-	inSchema := schemaTableNameSet(schemaSummaries)
-	var deltas []diff.TableDeltaSummary
-	for _, row := range rows {
-		name := row[0].(string)
-		if !inSchema.Contains(name) {
-			deltas = append(deltas, modifiedTableDelta(name))
-		}
-	}
-	return deltas, nil
-}
-
 func uniqueDiffTables(tableNames []string) []string {
 	if len(tableNames) == 0 {
 		return []string{""}
@@ -1140,14 +1105,15 @@ func uniqueDiffTables(tableNames []string) []string {
 	return unique
 }
 
-func modifiedTableDelta(name string) diff.TableDeltaSummary {
-	tn := doltdb.TableName{Name: name}
-	return diff.TableDeltaSummary{
-		TableName:     tn,
-		FromTableName: tn,
-		ToTableName:   tn,
-		DiffType:      diff.DiffTypeModified,
+func diffSummaryQuery(fromRef, toRef, tableName string, includeDataChange bool) (string, error) {
+	cols := "from_table_name, to_table_name, diff_type, schema_change"
+	if includeDataChange {
+		cols = "from_table_name, to_table_name, diff_type, data_change, schema_change"
 	}
+	if tableName == "" {
+		return dbr.InterpolateForDialect("select "+cols+" from dolt_diff_summary(?, ?)", []interface{}{fromRef, toRef}, dialect.MySQL)
+	}
+	return dbr.InterpolateForDialect("select "+cols+" from dolt_diff_summary(?, ?, ?)", []interface{}{fromRef, toRef, tableName}, dialect.MySQL)
 }
 
 func diffTableFuncQuery(fn, fromRef, toRef, tableName string) (string, error) {
@@ -1157,12 +1123,25 @@ func diffTableFuncQuery(fn, fromRef, toRef, tableName string) (string, error) {
 	return dbr.InterpolateForDialect("select * from "+fn+"(?, ?, ?)", []interface{}{fromRef, toRef, tableName}, dialect.MySQL)
 }
 
-func schemaTableNameSet(schemaSummaries []diff.TableDeltaSummary) *set.StrSet {
-	inSchema := set.NewEmptyStrSet()
-	for _, s := range schemaSummaries {
-		inSchema.Add(s.TableName.Name, s.FromTableName.Name, s.ToTableName.Name)
+// failedDiffStatTables returns the names of tables skipped due to an
+// incompatible primary key change in |warnings|.
+func failedDiffStatTables(warnings []*sql.Warning) *set.StrSet {
+	const prefix = "failed to compute diff stat for table "
+	suffix := ": " + diff.ErrPrimaryKeySetChanged.Error()
+	failed := set.NewEmptyStrSet()
+	for _, w := range warnings {
+		if w.Code != dtables.PrimaryKeyChangeWarningCode {
+			continue
+		}
+		rest, ok := strings.CutPrefix(w.Message, prefix)
+		if !ok {
+			continue
+		}
+		if tbl, _, ok := strings.Cut(rest, suffix); ok && tbl != "" {
+			failed.Add(tbl)
+		}
 	}
-	return inSchema
+	return failed
 }
 
 func shouldPrintTableDelta(tablesToPrint *set.StrSet, toTableName, fromTableName string) bool {

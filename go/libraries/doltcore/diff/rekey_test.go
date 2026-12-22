@@ -75,7 +75,7 @@ func TestRekeyPrimaryIndexes(t *testing.T) {
 		res, err := RekeyPrimaryIndexes(ctx, durable.IndexFromProllyMap(fromMap), durable.IndexFromProllyMap(toMap), fromSch, toSch)
 		require.NoError(t, err)
 		defer res.Close()
-		equal, err := res.Equal()
+		equal, err := res.Equal(ctx)
 		require.NoError(t, err)
 		require.False(t, equal)
 		require.Equal(t, writesBefore, cs.Writes(), "rekeying must not write temporary chunks to the base ChunkStore")

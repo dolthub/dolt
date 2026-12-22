@@ -45,6 +45,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/cluster"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dprocedures"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
+	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dtablefunctions"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/kvexec"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/mysql_file_handler"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/statspro"
@@ -266,11 +267,17 @@ func NewSqlEngine(
 	}
 
 	// Create the engine
-	engine := gms.New(analyzer.NewBuilder(engineProvider).AddOverrides(config.EngineOverrides).Build(), &gms.Config{
-		IsReadOnly:      config.IsReadOnly,
-		IsServerLocked:  config.IsServerLocked,
-		EngineVariables: engineVars,
-	}).WithBackgroundThreads(bThreads)
+	engine := gms.New(
+		analyzer.NewBuilder(engineProvider).
+			AddOverrides(config.EngineOverrides).
+			AddPostValidationRule(-1, dtablefunctions.PruneDiffSummaryDataChange).
+			Build(),
+		&gms.Config{
+			IsReadOnly:      config.IsReadOnly,
+			IsServerLocked:  config.IsServerLocked,
+			EngineVariables: engineVars,
+		},
+	).WithBackgroundThreads(bThreads)
 	sqlEngine.engine = engine
 
 	configureBinlogPrimaryController(engine)

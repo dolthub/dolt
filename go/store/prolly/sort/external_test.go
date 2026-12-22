@@ -466,6 +466,38 @@ func TestFileE2E(t *testing.T) {
 		})
 	}
 
+	t.Run("releases write buffers after spilling files", func(t *testing.T) {
+		tmpProv := newProv(t)
+		defer tmpProv.Clean()
+
+		td := val.NewTupleDescriptor(val.Type{Enc: val.Int64Enc, Nullable: false})
+		keyCmp := func(l, r val.Tuple) bool {
+			cmp, err := td.Compare(ctx, l, r)
+			require.NoError(t, err)
+			return cmp < 0
+		}
+		s := NewTupleSorter(128, 16, keyCmp, tmpProv)
+		defer s.Close()
+
+		for _, k := range testTuples(ns, td, 64) {
+			require.NoError(t, s.Insert(ctx, k))
+		}
+		require.NotEmpty(t, s.files)
+		for _, level := range s.files {
+			for _, f := range level {
+				itemF, ok := f.(*itemFile[val.Tuple])
+				require.True(t, ok)
+				require.Nil(t, itemF.buf)
+			}
+		}
+
+		merged, err := s.Flush(ctx)
+		require.NoError(t, err)
+		defer merged.Close()
+		itemF, ok := merged.(*itemFile[val.Tuple])
+		require.True(t, ok)
+		require.Nil(t, itemF.buf)
+	})
 }
 
 func testTuples(ns tree.NodeStore, kd *val.TupleDesc, cnt int) []val.Tuple {
