@@ -17,6 +17,7 @@ package enginetest
 import (
 	"github.com/dolthub/go-mysql-server/enginetest/queries"
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/go-mysql-server/sql/plan"
 	"github.com/dolthub/go-mysql-server/sql/types"
 )
 
@@ -875,6 +876,34 @@ var DoltVerifyConstraintsTestScripts = []queries.ScriptTest{
 				Expected: []sql.Row{
 					{"check constraint", 1, 6, 6, 12, "{\"Name\": \"chk_small\", \"Expression\": \"(`c` < 10)\"}"},
 				},
+			},
+			{
+				Query:          "call dolt_commit('-am', 'merge b2');",
+				ExpectedErrStr: "error: the table(s) t have constraint violations",
+			},
+			{
+				Query:    "update t set b = 1 where id = 1;",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, Info: plan.UpdateInfo{Matched: 1, Updated: 1}}}},
+			},
+			{
+				Query:    "delete from dolt_constraint_violations_t;",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "call dolt_commit('-am', 'merge b2');",
+				Expected: []sql.Row{{doltCommit}},
+			},
+			{
+				Query:    "select * from t;",
+				Expected: []sql.Row{{1, 6, 1, 7}},
+			},
+			{
+				Query:    "call dolt_verify_constraints('--all');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "select * from dolt_constraint_violations;",
+				Expected: []sql.Row{},
 			},
 		},
 	},
