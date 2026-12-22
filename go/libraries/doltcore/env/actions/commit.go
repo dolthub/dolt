@@ -34,7 +34,7 @@ const CommitVerificationFailedPrefix = "commit verification failed:"
 
 var ErrCommitVerificationFailed = goerrors.NewKind(CommitVerificationFailedPrefix + " %s")
 
-var ErrCommitVerificationUnstagedChanges = goerrors.NewKind("cannot run commit verification with unstaged changes; stage them, or use --skip-verification")
+var ErrCommitVerificationUnstagedChanges = goerrors.NewKind("cannot run commit verification with unstaged changes; commit or stash them first, or use --skip-verification")
 
 // CommitStagedProps contains the parameters for a staged commit operation.
 type CommitStagedProps struct {
@@ -144,14 +144,6 @@ func GetCommitStaged(
 		}
 	}
 
-	testGroups := getCommitRunTestGroups(ctx)
-	runVerification := !props.SkipVerification && len(testGroups) > 0
-	if runVerification {
-		if err := checkNoUnstagedChanges(ctx, roots); err != nil {
-			return nil, err
-		}
-	}
-
 	if !props.Force {
 		inConflict, violatesConstraints, err := diff.TablesWithIntroducedConflictsAndViolations(ctx, roots.Head, roots.Working)
 		if err != nil {
@@ -172,7 +164,17 @@ func GetCommitStaged(
 				return nil, NewTblSchemaConflictError(schConflicts)
 			}
 		}
+	}
 
+	testGroups := getCommitRunTestGroups(ctx)
+	runVerification := !props.SkipVerification && len(testGroups) > 0
+	if runVerification {
+		if err := checkNoUnstagedChanges(ctx, roots); err != nil {
+			return nil, err
+		}
+	}
+
+	if !props.Force {
 		fkChecks, err := ctx.GetSessionVariable(ctx, "foreign_key_checks")
 		if err != nil {
 			return nil, err
