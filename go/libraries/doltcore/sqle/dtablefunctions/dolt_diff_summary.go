@@ -15,14 +15,17 @@
 package dtablefunctions
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"sort"
 	"strings"
 
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/go-mysql-server/sql/analyzer"
 	"github.com/dolthub/go-mysql-server/sql/expression"
 	"github.com/dolthub/go-mysql-server/sql/plan"
+	"github.com/dolthub/go-mysql-server/sql/transform"
 	"github.com/dolthub/go-mysql-server/sql/types"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
@@ -44,6 +47,80 @@ type DiffSummaryTableFunction struct {
 	dotCommitExpr  sql.Expression
 	tableNameExpr  sql.Expression
 	database       sql.Database
+	skipDataChange bool
+}
+
+const diffSummaryDataChangeColIdx = 3
+
+// PruneDiffSummaryDataChange lets [DiffSummaryTableFunction] skip computing
+// data_change when its parent projection and any intervening filters never
+// reference the data_change column.
+func PruneDiffSummaryDataChange(ctx *sql.Context, _ *analyzer.Analyzer, n sql.Node, _ *plan.Scope, _ analyzer.RuleSelector, _ *sql.QueryFlags) (sql.Node, transform.TreeIdentity, error) {
+	return transform.NodeWithOpaque(ctx, n, func(ctx *sql.Context, node sql.Node) (sql.Node, transform.TreeIdentity, error) {
+		proj, ok := node.(*plan.Project)
+		if !ok {
+			return node, transform.SameTree, nil
+		}
+		child, changed, err := pruneDiffSummaryChild(ctx, proj.Child, proj.Projections[:len(proj.Projections):len(proj.Projections)], diffSummaryTableSchema[diffSummaryDataChangeColIdx].Name)
+		if err != nil || !changed {
+			return node, transform.SameTree, err
+		}
+		ret, err := proj.WithChildren(ctx, child)
+		if err != nil {
+			return nil, transform.SameTree, err
+		}
+		return ret, transform.NewTree, nil
+	})
+}
+
+func pruneDiffSummaryChild(ctx *sql.Context, n sql.Node, exprs []sql.Expression, colName string) (sql.Node, bool, error) {
+	switch node := n.(type) {
+	case *plan.Filter:
+		child, changed, err := pruneDiffSummaryChild(ctx, node.Child, append(exprs, node.Expression), colName)
+		if err != nil || !changed {
+			return n, false, err
+		}
+		ret, err := node.WithChildren(ctx, child)
+		return ret, err == nil, err
+	case *plan.TableAlias:
+		if sch := node.Schema(ctx); len(sch) > diffSummaryDataChangeColIdx {
+			colName = sch[diffSummaryDataChangeColIdx].Name
+		}
+		child, changed, err := pruneDiffSummaryChild(ctx, node.Child, exprs, colName)
+		if err != nil || !changed {
+			return n, false, err
+		}
+		ret, err := node.WithChildren(ctx, child)
+		return ret, err == nil, err
+	case *DiffSummaryTableFunction:
+		if node.skipDataChange || exprsReferenceCol(ctx, exprs, colName) {
+			return n, false, nil
+		}
+		updated := *node
+		updated.skipDataChange = true
+		return &updated, true, nil
+	default:
+		return n, false, nil
+	}
+}
+
+func exprsReferenceCol(ctx *sql.Context, exprs []sql.Expression, colName string) bool {
+	for _, expr := range exprs {
+		found := transform.InspectExpr(ctx, expr, func(_ *sql.Context, e sql.Expression) bool {
+			switch e := e.(type) {
+			case *expression.Star, *plan.Subquery:
+				return true
+			case *expression.GetField:
+				return strings.EqualFold(e.Name(), colName)
+			default:
+				return false
+			}
+		})
+		if found {
+			return true
+		}
+	}
+	return false
 }
 
 var diffSummaryTableSchema = sql.Schema{
@@ -306,30 +383,11 @@ func (ds *DiffSummaryTableFunction) RowIter(ctx *sql.Context, row sql.Row) (sql.
 		if err != nil {
 			return nil, err
 		}
-		delta := findMatchingDelta(deltas, resolvedName)
-
-		ignore, err := ignorePatterns.ShouldIgnoreDelta(delta.IsAdd(), delta.IsDrop(), delta.ToName, delta.FromName)
-		if err != nil {
-			return nil, err
-		}
-		if ignore {
-			return NewDiffSummaryTableFunctionRowIter([]*diff.TableDeltaSummary{}), nil
-		}
-
-		summ, err := getSummaryForDelta(ctx, delta, sqledb, fromDetails, toDetails, true)
-		if err != nil {
-			return nil, err
-		}
-
-		summs := []*diff.TableDeltaSummary{}
-		if summ != nil {
-			summs = []*diff.TableDeltaSummary{summ}
-		}
-
-		return NewDiffSummaryTableFunctionRowIter(summs), nil
+		deltas = []diff.TableDelta{findMatchingDelta(deltas, resolvedName)}
 	}
 
 	var diffSummaries []*diff.TableDeltaSummary
+	var unmatched diff.UnmatchedFlags
 	for _, delta := range deltas {
 		ignore, err := ignorePatterns.ShouldIgnoreDelta(delta.IsAdd(), delta.IsDrop(), delta.ToName, delta.FromName)
 		if err != nil {
@@ -339,37 +397,28 @@ func (ds *DiffSummaryTableFunction) RowIter(ctx *sql.Context, row sql.Row) (sql.
 			continue
 		}
 
-		summ, err := getSummaryForDelta(ctx, delta, sqledb, fromDetails, toDetails, false)
+		summ, err := summaryForDelta(ctx, delta, ds.skipDataChange)
 		if err != nil {
 			return nil, err
 		}
 		if summ != nil {
 			diffSummaries = append(diffSummaries, summ)
+			unmatched |= summ.Unmatched
 		}
 	}
+	dtables.WarnUnmatchedRows(ctx, unmatched, fromDetails.refStr, toDetails.refStr)
 
 	return NewDiffSummaryTableFunctionRowIter(diffSummaries), nil
 }
 
-func getSummaryForDelta(ctx *sql.Context, delta diff.TableDelta, sqledb dsess.SqlDatabase, fromDetails, toDetails *refDetails, shouldErrorOnPKChange bool) (*diff.TableDeltaSummary, error) {
+// summaryForDelta returns the summary of |delta|, or nil when |delta| has no
+// observable change.
+func summaryForDelta(ctx *sql.Context, delta diff.TableDelta, skipDataChange bool) (*diff.TableDeltaSummary, error) {
 	if delta.FromTable == nil && delta.ToTable == nil && delta.FromRootObject == nil && delta.ToRootObject == nil {
 		if !strings.HasPrefix(delta.FromName.Name, diff.DBPrefix) && !strings.HasPrefix(delta.ToName.Name, diff.DBPrefix) {
 			return nil, nil
 		}
-		summ, err := delta.GetSummary(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return summ, nil
-	}
-
-	if schema.ComparePrimaryKeys(delta.FromSch, delta.ToSch) == schema.PrimaryKeysDiffer {
-		if shouldErrorOnPKChange {
-			return nil, fmt.Errorf("failed to compute diff summary for table %s: %w", delta.CurName(), diff.ErrPrimaryKeySetChanged)
-		}
-
-		ctx.Warn(dtables.PrimaryKeyChangeWarningCode, dtables.PrimaryKeyChangeWarning, fromDetails.hashStr, toDetails.hashStr)
-		return nil, nil
+		return delta.GetSummary(ctx)
 	}
 
 	// A table whose only change is column tags has no observable change.
@@ -382,11 +431,38 @@ func getSummaryForDelta(ctx *sql.Context, delta diff.TableDelta, sqledb dsess.Sq
 	}
 
 	summ, err := delta.GetSummary(ctx)
-	if err != nil {
-		return nil, err
+	if err == nil && !skipDataChange && delta.FromTable != nil && delta.ToTable != nil &&
+		schema.ComparePrimaryKeys(delta.FromSch, delta.ToSch) == schema.PrimaryKeysDiffer {
+		err = rekeySummaryDataChange(ctx, delta, summ)
 	}
-
+	if err != nil {
+		return nil, fmt.Errorf("failed to compute diff summary for table %s: %w", delta.CurName(), err)
+	}
 	return summ, nil
+}
+
+func rekeySummaryDataChange(ctx *sql.Context, delta diff.TableDelta, summ *diff.TableDeltaSummary) error {
+	fromRows, toRows, err := delta.GetRowData(ctx)
+	if err != nil {
+		return err
+	}
+	rekeyed, err := diff.RekeyPrimaryIndexes(ctx, fromRows, toRows, delta.FromSch, delta.ToSch)
+	if errors.Is(err, diff.ErrPrimaryKeySetChanged) {
+		ctx.Warn(dtables.PrimaryKeyChangeWarningCode, "table %s: %s", delta.CurName(), err.Error())
+		summ.DataChange = true
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer rekeyed.Close()
+	equal, err := rekeyed.Equal(ctx)
+	if err != nil {
+		return err
+	}
+	summ.DataChange = !equal
+	summ.Unmatched = rekeyed.Unmatched
+	return nil
 }
 
 // evaluateArguments returns fromCommitVal, toCommitVal, dotCommitVal, and tableName.

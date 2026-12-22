@@ -39,6 +39,8 @@ type ProllyRowConverter struct {
 	valProj          val.OrdinalMapping
 	pkTargetTypes    []sql.Type
 	nonPkTargetTypes []sql.Type
+	keyColNames      []string
+	valColNames      []string
 }
 
 func NewProllyRowConverter(ctx *sql.Context, inSch, outSch schema.Schema, warnFn rowconv.WarnFunction, ns tree.NodeStore) (ProllyRowConverter, error) {
@@ -48,14 +50,18 @@ func NewProllyRowConverter(ctx *sql.Context, inSch, outSch schema.Schema, warnFn
 	}
 
 	pkTargetTypes := make([]sql.Type, inSch.GetPKCols().Size())
-	nonPkTargetTypes := make([]sql.Type, inSch.GetNonPKCols().Size())
+	keyColNames := make([]string, inSch.GetPKCols().Size())
+	nonPkTargetTypes := make([]sql.Type, inSch.GetNonPKCols().StoredSize())
+	valColNames := make([]string, inSch.GetNonPKCols().StoredSize())
 
-	// Populate pkTargetTypes and nonPkTargetTypes with non-nil sql.Type if we need to do a type conversion
+	// Populate target types for columns needing conversion and capture input column names for warnings.
 	for i, j := range keyProj {
 		if j == -1 {
 			continue
 		}
-		inColType := inSch.GetPKCols().GetByIndex(i).TypeInfo.ToSqlType()
+		inCol := inSch.GetPKCols().GetByIndex(i)
+		keyColNames[i] = inCol.Name
+		inColType := inCol.TypeInfo.ToSqlType()
 		outColType := outSch.GetPKCols().GetByIndex(j).TypeInfo.ToSqlType()
 		if !inColType.Equals(outColType) {
 			pkTargetTypes[i] = outColType
@@ -69,14 +75,16 @@ func NewProllyRowConverter(ctx *sql.Context, inSch, outSch schema.Schema, warnFn
 		if j == -1 {
 			continue
 		}
-		inColType := inSch.GetNonPKCols().GetByIndex(i).TypeInfo.ToSqlType()
-		outColType := outSch.GetNonPKCols().GetByIndex(j).TypeInfo.ToSqlType()
+		inCol := inSch.GetNonPKCols().GetByStoredIndex(i)
+		valColNames[i] = inCol.Name
+		inColType := inCol.TypeInfo.ToSqlType()
+		outColType := outSch.GetNonPKCols().GetByStoredIndex(j).TypeInfo.ToSqlType()
 		if !inColType.Equals(outColType) {
 			nonPkTargetTypes[i] = outColType
 		}
 
 		// translate tuple offset to row placement
-		t := outSch.GetNonPKCols().GetByIndex(j).Tag
+		t := outSch.GetNonPKCols().GetByStoredIndex(j).Tag
 		valProj[i] = outSch.GetAllCols().TagToIdx[t]
 	}
 
@@ -84,6 +92,7 @@ func NewProllyRowConverter(ctx *sql.Context, inSch, outSch schema.Schema, warnFn
 		// Adjust for cardinality
 		valProj = append(val.OrdinalMapping{-1}, valProj...)
 		nonPkTargetTypes = append([]sql.Type{nil}, nonPkTargetTypes...)
+		valColNames = append([]string{""}, valColNames...)
 	}
 
 	kd, vd := inSch.GetMapDescriptors(ns)
@@ -96,6 +105,8 @@ func NewProllyRowConverter(ctx *sql.Context, inSch, outSch schema.Schema, warnFn
 		valDesc:          vd,
 		pkTargetTypes:    pkTargetTypes,
 		nonPkTargetTypes: nonPkTargetTypes,
+		keyColNames:      keyColNames,
+		valColNames:      valColNames,
 		warnFn:           warnFn,
 		ns:               ns,
 	}, nil
@@ -104,30 +115,21 @@ func NewProllyRowConverter(ctx *sql.Context, inSch, outSch schema.Schema, warnFn
 // PutConverted converts the |key| and |value| val.Tuple from |inSchema| to |outSchema|
 // and places the converted row in |dstRow|.
 func (c ProllyRowConverter) PutConverted(ctx context.Context, key, value val.Tuple, dstRow sql.Row) error {
-	err := c.putFields(ctx, key, c.keyProj, c.keyDesc, c.pkTargetTypes, dstRow, true)
+	err := c.putFields(ctx, key, c.keyProj, c.keyDesc, c.pkTargetTypes, c.keyColNames, dstRow)
 	if err != nil {
 		return err
 	}
 
-	return c.putFields(ctx, value, c.valProj, c.valDesc, c.nonPkTargetTypes, dstRow, false)
+	return c.putFields(ctx, value, c.valProj, c.valDesc, c.nonPkTargetTypes, c.valColNames, dstRow)
 }
 
-func (c ProllyRowConverter) putFields(ctx context.Context, tup val.Tuple, proj val.OrdinalMapping, desc *val.TupleDesc, targetTypes []sql.Type, dstRow sql.Row, isPk bool) error {
-	virtualOffset := 0
+func (c ProllyRowConverter) putFields(ctx context.Context, tup val.Tuple, proj val.OrdinalMapping, desc *val.TupleDesc, targetTypes []sql.Type, colNames []string, dstRow sql.Row) error {
 	for i, j := range proj {
 		if j == -1 {
-			nonPkCols := c.inSchema.GetNonPKCols()
-			if len(nonPkCols.GetColumns()) > i {
-				// Skip over virtual columns in non-pk cols as they are not stored
-				if !isPk && nonPkCols.GetByIndex(i).Virtual {
-					virtualOffset++
-				}
-			}
-
 			continue
 		}
 
-		f, err := tree.GetField(ctx, desc, i-virtualOffset, tup, c.ns)
+		f, err := tree.GetField(ctx, desc, i, tup, c.ns)
 		if err != nil {
 			return err
 		}
@@ -135,8 +137,7 @@ func (c ProllyRowConverter) putFields(ctx context.Context, tup val.Tuple, proj v
 			var inRange sql.ConvertInRange
 			dstRow[j], inRange, err = t.Convert(ctx, f)
 			if (sql.ErrInvalidValue.Is(err) || sql.ErrTruncatedIncorrect.Is(err)) && c.warnFn != nil {
-				col := c.inSchema.GetAllCols().GetByIndex(i)
-				c.warnFn(rowconv.DatatypeCoercionFailureWarningCode, rowconv.DatatypeCoercionFailureWarning, col.Name)
+				c.warnFn(rowconv.DatatypeCoercionFailureWarningCode, rowconv.DatatypeCoercionFailureWarning, colNames[i])
 				dstRow[j] = nil
 				err = nil
 			} else if inRange != sql.InRange && c.warnFn != nil {

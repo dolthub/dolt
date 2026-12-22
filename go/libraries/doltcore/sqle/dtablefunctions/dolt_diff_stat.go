@@ -18,7 +18,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"strings"
 
 	"github.com/dolthub/go-mysql-server/sql"
@@ -307,37 +306,42 @@ func (ds *DiffStatTableFunction) RowIter(ctx *sql.Context, row sql.Row) (sql.Row
 		if resolvedName.Schema == "" {
 			resolvedName.Schema = delta.ToName.Schema
 		}
-		diffStat, hasDiff, err := getDiffStatNodeFromDelta(ctx, delta, fromRefDetails.root, toRefDetails.root, resolvedName)
+		node, hasDiff, err := getDiffStatNodeFromDelta(ctx, delta, fromRefDetails.root, toRefDetails.root, resolvedName)
 		if err != nil {
 			return nil, err
 		}
 		if !hasDiff {
 			return NewDiffStatTableFunctionRowIter([]diffStatNode{}), nil
 		}
-		return NewDiffStatTableFunctionRowIter([]diffStatNode{diffStat}), nil
+		dtables.WarnUnmatchedRows(ctx, node.diffStat.Unmatched, fromRefDetails.refStr, toRefDetails.refStr)
+		return NewDiffStatTableFunctionRowIter([]diffStatNode{node}), nil
 	}
 
 	var diffStats []diffStatNode
+	var unmatched diff.UnmatchedFlags
 	for _, delta := range deltas {
+		if strings.HasPrefix(delta.FromName.Name, diff.DBPrefix) || strings.HasPrefix(delta.ToName.Name, diff.DBPrefix) {
+			continue
+		}
 		tblName := delta.ToName
 		if tblName.Name == "" {
 			tblName = delta.FromName
 		}
-		diffStat, hasDiff, err := getDiffStatNodeFromDelta(ctx, delta, fromRefDetails.root, toRefDetails.root, tblName)
+		node, hasDiff, err := getDiffStatNodeFromDelta(ctx, delta, fromRefDetails.root, toRefDetails.root, tblName)
 		if err != nil {
 			if errors.Is(err, diff.ErrPrimaryKeySetChanged) {
-				ctx.Warn(dtables.PrimaryKeyChangeWarningCode, "stat for table %s cannot be determined. Primary key set changed.", tblName)
-				// Report an empty diff for tables that have primary key set changes
-				diffStats = append(diffStats, diffStatNode{tblName: tblName})
+				ctx.Warn(dtables.PrimaryKeyChangeWarningCode, "%s", err.Error())
 				continue
 			}
 			return nil, err
 		}
 		if hasDiff {
-			diffStats = append(diffStats, diffStat)
+			diffStats = append(diffStats, node)
+			unmatched |= node.diffStat.Unmatched
 		}
 	}
 
+	dtables.WarnUnmatchedRows(ctx, unmatched, fromRefDetails.refStr, toRefDetails.refStr)
 	return NewDiffStatTableFunctionRowIter(diffStats), nil
 }
 
@@ -468,6 +472,7 @@ func getDiffStat(ctx *sql.Context, td diff.TableDelta) (diff.DiffStatProgress, b
 				acc.OldRowSize += p.OldRowSize
 				acc.NewCellSize += p.NewCellSize
 				acc.OldCellSize += p.OldCellSize
+				acc.Unmatched |= p.Unmatched
 				count++
 			case <-ctx2.Done():
 				return ctx2.Err()
@@ -479,10 +484,11 @@ func getDiffStat(ctx *sql.Context, td diff.TableDelta) (diff.DiffStatProgress, b
 		return diff.DiffStatProgress{}, false, false, err
 	}
 
-	keyless, err := td.IsKeyless(ctx)
+	fromSch, toSch, err := td.GetSchemas(ctx)
 	if err != nil {
-		return diff.DiffStatProgress{}, false, keyless, err
+		return diff.DiffStatProgress{}, false, false, err
 	}
+	keyless := schema.IsKeyless(fromSch) || schema.IsKeyless(toSch)
 
 	if (acc.Adds+acc.Removes+acc.Changes) == 0 && (acc.OldCellSize-acc.NewCellSize) == 0 {
 		return diff.DiffStatProgress{}, false, keyless, nil
@@ -564,7 +570,7 @@ func getRowFromDiffStat(tblName doltdb.TableName, dsp diff.DiffStatProgress, new
 		}
 	}
 
-	numCellInserts, numCellDeletes := GetCellsAddedAndDeleted(dsp, newColLen)
+	numCellInserts, numCellDeletes := CellDelta(dsp, oldColLen, newColLen)
 	rowsUnmodified := dsp.OldRowSize - dsp.Changes - dsp.Removes
 
 	return sql.Row{
@@ -583,28 +589,24 @@ func getRowFromDiffStat(tblName doltdb.TableName, dsp diff.DiffStatProgress, new
 	}
 }
 
-// GetCellsAddedAndDeleted calculates cells added and deleted given diff.DiffStatProgress and toCommit table
-// column length. We use rows added and deleted to calculate cells added and deleted, but it does not include
-// cells added and deleted from schema changes. Here we fill those in using total number of cells in each commit table.
-func GetCellsAddedAndDeleted(acc diff.DiffStatProgress, newColLen int) (uint64, uint64) {
-	var numCellInserts, numCellDeletes float64
-	rowToCellInserts := float64(acc.Adds) * float64(newColLen)
-	rowToCellDeletes := float64(acc.Removes) * float64(newColLen)
-	cellDiff := float64(acc.NewCellSize) - float64(acc.OldCellSize)
-	if cellDiff > 0 {
-		numCellInserts = cellDiff + rowToCellDeletes
-		numCellDeletes = rowToCellDeletes
-	} else if cellDiff < 0 {
-		numCellInserts = rowToCellInserts
-		numCellDeletes = math.Abs(cellDiff) + rowToCellInserts
-	} else {
-		if rowToCellInserts != rowToCellDeletes {
-			numCellDeletes = math.Max(rowToCellDeletes, rowToCellInserts)
-			numCellInserts = math.Max(rowToCellDeletes, rowToCellInserts)
-		} else {
-			numCellDeletes = rowToCellDeletes
-			numCellInserts = rowToCellInserts
-		}
+// CellDelta computes the total cells added and deleted from
+// [diff.DiffStatProgress] using the old and new column counts.
+//
+// Added rows contribute |newColLen| cells each and deleted rows contribute
+// |oldColLen| cells each, so row changes match their schema. Any residual
+// difference between |acc.OldCellSize| and |acc.NewCellSize| reflects columns
+// added or dropped across surviving rows.
+func CellDelta(acc diff.DiffStatProgress, oldColLen, newColLen int) (added, deleted uint64) {
+	rowToCellInserts := int64(acc.Adds) * int64(newColLen)
+	rowToCellDeletes := int64(acc.Removes) * int64(oldColLen)
+	cellDiff := int64(acc.NewCellSize) - int64(acc.OldCellSize)
+	schemaDiff := cellDiff - (rowToCellInserts - rowToCellDeletes)
+	numCellInserts := rowToCellInserts
+	numCellDeletes := rowToCellDeletes
+	if schemaDiff > 0 {
+		numCellInserts += schemaDiff
+	} else if schemaDiff < 0 {
+		numCellDeletes -= schemaDiff
 	}
 	return uint64(numCellInserts), uint64(numCellDeletes)
 }

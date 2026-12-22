@@ -83,6 +83,8 @@ type TableDeltaSummary struct {
 	FromTableName doltdb.TableName
 	ToTableName   doltdb.TableName
 	AlterStmts    []string
+	// Unmatched reports rows that could not be paired on a primary key change.
+	Unmatched UnmatchedFlags
 }
 
 // IsAdd returns true if the table was added between the fromRoot and toRoot.

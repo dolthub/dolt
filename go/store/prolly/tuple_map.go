@@ -153,24 +153,61 @@ func DiffMapsKeyRange(ctx context.Context, from, to Map, start, stop val.Tuple, 
 }
 
 func makeDiffCallBack(from, to Map, innerCb tree.DiffFn) tree.DiffFn {
-	if !from.valDesc.Equals(to.valDesc) {
-		return innerCb
+	if from.valDesc.Equals(to.valDesc) {
+		return func(ctx context.Context, diff tree.Diff) error {
+			// Skip diffs produced by non-canonical tuples. A canonical-tuple is a
+			// tuple where any null suffixes have been trimmed.
+			if diff.Type == tree.ModifiedDiff {
+				cmp, err := from.valDesc.Compare(ctx, val.Tuple(diff.From), val.Tuple(diff.To))
+				if err != nil {
+					return err
+				}
+				if cmp == 0 {
+					return nil
+				}
+			}
+			return innerCb(ctx, diff)
+		}
 	}
 
 	return func(ctx context.Context, diff tree.Diff) error {
-		// Skip diffs produced by non-canonical tuples. A canonical-tuple is a
-		// tuple where any null suffixes have been trimmed.
 		if diff.Type == tree.ModifiedDiff {
-			cmp, err := from.valDesc.Compare(ctx, val.Tuple(diff.From), val.Tuple(diff.To))
+			equal, err := tuplesLogicallyEqual(ctx, from.valDesc, to.valDesc, val.Tuple(diff.From), val.Tuple(diff.To))
 			if err != nil {
 				return err
 			}
-			if cmp == 0 {
+			if equal {
 				return nil
 			}
 		}
 		return innerCb(ctx, diff)
 	}
+}
+
+// tuplesLogicallyEqual reports whether |from| and |to| contain equal values
+// across the shared prefix of |fromDesc| and |toDesc| with no extra fields.
+func tuplesLogicallyEqual(ctx context.Context, fromDesc, toDesc *val.TupleDesc, from, to val.Tuple) (bool, error) {
+	if fromDesc == nil || toDesc == nil {
+		return false, nil
+	}
+	shared := min(fromDesc.Count(), toDesc.Count())
+	if from.Count() > shared || to.Count() > shared {
+		return false, nil
+	}
+	cmp := fromDesc.Comparator()
+	for i := range shared {
+		if fromDesc.Types[i].Enc != toDesc.Types[i].Enc {
+			return false, nil
+		}
+		c, err := cmp.CompareValues(ctx, i, fromDesc.GetField(i, from), toDesc.GetField(i, to), fromDesc.Types[i])
+		if err != nil {
+			return false, err
+		}
+		if c != 0 {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func MergeMaps(ctx context.Context, left, right, base Map, cb tree.CollisionFn) (Map, tree.MergeStats, error) {
