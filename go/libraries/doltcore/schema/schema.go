@@ -351,11 +351,13 @@ func ComparePrimaryKeys(fromSchema, toSchema Schema) PrimaryKeyComparisonType {
 // MapSchemaBasedOnTagAndName can be used to map column values from one schema
 // to another schema. A primary key column in |inSch| is mapped to |outSch| if
 // they share the same tag, or the same name and same type. A non-primary key
-// column in |inSch| is mapped to |outSch| purely based on the name. It returns
-// ordinal mappings that can be used to map key, value val.Tuple's of schema
-// |inSch| to |outSch|. The first ordinal map is for keys, and the second is
-// for values. If a column of |inSch| is missing in |outSch| then that column's
-// index in the ordinal map holds -1.
+// column in |inSch| is mapped to |outSch| purely based on the name. The first
+// ordinal map is for primary key columns, and the second is for non-primary key
+// columns. If a column of |inSch| is virtual, or is missing in |outSch|, then
+// that column's index in the ordinal map holds -1.
+//
+// The ordinals are column positions, which count virtual columns. They differ
+// from val.Tuple field positions when a schema has virtual columns.
 func MapSchemaBasedOnTagAndName(inSch, outSch Schema) (val.OrdinalMapping, val.OrdinalMapping, error) {
 	keyMapping := make([]int, inSch.GetPKCols().Size())
 
