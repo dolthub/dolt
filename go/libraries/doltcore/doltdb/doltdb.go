@@ -1814,14 +1814,17 @@ func (ddb *DoltDB) DeleteBranchAndWorkingSet(ctx context.Context, branch ref.Bra
 	if err != nil {
 		return err
 	}
-	ds, err := ddb.deletableDataset(ctx, branch)
+	ds, err := ddb.db.GetDataset(ctx, branch.String())
 	if err != nil {
 		return err
 	}
-	head, _ := ds.MaybeHeadAddr()
+	head, ok := ds.MaybeHeadAddr()
+	if !ok {
+		return ErrBranchNotFound
+	}
 	_, err = ddb.CommitHeadUpdates(ctx, []HeadUpdate{
 		HeadDeletion{Ref: wsRef},
-		HeadDeletion{Ref: branch, ExpectedHead: head},
+		HeadDeletion{Ref: branch, ExpectedHead: head, Preconditions: []datas.Precondition{failOnLastBranch}},
 	}, replicationStatus)
 	if errors.Is(err, datas.ErrHeadNotFound) {
 		return ErrBranchNotFound
@@ -1836,36 +1839,39 @@ func (ddb *DoltDB) DeleteBranch(ctx context.Context, branch ref.DoltRef, replica
 }
 
 func (ddb *DoltDB) deleteRef(ctx context.Context, dref ref.DoltRef, replicationStatus *ReplicationStatusController, wsPath string) error {
-	ds, err := ddb.deletableDataset(ctx, dref)
+	ds, err := ddb.db.GetDataset(ctx, dref.String())
 	if err != nil {
 		return err
 	}
 
-	_, err = ddb.db.withReplicationStatusController(replicationStatus).Delete(ctx, ds, wsPath)
+	if !ds.HasHead() {
+		return ErrBranchNotFound
+	}
+
+	var preconditions []datas.Precondition
+	if dref.GetType() == ref.BranchRefType {
+		preconditions = append(preconditions, failOnLastBranch)
+	}
+	_, err = ddb.db.withReplicationStatusController(replicationStatus).Delete(ctx, ds, wsPath, preconditions...)
 	return err
 }
 
-// deletableDataset returns the dataset of |dref|, or an error if it doesn't exist or is the last branch.
-func (ddb *DoltDB) deletableDataset(ctx context.Context, dref ref.DoltRef) (datas.Dataset, error) {
-	ds, err := ddb.db.GetDataset(ctx, dref.String())
+// failOnLastBranch is a datas.Precondition that rejects deleting a branch when there is no other, with
+// ErrCannotDeleteLastBranch.
+func failOnLastBranch(ctx context.Context, datasets prolly.AddressMap, targetID string) error {
+	prefix, target := []byte(ref.PrefixForType(ref.BranchRefType)), []byte(targetID)
+	hasOther := false
+	err := datasets.IterAllBytes(ctx, func(name []byte, _ hash.Hash) error {
+		hasOther = hasOther || (bytes.HasPrefix(name, prefix) && !bytes.Equal(name, target))
+		return nil
+	})
 	if err != nil {
-		return datas.Dataset{}, err
+		return err
 	}
-
-	if !ds.HasHead() {
-		return datas.Dataset{}, ErrBranchNotFound
+	if !hasOther {
+		return ErrCannotDeleteLastBranch
 	}
-
-	if dref.GetType() == ref.BranchRefType {
-		branches, err := ddb.GetBranches(ctx)
-		if err != nil {
-			return datas.Dataset{}, err
-		}
-		if len(branches) == 1 {
-			return datas.Dataset{}, ErrCannotDeleteLastBranch
-		}
-	}
-	return ds, nil
+	return nil
 }
 
 // DeleteAllRefs Very destructive, use with caution. Not only does this drop all data, Dolt assume there is always

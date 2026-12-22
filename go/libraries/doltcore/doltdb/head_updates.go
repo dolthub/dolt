@@ -97,10 +97,12 @@ type HeadDeletion struct {
 	// ExpectedHead, when nonzero, must be the head's current hash. When zero, the head is deleted whatever it is, and a
 	// head which doesn't exist is not an error.
 	ExpectedHead hash.Hash
+	// Preconditions see the heads as they are before any update of the batch.
+	Preconditions []datas.Precondition
 }
 
 var _ HeadUpdate = HeadDeletion{}
 
 func (d HeadDeletion) BuildDatasetUpdate(context.Context, *DoltDB) (datas.DatasetUpdate, error) {
-	return datas.DeleteUpdate{DS: d.Ref.String(), ExpectedHead: d.ExpectedHead}, nil
+	return datas.DeleteUpdate{DS: d.Ref.String(), ExpectedHead: d.ExpectedHead, Preconditions: d.Preconditions}, nil
 }

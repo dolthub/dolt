@@ -120,8 +120,8 @@ type Database interface {
 	// provided, then no changes to the working set will be made.
 	//
 	// If the update cannot be performed, e.g., because of a conflict,
-	// Delete returns an 'ErrMergeNeeded' error.
-	Delete(ctx context.Context, ds Dataset, workingSetPath string) (Dataset, error)
+	// Delete returns an 'ErrMergeNeeded' error. Every precondition must pass for the Dataset to be removed.
+	Delete(ctx context.Context, ds Dataset, workingSetPath string, preconditions ...Precondition) (Dataset, error)
 
 	// SetHead ignores any lineage constraints (e.g. the current head being
 	// an ancestor of the new Commit) and force-sets a mapping from

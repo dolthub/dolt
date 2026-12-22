@@ -34,6 +34,7 @@ import (
 
 	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/hash"
+	"github.com/dolthub/dolt/go/store/prolly"
 	"github.com/dolthub/dolt/go/store/types"
 )
 
@@ -644,6 +645,54 @@ func (suite *DatabaseSuite) TestCommitDatasetsRechecksPreconditionsOnRetry() {
 			}
 			suite.Equal(1, builds, "root retries must reuse the built value")
 			suite.Nil(store.beforeCommit, "the concurrent write must have run")
+		})
+	}
+}
+
+func (suite *DatabaseSuite) TestDeleteRechecksPreconditionsOnRetry() {
+	const target, other = "refs/heads/main", "refs/heads/other"
+	errOtherGone := errors.New("other is gone")
+	requireOther := func(ctx context.Context, datasets prolly.AddressMap, targetID string) error {
+		suite.Equal(target, targetID)
+		if ok, err := datasets.Has(ctx, other); err != nil || ok {
+			return err
+		}
+		return errOtherGone
+	}
+	for name, del := range map[string]func(context.Context, *database, Dataset) error{
+		"Delete": func(ctx context.Context, db *database, ds Dataset) error {
+			_, err := db.Delete(ctx, ds, "", requireOther)
+			return err
+		},
+		"CommitDatasets": func(ctx context.Context, db *database, ds Dataset) error {
+			_, err := db.CommitDatasets(ctx, []DatasetUpdate{DeleteUpdate{DS: ds.ID(), Preconditions: []Precondition{requireOther}}})
+			return err
+		},
+	} {
+		suite.Run(name, func() {
+			ctx := context.Background()
+			storage := &chunks.TestStorage{}
+			writer := NewDatabase(storage.NewViewWithDefaultFormat()).(*database)
+			defer writer.Close()
+			heads := make(map[string]Dataset)
+			for _, id := range []string{target, other} {
+				ds, err := writer.GetDataset(ctx, id)
+				suite.Require().NoError(err)
+				heads[id], err = CommitValue(ctx, writer, ds, types.String(id))
+				suite.Require().NoError(err)
+			}
+			store := &commitInterleavingStore{ChunkStore: storage.NewViewWithDefaultFormat()}
+			deleter := NewDatabase(store).(*database)
+			defer deleter.Close()
+			store.beforeCommit = func() {
+				_, err := writer.Delete(ctx, heads[other], "")
+				suite.Require().NoError(err)
+			}
+			suite.ErrorIs(del(ctx, deleter, heads[target]), errOtherGone)
+			suite.Nil(store.beforeCommit, "the concurrent delete must have run")
+			ds, err := deleter.GetDataset(ctx, target)
+			suite.Require().NoError(err)
+			suite.True(ds.HasHead())
 		})
 	}
 }

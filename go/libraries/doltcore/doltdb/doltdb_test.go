@@ -265,6 +265,56 @@ func TestDeleteBranchAndWorkingSet(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// interleavingDatabase calls |beforeDelete| once, right before deleting datasets.
+type interleavingDatabase struct {
+	datas.Database
+	beforeDelete func()
+}
+
+func (db *interleavingDatabase) interleave() {
+	if f := db.beforeDelete; f != nil {
+		db.beforeDelete = nil
+		f()
+	}
+}
+
+func (db *interleavingDatabase) CommitDatasets(ctx context.Context, updates []datas.DatasetUpdate) ([]datas.Dataset, error) {
+	db.interleave()
+	return db.Database.CommitDatasets(ctx, updates)
+}
+
+func (db *interleavingDatabase) Delete(ctx context.Context, ds datas.Dataset, workingSetPath string, preconditions ...datas.Precondition) (datas.Dataset, error) {
+	db.interleave()
+	return db.Database.Delete(ctx, ds, workingSetPath, preconditions...)
+}
+
+func TestConcurrentDeletesKeepLastBranch(t *testing.T) {
+	for name, deleteBranch := range map[string]func(*DoltDB, context.Context, ref.BranchRef) error{
+		"DeleteBranch": func(ddb *DoltDB, ctx context.Context, b ref.BranchRef) error {
+			return ddb.DeleteBranch(ctx, b, nil)
+		},
+		"DeleteBranchAndWorkingSet": func(ddb *DoltDB, ctx context.Context, b ref.BranchRef) error {
+			return ddb.DeleteBranchAndWorkingSet(ctx, b, nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ddb, ctx, commit := newMemDoltDBWithDefaultBranch(t, "main")
+			main, feature := ref.NewBranchRef("main"), ref.NewBranchRef("feature")
+			require.NoError(t, ddb.NewBranchAtCommit(ctx, feature, commit, nil))
+
+			db := &interleavingDatabase{Database: ddb.db.Database}
+			db.beforeDelete = func() {
+				require.NoError(t, deleteBranch(ddb, ctx, main))
+			}
+			ddb.db.Database = db
+			require.ErrorIs(t, deleteBranch(ddb, ctx, feature), ErrCannotDeleteLastBranch)
+			branches, err := ddb.GetBranches(ctx)
+			require.NoError(t, err)
+			require.Equal(t, []ref.DoltRef{feature}, branches)
+		})
+	}
+}
+
 type workingRootListener struct {
 	updated func(string, RootValue, RootValue)
 }

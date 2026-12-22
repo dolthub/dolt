@@ -44,6 +44,8 @@ type writtenDatasetUpdate struct {
 	// Delete removes the dataset instead of setting it to NewHead.
 	Delete        bool
 	Preconditions []datasetCommitPrecondition
+	// Checks run after every update's Preconditions, against the same dataset map.
+	Checks []Precondition
 }
 
 // datasetCommitPrecondition compares a dataset's current head with ExpectedHead.
@@ -111,6 +113,8 @@ type DeleteUpdate struct {
 	// dataset is already gone, and with ErrMergeNeeded if it has another head. When zero, the dataset is removed whatever
 	// its head is, and a dataset which doesn't exist is not an error.
 	ExpectedHead hash.Hash
+	// Preconditions see the datasets as they are before any update of the batch.
+	Preconditions []Precondition
 }
 
 var _ DatasetUpdate = DeleteUpdate{}
@@ -118,7 +122,7 @@ var _ DatasetUpdate = DeleteUpdate{}
 func (d DeleteUpdate) DatasetID() string { return d.DS }
 
 func (d DeleteUpdate) build(context.Context, valueBuilder) (writtenDatasetUpdate, error) {
-	written := writtenDatasetUpdate{Delete: true}
+	written := writtenDatasetUpdate{Delete: true, Checks: d.Preconditions}
 	if !d.ExpectedHead.IsEmpty() {
 		written.Preconditions = []datasetCommitPrecondition{
 			{
