@@ -1333,6 +1333,208 @@ var DoltScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "blame: merge commit is not credited with rows taken unchanged from a parent",
+		SetUpScript: []string{
+			"CREATE TABLE t (k INT PRIMARY KEY, x INT)",
+			"CREATE TABLE u (k INT PRIMARY KEY)",
+			"INSERT INTO t VALUES (1, 0), (2, 0)",
+			"CALL dolt_commit('-Am', 'base')",
+			"CALL dolt_branch('b')",
+			"INSERT INTO u VALUES (1)",
+			"CALL dolt_commit('-am', 'main writes u')",
+			"UPDATE t SET x = 2 WHERE k = 2",
+			"CALL dolt_commit('-am', 'main sets 2')",
+			"CALL dolt_checkout('b')",
+			"INSERT INTO t VALUES (3, 3)",
+			"CALL dolt_commit('-am', 'b adds 3')",
+			"CALL dolt_checkout('main')",
+			"CALL dolt_merge('b', '-m', 'merge b')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: "SELECT k, message FROM dolt_blame_t",
+				Expected: []sql.Row{
+					{1, "base"},
+					{2, "main sets 2"},
+					{3, "b adds 3"},
+				},
+			},
+			{
+				Query: "SELECT k, message FROM dolt_blame_t AS OF 'HEAD^'",
+				Expected: []sql.Row{
+					{1, "base"},
+					{2, "main sets 2"},
+				},
+			},
+		},
+	},
+	{
+		Name: "blame: merge commit is credited with rows that differ from every parent",
+		SetUpScript: []string{
+			"CREATE TABLE t (k INT PRIMARY KEY, x INT, y INT)",
+			"INSERT INTO t VALUES (1, 0, 0), (2, 0, 0)",
+			"CALL dolt_commit('-Am', 'base')",
+			"CALL dolt_branch('b')",
+			"UPDATE t SET x = 1 WHERE k = 1",
+			"CALL dolt_commit('-am', 'main sets x')",
+			"CALL dolt_checkout('b')",
+			"UPDATE t SET y = 1 WHERE k = 1",
+			"UPDATE t SET y = 2 WHERE k = 2",
+			"CALL dolt_commit('-am', 'b sets y')",
+			"CALL dolt_checkout('main')",
+			"CALL dolt_merge('b', '-m', 'merge b')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: "SELECT k, message FROM dolt_blame_t",
+				Expected: []sql.Row{
+					{1, "merge b"},
+					{2, "b sets y"},
+				},
+			},
+		},
+	},
+	{
+		Name: "blame: merge commit on another branch, read with AS OF",
+		SetUpScript: []string{
+			"CREATE TABLE t (k INT PRIMARY KEY, x INT)",
+			"INSERT INTO t VALUES (1, 0), (2, 0)",
+			"CALL dolt_commit('-Am', 'base')",
+			"CALL dolt_branch('b')",
+			"CALL dolt_checkout('-b', 'c')",
+			"UPDATE t SET x = 2 WHERE k = 2",
+			"CALL dolt_commit('-am', 'c sets 2')",
+			"CALL dolt_checkout('b')",
+			"INSERT INTO t VALUES (3, 3)",
+			"CALL dolt_commit('-am', 'b adds 3')",
+			"CALL dolt_checkout('c')",
+			"CALL dolt_merge('b', '-m', 'merge b into c')",
+			"CALL dolt_checkout('main')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: "SELECT k, message FROM dolt_blame_t AS OF 'c'",
+				Expected: []sql.Row{
+					{1, "base"},
+					{2, "c sets 2"},
+					{3, "b adds 3"},
+				},
+			},
+		},
+	},
+	{
+		Name: "blame: merge that resolves a conflict with one side's value credits that side",
+		SetUpScript: []string{
+			"CREATE TABLE t (k INT PRIMARY KEY, x INT)",
+			"INSERT INTO t VALUES (1, 0), (2, 0)",
+			"CALL dolt_commit('-Am', 'base')",
+			"CALL dolt_checkout('-b', 'b')",
+			"UPDATE t SET x = 7 WHERE k = 2",
+			"CALL dolt_commit('-am', 'b sets 2 to 7')",
+			"CALL dolt_checkout('main')",
+			"UPDATE t SET x = 9 WHERE k = 2",
+			"CALL dolt_commit('-am', 'main sets 2 to 9')",
+			"SET @@dolt_allow_commit_conflicts = 1",
+			"CALL dolt_merge('b')",
+			"CALL dolt_conflicts_resolve('--theirs', 't')",
+			"CALL dolt_commit('-am', 'merge b')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: "SELECT k, message FROM dolt_blame_t",
+				Expected: []sql.Row{
+					{1, "base"},
+					{2, "b sets 2 to 7"},
+				},
+			},
+		},
+	},
+	{
+		Name: "blame: row changed back to an earlier value credits the latest change",
+		SetUpScript: []string{
+			"CREATE TABLE t (k INT PRIMARY KEY, x INT)",
+			"INSERT INTO t VALUES (1, 0)",
+			"CALL dolt_commit('-Am', 'set 0')",
+			"UPDATE t SET x = 1",
+			"CALL dolt_commit('-am', 'set 1')",
+			"UPDATE t SET x = 0",
+			"CALL dolt_commit('-am', 'set 0 again')",
+			"UPDATE t SET x = 2",
+			"CALL dolt_commit('-am', 'set 2')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT k, message FROM dolt_blame_t",
+				Expected: []sql.Row{{1, "set 2"}},
+			},
+			{
+				Query:    "SELECT k, message FROM dolt_blame_t AS OF 'HEAD~1'",
+				Expected: []sql.Row{{1, "set 0 again"}},
+			},
+			{
+				Query:    "SELECT k, message FROM dolt_blame_t AS OF 'HEAD~2'",
+				Expected: []sql.Row{{1, "set 1"}},
+			},
+		},
+	},
+	{
+		Name: "blame: schema changes",
+		SetUpScript: []string{
+			"CREATE TABLE t (k INT PRIMARY KEY, x INT)",
+			"INSERT INTO t VALUES (1, 1), (2, 2)",
+			"CALL dolt_commit('-Am', 'base')",
+			"ALTER TABLE t ADD COLUMN y VARCHAR(10)",
+			"CALL dolt_commit('-am', 'add y')",
+			"UPDATE t SET y = 'two' WHERE k = 2",
+			"CALL dolt_commit('-am', 'set y on 2')",
+			"ALTER TABLE t DROP COLUMN x",
+			"CALL dolt_commit('-am', 'drop x')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				// Dropping a column changes every row's value.
+				Query: "SELECT k, message FROM dolt_blame_t",
+				Expected: []sql.Row{
+					{1, "drop x"},
+					{2, "drop x"},
+				},
+			},
+			{
+				Query: "SELECT k, message FROM dolt_blame_t AS OF 'HEAD~1'",
+				Expected: []sql.Row{
+					{1, "base"},
+					{2, "set y on 2"},
+				},
+			},
+			{
+				Query: "SELECT k, message FROM dolt_blame_t AS OF 'HEAD~2'",
+				Expected: []sql.Row{
+					{1, "base"},
+					{2, "base"},
+				},
+			},
+		},
+	},
+	{
+		Name: "blame: generated columns",
+		SetUpScript: []string{
+			"CREATE TABLE t (k INT PRIMARY KEY, x INT, vx INT AS (x + 1) VIRTUAL, sx INT AS (x * 2) STORED)",
+			"INSERT INTO t (k, x) VALUES (1, 1), (2, 2)",
+			"CALL dolt_commit('-Am', 'base')",
+			"UPDATE t SET x = 5 WHERE k = 2",
+			"CALL dolt_commit('-am', 'set 2')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: "SELECT k, message FROM dolt_blame_t",
+				Expected: []sql.Row{
+					{1, "base"},
+					{2, "set 2"},
+				},
+			},
+		},
+	},
+	{
 		Name: "dolt_docs panic",
 		SetUpScript: []string{
 			"INSERT INTO dolt_docs VALUES ('name','content1');",
