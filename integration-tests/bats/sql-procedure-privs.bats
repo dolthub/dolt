@@ -77,12 +77,13 @@ mike_blocked_check() {
     mike_blocked_check "dolt_purge_dropped_databases()"
     mike_blocked_check "dolt_remote('add','origin1','Dolthub/museum-collections')"
     mike_blocked_check "dolt_undrop('foo')"
-    mike_blocked_check "dolt_stats_info()"
+    mike_blocked_check "dolt_stats_gc()"
     mike_blocked_check "dolt_stats_timers(1000000000, 1000000000)"
 
     # Verify non-admin procedures are executable, not an exhaustive list tho.
     dolt -u mike -p pwd sql -q "call dolt_branch('br1')"
     dolt -u mike -p pwd sql -q "call dolt_checkout('br1')"
+    dolt -u mike -p pwd sql -q "call dolt_stats_info()"
 }
 
 @test "sql-procedure-privs: direct execute privs are let through" {

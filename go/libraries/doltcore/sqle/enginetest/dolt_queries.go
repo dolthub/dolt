@@ -2302,7 +2302,7 @@ func makeLargeInsert(sz int) string {
 // DoltUserPrivTests are tests for Dolt-specific functionality that includes privilege checking logic.
 var DoltUserPrivTests = []queries.UserPrivilegeTest{
 	{
-		Name: "dolt_stats procedures are AdminOnly",
+		Name: "dolt_stats procedures are AdminOnly, except info and wait",
 		SetUpScript: []string{
 			"CREATE USER tester@localhost;",
 			"GRANT EXECUTE ON *.* TO tester@localhost;",
@@ -2320,11 +2320,12 @@ var DoltUserPrivTests = []queries.UserPrivilegeTest{
 				Query:       "call dolt_stats_stop();",
 				ExpectedErr: sql.ErrPrivilegeCheckFailed,
 			},
+			// info and wait only need EXECUTE on the database. The argument errors show they got past the privilege check.
 			{
-				User:        "tester",
-				Host:        "localhost",
-				Query:       "call dolt_stats_info();",
-				ExpectedErr: sql.ErrPrivilegeCheckFailed,
+				User:           "tester",
+				Host:           "localhost",
+				Query:          "call dolt_stats_info('x');",
+				ExpectedErrStr: "dolt_stats_info: unknown argument 'x', expected '--short'",
 			},
 			{
 				User:        "tester",
@@ -2333,10 +2334,10 @@ var DoltUserPrivTests = []queries.UserPrivilegeTest{
 				ExpectedErr: sql.ErrPrivilegeCheckFailed,
 			},
 			{
-				User:        "tester",
-				Host:        "localhost",
-				Query:       "call dolt_stats_wait();",
-				ExpectedErr: sql.ErrPrivilegeCheckFailed,
+				User:           "tester",
+				Host:           "localhost",
+				Query:          "call dolt_stats_wait('x');",
+				ExpectedErrStr: "dolt_stats_wait takes no arguments, found 1",
 			},
 			{
 				User:        "tester",

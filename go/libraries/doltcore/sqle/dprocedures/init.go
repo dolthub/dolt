@@ -57,9 +57,9 @@ var DoltProcedures = []sql.ExternalStoredProcedureDetails{
 
 	{Name: "dolt_stats_restart", Schema: statsFuncSchema, Function: statsFunc(statsRestart), AdminOnly: true},
 	{Name: "dolt_stats_stop", Schema: statsFuncSchema, Function: statsFunc(statsStop), AdminOnly: true},
-	{Name: "dolt_stats_info", Schema: statsFuncSchema, Function: statsFunc(statsInfo), AdminOnly: true},
+	{Name: "dolt_stats_info", Schema: statsFuncSchema, Function: statsFunc(statsInfo)},
 	{Name: "dolt_stats_purge", Schema: statsFuncSchema, Function: statsFunc(statsPurge), AdminOnly: true},
-	{Name: "dolt_stats_wait", Schema: statsFuncSchema, Function: statsFunc(statsWait), AdminOnly: true},
+	{Name: "dolt_stats_wait", Schema: statsFuncSchema, Function: statsFunc(statsWait)},
 	{Name: "dolt_stats_flush", Schema: statsFuncSchema, Function: statsFunc(statsFlush), AdminOnly: true},
 	{Name: "dolt_stats_once", Schema: statsFuncSchema, Function: statsFunc(statsOnce), AdminOnly: true},
 	{Name: "dolt_stats_gc", Schema: statsFuncSchema, Function: statsFunc(statsGc), AdminOnly: true},
