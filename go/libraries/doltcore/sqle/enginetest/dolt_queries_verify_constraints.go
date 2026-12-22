@@ -945,6 +945,7 @@ var DoltVerifyConstraintsTestScripts = []queries.ScriptTest{
 				ExpectedErr: sql.ErrCheckConstraintViolated,
 			},
 			{
+				// Deleting the violation accepts the row without fixing it.
 				Query:    "delete from dolt_constraint_violations_t;",
 				Expected: []sql.Row{{types.NewOkResult(1)}},
 			},
