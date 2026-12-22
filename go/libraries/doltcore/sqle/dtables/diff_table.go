@@ -91,10 +91,10 @@ const PrimaryKeyChangeWarningCode = mysql.ERUnknownError
 //
 // The warnings name no table, so each covers every table of the diff.
 func WarnUnmatchedRows(ctx *sql.Context, unmatched diff.UnmatchedFlags, from, to string) {
-	if unmatched.Has(diff.UnmatchedKeyConflict) {
+	if unmatched&diff.UnmatchedKeyConflict != 0 {
 		ctx.Warn(PrimaryKeyChangeWarningCode, unmatchedRowsWarning, from, to)
 	}
-	if unmatched.Has(diff.UnmatchedDisjointKeys) {
+	if unmatched&diff.UnmatchedDisjointKeys != 0 {
 		ctx.Warn(PrimaryKeyChangeWarningCode, disjointKeysWarning, from, to)
 	}
 }

@@ -72,7 +72,7 @@ func StatForTableDelta(ctx context.Context, ch chan DiffStatProgress, td TableDe
 			return fmt.Errorf("failed to compute diff stat for table %s: %w", td.CurName(), err)
 		}
 		defer rekeyed.Close()
-		if rekeyed.Unmatched != UnmatchedNone {
+		if rekeyed.Unmatched != 0 {
 			if err := sendProgress(ctx, ch, DiffStatProgress{Unmatched: rekeyed.Unmatched}); err != nil {
 				return err
 			}
@@ -86,6 +86,12 @@ func StatForTableDelta(ctx context.Context, ch chan DiffStatProgress, td TableDe
 		fromRows, toRows, fromSch, toSch = rekeyed.From, rekeyed.To, rekeyed.FromSch, rekeyed.ToSch
 	}
 
+	if fromRows == nil {
+		return statUnmatched(ctx, ch, toRows, toSch, false)
+	}
+	if toRows == nil {
+		return statUnmatched(ctx, ch, fromRows, fromSch, true)
+	}
 	return statIndexes(ctx, ch, fromRows, toRows, fromSch, toSch)
 }
 

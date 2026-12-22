@@ -842,4 +842,10 @@ SQL
     a_line=$(echo "$output" | grep -n "INSERT INTO \`a\`" | cut -d: -f1)
     b_line=$(echo "$output" | grep -n "INSERT INTO \`b\`" | cut -d: -f1)
     [ "$a_line" -lt "$b_line" ]
+
+    run dolt diff -r sql b a
+    [ "$status" -eq 0 ]
+    a_line=$(echo "$output" | grep -n "INSERT INTO \`a\`" | cut -d: -f1)
+    b_line=$(echo "$output" | grep -n "INSERT INTO \`b\`" | cut -d: -f1)
+    [ "$a_line" -lt "$b_line" ]
 }

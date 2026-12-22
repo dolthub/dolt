@@ -106,9 +106,6 @@ func (cmd MergeCmd) Exec(ctx context.Context, commandStr string, args []string, 
 		cli.Println(msg)
 		return 1
 	}
-	if c, ok := queryist.Queryist.(cli.ShellServerQueryist); ok {
-		c.EnableGatherWarnings()
-	}
 
 	ok := validateDoltMergeArgs(apr, usage, cliCtx)
 	if ok != 0 {
@@ -485,7 +482,7 @@ func calculateMergeConflicts(queryist cli.Queryist, sqlCtx *sql.Context, mergeSt
 // calculateMergeStats calculates the table operations and row operations that occurred during the merge. Returns a map of
 // table name to MergeStats and a bool set to TRUE if all tables are unmodified.
 func calculateMergeStats(queryist cli.Queryist, sqlCtx *sql.Context, mergeStats map[string]*merge.MergeStats, fromRef, toRef string) (map[string]*merge.MergeStats, bool, error) {
-	diffSummaries, err := diffSummariesBetweenRefs(queryist, sqlCtx, fromRef, toRef, nil, false, nil)
+	diffSummaries, err := diffSummariesBetweenRefs(queryist, sqlCtx, fromRef, toRef, nil, nil)
 	if err != nil {
 		return nil, false, err
 	}

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -321,9 +322,6 @@ func (cmd DiffCmd) Exec(ctx context.Context, commandStr string, args []string, _
 	queryist, err := cliCtx.QueryEngine(ctx)
 	if err != nil {
 		return HandleVErrAndExitCode(errhand.VerboseErrorFromError(err), usage)
-	}
-	if c, ok := queryist.Queryist.(cli.ShellServerQueryist); ok {
-		c.EnableGatherWarnings()
 	}
 
 	updateSystemVar, err := cli.SetSystemVar(queryist.Queryist, queryist.Context, apr.Contains(cli.SystemFlag))
@@ -795,12 +793,11 @@ func printDiffSummary(ctx *sql.Context, diffSummaries []diff.TableDeltaSummary, 
 }
 
 func deltasBetweenRefs(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs, warnings *cli.WarningPrinter) ([]diff.TableDeltaSummary, error) {
-	includeDataChange := dArgs.diffParts&Summary != 0 || dArgs.filter.filters != nil
 	var summaryWarnings *cli.WarningPrinter
 	if dArgs.diffParts&Summary != 0 {
 		summaryWarnings = warnings
 	}
-	diffSummaries, err := diffSummariesBetweenRefs(queryist, sqlCtx, dArgs.fromRef, dArgs.toRef, dArgs.tableNames, includeDataChange, summaryWarnings)
+	diffSummaries, err := diffSummariesBetweenRefs(queryist, sqlCtx, dArgs.fromRef, dArgs.toRef, dArgs.tableNames, summaryWarnings)
 	if err != nil {
 		return nil, err
 	}
@@ -902,10 +899,18 @@ func getSchemaDiffSummariesBetweenRefs(queryist cli.Queryist, sqlCtx *sql.Contex
 	return summaries, nil
 }
 
-func diffSummariesBetweenRefs(queryist cli.Queryist, sqlCtx *sql.Context, fromRef, toRef string, tableNames []string, includeDataChange bool, warnings *cli.WarningPrinter) ([]diff.TableDeltaSummary, error) {
+func diffSummariesBetweenRefs(queryist cli.Queryist, sqlCtx *sql.Context, fromRef, toRef string, tableNames []string, warnings *cli.WarningPrinter) ([]diff.TableDeltaSummary, error) {
+	cols := "from_table_name, to_table_name, diff_type, false, schema_change"
+	if warnings != nil {
+		cols = "from_table_name, to_table_name, diff_type, data_change, schema_change"
+	}
+	tables := []string{""}
+	if len(tableNames) > 0 {
+		tables = slices.Compact(slices.Sorted(slices.Values(tableNames)))
+	}
 	var dataDiffRows []sql.Row
-	for _, tbl := range uniqueDiffTables(tableNames) {
-		q, err := diffSummaryQuery(fromRef, toRef, tbl, includeDataChange)
+	for _, tbl := range tables {
+		q, err := diffTableFuncQuery(cols, "dolt_diff_summary", fromRef, toRef, tbl)
 		if err != nil {
 			return nil, fmt.Errorf("error: unable to interpolate query: %w", err)
 		}
@@ -930,17 +935,13 @@ func diffSummariesBetweenRefs(queryist cli.Queryist, sqlCtx *sql.Context, fromRe
 		seenPairs[pair] = struct{}{}
 		summary.DiffType = row[2].(string)
 		var err error
-		schemaCol := 3
-		if includeDataChange {
-			summary.DataChange, err = cli.QueryValueAsBool(row[3])
-			if err != nil {
-				return nil, fmt.Errorf("error: unable to parse data change value '%s': %w", row[3], err)
-			}
-			schemaCol = 4
-		}
-		summary.SchemaChange, err = cli.QueryValueAsBool(row[schemaCol])
+		summary.DataChange, err = cli.QueryValueAsBool(row[3])
 		if err != nil {
-			return nil, fmt.Errorf("error: unable to parse schema change value '%s': %w", row[schemaCol], err)
+			return nil, fmt.Errorf("error: unable to parse data change value '%s': %w", row[3], err)
+		}
+		summary.SchemaChange, err = cli.QueryValueAsBool(row[4])
+		if err != nil {
+			return nil, fmt.Errorf("error: unable to parse schema change value '%s': %w", row[4], err)
 		}
 
 		switch summary.DiffType {
@@ -963,6 +964,9 @@ func diffSummariesBetweenRefs(queryist cli.Queryist, sqlCtx *sql.Context, fromRe
 }
 
 func diffUserTables(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs) errhand.VerboseError {
+	if c, ok := queryist.(cli.ShellServerQueryist); ok {
+		c.EnableGatherWarnings()
+	}
 	var warnings cli.WarningPrinter
 	deltas, err := deltasBetweenRefs(queryist, sqlCtx, dArgs, &warnings)
 	if err != nil {
@@ -1032,7 +1036,7 @@ func diffUserTables(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs)
 		// Apply table-level filtering based on diff type
 		if dArgs.filter != nil && dArgs.filter.filters != nil {
 			// For data-only changes (no schema/rename), always let them through for row-level filtering
-			isDataOnlyChange := !delta.SchemaChange && !delta.IsRename() && delta.DataChange
+			isDataOnlyChange := !delta.SchemaChange && !delta.IsRename()
 
 			if !isDataOnlyChange && !dArgs.filter.shouldInclude(delta.DiffType) {
 				continue // Skip this table
@@ -1057,9 +1061,7 @@ func diffUserTables(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs)
 				hasdiffErrors = true
 			}
 		} else {
-			if failedStats != nil && (failedStats.Contains(delta.TableName.Name) ||
-				failedStats.Contains(delta.ToTableName.Name) ||
-				failedStats.Contains(delta.FromTableName.Name)) {
+			if failedStats.Contains(delta.ToTableName.Name) {
 				continue
 			}
 			verr := diffUserTable(queryist, sqlCtx, delta, dArgs, dw, &warnings, statCache)
@@ -1090,37 +1092,11 @@ func diffUserTables(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs)
 	return nil
 }
 
-func uniqueDiffTables(tableNames []string) []string {
-	if len(tableNames) == 0 {
-		return []string{""}
-	}
-	seen := set.NewEmptyStrSet()
-	unique := make([]string, 0, len(tableNames))
-	for _, tbl := range tableNames {
-		if !seen.Contains(tbl) {
-			seen.Add(tbl)
-			unique = append(unique, tbl)
-		}
-	}
-	return unique
-}
-
-func diffSummaryQuery(fromRef, toRef, tableName string, includeDataChange bool) (string, error) {
-	cols := "from_table_name, to_table_name, diff_type, schema_change"
-	if includeDataChange {
-		cols = "from_table_name, to_table_name, diff_type, data_change, schema_change"
-	}
+func diffTableFuncQuery(cols, fn, fromRef, toRef, tableName string) (string, error) {
 	if tableName == "" {
-		return dbr.InterpolateForDialect("select "+cols+" from dolt_diff_summary(?, ?)", []interface{}{fromRef, toRef}, dialect.MySQL)
+		return dbr.InterpolateForDialect("select "+cols+" from "+fn+"(?, ?)", []interface{}{fromRef, toRef}, dialect.MySQL)
 	}
-	return dbr.InterpolateForDialect("select "+cols+" from dolt_diff_summary(?, ?, ?)", []interface{}{fromRef, toRef, tableName}, dialect.MySQL)
-}
-
-func diffTableFuncQuery(fn, fromRef, toRef, tableName string) (string, error) {
-	if tableName == "" {
-		return dbr.InterpolateForDialect("select * from "+fn+"(?, ?)", []interface{}{fromRef, toRef}, dialect.MySQL)
-	}
-	return dbr.InterpolateForDialect("select * from "+fn+"(?, ?, ?)", []interface{}{fromRef, toRef, tableName}, dialect.MySQL)
+	return dbr.InterpolateForDialect("select "+cols+" from "+fn+"(?, ?, ?)", []interface{}{fromRef, toRef, tableName}, dialect.MySQL)
 }
 
 // failedDiffStatTables returns the names of tables skipped due to an
@@ -1401,7 +1377,7 @@ func schemaFromCreateTableStmt(createTableStmt string) (schema.Schema, error) {
 }
 
 func getTableDiffStats(queryist cli.Queryist, sqlCtx *sql.Context, fromRef, toRef, tableName string) ([]diffStatistics, error) {
-	q, err := diffTableFuncQuery("dolt_diff_stat", fromRef, toRef, tableName)
+	q, err := diffTableFuncQuery("*", "dolt_diff_stat", fromRef, toRef, tableName)
 	if err != nil {
 		return nil, fmt.Errorf("error interpolating query: %w", err)
 	}

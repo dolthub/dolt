@@ -228,13 +228,13 @@ func (a *Sorter[T]) shouldCompact() (int, bool) {
 }
 
 // compact merges the first `a.fileMax` files in `a.files[level]` into a single sorted file which is added to `a.files[level+1]`
-func (a *Sorter[T]) compact(ctx context.Context, level int) error {
+func (a *Sorter[T]) compact(ctx context.Context, level int) (err error) {
 	newF, err := a.newFile()
 	if err != nil {
 		return err
 	}
 	outF := newItemFile(newF, a.batchSize, a.codec)
-	func() {
+	defer func() {
 		if err != nil {
 			outF.Close()
 		}
@@ -349,9 +349,6 @@ type itemFile[T any] struct {
 // finish flushes buffered writes and releases the write buffer so spilled
 // files retained until k-way merge do not pin memory.
 func (f *itemFile[T]) finish() error {
-	if f.buf == nil {
-		return nil
-	}
 	err := f.buf.Flush()
 	f.buf = nil
 	return err
@@ -370,12 +367,9 @@ func (f *itemFile[T]) IterAll(ctx context.Context) (Iter[T], error) {
 }
 
 func (f *itemFile[T]) Close() {
-	if f != nil {
-		f.buf = nil
-		if f.f != nil {
-			f.f.Close()
-			os.Remove(f.f.Name())
-		}
+	if f != nil && f.f != nil {
+		f.f.Close()
+		os.Remove(f.f.Name())
 	}
 }
 
@@ -558,19 +552,4 @@ func (m *itemMerger[T]) Close() {
 			f.iter.Close()
 		}
 	}
-}
-
-// Package-internal tuple helpers used by external_test.go.
-type keyIterable = Iterable[val.Tuple]
-
-func newKeyMem(size int) *itemMem[val.Tuple] {
-	return newItemMem(size, tupleCodec)
-}
-
-func newKeyFile(f *os.File, batchSize int) *itemFile[val.Tuple] {
-	return newItemFile(f, batchSize, tupleCodec)
-}
-
-func newFileMerger(ctx context.Context, keyCmp func(val.Tuple, val.Tuple) bool, target *itemFile[val.Tuple], files ...keyIterable) (*itemMerger[val.Tuple], error) {
-	return newItemMerger(ctx, keyCmp, target, files...)
 }

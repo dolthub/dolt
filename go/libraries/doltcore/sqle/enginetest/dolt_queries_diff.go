@@ -4259,6 +4259,40 @@ var DiffSummaryTableFunctionScriptTests = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "adaptive TEXT compares equal across primary key and nullability or trailing NULL column changes",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT PRIMARY KEY, b VARCHAR(700) NOT NULL, txt TEXT);",
+			"INSERT INTO t VALUES (1, REPEAT('b', 700), REPEAT('x', 1500));",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (b), MODIFY a INT NULL;",
+			"CALL DOLT_COMMIT('-am', 'pk and nullability');",
+			"ALTER TABLE t ADD COLUMN n INT;",
+			"CALL DOLT_COMMIT('-am', 'add nullable column');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT data_change, schema_change FROM dolt_diff_summary('HEAD~2', 'HEAD~1', 't');",
+				Expected: []sql.Row{{false, true}},
+			},
+			{
+				Query:    "SELECT data_change, schema_change FROM dolt_diff_summary('HEAD~1', 'HEAD~2', 't');",
+				Expected: []sql.Row{{false, true}},
+			},
+			{
+				Query:    "SELECT table_name, rows_modified FROM dolt_diff_stat('HEAD~2', 'HEAD~1', 't');",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "SELECT data_change, schema_change FROM dolt_diff_summary('HEAD~2', 'HEAD', 't');",
+				Expected: []sql.Row{{false, true}},
+			},
+			{
+				Query:    "SELECT data_change, schema_change FROM dolt_diff_summary('HEAD', 'HEAD~2', 't');",
+				Expected: []sql.Row{{false, true}},
+			},
+		},
+	},
+	{
 		Name: "case-insensitive collation collisions on the new primary key are reported as unmatched",
 		SetUpScript: []string{
 			"CREATE TABLE t (id INT PRIMARY KEY, s VARCHAR(10) COLLATE utf8mb4_0900_ai_ci NOT NULL);",

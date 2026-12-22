@@ -41,15 +41,7 @@ const (
 	UnmatchedKeyConflict UnmatchedFlags = 1 << iota
 	// UnmatchedDisjointKeys reports schemas that share no primary key column.
 	UnmatchedDisjointKeys
-
-	// UnmatchedNone reports that every row was matched cleanly.
-	UnmatchedNone UnmatchedFlags = 0
 )
-
-// Has reports whether |f| includes |flag|.
-func (f UnmatchedFlags) Has(flag UnmatchedFlags) bool {
-	return f&flag != 0
-}
 
 var diffRekeyOpts = schema.RekeyOptions{
 	MatchColumnNames:       true,
@@ -141,7 +133,7 @@ func indexesLogicallyEqual(ctx context.Context, from, to durable.Index) (bool, e
 // key layouts must be aligned before diffing. Callers should read matched rows
 // using [RekeyedIndexes.FromSch] and [RekeyedIndexes.ToSch], and unmatched
 // rows using the original schemas.
-func RekeyPrimaryIndexes(ctx context.Context, from, to durable.Index, fromSch, toSch schema.Schema) (RekeyedIndexes, error) {
+func RekeyPrimaryIndexes(ctx context.Context, from, to durable.Index, fromSch, toSch schema.Schema) (res RekeyedIndexes, err error) {
 	if schema.ComparePrimaryKeys(fromSch, toSch) != schema.PrimaryKeysDiffer {
 		return RekeyedIndexes{From: from, To: to, FromSch: fromSch, ToSch: toSch}, nil
 	}
@@ -164,25 +156,16 @@ func RekeyPrimaryIndexes(ctx context.Context, from, to durable.Index, fromSch, t
 	// Share one overlay across both sides so tuple comparators on either side
 	// can read out-of-band adaptive chunks written while rekeying the other.
 	overlay := tree.NewOverlayNodeStore(fromMap.NodeStore())
-	res := RekeyedIndexes{FromSch: fromSch, ToSch: toSch, closer: overlay}
-	if fromPlan.Target() != nil {
-		if res.From, res.FromUnmatched, err = rekeyMap(ctx, overlay, from, fromPlan); err != nil {
+	defer func() {
+		if err != nil {
 			_ = overlay.Close()
-			return RekeyedIndexes{}, err
 		}
-		res.FromSch = fromPlan.Target()
-	} else if res.From, err = wrapIndexNodeStore(from, fromSch, overlay); err != nil {
-		_ = overlay.Close()
+	}()
+	res = RekeyedIndexes{closer: overlay}
+	if res.From, res.FromUnmatched, res.FromSch, err = alignSide(ctx, overlay, from, fromSch, fromPlan); err != nil {
 		return RekeyedIndexes{}, err
 	}
-	if toPlan.Target() != nil {
-		if res.To, res.ToUnmatched, err = rekeyMap(ctx, overlay, to, toPlan); err != nil {
-			_ = overlay.Close()
-			return RekeyedIndexes{}, err
-		}
-		res.ToSch = toPlan.Target()
-	} else if res.To, err = wrapIndexNodeStore(to, toSch, overlay); err != nil {
-		_ = overlay.Close()
+	if res.To, res.ToUnmatched, res.ToSch, err = alignSide(ctx, overlay, to, toSch, toPlan); err != nil {
 		return RekeyedIndexes{}, err
 	}
 	if res.FromUnmatched != nil || res.ToUnmatched != nil {
@@ -191,13 +174,17 @@ func RekeyPrimaryIndexes(ctx context.Context, from, to durable.Index, fromSch, t
 	return res, nil
 }
 
-func wrapIndexNodeStore(idx durable.Index, sch schema.Schema, ns tree.NodeStore) (durable.Index, error) {
+func alignSide(ctx context.Context, ns tree.NodeStore, idx durable.Index, sch schema.Schema, plan schema.RekeyPlan) (durable.Index, durable.Index, schema.Schema, error) {
+	if plan.Target() != nil {
+		rekeyed, unmatched, err := rekeyMap(ctx, ns, idx, plan)
+		return rekeyed, unmatched, plan.Target(), err
+	}
 	m, err := durable.ProllyMapFromIndex(idx)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	kd, vd := sch.GetMapDescriptors(ns)
-	return durable.IndexFromProllyMap(prolly.NewMap(m.Node(), ns, kd, vd)), nil
+	return durable.IndexFromProllyMap(prolly.NewMap(m.Node(), ns, kd, vd)), nil, sch, nil
 }
 
 // unmatchedPrimaryIndexes returns |from| and |to| directly as unmatched sides
