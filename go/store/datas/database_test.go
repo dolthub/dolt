@@ -427,6 +427,56 @@ func (suite *DatabaseSuite) TestCommitDatasetsStandaloneBranchWorkingSetPrecondi
 	suite.Equal(wsHash, actual, "checking a working set must not update it")
 }
 
+func (suite *DatabaseSuite) TestCommitDatasetsDelete() {
+	ctx := context.Background()
+	const headID, wsID = "refs/heads/main", "workingSets/heads/main"
+	head, err := suite.db.GetDataset(ctx, headID)
+	suite.Require().NoError(err)
+	head, err = CommitValue(ctx, suite.db, head, types.String("initial"))
+	suite.Require().NoError(err)
+	stale, _ := head.MaybeHeadAddr()
+	head, err = CommitValue(ctx, suite.db, head, types.String("second"))
+	suite.Require().NoError(err)
+	current, _ := head.MaybeHeadAddr()
+	root, err := suite.db.WriteValue(ctx, types.String("working root"))
+	suite.Require().NoError(err)
+	ws, err := suite.db.GetDataset(ctx, wsID)
+	suite.Require().NoError(err)
+	_, err = suite.db.UpdateWorkingSet(ctx, ws, WorkingSetSpec{
+		Meta:        &WorkingSetMeta{},
+		WorkingRoot: root,
+		StagedRoot:  root,
+	}, hash.Hash{})
+	suite.Require().NoError(err)
+
+	exists := func(id string) bool {
+		ds, err := suite.db.GetDataset(ctx, id)
+		suite.Require().NoError(err)
+		return ds.HasHead()
+	}
+
+	// A head that moved leaves both datasets in place
+	_, err = suite.db.CommitDatasets(ctx, []DatasetUpdate{DeleteUpdate{DS: wsID}, DeleteUpdate{DS: headID, ExpectedHead: stale}})
+	suite.ErrorIs(err, ErrMergeNeeded)
+	suite.True(exists(headID))
+	suite.True(exists(wsID))
+
+	deletes := []DatasetUpdate{DeleteUpdate{DS: wsID}, DeleteUpdate{DS: headID, ExpectedHead: current}}
+	datasets, err := suite.db.CommitDatasets(ctx, deletes)
+	suite.Require().NoError(err)
+	suite.Require().Len(datasets, 2)
+	for i, id := range []string{wsID, headID} {
+		suite.Equal(id, datasets[i].ID())
+		suite.False(datasets[i].HasHead())
+		suite.False(exists(id))
+	}
+
+	_, err = suite.db.CommitDatasets(ctx, deletes)
+	suite.ErrorIs(err, ErrHeadNotFound)
+	_, err = suite.db.CommitDatasets(ctx, []DatasetUpdate{DeleteUpdate{DS: wsID}})
+	suite.NoError(err)
+}
+
 // interleavedDatasetUpdate changes the database after building an update, but
 // before CommitDatasets attempts to publish its batch.
 type interleavedDatasetUpdate struct {

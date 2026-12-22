@@ -110,7 +110,7 @@ type Database interface {
 	UpdateWorkingSet(ctx context.Context, ds Dataset, workingSet WorkingSetSpec, prevHash hash.Hash) (Dataset, error)
 
 	// CommitDatasets atomically updates every dataset given, or leaves all heads unchanged on failure.
-	// Results are returned in the same order as updates.
+	// Results are returned in the same order as updates. The result for a deleted dataset has no head.
 	CommitDatasets(ctx context.Context, updates []DatasetUpdate) ([]Dataset, error)
 
 	// Delete removes the Dataset named ds.ID() from the map at the root of

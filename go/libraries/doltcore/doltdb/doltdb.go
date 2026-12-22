@@ -1807,34 +1807,65 @@ func (ddb *DoltDB) DeleteBranchWithWorkspaceCheck(ctx context.Context, branch re
 	return ddb.deleteRef(ctx, branch, replicationStatus, wsPath)
 }
 
-// DeleteBranch deletes the branch given, returning an error if it doesn't exist.
+// DeleteBranchAndWorkingSet deletes the branch given together with its working set, so that no reader sees one without
+// the other. Uncommitted changes in the working set are lost. Returns ErrBranchNotFound if the branch doesn't exist.
+func (ddb *DoltDB) DeleteBranchAndWorkingSet(ctx context.Context, branch ref.BranchRef, replicationStatus *ReplicationStatusController) error {
+	wsRef, err := ref.WorkingSetRefForHead(branch)
+	if err != nil {
+		return err
+	}
+	ds, err := ddb.deletableDataset(ctx, branch)
+	if err != nil {
+		return err
+	}
+	head, _ := ds.MaybeHeadAddr()
+	_, err = ddb.CommitHeadUpdates(ctx, []HeadUpdate{
+		HeadDeletion{Ref: wsRef},
+		HeadDeletion{Ref: branch, ExpectedHead: head},
+	}, replicationStatus)
+	if errors.Is(err, datas.ErrHeadNotFound) {
+		return ErrBranchNotFound
+	}
+	return err
+}
+
+// DeleteBranch deletes the branch given, returning an error if it doesn't exist. It leaves a local branch's working set
+// behind, see DeleteBranchAndWorkingSet.
 func (ddb *DoltDB) DeleteBranch(ctx context.Context, branch ref.DoltRef, replicationStatus *ReplicationStatusController) error {
 	return ddb.deleteRef(ctx, branch, replicationStatus, "")
 }
 
 func (ddb *DoltDB) deleteRef(ctx context.Context, dref ref.DoltRef, replicationStatus *ReplicationStatusController, wsPath string) error {
-	ds, err := ddb.db.GetDataset(ctx, dref.String())
-
+	ds, err := ddb.deletableDataset(ctx, dref)
 	if err != nil {
 		return err
 	}
 
+	_, err = ddb.db.withReplicationStatusController(replicationStatus).Delete(ctx, ds, wsPath)
+	return err
+}
+
+// deletableDataset returns the dataset of |dref|, or an error if it doesn't exist or is the last branch.
+func (ddb *DoltDB) deletableDataset(ctx context.Context, dref ref.DoltRef) (datas.Dataset, error) {
+	ds, err := ddb.db.GetDataset(ctx, dref.String())
+	if err != nil {
+		return datas.Dataset{}, err
+	}
+
 	if !ds.HasHead() {
-		return ErrBranchNotFound
+		return datas.Dataset{}, ErrBranchNotFound
 	}
 
 	if dref.GetType() == ref.BranchRefType {
 		branches, err := ddb.GetBranches(ctx)
 		if err != nil {
-			return err
+			return datas.Dataset{}, err
 		}
 		if len(branches) == 1 {
-			return ErrCannotDeleteLastBranch
+			return datas.Dataset{}, ErrCannotDeleteLastBranch
 		}
 	}
-
-	_, err = ddb.db.withReplicationStatusController(replicationStatus).Delete(ctx, ds, wsPath)
-	return err
+	return ds, nil
 }
 
 // DeleteAllRefs Very destructive, use with caution. Not only does this drop all data, Dolt assume there is always

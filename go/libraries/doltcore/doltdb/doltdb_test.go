@@ -209,6 +209,62 @@ func TestCopyWorkingSetPreservesDestination(t *testing.T) {
 	require.NoError(t, ddb.CopyWorkingSet(ctx, source, target, true))
 }
 
+// branchDeleteHook records, each time it runs, the dataset it ran for and whether |branch| and its working set exist.
+type branchDeleteHook struct {
+	t      *testing.T
+	branch ref.BranchRef
+	seen   []branchDeleteHookCall
+}
+
+type branchDeleteHookCall struct {
+	dataset               string
+	hasBranch, hasWorking bool
+}
+
+func (h *branchDeleteHook) Execute(ctx context.Context, ds datas.Dataset, ddb *DoltDB) (func(context.Context) error, error) {
+	hasBranch, err := ddb.HasRef(ctx, h.branch)
+	require.NoError(h.t, err)
+	wsRef, err := ref.WorkingSetRefForHead(h.branch)
+	require.NoError(h.t, err)
+	_, err = ddb.ResolveWorkingSet(ctx, wsRef)
+	if err != nil {
+		require.ErrorIs(h.t, err, ErrWorkingSetNotFound)
+	}
+	h.seen = append(h.seen, branchDeleteHookCall{ds.ID(), hasBranch, err == nil})
+	return nil, nil
+}
+func (*branchDeleteHook) ExecuteForWorkingSets() bool  { return true }
+func (*branchDeleteHook) ExecuteForReplicaWrite() bool { return false }
+
+func TestDeleteBranchAndWorkingSet(t *testing.T) {
+	ddb, ctx, commit := newMemDoltDBWithDefaultBranch(t, "main")
+	feature := ref.NewBranchRef("feature")
+	require.NoError(t, ddb.NewBranchAtCommit(ctx, feature, commit, nil))
+	wsRef, err := ref.WorkingSetRefForHead(feature)
+	require.NoError(t, err)
+	_, err = ddb.ResolveWorkingSet(ctx, wsRef)
+	require.NoError(t, err)
+
+	hook := &branchDeleteHook{t: t, branch: feature}
+	ddb.PrependCommitHooks(ctx, hook)
+	require.NoError(t, ddb.DeleteBranchAndWorkingSet(ctx, feature, nil))
+	// Both are gone by the time the first hook runs
+	require.Equal(t, []branchDeleteHookCall{{dataset: wsRef.String()}, {dataset: feature.String()}}, hook.seen)
+	require.ErrorIs(t, ddb.DeleteBranchAndWorkingSet(ctx, feature, nil), ErrBranchNotFound)
+
+	// Refusing to delete the last branch leaves its working set alone
+	main := ref.NewBranchRef("main")
+	mainWsRef, err := ref.WorkingSetRefForHead(main)
+	require.NoError(t, err)
+	root, err := commit.GetRootValue(ctx)
+	require.NoError(t, err)
+	ws := EmptyWorkingSet(mainWsRef).WithWorkingRoot(root).WithStagedRoot(root)
+	require.NoError(t, ddb.UpdateWorkingSet(ctx, mainWsRef, ws, hash.Hash{}, TodoWorkingSetMeta(), nil))
+	require.ErrorIs(t, ddb.DeleteBranchAndWorkingSet(ctx, main, nil), ErrCannotDeleteLastBranch)
+	_, err = ddb.ResolveWorkingSet(ctx, mainWsRef)
+	require.NoError(t, err)
+}
+
 type workingRootListener struct {
 	updated func(string, RootValue, RootValue)
 }

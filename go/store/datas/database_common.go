@@ -750,7 +750,14 @@ func (db *database) CommitDatasets(
 		}
 
 		for i, built := range pending {
-			if err := ae.Update(ctx, atomicCommit[i].DatasetID(), built.NewHead); err != nil {
+			id := atomicCommit[i].DatasetID()
+			var err error
+			if built.Delete {
+				err = ae.Delete(ctx, id)
+			} else {
+				err = ae.Update(ctx, id, built.NewHead)
+			}
+			if err != nil {
 				return prolly.AddressMap{}, err
 			}
 		}
