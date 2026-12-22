@@ -7124,6 +7124,36 @@ var GeneratedColumnMergeTestScripts = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		// https://github.com/dolthub/dolt/issues/12743
+		Name: "virtual column preceding a stored column modified on only one side",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT PRIMARY KEY, g INT AS (a + 1) VIRTUAL, x INT);",
+			"CREATE TABLE n (id INT PRIMARY KEY);",
+			"INSERT INTO t (a, x) VALUES (1, 0);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"CALL DOLT_BRANCH('feature');",
+			"UPDATE t SET x = 1;",
+			"CALL DOLT_COMMIT('-am', 'main');",
+			"CALL DOLT_CHECKOUT('feature');",
+			"INSERT INTO n VALUES (1);",
+			"CALL DOLT_COMMIT('-am', 'feature');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('main');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "SELECT * FROM t;",
+				Expected: []sql.Row{{1, 2, 1}},
+			},
+			{
+				Query:    "SELECT * FROM n;",
+				Expected: []sql.Row{{1}},
+			},
+		},
+	},
 }
 
 var PreviewMergeConflictsFunctionScripts = []queries.ScriptTest{

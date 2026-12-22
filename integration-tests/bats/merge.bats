@@ -389,6 +389,27 @@ SQL
     [[ "$output" =~ "test1" ]] || false
 }
 
+# https://github.com/dolthub/dolt/issues/12743
+@test "merge: summary of a table with a virtual column before a stored column" {
+    dolt sql -q "CREATE TABLE virt (a INT PRIMARY KEY, g INT AS (a+1) VIRTUAL, x INT)"
+    dolt sql -q "INSERT INTO virt (a, x) VALUES (1, 0)"
+    dolt commit -Am "add virt"
+
+    dolt checkout -b merge_branch
+    dolt sql -q "UPDATE virt SET x = 1"
+    dolt commit -am "update virt"
+
+    dolt checkout main
+    run dolt merge merge_branch
+    log_status_eq 0
+    [[ "$output" =~ "Fast-forward" ]] || false
+    [[ "$output" =~ "1 tables changed, 0 rows added(+), 1 rows modified(*), 0 rows deleted(-)" ]] || false
+
+    run dolt sql -r csv -q "SELECT * FROM virt"
+    log_status_eq 0
+    [[ "$output" =~ "1,2,1" ]] || false
+}
+
 @test "merge: ff merge doesn't stomp working changes" {
     dolt checkout -b merge_branch
     dolt SQL -q "INSERT INTO test1 values (0,1,2)"
