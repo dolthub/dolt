@@ -222,8 +222,9 @@ type prollyCVIter struct {
 // left empty.
 func (itr prollyCVIter) putValueFields(ctx *sql.Context, row sql.Row, rowIdx int, value val.Tuple, firstStoredField int) (int, error) {
 	storedField := firstStoredField
-	for _, col := range itr.sch.GetNonPKCols().GetColumns() {
-		if !col.Virtual {
+	nonPKCols := itr.sch.GetNonPKCols()
+	for nonPKIdx := 0; nonPKIdx < nonPKCols.Size(); nonPKIdx++ {
+		if !nonPKCols.GetByIndex(nonPKIdx).Virtual {
 			var err error
 			if row[rowIdx], err = tree.GetField(ctx, itr.vd, storedField, value, itr.ns); err != nil {
 				return 0, err

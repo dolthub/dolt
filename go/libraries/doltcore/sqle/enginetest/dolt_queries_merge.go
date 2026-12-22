@@ -156,6 +156,68 @@ var MergeScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		// https://github.com/dolthub/dolt/issues/13036
+		Name:    "merge recomputes a stored generated column that depends on a virtual generated column",
+		Dialect: "mysql",
+		SetUpScript: twoBranchSetup(
+			[]string{
+				"CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, c INT AS (a + b) VIRTUAL, d INT AS (2 * c) STORED, e INT AS (d + 1) VIRTUAL, f INT AS (e * 10) STORED);",
+				"INSERT INTO t (id, a, b) VALUES (1, 1, 1);",
+			},
+			[]string{
+				"UPDATE t SET a = 6 WHERE id = 1;",
+			},
+			[]string{
+				"UPDATE t SET b = 6 WHERE id = 1;",
+			},
+		),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('other');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "SELECT a, b, c, d, e, f FROM t;",
+				Expected: []sql.Row{{6, 6, 12, 24, 25, 250}},
+			},
+			{
+				Query:    "SELECT id FROM t WHERE d = 24;",
+				Expected: []sql.Row{{1}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/13036
+		Name:    "merge checks a stored generated column that depends on a virtual generated column",
+		Dialect: "mysql",
+		SetUpScript: twoBranchSetup(
+			[]string{
+				"CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, c INT AS (a + b) VIRTUAL, d INT AS (2 * c) STORED, CHECK (d = 2 * c));",
+				"INSERT INTO t (id, a, b) VALUES (1, 1, 1);",
+			},
+			[]string{
+				"UPDATE t SET a = 6 WHERE id = 1;",
+			},
+			[]string{
+				"UPDATE t SET b = 6 WHERE id = 1;",
+			},
+		),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('other');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "SELECT a, b, c, d FROM t;",
+				Expected: []sql.Row{{6, 6, 12, 24}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_constraint_violations;",
+				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
 		// A composite key and a virtual column. main deletes (1, 'a') and other changes it, both add (3, 'c') with
 		// different values, and both change (1, 'b'). Deleting conflicts one at a time finds each by its key from ours,
 		// from base when ours deleted the row, and from theirs when there is no base row.
