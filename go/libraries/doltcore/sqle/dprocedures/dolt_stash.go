@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/dolthub/go-mysql-server/sql"
 
@@ -29,12 +28,10 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env/actions"
 	"github.com/dolthub/dolt/go/libraries/doltcore/merge"
-	"github.com/dolthub/dolt/go/libraries/doltcore/ref"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
 	"github.com/dolthub/dolt/go/libraries/doltcore/table/editor"
 	"github.com/dolthub/dolt/go/libraries/utils/argparser"
 	"github.com/dolthub/dolt/go/store/datas"
-	"github.com/dolthub/dolt/go/store/hash"
 )
 
 // doltStash is the stored procedure version for the CLI command `dolt stash`
@@ -157,33 +154,11 @@ func doStashPush(ctx *sql.Context, dSess *dsess.DoltSession, dbData env.DbData[*
 		return err
 	}
 
-	return updateWorkingSetFromRoots(ctx, dbData, roots)
+	return dSess.SetRoots(ctx, ctx.GetCurrentDatabase(), roots)
 }
 
 func doStashPop(ctx *sql.Context, dbName string, dbData env.DbData[*sql.Context], stashName string, idx int) error {
-	headCommit, result, meta, err := handleMerge(ctx, dbName, dbData, stashName, idx)
-	if err != nil {
-		return err
-	}
-
-	err = updateWorkingRoot(ctx, dbData, result.Root)
-	if err != nil {
-		return err
-	}
-
-	roots, err := getRoots(ctx, dbData, headCommit)
-	if err != nil {
-		return err
-	}
-
-	// added tables need to be staged
-	// since these tables are coming from a stash, don't filter for ignored table names.
-	roots, err = actions.StageTables(ctx, roots, doltdb.ToTableNames(meta.TablesToStage, doltdb.DefaultSchemaName), false)
-	if err != nil {
-		return err
-	}
-
-	err = updateWorkingSetFromRoots(ctx, dbData, roots)
+	err := doStashApply(ctx, dbName, dbData, stashName, idx)
 	if err != nil {
 		return err
 	}
@@ -192,20 +167,17 @@ func doStashPop(ctx *sql.Context, dbName string, dbData env.DbData[*sql.Context]
 }
 
 func doStashApply(ctx *sql.Context, dbName string, dbData env.DbData[*sql.Context], stashName string, idx int) error {
-	headCommit, result, meta, err := handleMerge(ctx, dbName, dbData, stashName, idx)
-	if err != nil {
-		return err
+	dSess := dsess.DSessFromSess(ctx.Session)
+	roots, ok := dSess.GetRoots(ctx, dbName)
+	if !ok {
+		return fmt.Errorf("Could not load roots for database %s", dbName)
 	}
 
-	err = updateWorkingRoot(ctx, dbData, result.Root)
+	result, meta, err := handleMerge(ctx, dbName, dbData, roots.Working, stashName, idx)
 	if err != nil {
 		return err
 	}
-
-	roots, err := getRoots(ctx, dbData, headCommit)
-	if err != nil {
-		return err
-	}
+	roots.Working = result.Root
 
 	// added tables need to be staged
 	// since these tables are coming from a stash, don't filter for ignored table names.
@@ -214,7 +186,7 @@ func doStashApply(ctx *sql.Context, dbName string, dbData env.DbData[*sql.Contex
 		return err
 	}
 
-	return updateWorkingSetFromRoots(ctx, dbData, roots)
+	return dSess.SetRoots(ctx, dbName, roots)
 }
 
 func doStashDrop(ctx *sql.Context, dbData env.DbData[*sql.Context], stashName string, idx int) error {
@@ -336,45 +308,6 @@ func workingSetContainsOnlyUntrackedTables(ctx context.Context, roots doltdb.Roo
 	return true, nil
 }
 
-func updateWorkingSetFromRoots(ctx *sql.Context, dbData env.DbData[*sql.Context], roots doltdb.Roots) error {
-	ws, err := env.WorkingSet(ctx, dbData.Ddb, dbData.Rsr)
-	if err == doltdb.ErrWorkingSetNotFound {
-		headRef, err := dbData.Rsr.CWBHeadRef(ctx)
-		if err != nil {
-			return err
-		}
-		wsRef, err := ref.WorkingSetRefForHead(headRef)
-		if err != nil {
-			return err
-		}
-		ws = doltdb.EmptyWorkingSet(wsRef)
-	} else if err != nil {
-		return err
-	}
-
-	ws = ws.WithWorkingRoot(roots.Working).WithStagedRoot(roots.Staged)
-
-	currentWs, err := env.WorkingSet(ctx, dbData.Ddb, dbData.Rsr)
-	if err != doltdb.ErrWorkingSetNotFound && err != nil {
-		return err
-	}
-
-	var h hash.Hash
-	if currentWs != nil {
-		h, err = currentWs.HashOf()
-		if err != nil {
-			return err
-		}
-	}
-
-	wsm := &datas.WorkingSetMeta{
-		Timestamp:   uint64(time.Now().Unix()),
-		Description: "updated from dolt environment",
-	}
-
-	return dbData.Ddb.UpdateWorkingSet(ctx, ws.Ref(), ws, h, wsm, nil)
-}
-
 func parseStashIndex(apr *argparser.ArgParseResults) (int, error) {
 	idx := 0
 
@@ -390,40 +323,6 @@ func parseStashIndex(apr *argparser.ArgParseResults) (int, error) {
 	}
 
 	return idx, nil
-}
-
-func updateWorkingRoot(ctx *sql.Context, dbData env.DbData[*sql.Context], newRoot doltdb.RootValue) error {
-	var h hash.Hash
-	var wsRef ref.WorkingSetRef
-	headRef, err := dbData.Rsr.CWBHeadRef(ctx)
-	if err != nil {
-		return err
-	}
-
-	ws, err := env.WorkingSet(ctx, dbData.Ddb, dbData.Rsr)
-	if err == doltdb.ErrWorkingSetNotFound {
-		wsRef, err = ref.WorkingSetRefForHead(headRef)
-		if err != nil {
-			return err
-		}
-		ws = doltdb.EmptyWorkingSet(wsRef).WithWorkingRoot(newRoot).WithStagedRoot(newRoot)
-	} else if err != nil {
-		return err
-	} else {
-		h, err = ws.HashOf()
-		if err != nil {
-			return err
-		}
-
-		wsRef = ws.Ref()
-	}
-
-	wsm := &datas.WorkingSetMeta{
-		Timestamp:   uint64(time.Now().Unix()),
-		Description: "updated from dolt environment",
-	}
-
-	return dbData.Ddb.UpdateWorkingSet(ctx, wsRef, ws.WithWorkingRoot(newRoot), h, wsm, nil)
 }
 
 // gatherCommitData is a helper function that returns the commit and commit metadata associated with the current head
@@ -457,60 +356,51 @@ func gatherCommitData(ctx *sql.Context, dbData env.DbData[*sql.Context]) (*doltd
 
 }
 
-func handleMerge(ctx *sql.Context, dbName string, dbData env.DbData[*sql.Context], stashName string, idx int) (*doltdb.Commit, *merge.Result, *datas.StashMeta, error) {
+func handleMerge(ctx *sql.Context, dbName string, dbData env.DbData[*sql.Context], curWorkingRoot doltdb.RootValue, stashName string, idx int) (*merge.Result, *datas.StashMeta, error) {
 	headRef, err := dbData.Rsr.CWBHeadRef(ctx)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
-	workingSetRef, err := ref.WorkingSetRefForHead(headRef)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	workingSet, err := dbData.Ddb.ResolveWorkingSet(ctx, workingSetRef)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	curWorkingRoot := workingSet.WorkingRoot()
 
 	stashRoot, headCommit, meta, err := dbData.Ddb.GetStashRootAndHeadCommitAtIdx(ctx, idx, stashName)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
 	hch, err := headCommit.HashOf()
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	headCommitSpec, err := doltdb.NewCommitSpec(hch.String())
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
 	optCmt, err := dbData.Ddb.Resolve(ctx, headCommitSpec, headRef)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	parentCommit, ok := optCmt.ToCommit()
 	if !ok {
 		// Should not be possible to get into this situation. The parent of the stashed commit
 		// Must have been present at the time it was created
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
 	parentRoot, err := parentCommit.GetRootValue(ctx)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
 	tableResolver, err := dsess.GetTableResolver(ctx, dbName)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
 	opts := editor.Options{}
 	result, err := merge.MergeRoots(ctx, tableResolver, curWorkingRoot, stashRoot, parentRoot, stashRoot, parentCommit, opts, merge.MergeOpts{IsCherryPick: false})
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
 	var tablesWithConflict []doltdb.TableName
@@ -525,27 +415,8 @@ func handleMerge(ctx *sql.Context, dbName string, dbData env.DbData[*sql.Context
 		status := fmt.Errorf("error: Your local changes to the following tables would be overwritten by applying stash %d:\n"+
 			"\t{'%s'}\n"+
 			"Please commit your changes or stash them before you merge.\nAborting\nThe stash entry is kept in case you need it again.\n", idx, tblNames)
-		return nil, nil, nil, status
+		return nil, nil, status
 	}
 
-	return headCommit, result, meta, nil
-}
-
-func getRoots(ctx *sql.Context, dbData env.DbData[*sql.Context], headCommit *doltdb.Commit) (doltdb.Roots, error) {
-	roots := doltdb.Roots{}
-
-	headRoot, err := headCommit.GetRootValue(ctx)
-	if err != nil {
-		return roots, err
-	}
-	ws, err := env.WorkingSet(ctx, dbData.Ddb, dbData.Rsr)
-	if err != nil {
-		return roots, err
-	}
-
-	roots.Head = headRoot
-	roots.Working = ws.WorkingRoot()
-	roots.Staged = ws.StagedRoot()
-
-	return roots, nil
+	return result, meta, nil
 }
