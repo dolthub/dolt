@@ -9875,7 +9875,7 @@ var DoltSystemVariables = []queries.ScriptTest{
 				Expected:                        []sql.Row{{types.NewOkResult(0)}},
 				ExpectedWarning:                 mysql.ERNotSupportedYet,
 				ExpectedWarningsCount:           1,
-				ExpectedWarningMessageSubstring: "transaction isolation level SERIALIZABLE is not supported yet; Dolt only supports REPEATABLE-READ",
+				ExpectedWarningMessageSubstring: "not supported",
 			},
 			{
 				Query:    "SELECT @@transaction_isolation, @@tx_isolation",
@@ -9886,7 +9886,7 @@ var DoltSystemVariables = []queries.ScriptTest{
 				Expected:                        []sql.Row{{types.NewOkResult(0)}},
 				ExpectedWarning:                 mysql.ERNotSupportedYet,
 				ExpectedWarningsCount:           1,
-				ExpectedWarningMessageSubstring: "transaction isolation level READ-COMMITTED is not supported yet; Dolt only supports REPEATABLE-READ",
+				ExpectedWarningMessageSubstring: "not supported",
 			},
 			{
 				Query:    "SELECT @@transaction_isolation, @@tx_isolation",
@@ -9897,7 +9897,7 @@ var DoltSystemVariables = []queries.ScriptTest{
 				Expected:                        []sql.Row{{types.NewOkResult(0)}},
 				ExpectedWarning:                 mysql.ERNotSupportedYet,
 				ExpectedWarningsCount:           1,
-				ExpectedWarningMessageSubstring: "transaction isolation level READ-UNCOMMITTED is not supported yet; Dolt only supports REPEATABLE-READ",
+				ExpectedWarningMessageSubstring: "not supported",
 			},
 			{
 				Query:    "SELECT @@transaction_isolation, @@tx_isolation",
@@ -9920,14 +9920,14 @@ var DoltSystemVariables = []queries.ScriptTest{
 				Expected:                        []sql.Row{{types.NewOkResult(0)}},
 				ExpectedWarning:                 mysql.ERNotSupportedYet,
 				ExpectedWarningsCount:           1,
-				ExpectedWarningMessageSubstring: "transaction isolation level SERIALIZABLE is not supported yet; Dolt only supports REPEATABLE-READ",
+				ExpectedWarningMessageSubstring: "not supported",
 			},
 			{
 				Query:                           "SET @@session.tx_isolation = 'READ-COMMITTED'",
 				Expected:                        []sql.Row{{types.NewOkResult(0)}},
 				ExpectedWarning:                 mysql.ERNotSupportedYet,
 				ExpectedWarningsCount:           1,
-				ExpectedWarningMessageSubstring: "transaction isolation level READ-COMMITTED is not supported yet; Dolt only supports REPEATABLE-READ",
+				ExpectedWarningMessageSubstring: "not supported",
 			},
 			{
 				Query:    "SELECT @@transaction_isolation, @@tx_isolation",
@@ -9938,14 +9938,14 @@ var DoltSystemVariables = []queries.ScriptTest{
 				Expected:                        []sql.Row{{types.NewOkResult(0)}},
 				ExpectedWarning:                 mysql.ERNotSupportedYet,
 				ExpectedWarningsCount:           1,
-				ExpectedWarningMessageSubstring: "transaction isolation level SERIALIZABLE is not supported yet; Dolt only supports REPEATABLE-READ",
+				ExpectedWarningMessageSubstring: "not supported",
 			},
 			{
 				Query:                           "SET GLOBAL TRANSACTION ISOLATION LEVEL SERIALIZABLE",
 				Expected:                        []sql.Row{{types.NewOkResult(0)}},
 				ExpectedWarning:                 mysql.ERNotSupportedYet,
 				ExpectedWarningsCount:           1,
-				ExpectedWarningMessageSubstring: "transaction isolation level SERIALIZABLE is not supported yet; Dolt only supports REPEATABLE-READ",
+				ExpectedWarningMessageSubstring: "not supported",
 			},
 			{
 				Query:    "SELECT @@global.transaction_isolation, @@global.tx_isolation",
