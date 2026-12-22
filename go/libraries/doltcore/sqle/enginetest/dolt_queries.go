@@ -9863,4 +9863,114 @@ var DoltSystemVariables = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		Name: "unsupported transaction isolation level warnings",
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT @@transaction_isolation, @@tx_isolation",
+				Expected: []sql.Row{{"REPEATABLE-READ", "REPEATABLE-READ"}},
+			},
+			{
+				Query:                           "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+				Expected:                        []sql.Row{{types.NewOkResult(0)}},
+				ExpectedWarning:                 mysql.ERNotSupportedYet,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "not supported",
+			},
+			{
+				Query:    "SELECT @@transaction_isolation, @@tx_isolation",
+				Expected: []sql.Row{{"SERIALIZABLE", "SERIALIZABLE"}},
+			},
+			{
+				Query:                           "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
+				Expected:                        []sql.Row{{types.NewOkResult(0)}},
+				ExpectedWarning:                 mysql.ERNotSupportedYet,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "not supported",
+			},
+			{
+				Query:    "SELECT @@transaction_isolation, @@tx_isolation",
+				Expected: []sql.Row{{"READ-COMMITTED", "READ-COMMITTED"}},
+			},
+			{
+				Query:                           "SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
+				Expected:                        []sql.Row{{types.NewOkResult(0)}},
+				ExpectedWarning:                 mysql.ERNotSupportedYet,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "not supported",
+			},
+			{
+				Query:    "SELECT @@transaction_isolation, @@tx_isolation",
+				Expected: []sql.Row{{"READ-UNCOMMITTED", "READ-UNCOMMITTED"}},
+			},
+			{
+				Query:    "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:    "SHOW WARNINGS",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "SELECT @@transaction_isolation, @@tx_isolation",
+				Expected: []sql.Row{{"REPEATABLE-READ", "REPEATABLE-READ"}},
+			},
+			{
+				Query:                           "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+				Expected:                        []sql.Row{{types.NewOkResult(0)}},
+				ExpectedWarning:                 mysql.ERNotSupportedYet,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "not supported",
+			},
+			{
+				Query:                           "SET @@session.tx_isolation = 'READ-COMMITTED'",
+				Expected:                        []sql.Row{{types.NewOkResult(0)}},
+				ExpectedWarning:                 mysql.ERNotSupportedYet,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "not supported",
+			},
+			{
+				Query:    "SELECT @@transaction_isolation, @@tx_isolation",
+				Expected: []sql.Row{{"READ-COMMITTED", "READ-COMMITTED"}},
+			},
+			{
+				Query:                           "SET @@session.transaction_isolation = 3",
+				Expected:                        []sql.Row{{types.NewOkResult(0)}},
+				ExpectedWarning:                 mysql.ERNotSupportedYet,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "not supported",
+			},
+			{
+				Query:                           "SET GLOBAL TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+				Expected:                        []sql.Row{{types.NewOkResult(0)}},
+				ExpectedWarning:                 mysql.ERNotSupportedYet,
+				ExpectedWarningsCount:           1,
+				ExpectedWarningMessageSubstring: "not supported",
+			},
+			{
+				Query:    "SELECT @@global.transaction_isolation, @@global.tx_isolation",
+				Expected: []sql.Row{{"SERIALIZABLE", "SERIALIZABLE"}},
+			},
+			{
+				Query:    "SET GLOBAL TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:    "SHOW WARNINGS",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "SET @@session.transaction_isolation = DEFAULT",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:    "SHOW WARNINGS",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "SELECT @@transaction_isolation, @@tx_isolation",
+				Expected: []sql.Row{{"REPEATABLE-READ", "REPEATABLE-READ"}},
+			},
+		},
+	},
 }
