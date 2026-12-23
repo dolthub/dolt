@@ -1514,16 +1514,8 @@ func diffUserTable(
 	}
 
 	if dArgs.diffParts&Stat != 0 {
-		var fromColLen, toColLen int
-		var keyless bool
-		if fromTableInfo != nil {
-			keyless = schema.IsKeyless(fromTableInfo.Sch)
-			fromColLen = fromTableInfo.Sch.GetAllCols().Size()
-		}
-		if toTableInfo != nil {
-			keyless = keyless || schema.IsKeyless(toTableInfo.Sch)
-			toColLen = toTableInfo.Sch.GetAllCols().Size()
-		}
+		keyless := (fromTableInfo != nil && schema.IsKeyless(fromTableInfo.Sch)) ||
+			(toTableInfo != nil && schema.IsKeyless(toTableInfo.Sch))
 
 		var diffStats []diffStatistics
 		if statCache != nil {
@@ -1536,7 +1528,7 @@ func diffUserTable(
 			warnings.Print(sqlCtx)
 		}
 
-		err = dw.WriteTableDiffStats(sqlCtx, diffStats, fromColLen, toColLen, keyless)
+		err = dw.WriteTableDiffStats(sqlCtx, diffStats, keyless)
 		if err != nil {
 			return errhand.VerboseErrorFromError(err)
 		}
