@@ -26,7 +26,6 @@ import (
 	gms "github.com/dolthub/go-mysql-server"
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/binlogreplication"
-	"github.com/dolthub/go-mysql-server/sql/mysql_db"
 	"github.com/dolthub/go-mysql-server/sql/planbuilder"
 	"github.com/dolthub/go-mysql-server/sql/rowexec"
 	"github.com/dolthub/go-mysql-server/sql/types"
@@ -782,9 +781,6 @@ func closeWriteSession(ctx *sql.Context, engine *gms.Engine, databaseName string
 	if err != nil {
 		return err
 	}
-	if privDatabase, ok := database.(mysql_db.PrivilegedDatabase); ok {
-		database = privDatabase.Unwrap()
-	}
 	sqlDatabase, ok := database.(sqle.Database)
 	if !ok {
 		return fmt.Errorf("unexpected database type: %T", database)
@@ -821,9 +817,6 @@ func getTableWriter(ctx *sql.Context, engine *gms.Engine, tableName, databaseNam
 	database, err := engine.Analyzer.Catalog.Database(ctx, databaseName)
 	if err != nil {
 		return nil, nil, err
-	}
-	if privDatabase, ok := database.(mysql_db.PrivilegedDatabase); ok {
-		database = privDatabase.Unwrap()
 	}
 	sqlDatabase, ok := database.(sqle.Database)
 	if !ok {

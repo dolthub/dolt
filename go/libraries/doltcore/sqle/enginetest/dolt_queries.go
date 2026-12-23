@@ -2733,6 +2733,35 @@ var DoltUserPrivTests = []queries.UserPrivilegeTest{
 			},
 		},
 	},
+	{
+		Name: "SHOW TABLES AS OF privilege checking",
+		SetUpScript: []string{
+			"CREATE TABLE mydb.visible (pk BIGINT PRIMARY KEY);",
+			"CREATE TABLE mydb.hidden (pk BIGINT PRIMARY KEY);",
+			"CALL DOLT_ADD('.');",
+			"CALL DOLT_COMMIT('-am', 'create visible and hidden tables');",
+			"CREATE USER tester@localhost;",
+			"GRANT SELECT ON mydb.visible TO tester@localhost;",
+		},
+		Assertions: []queries.UserPrivilegeTestAssertion{
+			{
+				User:  "tester",
+				Host:  "localhost",
+				Query: "SHOW TABLES FROM mydb AS OF 'main';",
+				Expected: []sql.Row{
+					{"visible"},
+				},
+			},
+			{
+				User:  "tester",
+				Host:  "localhost",
+				Query: "SHOW TABLES FROM mydb;",
+				Expected: []sql.Row{
+					{"visible"},
+				},
+			},
+		},
+	},
 }
 
 // BrokenHistorySystemTableScriptTests contains tests that work for non-prepared, but don't work
