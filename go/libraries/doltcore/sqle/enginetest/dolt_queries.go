@@ -2302,6 +2302,89 @@ func makeLargeInsert(sz int) string {
 // DoltUserPrivTests are tests for Dolt-specific functionality that includes privilege checking logic.
 var DoltUserPrivTests = []queries.UserPrivilegeTest{
 	{
+		Name: "dolt_stats procedures are AdminOnly, except info and wait",
+		SetUpScript: []string{
+			"CREATE USER tester@localhost;",
+			"GRANT EXECUTE ON *.* TO tester@localhost;",
+		},
+		Assertions: []queries.UserPrivilegeTestAssertion{
+			{
+				User:        "tester",
+				Host:        "localhost",
+				Query:       "call dolt_stats_restart();",
+				ExpectedErr: sql.ErrPrivilegeCheckFailed,
+			},
+			{
+				User:        "tester",
+				Host:        "localhost",
+				Query:       "call dolt_stats_stop();",
+				ExpectedErr: sql.ErrPrivilegeCheckFailed,
+			},
+			// info and wait only need EXECUTE on the database. The argument errors show they got past the privilege check.
+			{
+				User:           "tester",
+				Host:           "localhost",
+				Query:          "call dolt_stats_info('x');",
+				ExpectedErrStr: "dolt_stats_info: unknown argument 'x', expected '--short'",
+			},
+			{
+				User:        "tester",
+				Host:        "localhost",
+				Query:       "call dolt_stats_purge();",
+				ExpectedErr: sql.ErrPrivilegeCheckFailed,
+			},
+			{
+				User:           "tester",
+				Host:           "localhost",
+				Query:          "call dolt_stats_wait('x');",
+				ExpectedErrStr: "dolt_stats_wait takes no arguments, found 1",
+			},
+			{
+				User:        "tester",
+				Host:        "localhost",
+				Query:       "call dolt_stats_flush();",
+				ExpectedErr: sql.ErrPrivilegeCheckFailed,
+			},
+			{
+				User:        "tester",
+				Host:        "localhost",
+				Query:       "call dolt_stats_once();",
+				ExpectedErr: sql.ErrPrivilegeCheckFailed,
+			},
+			{
+				User:        "tester",
+				Host:        "localhost",
+				Query:       "call dolt_stats_gc();",
+				ExpectedErr: sql.ErrPrivilegeCheckFailed,
+			},
+			{
+				User:        "tester",
+				Host:        "localhost",
+				Query:       "call dolt_stats_timers(1000000000, 1000000000);",
+				ExpectedErr: sql.ErrPrivilegeCheckFailed,
+			},
+			{
+				User:     "root",
+				Host:     "localhost",
+				Query:    "GRANT EXECUTE ON PROCEDURE mydb.dolt_stats_timers TO tester@localhost;",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				// An explicit grant gets past the privilege check, to the argument validation
+				User:           "tester",
+				Host:           "localhost",
+				Query:          "call dolt_stats_timers(0, 1000000000);",
+				ExpectedErrStr: "invalid job interval '0': must be a positive integer number of nanoseconds",
+			},
+			{
+				User:        "tester",
+				Host:        "localhost",
+				Query:       "call dolt_stats_stop();",
+				ExpectedErr: sql.ErrPrivilegeCheckFailed,
+			},
+		},
+	},
+	{
 		Name: "dolt_purge_dropped_databases() privilege checking",
 		SetUpScript: []string{
 			"create database mydb2;",
