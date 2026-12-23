@@ -20,7 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -127,8 +126,8 @@ func (d *diffDatasets) hasWorkingSet() bool {
 type diffArgs struct {
 	*diffDisplaySettings
 	*diffDatasets
-	tableSet   *set.StrSet
-	tableNames []string
+	tableSet       *set.StrSet
+	explicitTables bool
 }
 
 type diffStatistics struct {
@@ -455,7 +454,7 @@ func parseDiffArgs(queryist cli.Queryist, sqlCtx *sql.Context, apr *argparser.Ar
 	}
 
 	dArgs.tableSet = tableSet
-	dArgs.tableNames = tableNames
+	dArgs.explicitTables = len(tableNames) > 0
 
 	return dArgs, nil
 }
@@ -798,7 +797,11 @@ func deltasBetweenRefs(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffAr
 	if dArgs.diffParts&Summary != 0 {
 		summaryWarnings = warnings
 	}
-	diffSummaries, err := diffSummariesBetweenRefs(queryist, sqlCtx, dArgs.fromRef, dArgs.toRef, dArgs.tableNames, summaryWarnings)
+	var tables []string
+	if dArgs.explicitTables {
+		tables = dArgs.tableSet.AsSortedSlice()
+	}
+	diffSummaries, err := diffSummariesBetweenRefs(queryist, sqlCtx, dArgs.fromRef, dArgs.toRef, tables, summaryWarnings)
 	if err != nil {
 		return nil, err
 	}
@@ -905,12 +908,11 @@ func diffSummariesBetweenRefs(queryist cli.Queryist, sqlCtx *sql.Context, fromRe
 	if warnings != nil {
 		cols = "from_table_name, to_table_name, diff_type, data_change, schema_change"
 	}
-	tables := []string{""}
-	if len(tableNames) > 0 {
-		tables = slices.Compact(slices.Sorted(slices.Values(tableNames)))
+	if len(tableNames) == 0 {
+		tableNames = []string{""}
 	}
 	var dataDiffRows []sql.Row
-	for _, tbl := range tables {
+	for _, tbl := range tableNames {
 		q, err := diffTableFuncQuery(cols, "dolt_diff_summary", fromRef, toRef, tbl)
 		if err != nil {
 			return nil, fmt.Errorf("error: unable to interpolate query: %w", err)
@@ -987,7 +989,7 @@ func diffUserTables(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs)
 
 	var statCache map[string][]diffStatistics
 	var failedStats *set.StrSet
-	if dArgs.diffParts&Stat != 0 && len(dArgs.tableNames) == 0 {
+	if dArgs.diffParts&Stat != 0 && !dArgs.explicitTables {
 		allStats, failed, err := allTableDiffStats(queryist, sqlCtx, dArgs.fromRef, dArgs.toRef, &warnings)
 		if err != nil {
 			return errhand.BuildDError("cannot retrieve diff stats between '%s' and '%s'", dArgs.fromRef, dArgs.toRef).AddCause(err).Build()
