@@ -226,3 +226,41 @@ SQL
     [[ "$output" =~ "syntax error" ]] || false
     [[ ! "$output" =~ "Tables in working set" ]] || false
 }
+
+@test "sql-batch: statements split like the mysql client" {
+    # A quote in a hash comment does not open a string.
+    run bash -c "printf '%s\n' \"select 42 as answer # don't\" ';' 'select 43 as next;' | dolt sql"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "| 42     |" ]] || false
+    [[ "$output" =~ "| 43   |" ]] || false
+
+    # -- starts a comment only before whitespace.
+    run bash -c "printf '%s\n' 'select 1--1 as d;' 'select 9 as nine;' | dolt sql"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "| 2 |" ]] || false
+    [[ "$output" =~ "| 9    |" ]] || false
+
+    # The parser agrees, so an update using 5--1 keeps its where clause.
+    cat > acct.sql <<'SQL'
+create table acct (id int primary key, bal int);
+insert into acct values (1,10),(2,20),(3,30);
+update acct set bal=5--1 where id=1;
+SQL
+    run dolt sql < acct.sql
+    [ "$status" -eq 0 ]
+    run dolt sql -r csv -q "select * from acct order by id"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "1,6" ]] || false
+    [[ "$output" =~ "2,20" ]] || false
+    [[ "$output" =~ "3,30" ]] || false
+
+    # A backslash in backticks is not an escape.
+    cat > backtick.sql <<'SQL'
+select 5 as `a\`;
+select 6 as six;
+SQL
+    run dolt sql < backtick.sql
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "| 5  |" ]] || false
+    [[ "$output" =~ "| 6   |" ]] || false
+}

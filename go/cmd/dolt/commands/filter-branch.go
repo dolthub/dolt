@@ -23,6 +23,7 @@ import (
 	sqle "github.com/dolthub/go-mysql-server"
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/analyzer"
+	"github.com/dolthub/ishell"
 
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
 	"github.com/dolthub/dolt/go/cmd/dolt/errhand"
@@ -306,7 +307,7 @@ func processFilterQuery(ctx context.Context, dEnv *env.DoltEnv, head *doltdb.Com
 	// Closing the database stops its sequence tracker's background reads of the store.
 	defer eng.Close()
 
-	scanner := NewStreamScanner(strings.NewReader(query))
+	scanner := ishell.NewReaderScanner(strings.NewReader(query), ishell.ScannerConfig{})
 	for scanner.Scan() {
 		q := scanner.Text()
 
