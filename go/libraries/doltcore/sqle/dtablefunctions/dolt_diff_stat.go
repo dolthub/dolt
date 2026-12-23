@@ -597,16 +597,8 @@ func getRowFromDiffStat(tblName doltdb.TableName, dsp diff.DiffStatProgress, new
 // difference between |acc.OldCellSize| and |acc.NewCellSize| reflects columns
 // added or dropped across surviving rows.
 func CellDelta(acc diff.DiffStatProgress, oldColLen, newColLen int) (added, deleted uint64) {
-	rowToCellInserts := int64(acc.Adds) * int64(newColLen)
-	rowToCellDeletes := int64(acc.Removes) * int64(oldColLen)
-	cellDiff := int64(acc.NewCellSize) - int64(acc.OldCellSize)
-	schemaDiff := cellDiff - (rowToCellInserts - rowToCellDeletes)
-	numCellInserts := rowToCellInserts
-	numCellDeletes := rowToCellDeletes
-	if schemaDiff > 0 {
-		numCellInserts += schemaDiff
-	} else if schemaDiff < 0 {
-		numCellDeletes -= schemaDiff
-	}
-	return uint64(numCellInserts), uint64(numCellDeletes)
+	inserts := int64(acc.Adds) * int64(newColLen)
+	deletes := int64(acc.Removes) * int64(oldColLen)
+	schemaDiff := int64(acc.NewCellSize) - int64(acc.OldCellSize) - (inserts - deletes)
+	return uint64(inserts + max(schemaDiff, 0)), uint64(deletes + max(-schemaDiff, 0))
 }

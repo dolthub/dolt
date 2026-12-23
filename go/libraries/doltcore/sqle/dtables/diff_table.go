@@ -80,10 +80,6 @@ type DiffTable struct {
 
 var PrimaryKeyChangeWarning = "cannot render full diff between commits %s and %s due to primary key set change"
 
-const unmatchedRowsWarning = "primary key changed between commits %s and %s: rows with NULL or duplicate key values are reported as removed and added"
-
-const disjointKeysWarning = "primary key changed between commits %s and %s: no common key column exists, so all rows are reported as removed and added"
-
 const PrimaryKeyChangeWarningCode = mysql.ERUnknownError
 
 // WarnUnmatchedRows warns once for each kind of unmatched rows in the diff
@@ -92,10 +88,10 @@ const PrimaryKeyChangeWarningCode = mysql.ERUnknownError
 // The warnings name no table, so each covers every table of the diff.
 func WarnUnmatchedRows(ctx *sql.Context, unmatched diff.UnmatchedFlags, from, to string) {
 	if unmatched&diff.UnmatchedKeyConflict != 0 {
-		ctx.Warn(PrimaryKeyChangeWarningCode, unmatchedRowsWarning, from, to)
+		ctx.Warn(PrimaryKeyChangeWarningCode, "primary key changed between commits %s and %s: rows with NULL or duplicate key values are reported as removed and added", from, to)
 	}
 	if unmatched&diff.UnmatchedDisjointKeys != 0 {
-		ctx.Warn(PrimaryKeyChangeWarningCode, disjointKeysWarning, from, to)
+		ctx.Warn(PrimaryKeyChangeWarningCode, "primary key changed between commits %s and %s: no common key column exists, so all rows are reported as removed and added", from, to)
 	}
 }
 

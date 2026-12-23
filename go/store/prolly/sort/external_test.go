@@ -82,7 +82,7 @@ func TestFlush(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(name(tt.td, tt.cnt), func(t *testing.T) {
-			km := newItemMem(tt.cnt*keySize, tupleCodec)
+			km := newKeyMem(tt.cnt * keySize)
 
 			keys := testTuples(ns, tt.td, tt.cnt)
 			expSize := 0
@@ -184,12 +184,12 @@ func TestMerge(t *testing.T) {
 				return cmp <= 0
 			}
 
-			var keyMems []Iterable[val.Tuple]
-			var keyFiles []Iterable[val.Tuple]
+			var keyMems []keyIterable
+			var keyFiles []keyIterable
 			expSize := 0
 			expCnt := 0
 			for _, cnt := range tt.counts {
-				km := newItemMem(cnt*keySize, tupleCodec)
+				km := newKeyMem(cnt * keySize)
 				keys := testTuples(ns, tt.td, cnt)
 				for _, k := range keys {
 					expSize += len(k)
@@ -203,10 +203,10 @@ func TestMerge(t *testing.T) {
 			}
 
 			t.Run("mem merge", func(t *testing.T) {
-				target := newItemFile(mustNewFile(t, tmpProv), batchSize, tupleCodec)
+				target := newKeyFile(mustNewFile(t, tmpProv), batchSize)
 
 				ctx := sql.NewEmptyContext()
-				m, _ := newItemMerger(ctx, keyCmp, target, keyMems...)
+				m, _ := newFileMerger(ctx, keyCmp, target, keyMems...)
 				m.run(ctx)
 
 				cnt, size := drainIterCntSize(t, target)
@@ -215,9 +215,9 @@ func TestMerge(t *testing.T) {
 			})
 
 			t.Run("file merge", func(t *testing.T) {
-				target := newItemFile(mustNewFile(t, tmpProv), batchSize, tupleCodec)
+				target := newKeyFile(mustNewFile(t, tmpProv), batchSize)
 
-				m, _ := newItemMerger(ctx, keyCmp, target, keyFiles...)
+				m, _ := newFileMerger(ctx, keyCmp, target, keyFiles...)
 				m.run(ctx)
 
 				cnt, size := drainIterCntSize(t, target)
@@ -292,11 +292,11 @@ func TestCompact(t *testing.T) {
 				return cmp <= 0
 			}
 
-			var keyFiles []Iterable[val.Tuple]
+			var keyFiles []keyIterable
 			expSize := 0
 			expCnt := 0
 			for i := 0; i < tt.fileCnt; i++ {
-				km := newItemMem(batchSize*keySize, tupleCodec)
+				km := newKeyMem(batchSize * keySize)
 				keys := testTuples(ns, tt.td, batchSize)
 				for _, k := range keys {
 					expSize += len(k)
@@ -485,18 +485,18 @@ func TestFileE2E(t *testing.T) {
 		require.NotEmpty(t, s.files)
 		for _, level := range s.files {
 			for _, f := range level {
-				itemF, ok := f.(*itemFile[val.Tuple])
+				kf, ok := f.(*keyFile)
 				require.True(t, ok)
-				require.Nil(t, itemF.buf)
+				require.Nil(t, kf.buf)
 			}
 		}
 
 		merged, err := s.Flush(ctx)
 		require.NoError(t, err)
 		defer merged.Close()
-		itemF, ok := merged.(*itemFile[val.Tuple])
+		kf, ok := merged.(*keyFile)
 		require.True(t, ok)
-		require.Nil(t, itemF.buf)
+		require.Nil(t, kf.buf)
 	})
 }
 
@@ -534,7 +534,7 @@ func mustNewFile(t *testing.T, prov tempfiles.TempFileProvider) *os.File {
 	return f
 }
 
-func drainIterCntSize(t *testing.T, ki Iterable[val.Tuple]) (cnt int, size int) {
+func drainIterCntSize(t *testing.T, ki keyIterable) (cnt int, size int) {
 	ctx := sql.NewEmptyContext()
 	iter, err := ki.IterAll(ctx)
 	require.NoError(t, err)

@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 
@@ -105,8 +106,8 @@ func pruneDiffSummaryChild(ctx *sql.Context, n sql.Node, exprs []sql.Expression,
 }
 
 func exprsReferenceCol(ctx *sql.Context, exprs []sql.Expression, colName string) bool {
-	for _, expr := range exprs {
-		found := transform.InspectExpr(ctx, expr, func(_ *sql.Context, e sql.Expression) bool {
+	return slices.ContainsFunc(exprs, func(expr sql.Expression) bool {
+		return transform.InspectExpr(ctx, expr, func(_ *sql.Context, e sql.Expression) bool {
 			switch e := e.(type) {
 			case *expression.Star, *plan.Subquery:
 				return true
@@ -116,11 +117,7 @@ func exprsReferenceCol(ctx *sql.Context, exprs []sql.Expression, colName string)
 				return false
 			}
 		})
-		if found {
-			return true
-		}
-	}
-	return false
+	})
 }
 
 var diffSummaryTableSchema = sql.Schema{

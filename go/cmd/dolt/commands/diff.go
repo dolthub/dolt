@@ -15,6 +15,7 @@
 package commands
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -987,12 +988,11 @@ func diffUserTables(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs)
 	var statCache map[string][]diffStatistics
 	var failedStats *set.StrSet
 	if dArgs.diffParts&Stat != 0 && len(dArgs.tableNames) == 0 {
-		allStats, err := getTableDiffStats(queryist, sqlCtx, dArgs.fromRef, dArgs.toRef, "")
+		allStats, failed, err := allTableDiffStats(queryist, sqlCtx, dArgs.fromRef, dArgs.toRef, &warnings)
 		if err != nil {
 			return errhand.BuildDError("cannot retrieve diff stats between '%s' and '%s'", dArgs.fromRef, dArgs.toRef).AddCause(err).Build()
 		}
-		failedStats = failedDiffStatTables(sqlCtx.Session.Warnings())
-		warnings.Print(sqlCtx)
+		failedStats = failed
 		statCache = make(map[string][]diffStatistics, len(allStats))
 		for _, s := range allStats {
 			statCache[s.TableName] = append(statCache[s.TableName], s)
@@ -1097,6 +1097,19 @@ func diffTableFuncQuery(cols, fn, fromRef, toRef, tableName string) (string, err
 		return dbr.InterpolateForDialect("select "+cols+" from "+fn+"(?, ?)", []interface{}{fromRef, toRef}, dialect.MySQL)
 	}
 	return dbr.InterpolateForDialect("select "+cols+" from "+fn+"(?, ?, ?)", []interface{}{fromRef, toRef, tableName}, dialect.MySQL)
+}
+
+// allTableDiffStats fetches diff stats for all tables between |fromRef| and
+// |toRef|, prints any new warnings, and returns tables skipped due to an
+// incompatible primary key change.
+func allTableDiffStats(queryist cli.Queryist, sqlCtx *sql.Context, fromRef, toRef string, warnings *cli.WarningPrinter) ([]diffStatistics, *set.StrSet, error) {
+	stats, err := getTableDiffStats(queryist, sqlCtx, fromRef, toRef, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	failed := failedDiffStatTables(sqlCtx.Session.Warnings())
+	warnings.Print(sqlCtx)
+	return stats, failed, nil
 }
 
 // failedDiffStatTables returns the names of tables skipped due to an
@@ -1501,27 +1514,20 @@ func diffUserTable(
 	}
 
 	if dArgs.diffParts&Stat != 0 {
-		var areTablesKeyless = false
-
-		var fromColLen = 0
-		var fromKeyless = false
+		var fromColLen, toColLen int
+		var keyless bool
 		if fromTableInfo != nil {
-			fromKeyless = schema.IsKeyless(fromTableInfo.Sch)
+			keyless = schema.IsKeyless(fromTableInfo.Sch)
 			fromColLen = fromTableInfo.Sch.GetAllCols().Size()
 		}
-		var toColLen = 0
-		var toKeyless = false
 		if toTableInfo != nil {
-			toKeyless = schema.IsKeyless(toTableInfo.Sch)
+			keyless = keyless || schema.IsKeyless(toTableInfo.Sch)
 			toColLen = toTableInfo.Sch.GetAllCols().Size()
 		}
 
 		var diffStats []diffStatistics
 		if statCache != nil {
-			diffStats = statCache[toTable.Name]
-			if len(diffStats) == 0 {
-				diffStats = statCache[fromTable.Name]
-			}
+			diffStats = statCache[cmp.Or(toTable.Name, fromTable.Name)]
 		} else {
 			diffStats, err = getTableDiffStats(queryist, sqlCtx, dArgs.fromRef, dArgs.toRef, tableName.Name)
 			if err != nil {
@@ -1530,8 +1536,7 @@ func diffUserTable(
 			warnings.Print(sqlCtx)
 		}
 
-		areTablesKeyless = fromKeyless || toKeyless
-		err = dw.WriteTableDiffStats(sqlCtx, diffStats, fromColLen, toColLen, areTablesKeyless)
+		err = dw.WriteTableDiffStats(sqlCtx, diffStats, fromColLen, toColLen, keyless)
 		if err != nil {
 			return errhand.VerboseErrorFromError(err)
 		}

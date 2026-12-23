@@ -837,15 +837,11 @@ SQL
     [[ "$output" =~ "DROP VIEW \`v\`;" ]] || false
     [[ "$output" =~ "CREATE OR REPLACE VIEW v AS SELECT 2;" ]] || false
 
-    run dolt diff -r sql
-    [ "$status" -eq 0 ]
-    a_line=$(echo "$output" | grep -n "INSERT INTO \`a\`" | cut -d: -f1)
-    b_line=$(echo "$output" | grep -n "INSERT INTO \`b\`" | cut -d: -f1)
-    [ "$a_line" -lt "$b_line" ]
-
-    run dolt diff -r sql b a
-    [ "$status" -eq 0 ]
-    a_line=$(echo "$output" | grep -n "INSERT INTO \`a\`" | cut -d: -f1)
-    b_line=$(echo "$output" | grep -n "INSERT INTO \`b\`" | cut -d: -f1)
-    [ "$a_line" -lt "$b_line" ]
+    for tables in "" "b a"; do
+        run dolt diff -r sql $tables
+        [ "$status" -eq 0 ]
+        a_line=$(echo "$output" | grep -n "INSERT INTO \`a\`" | cut -d: -f1)
+        b_line=$(echo "$output" | grep -n "INSERT INTO \`b\`" | cut -d: -f1)
+        [ "$a_line" -lt "$b_line" ]
+    done
 }

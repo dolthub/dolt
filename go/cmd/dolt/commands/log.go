@@ -107,11 +107,6 @@ func (cmd LogCmd) logWithLoggerFunc(ctx context.Context, commandStr string, args
 	if err != nil {
 		return handleErrAndExit(err)
 	}
-	if apr.Contains(cli.StatFlag) {
-		if c, ok := queryist.Queryist.(cli.ShellServerQueryist); ok {
-			c.EnableGatherWarnings()
-		}
-	}
 
 	refs, err := getLogRefs(queryist.Queryist, queryist.Context)
 	if err != nil {

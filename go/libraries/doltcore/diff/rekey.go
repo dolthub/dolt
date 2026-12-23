@@ -16,6 +16,7 @@ package diff
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -225,7 +226,7 @@ const (
 // unmatched index (nil when empty) for rows with NULL or duplicate target keys.
 //
 // Order-preserving plans stream directly into a prolly chunker in O(N). General
-// plans presort via [sort.NewTupleRowSorter] so the target tree is built in one
+// plans presort via [sort.NewTupleSorter] so the target tree is built in one
 // pass and colliding keys are filtered as adjacent sorted entries.
 func rekeyMap(ctx context.Context, ns tree.NodeStore, idx durable.Index, plan schema.RekeyPlan) (rekeyedIdx, unmatchedIdx durable.Index, err error) {
 	srcMap, err := durable.ProllyMapFromIndex(idx)
@@ -256,14 +257,21 @@ func rekeyMap(ctx context.Context, ns tree.NodeStore, idx durable.Index, plan sc
 		return unmatchedMut.Put(ctx, srcKey, srcVal)
 	}
 
-	var sortErr error
-	var rowSorter *sort.Sorter[[]val.Tuple]
-	if !plan.Ordered() {
-		rowSorter = sort.NewTupleRowSorter(rekeySortBatchSize, rekeySortFileMax, 3, func(a, b []val.Tuple) bool {
+	var (
+		sortErr   error
+		insertRow func(targetKey, targetVal, srcKey val.Tuple) error
+		flushRows func() error
+	)
+	if plan.Ordered() {
+		insertRow = func(targetKey, targetVal, _ val.Tuple) error {
+			return rekeyCh.AddPair(ctx, tree.Item(targetKey), tree.Item(targetVal))
+		}
+	} else {
+		rowSorter := sort.NewTupleSorter(rekeySortBatchSize, rekeySortFileMax, func(a, b val.Tuple) bool {
 			if sortErr != nil {
 				return false
 			}
-			cmp, err := targetKD.Compare(ctx, a[0], b[0])
+			cmp, err := targetKD.Compare(ctx, rekeyRowKey(a), rekeyRowKey(b))
 			if err != nil {
 				sortErr = err
 				return false
@@ -271,6 +279,30 @@ func rekeyMap(ctx context.Context, ns tree.NodeStore, idx durable.Index, plan sc
 			return cmp < 0
 		}, tempfiles.MovableTempFileProvider)
 		defer rowSorter.Close()
+		insertRow = func(targetKey, targetVal, srcKey val.Tuple) error {
+			if err := rowSorter.Insert(ctx, packRekeyRow(targetKey, targetVal, srcKey)); err != nil {
+				return err
+			}
+			return sortErr
+		}
+		flushRows = func() error {
+			sorted, err := rowSorter.Flush(ctx)
+			if err != nil {
+				return err
+			}
+			if sortErr != nil {
+				return sortErr
+			}
+			defer sorted.Close()
+			sortedIter, err := sorted.IterAll(ctx)
+			if err != nil {
+				return err
+			}
+			defer sortedIter.Close()
+			return drainSortedRekey(ctx, sortedIter, targetKD, rekeyCh, func(srcKey val.Tuple) error {
+				return srcMap.Get(ctx, srcKey, putUnmatched)
+			})
+		}
 	}
 
 	iter, err := srcMap.IterAll(ctx)
@@ -302,40 +334,13 @@ func rekeyMap(ctx context.Context, ns tree.NodeStore, idx durable.Index, plan sc
 		if err != nil {
 			return nil, nil, err
 		}
-		if rowSorter == nil {
-			if err = rekeyCh.AddPair(ctx, tree.Item(targetKey), tree.Item(targetVal)); err != nil {
-				return nil, nil, err
-			}
-			continue
-		}
-		if err = rowSorter.Insert(ctx, []val.Tuple{targetKey, targetVal, append(val.Tuple(nil), srcKey...)}); err != nil {
+		if err = insertRow(targetKey, targetVal, srcKey); err != nil {
 			return nil, nil, err
-		}
-		if sortErr != nil {
-			return nil, nil, sortErr
 		}
 	}
 
-	if rowSorter != nil {
-		sorted, err := rowSorter.Flush(ctx)
-		if err != nil {
-			return nil, nil, err
-		}
-		if sortErr != nil {
-			return nil, nil, sortErr
-		}
-		defer sorted.Close()
-
-		sortedIter, err := sorted.IterAll(ctx)
-		if err != nil {
-			return nil, nil, err
-		}
-		defer sortedIter.Close()
-
-		onCollision := func(srcKey val.Tuple) error {
-			return srcMap.Get(ctx, srcKey, putUnmatched)
-		}
-		if err = drainSortedRekey(ctx, sortedIter, targetKD, rekeyCh, onCollision); err != nil {
+	if flushRows != nil {
+		if err = flushRows(); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -360,53 +365,80 @@ func rekeyMap(ctx context.Context, ns tree.NodeStore, idx durable.Index, plan sc
 // colliding keys to |onCollision|.
 func drainSortedRekey(
 	ctx context.Context,
-	iter sort.Iter[[]val.Tuple],
+	iter sort.KeyIter,
 	targetKD *val.TupleDesc,
 	rekeyCh tree.Chunker,
 	onCollision func(srcKey val.Tuple) error,
 ) error {
 	var (
-		prev         []val.Tuple
-		prevCollided bool
+		prevKey, prevVal, prevSrc val.Tuple
+		prevCollided              bool
 	)
 	for i := 0; ; i++ {
 		if i%cancelCheckInterval == 0 && ctx.Err() != nil {
 			return ctx.Err()
 		}
-		row, err := iter.Next(ctx)
+		packed, err := iter.Next(ctx)
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
 			return err
 		}
-		if prev != nil {
-			cmp, err := targetKD.Compare(ctx, prev[0], row[0])
+		key, value, srcKey := unpackRekeyRow(packed)
+		if prevKey != nil {
+			cmp, err := targetKD.Compare(ctx, prevKey, key)
 			if err != nil {
 				return err
 			}
 			if cmp == 0 {
 				if !prevCollided {
-					if err = onCollision(prev[2]); err != nil {
+					if err = onCollision(prevSrc); err != nil {
 						return err
 					}
 					prevCollided = true
 				}
-				if err = onCollision(row[2]); err != nil {
+				if err = onCollision(srcKey); err != nil {
 					return err
 				}
 				continue
 			}
 			if !prevCollided {
-				if err = rekeyCh.AddPair(ctx, tree.Item(prev[0]), tree.Item(prev[1])); err != nil {
+				if err = rekeyCh.AddPair(ctx, tree.Item(prevKey), tree.Item(prevVal)); err != nil {
 					return err
 				}
 			}
 		}
-		prev, prevCollided = row, false
+		prevKey, prevVal, prevSrc, prevCollided = key, value, srcKey, false
 	}
-	if prev != nil && !prevCollided {
-		return rekeyCh.AddPair(ctx, tree.Item(prev[0]), tree.Item(prev[1]))
+	if prevKey != nil && !prevCollided {
+		return rekeyCh.AddPair(ctx, tree.Item(prevKey), tree.Item(prevVal))
 	}
 	return nil
+}
+
+func packRekeyRow(targetKey, targetVal, srcKey val.Tuple) val.Tuple {
+	buf := make(val.Tuple, 8+len(targetKey)+len(targetVal)+len(srcKey))
+	binary.BigEndian.PutUint32(buf[0:4], uint32(len(targetKey)))
+	copy(buf[4:], targetKey)
+	off := 4 + len(targetKey)
+	binary.BigEndian.PutUint32(buf[off:off+4], uint32(len(targetVal)))
+	copy(buf[off+4:], targetVal)
+	copy(buf[off+4+len(targetVal):], srcKey)
+	return buf
+}
+
+func unpackRekeyRow(packed val.Tuple) (targetKey, targetVal, srcKey val.Tuple) {
+	kLen := binary.BigEndian.Uint32(packed[0:4])
+	targetKey = packed[4 : 4+kLen]
+	off := 4 + kLen
+	vLen := binary.BigEndian.Uint32(packed[off : off+4])
+	targetVal = packed[off+4 : off+4+vLen]
+	srcKey = packed[off+4+vLen:]
+	return targetKey, targetVal, srcKey
+}
+
+func rekeyRowKey(packed val.Tuple) val.Tuple {
+	kLen := binary.BigEndian.Uint32(packed[0:4])
+	return packed[4 : 4+kLen]
 }

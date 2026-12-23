@@ -94,7 +94,7 @@ func (o *OverlayNodeStore) Close() error {
 }
 
 func (o *OverlayNodeStore) Read(ctx context.Context, ref hash.Hash) (*Node, error) {
-	if nd, ok, err := o.readLocal(ref); err != nil || ok {
+	if nd, err := o.readLocal(ref); err != nil || nd != nil {
 		return nd, err
 	}
 	return o.base.Read(ctx, ref)
@@ -105,11 +105,11 @@ func (o *OverlayNodeStore) ReadMany(ctx context.Context, refs hash.HashSlice) ([
 	var misses hash.HashSlice
 	var missIdx []int
 	for i, ref := range refs {
-		nd, ok, err := o.readLocal(ref)
+		nd, err := o.readLocal(ref)
 		if err != nil {
 			return nil, err
 		}
-		if ok {
+		if nd != nil {
 			res[i] = nd
 		} else {
 			misses = append(misses, ref)
@@ -167,9 +167,9 @@ func (o *OverlayNodeStore) Write(_ context.Context, nd *Node) (hash.Hash, error)
 }
 
 func (o *OverlayNodeStore) ChunkFileID(ctx context.Context, ref hash.Hash) (string, error) {
-	if nd, ok, err := o.readLocal(ref); err != nil {
+	if nd, err := o.readLocal(ref); err != nil {
 		return "", err
-	} else if ok {
+	} else if nd != nil {
 		return serial.GetFileID(nd.bytes()), nil
 	}
 	return o.base.ChunkFileID(ctx, ref)
@@ -205,25 +205,25 @@ func (o *OverlayNodeStore) CompareAdaptiveCollatedStrings(ctx context.Context, l
 	return compareAdaptiveCollatedStrings(ctx, o, l, r, collation)
 }
 
-func (o *OverlayNodeStore) readLocal(ref hash.Hash) (*Node, bool, error) {
+func (o *OverlayNodeStore) readLocal(ref hash.Hash) (*Node, error) {
 	o.mu.RLock()
 	if nd, ok := o.memNodes[ref]; ok {
 		o.mu.RUnlock()
-		return nd, true, nil
+		return nd, nil
 	}
 	rec, spilled := o.spillIndex[ref]
 	f := o.spill
 	o.mu.RUnlock()
 	if !spilled {
-		return nil, false, nil
+		return nil, nil
 	}
 	buf := make([]byte, rec.size)
 	if _, err := f.ReadAt(buf, rec.offset); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	c := chunks.NewChunkWithHash(ref, buf)
 	nd, _, err := NodeFromChunk(&c)
-	return nd, err == nil, err
+	return nd, err
 }
 
 // spillRecord locates a spilled chunk in the temporary file by byte offset and size.

@@ -3278,8 +3278,21 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 		},
 	},
 	{
-		Name:        "prepending an existing column to the primary key counts paired rows by the new key",
-		SetUpScript: compositePrimaryKeyScript(),
+		Name: "prepending an existing column to the primary key counts paired rows by the new key",
+		// b = 10 - a so the leading key column b differs from a in every row except (5, 5).
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT NOT NULL, b INT NOT NULL, v INT, PRIMARY KEY (a));",
+			"INSERT INTO t VALUES (1, 9, 10), (2, 8, 20), (3, 7, 30), (5, 5, 50), (6, 4, 60);",
+			"CALL DOLT_COMMIT_HASH_OUT(@initialRows, '-Am', 'base rows');",
+			"UPDATE t SET v = 21 WHERE a = 2;",
+			"CALL DOLT_COMMIT_HASH_OUT(@editBeforeKeyChange, '-am', 'edit before key change');",
+			"ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (b, a);",
+			"CALL DOLT_COMMIT_HASH_OUT(@keyChanged, '-am', 'change key from (a) to (b, a)');",
+			"UPDATE t SET v = 11 WHERE a = 1;",
+			"INSERT INTO t VALUES (4, 6, 40);",
+			"DELETE FROM t WHERE a = 3;",
+			"CALL DOLT_COMMIT_HASH_OUT(@editAfterKeyChange, '-am', 'edits after key change');",
+		},
 		Assertions: []queries.ScriptTestAssertion{
 			{
 				Query: `SELECT table_name, rows_unmodified, rows_added, rows_deleted, rows_modified, old_row_count, new_row_count
@@ -8294,31 +8307,5 @@ func pkChangeWarnAssertion(query, substr string, expected []sql.Row) queries.Scr
 		ExpectedWarningsCount:           1,
 		ExpectedWarningMessageSubstring: substr,
 		Expected:                        expected,
-	}
-}
-
-// compositePrimaryKeyScript returns a four-commit SQL setup script for
-// table t, storing commit hashes in @initialRows, @editBeforeKeyChange,
-// @keyChanged, and @editAfterKeyChange. The @keyChanged commit changes the
-// primary key from (a) to (b, a).
-//
-// Because b = 10 - a, the leading primary key column b differs from a in every
-// row except (5, 5), verifying that rows pair by the new (b, a) primary key.
-func compositePrimaryKeyScript() []string {
-	return []string{
-		"CREATE TABLE t (a INT NOT NULL, b INT NOT NULL, v INT, PRIMARY KEY (a));",
-		"INSERT INTO t VALUES (1, 9, 10), (2, 8, 20), (3, 7, 30), (5, 5, 50), (6, 4, 60);",
-		"CALL DOLT_COMMIT_HASH_OUT(@initialRows, '-Am', 'base rows');",
-
-		"UPDATE t SET v = 21 WHERE a = 2;",
-		"CALL DOLT_COMMIT_HASH_OUT(@editBeforeKeyChange, '-am', 'edit before key change');",
-
-		"ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (b, a);",
-		"CALL DOLT_COMMIT_HASH_OUT(@keyChanged, '-am', 'change key from (a) to (b, a)');",
-
-		"UPDATE t SET v = 11 WHERE a = 1;",
-		"INSERT INTO t VALUES (4, 6, 40);",
-		"DELETE FROM t WHERE a = 3;",
-		"CALL DOLT_COMMIT_HASH_OUT(@editAfterKeyChange, '-am', 'edits after key change');",
 	}
 }

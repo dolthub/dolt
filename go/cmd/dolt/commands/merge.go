@@ -514,13 +514,13 @@ func calculateMergeStats(queryist cli.Queryist, sqlCtx *sql.Context, mergeStats 
 	}
 
 	if hasModified {
-		allStats, err := getTableDiffStats(queryist, sqlCtx, fromRef, toRef, "")
+		if c, ok := queryist.(cli.ShellServerQueryist); ok {
+			c.EnableGatherWarnings()
+		}
+		allStats, failedStats, err := allTableDiffStats(queryist, sqlCtx, fromRef, toRef, &cli.WarningPrinter{})
 		if err != nil {
 			return nil, false, err
 		}
-		failedStats := failedDiffStatTables(sqlCtx.Session.Warnings())
-		var warnings cli.WarningPrinter
-		warnings.Print(sqlCtx)
 		for _, stat := range allStats {
 			ms, ok := mergeStats[stat.TableName]
 			if !ok || ms.Operation != merge.TableModified {
