@@ -1376,8 +1376,9 @@ var DoltTransactionTests = []queries.TransactionTest{
 				Expected: []sql.Row{{types.OkResult{RowsAffected: 3, Info: plan.UpdateInfo{Matched: 3, Updated: 3}}}},
 			},
 			{
-				Query:    "/* client a */ select sum(y) from t",
-				Expected: []sql.Row{{float64(10 + 2 + 3 + 21 + 13 + 14)}},
+				Query:           "/* client a */ select sum(y) from t",
+				ExpectedColumns: sql.Schema{{Name: "sum(y)", Type: types.MustCreateColumnDecimalType(32, 0)}},
+				Expected:        []sql.Row{{"63"}},
 			},
 			{
 				Query:    "/* client a */ select @@mydb_working = @working",

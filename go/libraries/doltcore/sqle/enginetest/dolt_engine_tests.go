@@ -1824,7 +1824,7 @@ func RunSystemTableIndexesTests(t *testing.T, harness DoltEnginetestHarness) {
 
 						ctx = ctx.WithQuery(tt.query)
 						if tt.exp != nil {
-							enginetest.TestQueryWithContext(t, ctx, e, harness, tt.query, tt.exp, nil, nil, nil)
+							enginetest.TestQueryWithContext(t, ctx, e, harness, tt.query, tt.exp, tt.cols, nil, nil)
 						}
 					})
 				}
@@ -1861,7 +1861,7 @@ func RunSystemTableIndexesTestsPrepared(t *testing.T, harness DoltEnginetestHarn
 
 				ctx = ctx.WithQuery(tt.query)
 				if tt.exp != nil {
-					enginetest.TestPreparedQueryWithContext(t, ctx, e, harness, tt.query, tt.exp, nil, nil, false)
+					enginetest.TestPreparedQueryWithContext(t, ctx, e, harness, tt.query, tt.exp, tt.cols, nil, false)
 				}
 			})
 		}

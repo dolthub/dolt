@@ -7455,6 +7455,7 @@ type systabScript struct {
 type systabQuery struct {
 	query string
 	exp   []sql.Row
+	cols  sql.Schema
 	skip  bool
 }
 
@@ -7604,12 +7605,14 @@ left join dolt_commit_diff_xy cd
 			},
 			{
 				query: "select sum(to_x) from dolt_diff_xy where to_commit in (@commit, 'WORKING');",
-				exp:   []sql.Row{{530.0}},
+				exp:   []sql.Row{{"530"}},
+				cols:  sql.Schema{{Name: "sum(to_x)", Type: gmstypes.MustCreateColumnDecimalType(32, 0)}},
 			},
 			{
 				// TODO from_commit optimization
 				query: "select sum(to_x) from dolt_diff_xy where from_commit in (@commit, 'WORKING');",
-				exp:   []sql.Row{{320.0}},
+				exp:   []sql.Row{{"320"}},
+				cols:  sql.Schema{{Name: "sum(to_x)", Type: gmstypes.MustCreateColumnDecimalType(32, 0)}},
 			},
 			{
 				query: "select count(*) from dolt_diff where commit_hash in (@commit, 'WORKING');",
@@ -7617,7 +7620,8 @@ left join dolt_commit_diff_xy cd
 			},
 			{
 				query: "select sum(x) from dolt_history_xy where commit_hash in (@commit, 'WORKING');",
-				exp:   []sql.Row{{120.0}},
+				exp:   []sql.Row{{"120"}},
+				cols:  sql.Schema{{Name: "sum(x)", Type: gmstypes.MustCreateColumnDecimalType(32, 0)}},
 			},
 			{
 				// init commit has nil ancestor
