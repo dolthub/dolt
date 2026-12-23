@@ -294,6 +294,16 @@ teardown() {
 }
 
 # bats test_tags=no_lambda
+@test "sql-shell: comment line before a statement is dropped" {
+    skiponwindows "Need to install expect and make this script work on windows."
+    if [ "$SQL_ENGINE" = "remote-engine" ]; then
+      skip "Presently sql command will not connect to remote server due to lack of lock file where there are not DBs."
+    fi
+    run expect $BATS_TEST_DIRNAME/sql-shell-comment-line.expect
+    [ "$status" -eq 0 ]
+}
+
+# bats test_tags=no_lambda
 @test "sql-shell: statements split like the mysql client" {
     skiponwindows "Need to install expect and make this script work on windows."
     if [ "$SQL_ENGINE" = "remote-engine" ]; then
