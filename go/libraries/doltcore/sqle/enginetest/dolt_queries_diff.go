@@ -4956,6 +4956,39 @@ var PatchTableFunctionScriptTests = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		Name: "schema patch preserves column positions",
+		SetUpScript: []string{
+			"create table t (id int primary key, a int, b int, c int);",
+			"call dolt_commit('-Am', 'create t');",
+			"alter table t modify b bigint first;",
+			"call dolt_commit('-Am', 'move b');",
+			"alter table t modify c int after id;",
+			"alter table t add x int first;",
+			"alter table t add y int after c;",
+			"alter table t add z int after y;",
+			"alter table t add tail int;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: "SELECT statement FROM dolt_patch('HEAD~1', 'HEAD', 't') WHERE diff_type = 'schema';",
+				Expected: []sql.Row{
+					{"ALTER TABLE `t` MODIFY COLUMN `b` bigint FIRST;"},
+				},
+			},
+			{
+				Query: "SELECT statement FROM dolt_patch('HEAD~1', 'WORKING', 't') WHERE diff_type = 'schema' ORDER BY statement_order;",
+				Expected: []sql.Row{
+					{"ALTER TABLE `t` ADD `x` int FIRST;"},
+					{"ALTER TABLE `t` MODIFY COLUMN `b` bigint AFTER `x`;"},
+					{"ALTER TABLE `t` MODIFY COLUMN `c` int AFTER `id`;"},
+					{"ALTER TABLE `t` ADD `y` int AFTER `c`;"},
+					{"ALTER TABLE `t` ADD `z` int AFTER `y`;"},
+					{"ALTER TABLE `t` ADD `tail` int;"},
+				},
+			},
+		},
+	},
 	// https://github.com/dolthub/dolt/issues/12271
 	{
 		Name: "schema patch keeps UNIQUE, CHECK and column definition changes on an existing table",
