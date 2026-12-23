@@ -2804,6 +2804,62 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 		},
 	},
 	{
+		// https://github.com/dolthub/dolt/issues/12743
+		Name: "virtual columns before stored columns",
+		SetUpScript: []string{
+			"create table t (a int primary key, g int as (a + 1) virtual, x int, h int as (a + 2) virtual, y int);",
+			"insert into t (a, x, y) values (1, 0, 0), (2, 0, 0);",
+			"call dolt_commit('-Am', 'base');",
+			"update t set y = 1 where a = 1;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT * from dolt_diff_stat('HEAD', 'WORKING', 't');",
+				Expected: []sql.Row{{"t", 1, 0, 0, 1, 0, 0, 1, 2, 2, 10, 10}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/12743
+		Name: "virtual column before a stored column in only one schema",
+		SetUpScript: []string{
+			"create table t (a int primary key, x int, y int);",
+			"insert into t values (1, 10, 20);",
+			"call dolt_commit('-Am', 'base');",
+			"alter table t add column g int as (a + 1) virtual after x;",
+			"update t set x = 11;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT rows_modified, cells_modified from dolt_diff_stat('HEAD', 'WORKING', 't');",
+				Expected: []sql.Row{{1, 1}},
+			},
+			{
+				Query:    "SELECT rows_modified, cells_modified from dolt_diff_stat('WORKING', 'HEAD', 't');",
+				Expected: []sql.Row{{1, 1}},
+			},
+		},
+	},
+	{
+		// A functional index is backed by a hidden virtual column.
+		// https://github.com/dolthub/dolt/issues/12743
+		Name: "stored column added after a functional index",
+		SetUpScript: []string{
+			"create table t (a int primary key, x int);",
+			"create index idx on t ((x + 1));",
+			"alter table t add column y int;",
+			"insert into t values (1, 10, 20);",
+			"call dolt_commit('-Am', 'base');",
+			"update t set y = 21;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT rows_modified, cells_modified from dolt_diff_stat('HEAD', 'WORKING', 't');",
+				Expected: []sql.Row{{1, 1}},
+			},
+		},
+	},
+	{
 		Name: "basic case with multiple tables",
 		SetUpScript: []string{
 			"set @Commit0 = HashOf('HEAD');",

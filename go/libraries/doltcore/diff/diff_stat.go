@@ -97,11 +97,7 @@ func StatForTableDelta(ctx context.Context, ch chan DiffStatProgress, td TableDe
 }
 
 func diffProllyTrees(ctx context.Context, ch chan DiffStatProgress, keyless bool, from, to durable.Index, fromSch, toSch schema.Schema) error {
-	_, vMapping, err := schema.MapSchemaBasedOnTagAndName(fromSch, toSch)
-	if err != nil {
-		return err
-	}
-
+	var err error
 	var f, t prolly.Map
 	if from != nil {
 		f, err = durable.ProllyMapFromIndex(from)
@@ -120,9 +116,15 @@ func diffProllyTrees(ctx context.Context, ch chan DiffStatProgress, keyless bool
 	_, tVD := t.Descriptors()
 
 	var rpr prollyReporter
+	var vMapping val.OrdinalMapping
 	if keyless {
 		rpr = reportKeylessChanges
 	} else {
+		vMapping, err = storedValueMapping(fromSch, toSch)
+		if err != nil {
+			return err
+		}
+
 		var fc uint64
 		if from != nil {
 			fc, err = from.Count()
@@ -160,6 +162,39 @@ func diffProllyTrees(ctx context.Context, ch chan DiffStatProgress, keyless bool
 		return err
 	}
 	return nil
+}
+
+// storedValueMapping maps the fields of |fromSch| value tuples to the fields of
+// |toSch| value tuples. Fields with no counterpart map to -1. Virtual columns
+// are not stored in tuples, so they have no entry in the mapping. Both schemas
+// must be keyed: keyless value tuples start with a cardinality field, which the
+// mapping does not account for.
+func storedValueMapping(fromSch, toSch schema.Schema) (val.OrdinalMapping, error) {
+	_, columnMapping, err := schema.MapSchemaBasedOnTagAndName(fromSch, toSch)
+	if err != nil {
+		return nil, err
+	}
+
+	// An added or dropped table has an empty schema on one side, and no modified rows to map.
+	if fromSch.GetAllCols().Size() == 0 || toSch.GetAllCols().Size() == 0 {
+		return nil, nil
+	}
+
+	fromCols, toCols := fromSch.GetNonPKCols(), toSch.GetNonPKCols()
+	storedMapping := make(val.OrdinalMapping, 0, fromCols.StoredSize())
+	for i, j := range columnMapping {
+		if fromCols.GetByIndex(i).Virtual {
+			continue
+		}
+		storedIdx := -1
+		if j != -1 {
+			if idx, ok := toCols.StoredIndexByTag(toCols.GetByIndex(j).Tag); ok {
+				storedIdx = idx
+			}
+		}
+		storedMapping = append(storedMapping, storedIdx)
+	}
+	return storedMapping, nil
 }
 
 func reportPkChanges(ctx context.Context, vMapping val.OrdinalMapping, fromD, toD *val.TupleDesc, change tree.Diff, ch chan<- DiffStatProgress) error {
@@ -217,7 +252,7 @@ func reportKeylessChanges(ctx context.Context, vMapping val.OrdinalMapping, from
 }
 
 // prollyCountCellDiff counts the number of changes columns between two tuples
-// |from| and |to|. |mapping| should map columns from |from| to |to|.
+// |from| and |to|. |mapping| should map tuple fields from |from| to |to|.
 func prollyCountCellDiff(ctx context.Context, mapping val.OrdinalMapping, fromD, toD *val.TupleDesc, from, to val.Tuple) (uint64, error) {
 	newCols := uint64(toD.Count())
 	changed := uint64(0)
