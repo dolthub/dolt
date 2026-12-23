@@ -379,6 +379,44 @@ var DescribeTableAsOfScriptTest = queries.ScriptTest{
 // this slice into others with good names as it grows.
 var DoltScripts = []queries.ScriptTest{
 	{
+		// MySQL starts a comment at "--" only when whitespace or a control character follows it.
+		Name: "-- starts a comment only before whitespace",
+		SetUpScript: []string{
+			"CREATE TABLE acct (id int primary key, bal int);",
+			"INSERT INTO acct VALUES (1, 10), (2, 20), (3, 30);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "UPDATE acct SET bal=5--1 WHERE id=1;",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, Info: plan.UpdateInfo{Matched: 1, Updated: 1}}}},
+			},
+			{
+				Query:    "SELECT * FROM acct ORDER BY id;",
+				Expected: []sql.Row{{1, 6}, {2, 20}, {3, 30}},
+			},
+			{
+				Query:    "SELECT 5---1, 5--(1), 1--1--1;",
+				Expected: []sql.Row{{4, 6, 3}},
+			},
+			{
+				Query:    "SELECT 5 -- 1\n+ 1;",
+				Expected: []sql.Row{{6}},
+			},
+			{
+				Query:    "SELECT 5 --\t1\n+ 1;",
+				Expected: []sql.Row{{6}},
+			},
+			{
+				Query:    "SELECT 5 --",
+				Expected: []sql.Row{{5}},
+			},
+			{
+				Query:       "SELECT 1\n---- a banner line",
+				ExpectedErr: sql.ErrSyntaxError,
+			},
+		},
+	},
+	{
 		Name: "dolt_status_ignored basic tests",
 		SetUpScript: []string{
 			"CREATE TABLE t (pk int primary key);",
