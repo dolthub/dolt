@@ -237,7 +237,22 @@ SQL
     # -- starts a comment only before whitespace.
     run bash -c "printf '%s\n' 'select 1--1 as d;' 'select 9 as nine;' | dolt sql"
     [ "$status" -eq 0 ]
+    [[ "$output" =~ "| 2 |" ]] || false
     [[ "$output" =~ "| 9    |" ]] || false
+
+    # The parser agrees, so an update using 5--1 keeps its where clause.
+    cat > acct.sql <<'SQL'
+create table acct (id int primary key, bal int);
+insert into acct values (1,10),(2,20),(3,30);
+update acct set bal=5--1 where id=1;
+SQL
+    run dolt sql < acct.sql
+    [ "$status" -eq 0 ]
+    run dolt sql -r csv -q "select * from acct order by id"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "1,6" ]] || false
+    [[ "$output" =~ "2,20" ]] || false
+    [[ "$output" =~ "3,30" ]] || false
 
     # A backslash in backticks is not an escape.
     cat > backtick.sql <<'SQL'
