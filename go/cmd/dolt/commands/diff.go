@@ -911,33 +911,26 @@ func diffSummariesBetweenRefs(queryist cli.Queryist, sqlCtx *sql.Context, fromRe
 	if len(tableNames) == 0 {
 		tableNames = []string{""}
 	}
-	var dataDiffRows []sql.Row
-	for _, tbl := range tableNames {
+	queries := make([]string, len(tableNames))
+	for i, tbl := range tableNames {
 		q, err := diffTableFuncQuery(cols, "dolt_diff_summary", fromRef, toRef, tbl)
 		if err != nil {
 			return nil, fmt.Errorf("error: unable to interpolate query: %w", err)
 		}
-		rows, err := cli.GetRowsForSql(queryist, sqlCtx, q)
-		if err != nil {
-			return nil, fmt.Errorf("error: unable to get diff summary from %s to %s: %w", fromRef, toRef, err)
-		}
-		warnings.Print(sqlCtx)
-		dataDiffRows = append(dataDiffRows, rows...)
+		queries[i] = q
 	}
+	dataDiffRows, err := cli.GetRowsForSql(queryist, sqlCtx, strings.Join(queries, " union "))
+	if err != nil {
+		return nil, fmt.Errorf("error: unable to get diff summary from %s to %s: %w", fromRef, toRef, err)
+	}
+	warnings.Print(sqlCtx)
 
 	summaries := []diff.TableDeltaSummary{}
-	seenPairs := make(map[[2]string]struct{}, len(dataDiffRows))
 	for _, row := range dataDiffRows {
 		summary := diff.TableDeltaSummary{}
 		summary.FromTableName.Name = row[0].(string)
 		summary.ToTableName.Name = row[1].(string)
-		pair := [2]string{summary.FromTableName.Name, summary.ToTableName.Name}
-		if _, dup := seenPairs[pair]; dup {
-			continue
-		}
-		seenPairs[pair] = struct{}{}
 		summary.DiffType = row[2].(string)
-		var err error
 		summary.DataChange, err = cli.QueryValueAsBool(row[3])
 		if err != nil {
 			return nil, fmt.Errorf("error: unable to parse data change value '%s': %w", row[3], err)
