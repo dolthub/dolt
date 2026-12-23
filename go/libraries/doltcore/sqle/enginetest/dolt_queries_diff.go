@@ -4469,7 +4469,7 @@ var PatchTableFunctionScriptTests = []queries.ScriptTest{
 				Expected: []sql.Row{
 					{1, "WORKING", "STAGED", "t", "schema", "ALTER TABLE `t` RENAME COLUMN `c0` TO `c1`;"},
 					{2, "WORKING", "STAGED", "t", "schema", "ALTER TABLE `t` DROP `c6`;"},
-					{3, "WORKING", "STAGED", "t", "schema", "ALTER TABLE `t` ADD `c4` int;"},
+					{3, "WORKING", "STAGED", "t", "schema", "ALTER TABLE `t` ADD `c4` int AFTER `c3`;"},
 					// NOTE: Setting c1 in these two update statements isn't technically needed, but we can't tell that
 					//       from the diff. Because the rows were altered on disk due to the `drop column` statement above,
 					//       these rows really did change on disk and we can't currently safely tell that it was ONLY the

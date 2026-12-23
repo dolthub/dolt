@@ -16,6 +16,7 @@ package sqlfmt
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/dolthub/go-mysql-server/sql"
@@ -113,6 +114,41 @@ func generateNonCreateNonDropTableSqlSchemaDiff(ctx *sql.Context, formatter sql.
 	}
 
 	colDiffs, unionTags := diff.DiffSchColumns(fromSch, toSch)
+
+	// Walk the target order against the surviving source columns. Each positioned
+	// statement establishes the next column in the target order.
+	var remaining []uint64
+	for _, col := range fromSch.GetAllCols().GetColumns() {
+		if !col.SystemHidden && colDiffs[col.Tag].New != nil {
+			remaining = append(remaining, col.Tag)
+		}
+	}
+	var positionedStatements []string
+	positioned := make(map[uint64]bool)
+	position := " FIRST"
+	for _, col := range toSch.GetAllCols().GetColumns() {
+		if col.SystemHidden {
+			continue
+		}
+		i := slices.Index(remaining, col.Tag)
+		switch {
+		case i == 0:
+			remaining = remaining[1:]
+		case i < 0:
+			def := GenerateCreateTableColumnDefinition(ctx, formatter, col, sql.CollationID(toSch.GetCollation()))
+			if len(remaining) > 0 {
+				def += position
+			}
+			positionedStatements = append(positionedStatements, AlterTableAddColStmt(formatter, td.ToName.Name, def))
+		default:
+			def := GenerateCreateTableColumnDefinition(ctx, formatter, col, sql.CollationID(toSch.GetCollation()))
+			positionedStatements = append(positionedStatements, AlterTableModifyColStmt(formatter, td.ToName.Name, def+position))
+			positioned[col.Tag] = true
+			remaining = slices.Delete(remaining, i, i+1)
+		}
+		position = " AFTER " + formatter.QuoteIdentifier(col.Name)
+	}
+
 	for _, tag := range unionTags {
 		cd := colDiffs[tag]
 		// SystemHidden columns are the hidden columns Dolt creates internally to back a
@@ -123,7 +159,7 @@ func generateNonCreateNonDropTableSqlSchemaDiff(ctx *sql.Context, formatter sql.
 		switch cd.DiffType {
 		case diff.SchDiffNone:
 		case diff.SchDiffAdded:
-			ddlStatements = append(ddlStatements, AlterTableAddColStmt(formatter, td.ToName.Name, GenerateCreateTableColumnDefinition(ctx, formatter, *cd.New, sql.CollationID(td.ToSch.GetCollation()))))
+			// Added columns are handled in target order below.
 		case diff.SchDiffRemoved:
 			ddlStatements = append(ddlStatements, AlterTableDropColStmt(formatter, td.ToName.Name, cd.Old.Name))
 		case diff.SchDiffModified:
@@ -134,16 +170,18 @@ func generateNonCreateNonDropTableSqlSchemaDiff(ctx *sql.Context, formatter sql.
 			if cd.Old.Name != cd.New.Name {
 				ddlStatements = append(ddlStatements, AlterTableRenameColStmt(formatter, td.ToName.Name, cd.Old.Name, cd.New.Name))
 			}
-			if !cd.Old.TypeInfo.Equals(cd.New.TypeInfo) ||
+			if !positioned[tag] && (!cd.Old.TypeInfo.Equals(cd.New.TypeInfo) ||
 				cd.Old.Default != cd.New.Default ||
 				cd.Old.OnUpdate != cd.New.OnUpdate ||
 				cd.Old.Comment != cd.New.Comment ||
-				!schema.ColConstraintsAreEqual(cd.Old.Constraints, cd.New.Constraints) {
+				!schema.ColConstraintsAreEqual(cd.Old.Constraints, cd.New.Constraints)) {
 				ddlStatements = append(ddlStatements, AlterTableModifyColStmt(formatter, td.ToName.Name,
 					GenerateCreateTableColumnDefinition(ctx, formatter, *cd.New, sql.CollationID(td.ToSch.GetCollation()))))
 			}
 		}
 	}
+
+	ddlStatements = append(ddlStatements, positionedStatements...)
 
 	// Print changes between a primary key set change. It contains an ALTER TABLE DROP and an ALTER TABLE ADD
 	if !schema.ColCollsAreEqual(fromSch.GetPKCols(), toSch.GetPKCols()) {
