@@ -45,7 +45,7 @@ var ErrRevertUncommittedChanges = fmt.Errorf("error: Your local changes would be
 //
 // Returns the new commit hash on success (empty string if conflicts were encountered), the merge result (non-nil
 // when conflicts exist), and any error.
-func Revert(ctx *sql.Context, commitSpecStr string, authorName, authorEmail string, seriesHeadCommit *doltdb.Commit, pendingHashes []string) (string, *merge.Result, error) {
+func Revert(ctx *sql.Context, commitSpecStr string, authorName, authorEmail string, skipVerification bool, seriesHeadCommit *doltdb.Commit, pendingHashes []string) (string, *merge.Result, error) {
 	doltSession := dsess.DSessFromSess(ctx.Session)
 	dbName := ctx.GetCurrentDatabase()
 
@@ -87,7 +87,7 @@ func Revert(ctx *sql.Context, commitSpecStr string, authorName, authorEmail stri
 		return "", nil, ErrRevertUncommittedChanges
 	}
 
-	return applySingleRevert(ctx, dbName, doltSession, commit, commitSpecStr, seriesHeadCommit, pendingHashes, authorName, authorEmail)
+	return applySingleRevert(ctx, dbName, doltSession, commit, commitSpecStr, seriesHeadCommit, pendingHashes, authorName, authorEmail, skipVerification)
 }
 
 // dirtyTablesConflictWithRevert reports whether the working set has uncommitted changes
@@ -181,7 +181,7 @@ func unstagedNonIgnoredTables(ctx context.Context, roots doltdb.Roots, unstaged 
 //
 // Returns (commitHash, dataConflicts, schemaConflicts, constraintViolations, error). If any conflicts remain,
 // the counts are returned with a nil error so the caller can report them to the user.
-func ContinueRevert(ctx *sql.Context, dbName string, authorName, authorEmail string) (string, int, int, int, error) {
+func ContinueRevert(ctx *sql.Context, dbName string, authorName, authorEmail string, skipVerification bool) (string, int, int, int, error) {
 	doltSession := dsess.DSessFromSess(ctx.Session)
 
 	ws, err := doltSession.WorkingSet(ctx, dbName)
@@ -279,6 +279,7 @@ func ContinueRevert(ctx *sql.Context, dbName string, authorName, authorEmail str
 	// value, staged == HEAD and there are no net changes, but the revert commit
 	// is still meaningful.
 	commitProps.AllowEmpty = true
+	commitProps.SkipVerification = skipVerification
 
 	pendingCommit, err := doltSession.NewPendingCommit(ctx, dbName, roots, commitProps)
 	if err != nil {
@@ -336,7 +337,7 @@ func ContinueRevert(ctx *sql.Context, dbName string, authorName, authorEmail str
 			return "", 0, 0, 0, doltdb.ErrGhostCommitEncountered
 		}
 
-		nextCommitHash, mergeResult, err := applySingleRevert(ctx, dbName, doltSession, commit, nextHash, preMergeHeadCommit, pendingHashes, authorName, authorEmail)
+		nextCommitHash, mergeResult, err := applySingleRevert(ctx, dbName, doltSession, commit, nextHash, preMergeHeadCommit, pendingHashes, authorName, authorEmail, skipVerification)
 		if err != nil {
 			return "", 0, 0, 0, err
 		}
@@ -454,7 +455,7 @@ func AbortRevert(ctx *sql.Context, dbName string) error {
 // |pendingHashes| are the remaining hashes in the series, stored so --continue can resume them.
 func applySingleRevert(ctx *sql.Context, dbName string, doltSession *dsess.DoltSession,
 	commit *doltdb.Commit, commitIdentifier string, seriesHeadCommit *doltdb.Commit,
-	pendingHashes []string, authorName, authorEmail string) (string, *merge.Result, error) {
+	pendingHashes []string, authorName, authorEmail string, skipVerification bool) (string, *merge.Result, error) {
 
 	tableResolver, err := dsess.GetTableResolver(ctx, dbName)
 	if err != nil {
@@ -526,7 +527,7 @@ func applySingleRevert(ctx *sql.Context, dbName string, doltSession *dsess.DoltS
 		return "", mergeResult, nil
 	}
 
-	commitHash, err := createRevertCommit(ctx, dbName, doltSession, revertMessage, authorName, authorEmail)
+	commitHash, err := createRevertCommit(ctx, dbName, doltSession, revertMessage, authorName, authorEmail, skipVerification)
 	if err != nil {
 		return "", nil, err
 	}
@@ -535,7 +536,7 @@ func applySingleRevert(ctx *sql.Context, dbName string, doltSession *dsess.DoltS
 }
 
 // createRevertCommit commits the current staged root with the given revert message and author info.
-func createRevertCommit(ctx *sql.Context, dbName string, doltSession *dsess.DoltSession, message, authorName, authorEmail string) (string, error) {
+func createRevertCommit(ctx *sql.Context, dbName string, doltSession *dsess.DoltSession, message, authorName, authorEmail string, skipVerification bool) (string, error) {
 	roots, ok := doltSession.GetRoots(ctx, dbName)
 	if !ok {
 		return "", fmt.Errorf("fatal: unable to load roots for %s", dbName)
@@ -554,6 +555,8 @@ func createRevertCommit(ctx *sql.Context, dbName string, doltSession *dsess.Dolt
 			commitProps.Committer.Email = authorEmail
 		}
 	}
+
+	commitProps.SkipVerification = skipVerification
 
 	pendingCommit, err := doltSession.NewPendingCommit(ctx, dbName, roots, commitProps)
 	if err != nil {

@@ -213,7 +213,12 @@ func computeProllyTreePatches(
 		return nil, nil, err
 	}
 
-	pri, err := newPrimaryMerger(patchBuffer, tm, valueMerger, finalSch, mergeInfo, defaults)
+	generated, err := newGeneratedColumns(ctx, tm.name.Name, finalSch)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	pri, err := newPrimaryMerger(patchBuffer, tm, valueMerger, finalSch, mergeInfo, defaults, generated)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -228,7 +233,7 @@ func computeProllyTreePatches(
 
 	var mergeErr error
 
-	checkValidator, err := newCheckValidator(ctx, tm, valueMerger, finalSch, artEditor)
+	checkValidator, err := newCheckValidator(ctx, tm, valueMerger, finalSch, artEditor, generated)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -337,30 +342,12 @@ func computeProllyTreePatches(
 				err = conflicts.merge(ctx, conflictDiff, nil)
 			}
 			// A conflicted row keeps the left side's row, so there is no merged row to generate values for.
-			if resolved && mergedRow != nil && hasStoredGeneratedColumns(finalSch) {
-				defaults, err := resolveDefaults(ctx, tm.name.Name, finalSch, tm.rightSch)
-				if err != nil {
+			if resolved && mergedRow != nil && generated.hasStored() {
+				var err error
+				if mergedRow, err = generated.withStoredColumns(ctx, val.Tuple(left.Key), mergedRow, valueMerger.ns, valueMerger.syncPool); err != nil {
 					mergeErr = err
 					return tree.Diff{}, false
 				}
-
-				tempTupleValue, err := remapTupleWithColumnDefaults(
-					ctx,
-					val.Tuple(left.Key),
-					mergedRow,
-					finalSch.GetValueDescriptor(valueMerger.ns),
-					valueMerger.rightMapping,
-					tm,
-					tm.rightSch,
-					finalSch,
-					defaults,
-					valueMerger.syncPool,
-					false)
-				if err != nil {
-					mergeErr = err
-					return tree.Diff{}, false
-				}
-				mergedRow = tempTupleValue
 			}
 
 			mergeDiff := left
@@ -841,13 +828,17 @@ type checkValidator struct {
 	// directly and skip the decode/re-encode remap entirely.
 	leftMatchesFinal  bool
 	rightMatchesFinal bool
+	generated         *generatedColumns
+	// checksReadVirtualColumns is set when a check reads a virtual column. Rows are stored without virtual columns,
+	// so they must then be computed before the checks are evaluated.
+	checksReadVirtualColumns bool
 }
 
 // newCheckValidator creates a new checkValidator, ready to validate diff events. |tm| provides the overall information
 // about the table being merged, |vm| provides the details on how the value tuples are being merged between the ancestor,
 // right and left sides of the merge, |sch| provides the final schema of the merge, and |edits| is used to write
 // constraint validation artifacts.
-func newCheckValidator(ctx *sql.Context, tm *TableMerger, vm *valueMerger, sch schema.Schema, edits *prolly.ArtifactsEditor) (checkValidator, error) {
+func newCheckValidator(ctx *sql.Context, tm *TableMerger, vm *valueMerger, sch schema.Schema, edits *prolly.ArtifactsEditor, generated *generatedColumns) (checkValidator, error) {
 	checkExpressions := make(map[string]sql.Expression)
 
 	checks := sch.Checks()
@@ -866,6 +857,14 @@ func newCheckValidator(ctx *sql.Context, tm *TableMerger, vm *valueMerger, sch s
 	srcHash, err := tm.rightSrc.HashOf()
 	if err != nil {
 		return checkValidator{}, err
+	}
+
+	checksReadVirtualColumns := false
+	for _, checkExpression := range checkExpressions {
+		if generated.referencedByVirtual(ctx, checkExpression) {
+			checksReadVirtualColumns = true
+			break
+		}
 	}
 
 	// Precompute the default/generated column expressions used to remap a left- or right-side
@@ -888,16 +887,18 @@ func newCheckValidator(ctx *sql.Context, tm *TableMerger, vm *valueMerger, sch s
 	rightMatchesFinal := vm.rightMapping.IsIdentityMapping() && tm.rightSch.GetValueDescriptor(tm.ns).Equals(finalValueDesc)
 
 	return checkValidator{
-		checkExpressions:  checkExpressions,
-		valueMerger:       vm,
-		tableMerger:       tm,
-		sch:               sch,
-		edits:             edits,
-		srcHash:           srcHash,
-		leftDefaults:      leftDefaults,
-		rightDefaults:     rightDefaults,
-		leftMatchesFinal:  leftMatchesFinal,
-		rightMatchesFinal: rightMatchesFinal,
+		checkExpressions:         checkExpressions,
+		valueMerger:              vm,
+		tableMerger:              tm,
+		sch:                      sch,
+		edits:                    edits,
+		srcHash:                  srcHash,
+		leftDefaults:             leftDefaults,
+		rightDefaults:            rightDefaults,
+		leftMatchesFinal:         leftMatchesFinal,
+		rightMatchesFinal:        rightMatchesFinal,
+		generated:                generated,
+		checksReadVirtualColumns: checksReadVirtualColumns,
 	}, nil
 }
 
@@ -973,6 +974,11 @@ func (cv checkValidator) validateDiff(ctx *sql.Context, diff tree.ThreeWayDiff) 
 	row, err := index.BuildRow(ctx, diff.Key, newTuple, cv.sch, cv.valueMerger.ns)
 	if err != nil {
 		return 0, err
+	}
+	if cv.checksReadVirtualColumns {
+		if err = cv.generated.computeVirtual(ctx, row); err != nil {
+			return 0, err
+		}
 	}
 
 	for checkName, checkExpression := range cv.checkExpressions {
@@ -1691,11 +1697,12 @@ type primaryMerger struct {
 	finalSch    schema.Schema
 	mergeInfo   MergeInfo
 	defaults    []sql.Expression
+	generated   *generatedColumns
 	// rightDefaults are the default expressions for rows from the right side of the merge, resolved on first use.
 	rightDefaults *[]sql.Expression
 }
 
-func newPrimaryMerger(patchBuffer tree.PatchBuffer, tableMerger *TableMerger, valueMerger *valueMerger, finalSch schema.Schema, mergeInfo MergeInfo, defaults []sql.Expression) (*primaryMerger, error) {
+func newPrimaryMerger(patchBuffer tree.PatchBuffer, tableMerger *TableMerger, valueMerger *valueMerger, finalSch schema.Schema, mergeInfo MergeInfo, defaults []sql.Expression, generated *generatedColumns) (*primaryMerger, error) {
 	return &primaryMerger{
 		patchBuffer: patchBuffer,
 		valueMerger: valueMerger,
@@ -1703,6 +1710,7 @@ func newPrimaryMerger(patchBuffer tree.PatchBuffer, tableMerger *TableMerger, va
 		finalSch:    finalSch,
 		mergeInfo:   mergeInfo,
 		defaults:    defaults,
+		generated:   generated,
 	}, nil
 }
 
@@ -1822,25 +1830,7 @@ func (m *primaryMerger) leftValue(ctx *sql.Context, key, value val.Tuple, source
 // withGeneratedColumns returns |merged| with its stored generated columns computed again, because a merge may have
 // changed their sources.
 func (m *primaryMerger) withGeneratedColumns(ctx *sql.Context, key, merged val.Tuple) (val.Tuple, error) {
-	if !hasStoredGeneratedColumns(m.finalSch) {
-		return merged, nil
-	}
-	defaults, err := resolveDefaults(ctx, m.tableMerger.name.Name, m.finalSch, m.tableMerger.rightSch)
-	if err != nil {
-		return nil, err
-	}
-	return remapTupleWithColumnDefaults(
-		ctx,
-		key,
-		merged,
-		m.finalSch.GetValueDescriptor(m.valueMerger.ns),
-		m.valueMerger.rightMapping,
-		m.tableMerger,
-		m.tableMerger.rightSch,
-		m.finalSch,
-		defaults,
-		m.valueMerger.syncPool,
-		true)
+	return m.generated.withStoredColumns(ctx, key, merged, m.valueMerger.ns, m.valueMerger.syncPool)
 }
 
 func resolveDefaults(ctx *sql.Context, tableName string, mergedSchema schema.Schema, sourceSchema schema.Schema) ([]sql.Expression, error) {

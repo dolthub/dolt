@@ -235,21 +235,11 @@ func (itr prollyDiffIter) queueRows(ctx context.Context) {
 			}
 		}
 	}
-	if itr.ranges == nil {
-		considerAllRowsModified := false
-		err := prolly.DiffMaps(ctx, itr.from, itr.to, considerAllRowsModified, cb)
-		if err != nil && err != io.EOF {
-			select {
-			case <-ctx.Done():
-			case itr.errChan <- err:
-			}
-			return
-		}
-	}
-	for _, rng := range itr.ranges {
-		var err error
-		// if the filter can match all NILs, then we need to return every added/removed diff
-		matches, mErr := rng.Matches(ctx, val.EmptyTuple)
+	fullDiff := itr.ranges == nil
+	for _, keyRange := range itr.ranges {
+		// If any range can match all NULLs, run a single full diff to include every added/removed row
+		// without duplicating rows matched by other ranges.
+		matches, mErr := keyRange.Matches(ctx, val.EmptyTuple)
 		if mErr != nil {
 			select {
 			case <-ctx.Done():
@@ -258,16 +248,29 @@ func (itr prollyDiffIter) queueRows(ctx context.Context) {
 			return
 		}
 		if matches {
-			err = prolly.DiffMaps(ctx, itr.from, itr.to, false, cb)
-		} else {
-			err = prolly.RangeDiffMaps(ctx, itr.from, itr.to, rng, cb)
+			fullDiff = true
+			break
 		}
+	}
+	if fullDiff {
+		err := prolly.DiffMaps(ctx, itr.from, itr.to, false, cb)
 		if err != nil && err != io.EOF {
 			select {
 			case <-ctx.Done():
 			case itr.errChan <- err:
 			}
 			return
+		}
+	} else {
+		for _, keyRange := range itr.ranges {
+			err := prolly.RangeDiffMaps(ctx, itr.from, itr.to, keyRange, cb)
+			if err != nil && err != io.EOF {
+				select {
+				case <-ctx.Done():
+				case itr.errChan <- err:
+				}
+				return
+			}
 		}
 	}
 	// we need to drain itr.rows before returning io.EOF

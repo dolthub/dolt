@@ -88,17 +88,21 @@ func ValuesEqual(ctx *sql.Context, typ sql.Type, fromValue, toValue interface{})
 		return true, nil
 	}
 	if types.IsTextOnly(typ) && fromValue != nil && toValue != nil {
-		fromText, fromOK, err := sql.Unwrap[string](ctx, fromValue)
+		// Text types from integrators (such as Doltgres arrays) may hold non-string values, even when wrapped.
+		fromUnwrapped, err := sql.UnwrapAny(ctx, fromValue)
 		if err != nil {
 			return false, err
 		}
-		toText, toOK, err := sql.Unwrap[string](ctx, toValue)
+		toUnwrapped, err := sql.UnwrapAny(ctx, toValue)
 		if err != nil {
 			return false, err
 		}
+		fromText, fromOK := fromUnwrapped.(string)
+		toText, toOK := toUnwrapped.(string)
 		if fromOK && toOK {
 			return fromText == toText, nil
 		}
+		fromValue, toValue = fromUnwrapped, toUnwrapped
 	}
 	cmp, err := typ.Compare(ctx, fromValue, toValue)
 	return cmp == 0, err

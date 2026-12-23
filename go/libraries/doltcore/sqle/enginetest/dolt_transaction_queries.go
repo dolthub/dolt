@@ -3566,6 +3566,47 @@ var DoltConstraintViolationTransactionTests = []queries.TransactionTest{
 		},
 	},
 	{
+		// https://github.com/dolthub/dolt/issues/13036
+		Name: "a transaction commit that is a three-way merge violates a check on a virtual generated column",
+		SetUpScript: []string{
+			"CREATE TABLE t (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, c INT GENERATED ALWAYS AS (a + b) VIRTUAL, CONSTRAINT chk_small CHECK (c < 10));",
+			"INSERT INTO t (id, a, b) VALUES (1, 1, 1);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "/* client a */ START TRANSACTION;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client b */ START TRANSACTION;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client a */ UPDATE t SET a = 6 WHERE id = 1;",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, Info: plan.UpdateInfo{Matched: 1, Updated: 1}}}},
+			},
+			{
+				Query:    "/* client b */ UPDATE t SET b = 6 WHERE id = 1;",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, Info: plan.UpdateInfo{Matched: 1, Updated: 1}}}},
+			},
+			{
+				Query:    "/* client a */ COMMIT;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query: "/* client b */ COMMIT;",
+				ExpectedErrStr: dsess.ErrUnresolvedConstraintViolationsCommit.Error() + dsess.ConstraintViolationsListPrefix +
+					"\nType: Check Constraint Violation,\n" +
+					"\tName: chk_small,\n" +
+					"\tExpression: (`c` < 10)",
+			},
+			{
+				Query:    "/* client b */ SELECT * FROM t;",
+				Expected: []sql.Row{{1, 6, 1, 7}},
+			},
+		},
+	},
+	{
 		Name: "an update that changes a unique key frees the old key for an insert in the same transaction",
 		SetUpScript: []string{
 			"CREATE TABLE t (pk int PRIMARY KEY, col1 int UNIQUE);",

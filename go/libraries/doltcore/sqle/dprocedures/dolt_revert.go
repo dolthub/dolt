@@ -94,8 +94,9 @@ func doDoltRevert(ctx *sql.Context, args []string) (string, int, int, int, error
 		}
 	}
 
+	skipVerification := apr.Contains(cli.SkipVerificationFlag)
 	if apr.Contains(cli.ContinueFlag) {
-		return revertpkg.ContinueRevert(ctx, dbName, authorName, authorEmail)
+		return revertpkg.ContinueRevert(ctx, dbName, authorName, authorEmail, skipVerification)
 	}
 
 	if apr.NArg() == 0 {
@@ -122,7 +123,7 @@ func doDoltRevert(ctx *sql.Context, args []string) (string, int, int, int, error
 	var lastHash string
 	for i, commitHash := range resolvedHashes {
 		pendingHashes := resolvedHashes[i+1:]
-		revertHash, mergeResult, err := revertpkg.Revert(ctx, commitHash, authorName, authorEmail, preRevertHeadCommit, pendingHashes)
+		revertHash, mergeResult, err := revertpkg.Revert(ctx, commitHash, authorName, authorEmail, skipVerification, preRevertHeadCommit, pendingHashes)
 		if err != nil {
 			return "", 0, 0, 0, err
 		}

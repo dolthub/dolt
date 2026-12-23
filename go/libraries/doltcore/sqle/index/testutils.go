@@ -21,7 +21,12 @@ import (
 )
 
 func ProllyRangesFromIndexLookup(ctx *sql.Context, lookup sql.IndexLookup) ([]prolly.Range, error) {
-	idx := lookup.Index.(*doltIndex)
+	var idx *doltIndex
+	if commitPksIndex, ok := lookup.Index.(*CommitPksIndex); ok {
+		idx = commitPksIndex.doltIndex
+	} else {
+		idx = lookup.Index.(*doltIndex)
+	}
 	return idx.prollyRanges(ctx, idx.ns, lookup.Ranges.(sql.MySQLRangeCollection)...)
 }
 

@@ -2594,6 +2594,34 @@ func TestDoltVerifyConstraints(t *testing.T) {
 	RunDoltVerifyConstraintsTests(t, harness)
 }
 
+func TestVerifyConstraintsRollbackAllowsNextWrite(t *testing.T) {
+	h := newDoltHarnessForLocalFilesystem(t)
+	defer h.Close()
+	enginetest.TestTransactionScript(t, h, queries.TransactionTest{
+		Name: "constraint verification rolls back without affecting another session's write",
+		SetUpScript: []string{
+			"create table parent (id int primary key)",
+			"create table child (id int primary key, pid int, foreign key (pid) references parent (id))",
+			"call dolt_commit('-Am', 'create parent and child')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{Query: "/* client a */ set foreign_key_checks = 0", SkipResultsCheck: true},
+			{Query: "/* client a */ start transaction", SkipResultsCheck: true},
+			{Query: "/* client a */ insert into child values (1, 42)", Expected: []sql.Row{{gmstypes.NewOkResult(1)}}},
+			{Query: "/* client a */ set @verified_root = dolt_hashof_db()", SkipResultsCheck: true},
+			{Query: "/* client a */ call dolt_verify_constraints()", Expected: []sql.Row{{1}}},
+			{
+				Query:    "/* client a */ select from_root_ish = @verified_root from dolt_constraint_violations_child",
+				Expected: []sql.Row{{true}},
+			},
+			{Query: "/* client a */ rollback", SkipResultsCheck: true},
+			{Query: "/* client b */ insert into parent values (7)", Expected: []sql.Row{{gmstypes.NewOkResult(1)}}},
+			{Query: "/* client b */ select id from parent", Expected: []sql.Row{{7}}},
+			{Query: "/* client b */ select id from child", Expected: []sql.Row{}},
+		},
+	})
+}
+
 func TestDoltForeignKeyTests(t *testing.T) {
 	harness := newDoltEnginetestHarness(t)
 	RunDoltForeignKeyTests(t, harness)
