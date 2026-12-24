@@ -133,6 +133,39 @@ var ModifyAndChangeColumnScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		// https://github.com/dolthub/dolt/issues/13013
+		Name: "modify virtual generated column expression preserves target row size",
+		SetUpScript: []string{
+			"CREATE TABLE r (id INT PRIMARY KEY, j JSON, v VARCHAR(10) AS (j->>'$.b') VIRTUAL, INDEX iv (v)) TARGET_ROW_SIZE=4096;",
+			"INSERT INTO r (id, j) VALUES (1, '{\"a\": \"x\", \"b\": \"p\"}'), (2, '{\"a\": \"y\", \"b\": \"q\"}');",
+			"ALTER TABLE r MODIFY COLUMN v VARCHAR(10) AS (j->>'$.a') VIRTUAL;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT id, v FROM r ORDER BY id;",
+				Expected: []sql.Row{{1, "x"}, {2, "y"}},
+			},
+			{
+				Query:    "SELECT id FROM r WHERE v = 'x';",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "SELECT id FROM r WHERE v = 'p';",
+				Expected: []sql.Row{},
+			},
+			{
+				Query: "SHOW CREATE TABLE r",
+				Expected: []sql.Row{{"r", "CREATE TABLE `r` (\n" +
+					"  `id` int NOT NULL,\n" +
+					"  `j` json,\n" +
+					"  `v` varchar(10) GENERATED ALWAYS AS (json_unquote(json_extract(`j`, '$.a'))),\n" +
+					"  PRIMARY KEY (`id`),\n" +
+					"  KEY `iv` (`v`)\n" +
+					") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin TARGET_ROW_SIZE=4096"}},
+			},
+		},
+	},
+	{
 		Name:        "alter modify column reorder middle",
 		SetUpScript: SimpsonsSetup,
 		Assertions: []queries.ScriptTestAssertion{

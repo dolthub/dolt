@@ -1916,6 +1916,7 @@ func (t *AlterableDoltTable) RewriteInserter(
 		return nil, err
 	}
 	newSch = schema.CopyChecksConstraints(oldSch, newSch)
+	newSch.SetTargetRowSize(oldSch.GetTargetRowSize())
 
 	isModifyColumn := newColumn != nil && oldColumn != nil
 	var fkc *doltdb.ForeignKeyCollection
