@@ -15,5 +15,5 @@
 package doltversion
 
 const (
-	Version = "2.9.0"
+	Version = "2.9.1"
 )
