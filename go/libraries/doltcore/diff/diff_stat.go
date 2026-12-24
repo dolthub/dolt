@@ -257,12 +257,12 @@ func prollyCountCellDiff(ctx context.Context, mapping val.OrdinalMapping, fromD,
 	newCols := uint64(toD.Count())
 	changed := uint64(0)
 	for i, j := range mapping {
-		newCols--
 		if j == -1 {
-			// column was dropped
+			// column was dropped; it is not part of the new tuple
 			changed++
 			continue
 		}
+		newCols--
 
 		if fromD.Types[i].Enc != toD.Types[j].Enc {
 			// column type is different
