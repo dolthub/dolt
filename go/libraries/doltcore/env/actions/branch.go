@@ -180,18 +180,9 @@ func DeleteBranchOnDB[C doltdb.Context](ctx C, dbdata env.DbData[C], branchRef r
 		}
 	}
 
-	wsRef, err := ref.WorkingSetRefForHead(branchRef)
-	if err != nil {
-		if !errors.Is(err, ref.ErrWorkingSetUnsupported) {
-			return err
-		}
-	} else {
-		err = ddb.DeleteWorkingSet(ctx, wsRef)
-		if err != nil {
-			return err
-		}
+	if localRef, ok := branchRef.(ref.BranchRef); ok {
+		return ddb.DeleteBranchAndWorkingSet(ctx, localRef, rsc)
 	}
-
 	return ddb.DeleteBranch(ctx, branchRef, rsc)
 }
 
