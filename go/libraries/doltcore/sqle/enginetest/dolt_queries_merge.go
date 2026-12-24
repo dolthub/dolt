@@ -1435,7 +1435,7 @@ var MergeScripts = []queries.ScriptTest{
 		SetUpScript: []string{
 			"CREATE TABLE t (pk int primary key);",
 			"CALL DOLT_COMMIT('-Am', 'base');",
-			"CALL DOLT_CHECKOUT('-b', 'side');",
+			"CALL DOLT_CHECKOUT('-b', 'b');",
 			"INSERT INTO t VALUES (1);",
 			"CALL DOLT_COMMIT('-Am', 'commit on b');",
 			"CALL DOLT_CHECKOUT('main');",
