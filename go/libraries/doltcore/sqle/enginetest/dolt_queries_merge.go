@@ -76,6 +76,196 @@ func twoBranchSetup(seed, onMain, onOther []string) []string {
 
 var MergeScripts = []queries.ScriptTest{
 	{
+		// Column.Equals ignores COMMENT and AUTO_INCREMENT, so a change to either on the merged branch used to be dropped.
+		Name:    "merge keeps column attribute changes made on the other branch",
+		Dialect: "mysql",
+		SetUpScript: twoBranchSetup(
+			[]string{
+				"CREATE TABLE t (pk INT PRIMARY KEY, n INT);",
+			},
+			[]string{
+				"INSERT INTO t VALUES (2, 2);",
+			},
+			[]string{
+				"ALTER TABLE t MODIFY pk INT AUTO_INCREMENT, MODIFY n INT COMMENT 'x';",
+				"INSERT INTO t VALUES (1, 1);",
+			},
+		),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('other');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query: "SELECT column_name, column_type, extra, column_comment FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position;",
+				Expected: []sql.Row{
+					{"pk", "int", "auto_increment", ""},
+					{"n", "int", "", "x"},
+				},
+			},
+			{
+				Query:    "INSERT INTO t (n) VALUES (3);",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, InsertID: 3}}},
+			},
+			{
+				Query:    "SELECT * FROM t ORDER BY pk;",
+				Expected: []sql.Row{{1, 1}, {2, 2}, {3, 3}},
+			},
+		},
+	},
+	{
+		Name:    "merge removes auto_increment dropped on the other branch",
+		Dialect: "mysql",
+		SetUpScript: twoBranchSetup(
+			[]string{
+				"CREATE TABLE t (pk INT PRIMARY KEY AUTO_INCREMENT, n INT COMMENT 'old');",
+				"INSERT INTO t VALUES (1, 1);",
+			},
+			[]string{
+				"INSERT INTO t (n) VALUES (2);",
+			},
+			[]string{
+				"ALTER TABLE t MODIFY pk INT NOT NULL, MODIFY n INT COMMENT '';",
+			},
+		),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('other');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query: "SELECT column_name, column_type, extra, column_comment FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position;",
+				Expected: []sql.Row{
+					{"pk", "int", "", ""},
+					{"n", "int", "", ""},
+				},
+			},
+		},
+	},
+	{
+		Name:    "merge converges identical column comment and auto_increment changes",
+		Dialect: "mysql",
+		SetUpScript: twoBranchSetup(
+			[]string{
+				"CREATE TABLE t (pk INT PRIMARY KEY, n INT);",
+			},
+			[]string{
+				"ALTER TABLE t MODIFY pk INT AUTO_INCREMENT, MODIFY n INT COMMENT 'same';",
+				"INSERT INTO t VALUES (2, 2);",
+			},
+			[]string{
+				"ALTER TABLE t MODIFY pk INT AUTO_INCREMENT, MODIFY n INT COMMENT 'same';",
+				"INSERT INTO t VALUES (1, 1);",
+			},
+		),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('other');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query: "SELECT column_name, column_type, extra, column_comment FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position;",
+				Expected: []sql.Row{
+					{"pk", "int", "auto_increment", ""},
+					{"n", "int", "", "same"},
+				},
+			},
+		},
+	},
+	{
+		Name:    "cherry-pick applies column comment and auto_increment only commit",
+		Dialect: "mysql",
+		SetUpScript: twoBranchSetup(
+			[]string{
+				"CREATE TABLE t (pk INT PRIMARY KEY, n INT);",
+			},
+			[]string{
+				"INSERT INTO t VALUES (2, 2);",
+			},
+			[]string{
+				"ALTER TABLE t MODIFY pk INT AUTO_INCREMENT, MODIFY n INT COMMENT 'picked';",
+			},
+		),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_CHERRY_PICK('other');",
+				Expected: []sql.Row{{doltCommit, 0, 0, 0}},
+			},
+			{
+				Query: "SELECT column_name, column_type, extra, column_comment FROM information_schema.columns WHERE table_name = 't' ORDER BY ordinal_position;",
+				Expected: []sql.Row{
+					{"pk", "int", "auto_increment", ""},
+					{"n", "int", "", "picked"},
+				},
+			},
+			{
+				Query:    "INSERT INTO t (n) VALUES (3);",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, InsertID: 3}}},
+			},
+			{
+				Query:    "SELECT * FROM t ORDER BY pk;",
+				Expected: []sql.Row{{2, 2}, {3, 3}},
+			},
+		},
+	},
+	{
+		Name:    "same table added on both branches with different column comments errors",
+		Dialect: "mysql",
+		SetUpScript: []string{
+			"CALL DOLT_BRANCH('other');",
+			"CREATE TABLE t (pk INT PRIMARY KEY, n INT COMMENT 'a');",
+			"CALL DOLT_COMMIT('-Am', 'main');",
+			"CALL DOLT_CHECKOUT('other');",
+			"CREATE TABLE t (pk INT PRIMARY KEY, n INT COMMENT 'b');",
+			"CALL DOLT_COMMIT('-Am', 'other');",
+			"CALL DOLT_CHECKOUT('main');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:       "CALL DOLT_MERGE('other');",
+				ExpectedErr: merge.ErrSameTblAddedTwice,
+			},
+		},
+	},
+	{
+		Name:    "same table added on both branches differing only in auto_increment errors",
+		Dialect: "mysql",
+		SetUpScript: []string{
+			"CALL DOLT_BRANCH('other');",
+			"CREATE TABLE t (pk INT PRIMARY KEY, n INT);",
+			"CALL DOLT_COMMIT('-Am', 'main');",
+			"CALL DOLT_CHECKOUT('other');",
+			"CREATE TABLE t (pk INT PRIMARY KEY AUTO_INCREMENT, n INT);",
+			"CALL DOLT_COMMIT('-Am', 'other');",
+			"CALL DOLT_CHECKOUT('main');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:       "CALL DOLT_MERGE('other');",
+				ExpectedErr: merge.ErrSameTblAddedTwice,
+			},
+		},
+	},
+	{
+		Name:    "dolt_status and dolt_diff_summary detect column comment-only change",
+		Dialect: "mysql",
+		SetUpScript: []string{
+			"CREATE TABLE t (pk INT PRIMARY KEY, n INT);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"ALTER TABLE t MODIFY n INT COMMENT 'documented';",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT table_name, staged, status FROM dolt_status;",
+				Expected: []sql.Row{{"t", byte(0), "modified"}},
+			},
+			{
+				Query:    "SELECT from_table_name, to_table_name, diff_type, data_change, schema_change FROM dolt_diff_summary('HEAD', 'WORKING');",
+				Expected: []sql.Row{{"t", "t", "modified", false, true}},
+			},
+		},
+	},
+	{
 		Name: "dolt_merge with flags but no branch name returns an error",
 		Assertions: []queries.ScriptTestAssertion{
 			{
@@ -6820,6 +7010,237 @@ var SchemaConflictScripts = []queries.ScriptTest{
 				Query: "select * from dolt_status",
 				Expected: []sql.Row{
 					{"t", byte(0), "schema conflict"},
+				},
+			},
+		},
+	},
+	{
+		Name: "divergent column comment changes cause schema conflict inspectable in dolt_schema_conflicts and resolvable via alter",
+		SetUpScript: []string{
+			"set @@autocommit=0;",
+			"create table t (pk int primary key, n int);",
+			"insert into t values (1, 10);",
+			"call dolt_commit('-Am', 'base');",
+			"call dolt_checkout('-b', 'other');",
+			"alter table t modify n int comment 'b';",
+			"insert into t values (2, 20);",
+			"call dolt_commit('-am', 'other comment');",
+			"call dolt_checkout('main');",
+			"alter table t modify n int comment 'a';",
+			"insert into t values (3, 30);",
+			"call dolt_commit('-am', 'main comment');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT * FROM dolt_preview_merge_conflicts_summary('main', 'other');",
+				Expected: []sql.Row{{"t", nil, uint64(1)}},
+			},
+			{
+				Query:    "call dolt_merge('other');",
+				Expected: []sql.Row{{"", 0, 1, "conflicts found"}},
+			},
+			{
+				Query: "select * from dolt_schema_conflicts;",
+				Expected: []sql.Row{{
+					"t",
+					"CREATE TABLE `t` (\n  `pk` int NOT NULL,\n  `n` int,\n  PRIMARY KEY (`pk`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;",
+					"CREATE TABLE `t` (\n  `pk` int NOT NULL,\n  `n` int COMMENT 'a',\n  PRIMARY KEY (`pk`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;",
+					"CREATE TABLE `t` (\n  `pk` int NOT NULL,\n  `n` int COMMENT 'b',\n  PRIMARY KEY (`pk`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;",
+					"different column definitions for our column n and their column n",
+				}},
+			},
+			{
+				Query:    "select * from dolt_status;",
+				Expected: []sql.Row{{"t", byte(0), "schema conflict"}},
+			},
+			{
+				Query:          "call dolt_conflicts_resolve('--ours', 't');",
+				ExpectedErrStr: "Unable to automatically resolve schema conflicts since data changes may not have been fully merged yet. To continue, abort this merge (dolt merge --abort) then apply ALTER TABLE statements to one side of this merge to get the two schemas in sync with the desired schema, then rerun the merge. To track resolution of this limitation, follow https://github.com/dolthub/dolt/issues/6616",
+			},
+			{
+				Query:    "call dolt_merge('--abort');",
+				Expected: []sql.Row{{"", 0, 0, "merge aborted"}},
+			},
+			{
+				Query:    "alter table t modify n int comment 'b';",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:            "call dolt_commit('-am', 'align comment with other');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "call dolt_merge('other');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "select column_comment from information_schema.columns where table_name = 't' and column_name = 'n';",
+				Expected: []sql.Row{{"b"}},
+			},
+			{
+				Query:    "select * from t order by pk;",
+				Expected: []sql.Row{{1, 10}, {2, 20}, {3, 30}},
+			},
+		},
+	},
+	{
+		Name: "column comment modified on main and column dropped on other causes schema conflict",
+		SetUpScript: []string{
+			"set @@autocommit=0;",
+			"create table t (pk int primary key, n int);",
+			"call dolt_commit('-Am', 'base');",
+			"call dolt_checkout('-b', 'other');",
+			"alter table t drop column n;",
+			"call dolt_commit('-am', 'drop n on other');",
+			"call dolt_checkout('main');",
+			"alter table t modify n int comment 'keep me';",
+			"call dolt_commit('-am', 'comment n on main');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT * FROM dolt_preview_merge_conflicts_summary('main', 'other');",
+				Expected: []sql.Row{{"t", nil, uint64(1)}},
+			},
+			{
+				Query:    "call dolt_merge('other');",
+				Expected: []sql.Row{{"", 0, 1, "conflicts found"}},
+			},
+			{
+				Query: "select * from dolt_schema_conflicts;",
+				Expected: []sql.Row{{
+					"t",
+					"CREATE TABLE `t` (\n  `pk` int NOT NULL,\n  `n` int,\n  PRIMARY KEY (`pk`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;",
+					"CREATE TABLE `t` (\n  `pk` int NOT NULL,\n  `n` int COMMENT 'keep me',\n  PRIMARY KEY (`pk`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;",
+					"CREATE TABLE `t` (\n  `pk` int NOT NULL,\n  PRIMARY KEY (`pk`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;",
+					"column 'n' was deleted in theirs but modified in ours",
+				}},
+			},
+			{
+				Query:    "select * from dolt_status;",
+				Expected: []sql.Row{{"t", byte(0), "schema conflict"}},
+			},
+		},
+	},
+	{
+		Name: "column dropped on main and comment modified on other causes schema conflict",
+		SetUpScript: []string{
+			"set @@autocommit=0;",
+			"create table t (pk int primary key, n int);",
+			"call dolt_commit('-Am', 'base');",
+			"call dolt_checkout('-b', 'other');",
+			"alter table t modify n int comment 'keep me';",
+			"call dolt_commit('-am', 'comment n on other');",
+			"call dolt_checkout('main');",
+			"alter table t drop column n;",
+			"call dolt_commit('-am', 'drop n on main');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT * FROM dolt_preview_merge_conflicts_summary('main', 'other');",
+				Expected: []sql.Row{{"t", nil, uint64(1)}},
+			},
+			{
+				Query:    "call dolt_merge('other');",
+				Expected: []sql.Row{{"", 0, 1, "conflicts found"}},
+			},
+			{
+				Query: "select * from dolt_schema_conflicts;",
+				Expected: []sql.Row{{
+					"t",
+					"CREATE TABLE `t` (\n  `pk` int NOT NULL,\n  `n` int,\n  PRIMARY KEY (`pk`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;",
+					"CREATE TABLE `t` (\n  `pk` int NOT NULL,\n  PRIMARY KEY (`pk`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;",
+					"CREATE TABLE `t` (\n  `pk` int NOT NULL,\n  `n` int COMMENT 'keep me',\n  PRIMARY KEY (`pk`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;",
+					"column 'n' was deleted in ours but modified in theirs",
+				}},
+			},
+			{
+				Query:    "select * from dolt_status;",
+				Expected: []sql.Row{{"t", byte(0), "schema conflict"}},
+			},
+		},
+	},
+	{
+		Name: "auto_increment modified on one branch and column dropped on the other causes schema conflict",
+		SetUpScript: []string{
+			"set @@autocommit=0;",
+			"create table t (pk int primary key, n int not null, key idx_n (n));",
+			"call dolt_commit('-Am', 'base');",
+			"call dolt_checkout('-b', 'other');",
+			"alter table t drop column n;",
+			"call dolt_commit('-am', 'drop n on other');",
+			"call dolt_checkout('main');",
+			"alter table t modify n int not null auto_increment;",
+			"call dolt_commit('-am', 'auto_inc n on main');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT * FROM dolt_preview_merge_conflicts_summary('main', 'other');",
+				Expected: []sql.Row{{"t", nil, uint64(1)}},
+			},
+			{
+				Query:    "call dolt_merge('other');",
+				Expected: []sql.Row{{"", 0, 1, "conflicts found"}},
+			},
+			{
+				Query: "select table_name, description from dolt_schema_conflicts;",
+				Expected: []sql.Row{
+					{"t", "column 'n' was deleted in theirs but modified in ours"},
+				},
+			},
+		},
+	},
+	{
+		Name: "auto_increment added on two different columns causes schema conflict",
+		SetUpScript: []string{
+			"set @@autocommit=0;",
+			"create table t (pk int primary key, n int not null, key idx_n (n));",
+			"call dolt_commit('-Am', 'base');",
+			"call dolt_checkout('-b', 'other');",
+			"alter table t modify n int not null auto_increment;",
+			"call dolt_commit('-am', 'auto_inc n on other');",
+			"call dolt_checkout('main');",
+			"alter table t modify pk int not null auto_increment;",
+			"call dolt_commit('-am', 'auto_inc pk on main');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT * FROM dolt_preview_merge_conflicts_summary('main', 'other');",
+				Expected: []sql.Row{{"t", nil, uint64(1)}},
+			},
+			{
+				Query:    "call dolt_merge('other');",
+				Expected: []sql.Row{{"", 0, 1, "conflicts found"}},
+			},
+			{
+				Query: "select table_name, description from dolt_schema_conflicts;",
+				Expected: []sql.Row{
+					{"t", "multiple auto_increment columns cannot be merged: 'pk' and 'n'"},
+				},
+			},
+		},
+	},
+	{
+		Name: "table dropped on main and column comment modified on other reports schema modification conflict",
+		SetUpScript: []string{
+			"set @@autocommit=0;",
+			"create table t (pk int primary key, n int);",
+			"call dolt_commit('-Am', 'base');",
+			"call dolt_checkout('-b', 'other');",
+			"alter table t modify n int comment 'x';",
+			"call dolt_commit('-am', 'comment n on other');",
+			"call dolt_checkout('main');",
+			"drop table t;",
+			"call dolt_commit('-am', 'drop t on main');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('other');",
+				Expected: []sql.Row{{"", 0, 1, "conflicts found"}},
+			},
+			{
+				Query: "select table_name, our_schema, description from dolt_schema_conflicts;",
+				Expected: []sql.Row{
+					{"t", "<deleted>", "cannot merge a table deletion with schema modification"},
 				},
 			},
 		},
