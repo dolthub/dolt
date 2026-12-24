@@ -18,9 +18,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
+	"strings"
 
 	"github.com/dolthub/go-mysql-server/sql"
 
+	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/durable"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
@@ -65,32 +68,31 @@ func RegisterForeignKeyViolations(
 	tables *doltdb.TableNameSet,
 	receiver FKViolationReceiver,
 ) error {
+	fkHash, err := newRoot.GetForeignKeyCollectionHash(ctx)
+	if err != nil {
+		return err
+	}
+
+	if fkHash.IsEmpty() {
+		return nil
+	}
+
+	changes, err := newFkTableChanges(ctx, newRoot, baseRoot)
+	if err != nil {
+		return err
+	}
+
+	if !changes.hasRedirects && len(changes.changedTables) == 0 {
+		return nil
+	}
+
 	fkColl, err := newRoot.GetForeignKeyCollection(ctx)
 	if err != nil {
 		return err
 	}
-	// Built on first use, so that a root without foreign keys to check doesn't compare any tables.
-	var changes *fkTableChanges
-	for _, foreignKey := range fkColl.AllKeys() {
-		if !foreignKey.IsResolved() || (tables.Size() != 0 && !tables.Contains(foreignKey.TableName)) {
-			continue
-		}
 
-		if changes == nil {
-			changes, err = newFkTableChanges(ctx, newRoot, baseRoot)
-			if err != nil {
-				return err
-			}
-		}
-
-		// Every violation found below comes from a row that differs between |baseRoot| and |newRoot|: a row added to
-		// or modified in the child table, or a row removed from or modified in the parent table. A foreign key whose
-		// child and parent tables are both the same in the two roots has no such row, so it cannot have a violation
-		// and is skipped before its tables are loaded.
-		if !changes.mayDiffer(foreignKey.TableName) && !changes.mayDiffer(foreignKey.ReferencedTableName) {
-			continue
-		}
-
+	fksToCheck := collectForeignKeysToCheck(fkColl, changes, tables)
+	for _, foreignKey := range fksToCheck {
 		err = receiver.StartFK(ctx, foreignKey)
 		if err != nil {
 			return err
@@ -169,74 +171,127 @@ func RegisterForeignKeyViolations(
 // fkTableChanges records which tables differ between the two roots given to RegisterForeignKeyViolations, so that
 // foreign keys over unchanged tables can be skipped without loading any table.
 type fkTableChanges struct {
-	// newHashes and baseHashes hold the hash of every table in the two roots, keyed by case-folded table name.
-	newHashes  map[doltdb.TableName]hash.Hash
-	baseHashes map[doltdb.TableName]hash.Hash
-	// redirectsChanged is set when dolt_nonlocal_tables differs between the two roots.
-	redirectsChanged bool
+	// changedTables holds the deduplicated (by folded name) tables whose addresses differ between baseRoot and newRoot.
+	changedTables []doltdb.TableName
+	// hasRedirects is set when dolt_nonlocal_tables exists in either root, so table names may resolve to nonlocal branches.
+	hasRedirects bool
 }
 
-// newFkTableChanges compares the tables of |newRoot| and |baseRoot| by hash. A table hash covers the schema, the row
-// data and every index of the table, so two tables with the same hash have the same rows in every index.
+// newFkTableChanges finds the tables that differ between |baseRoot| and |newRoot| in O(Δ log T) via
+// diff.DiffTableAddresses. A table hash covers the schema, row data, and every index of the table, so
+// tables with identical hashes have identical rows in every index.
 func newFkTableChanges(ctx context.Context, newRoot, baseRoot doltdb.RootValue) (*fkTableChanges, error) {
-	newHashes, err := foldedTableHashes(ctx, newRoot)
+	hasRedirects, err := rootsHaveNonlocalTables(ctx, newRoot, baseRoot)
 	if err != nil {
 		return nil, err
 	}
-	baseHashes, err := foldedTableHashes(ctx, baseRoot)
-	if err != nil {
-		return nil, err
-	}
-	changes := &fkTableChanges{newHashes: newHashes, baseHashes: baseHashes}
 
-	// The table resolver redirects a table name to another branch when dolt_nonlocal_tables has an entry for it, so a
-	// change to that table can change what any name resolves to. It is looked up directly, in both places it can live,
-	// because it is not in a schema that MapTableHashes is certain to list.
+	if hasRedirects {
+		return &fkTableChanges{hasRedirects: true}, nil
+	}
+
+	seen := make(map[doltdb.TableName]struct{})
+	var changedTables []doltdb.TableName
+	for d, err := range diff.DiffTableAddresses(ctx, baseRoot, newRoot) {
+		if err != nil {
+			return nil, err
+		}
+
+		folded := d.Name.FoldCase()
+		if _, ok := seen[folded]; ok {
+			continue
+		}
+
+		seen[folded] = struct{}{}
+		changedTables = append(changedTables, d.Name)
+	}
+
+	return &fkTableChanges{changedTables: changedTables}, nil
+}
+
+// rootsHaveNonlocalTables reports whether any of |roots| contains a dolt_nonlocal_tables table
+// in either the default schema or the dolt namespace.
+func rootsHaveNonlocalTables(ctx context.Context, roots ...doltdb.RootValue) (bool, error) {
 	nonlocalTables := doltdb.GetNonlocalTablesTableName()
-	for _, name := range []doltdb.TableName{{Name: nonlocalTables}, {Name: nonlocalTables, Schema: doltdb.DoltNamespace}} {
-		newHash, _, err := newRoot.GetTableHash(ctx, name)
-		if err != nil {
-			return nil, err
-		}
-		baseHash, _, err := baseRoot.GetTableHash(ctx, name)
-		if err != nil {
-			return nil, err
-		}
-		if newHash != baseHash {
-			changes.redirectsChanged = true
+	names := []doltdb.TableName{
+		{Name: nonlocalTables},
+		{Name: nonlocalTables, Schema: doltdb.DoltNamespace},
+	}
+
+	for _, root := range roots {
+		for _, name := range names {
+			_, ok, err := root.GetTableHash(ctx, name)
+			if err != nil {
+				return false, err
+			}
+
+			if ok {
+				return true, nil
+			}
 		}
 	}
-	return changes, nil
+
+	return false, nil
 }
 
-// mayDiffer returns false only if |name| is certain to resolve to the same table, with the same contents, in both
-// roots. Resolvers match names case-insensitively, so tables are compared by case-folded name. A name that is not a
-// table of the new root, or that matches more than one table, is reported as changed, which leaves it to the resolver.
-func (c *fkTableChanges) mayDiffer(name doltdb.TableName) bool {
-	if c.redirectsChanged {
-		return true
-	}
-	folded := name.FoldCase()
-	newHash, ok := c.newHashes[folded]
-	return !ok || newHash.IsEmpty() || newHash != c.baseHashes[folded]
+type fkKeyID struct {
+	table doltdb.TableName
+	name  string
 }
 
-// foldedTableHashes returns the hash of every table in |root|, keyed by case-folded table name. Names that fold to the
-// same key get the empty hash, since a case-insensitive resolver could match either table.
-func foldedTableHashes(ctx context.Context, root doltdb.RootValue) (map[doltdb.TableName]hash.Hash, error) {
-	hashes, err := doltdb.MapTableHashes(ctx, root)
-	if err != nil {
-		return nil, err
-	}
-	folded := make(map[doltdb.TableName]hash.Hash, len(hashes))
-	for name, h := range hashes {
-		key := name.FoldCase()
-		if _, ok := folded[key]; ok {
-			h = hash.Hash{}
+// collectForeignKeysToCheck returns the resolved foreign keys from |fkColl| that could have new violations
+// given |changes| and the optional |tables| filter, sorted deterministically.
+func collectForeignKeysToCheck(fkColl *doltdb.ForeignKeyCollection, changes *fkTableChanges, tables *doltdb.TableNameSet) []doltdb.ForeignKey {
+	if changes.hasRedirects {
+		all := fkColl.AllKeys()
+		filtered := make([]doltdb.ForeignKey, 0, len(all))
+		for _, fk := range all {
+			if !fk.IsResolved() || (tables.Size() != 0 && !tables.Contains(fk.TableName)) {
+				continue
+			}
+
+			filtered = append(filtered, fk)
 		}
-		folded[key] = h
+
+		return filtered
 	}
-	return folded, nil
+
+	seen := make(map[fkKeyID]struct{})
+	var fks []doltdb.ForeignKey
+	addFKs := func(candidates []doltdb.ForeignKey) {
+		for _, fk := range candidates {
+			if !fk.IsResolved() || (tables.Size() != 0 && !tables.Contains(fk.TableName)) {
+				continue
+			}
+
+			id := fkKeyID{
+				table: fk.TableName.FoldCase(),
+				name:  strings.ToLower(fk.Name),
+			}
+			if _, ok := seen[id]; ok {
+				continue
+			}
+
+			seen[id] = struct{}{}
+			fks = append(fks, fk)
+		}
+	}
+
+	for _, tblName := range changes.changedTables {
+		declared, referencedBy := fkColl.KeysForTable(tblName)
+		addFKs(declared)
+		addFKs(referencedBy)
+	}
+
+	sort.Slice(fks, func(i, j int) bool {
+		if fks[i].Name != fks[j].Name {
+			return fks[i].Name < fks[j].Name
+		}
+
+		return fks[i].TableName.Less(fks[j].TableName)
+	})
+
+	return fks
 }
 
 // AddForeignKeyViolations adds foreign key constraint violations to each table.
@@ -290,8 +345,9 @@ type foreignKeyViolationWriter struct {
 	theirRootIsh   hash.Hash
 	violatedTables *doltdb.TableNameSet
 
-	currFk  doltdb.ForeignKey
-	currTbl *doltdb.Table
+	currFk                doltdb.ForeignKey
+	currTbl               *doltdb.Table
+	currFkFoundViolations bool
 
 	// prolly
 	artEditor     *prolly.ArtifactsEditor
@@ -303,6 +359,7 @@ var _ FKViolationReceiver = (*foreignKeyViolationWriter)(nil)
 
 func (f *foreignKeyViolationWriter) StartFK(ctx *sql.Context, fk doltdb.ForeignKey) error {
 	f.currFk = fk
+	f.currFkFoundViolations = false
 
 	tbl, ok, err := f.tableResolver.ResolveTable(ctx, f.rootValue, fk.TableName)
 	if err != nil {
@@ -349,19 +406,26 @@ func (f *foreignKeyViolationWriter) StartFK(ctx *sql.Context, fk doltdb.ForeignK
 }
 
 func (f *foreignKeyViolationWriter) EndCurrFK(ctx context.Context) error {
+	if !f.currFkFoundViolations {
+		return nil
+	}
+
 	artMap, err := f.artEditor.Flush(ctx)
 	if err != nil {
 		return err
 	}
+
 	artIdx := durable.ArtifactIndexFromProllyMap(artMap)
 	tbl, err := f.currTbl.SetArtifacts(ctx, artIdx)
 	if err != nil {
 		return err
 	}
+
 	f.rootValue, err = f.rootValue.PutTable(ctx, f.currFk.TableName, tbl)
 	if err != nil {
 		return err
 	}
+
 	return nil
 }
 
@@ -373,6 +437,7 @@ func (f *foreignKeyViolationWriter) ProllyFKViolationFound(ctx context.Context, 
 		return err
 	}
 
+	f.currFkFoundViolations = true
 	f.violatedTables.Add(f.currFk.TableName)
 
 	return nil
