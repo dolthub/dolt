@@ -15,12 +15,14 @@
 package diff
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
+	"github.com/dolthub/dolt/go/store/pool"
 	"github.com/dolthub/dolt/go/store/types"
 	"github.com/dolthub/dolt/go/store/val"
 )
@@ -119,5 +121,43 @@ func TestStoredValueMapping(t *testing.T) {
 		otherPk := schema.NewColumn("id", 9, types.IntKind, true)
 		_, err := storedValueMapping(newSchema(pk), newSchema(otherPk))
 		require.Error(t, err)
+	})
+}
+
+func TestProllyCountCellDiffCountsAddedAndDroppedColumns(t *testing.T) {
+	ctx := context.Background()
+	valueStore := pool.NewBuffPool()
+	intDesc := val.Type{Enc: val.Int64Enc}
+	buildTuple := func(desc *val.TupleDesc, values ...int64) val.Tuple {
+		t.Helper()
+		builder := val.NewTupleBuilder(desc, nil)
+		for i, v := range values {
+			builder.PutInt64(i, v)
+		}
+		tup, err := builder.Build(ctx, valueStore)
+		require.NoError(t, err)
+		return tup
+	}
+
+	t.Run("added column reports one changed cell", func(t *testing.T) {
+		fromD := val.NewTupleDescriptor(intDesc, intDesc)
+		toD := val.NewTupleDescriptor(intDesc, intDesc, intDesc)
+		from := buildTuple(fromD, 10, 20)
+		to := buildTuple(toD, 10, 20, 30)
+
+		changed, err := prollyCountCellDiff(ctx, val.OrdinalMapping{0, 1}, fromD, toD, from, to)
+		require.NoError(t, err)
+		assert.Equal(t, uint64(1), changed)
+	})
+
+	t.Run("dropped column does not underflow newCols", func(t *testing.T) {
+		fromD := val.NewTupleDescriptor(intDesc, intDesc)
+		toD := val.NewTupleDescriptor(intDesc)
+		from := buildTuple(fromD, 10, 20)
+		to := buildTuple(toD, 20)
+
+		changed, err := prollyCountCellDiff(ctx, val.OrdinalMapping{-1, 0}, fromD, toD, from, to)
+		require.NoError(t, err)
+		assert.Equal(t, uint64(1), changed)
 	})
 }
