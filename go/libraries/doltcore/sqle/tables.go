@@ -1803,6 +1803,12 @@ func (t *AlterableDoltTable) columnChangeRequiresRewrite(oldColumn *sql.Column, 
 		return true
 	}
 
+	if newCol.Virtual && existingCol.Generated != newCol.Generated {
+		// A virtual column has no stored value, but secondary indexes on it store the values of its expression, so
+		// they must be rebuilt when the expression changes.
+		return true
+	}
+
 	if !existingCol.TypeInfo.Equals(newCol.TypeInfo) {
 		if schema.IsColSpatialType(newCol) {
 			// TODO: we need to do this because some spatial type changes require a full table check, but not all.
@@ -1910,6 +1916,7 @@ func (t *AlterableDoltTable) RewriteInserter(
 		return nil, err
 	}
 	newSch = schema.CopyChecksConstraints(oldSch, newSch)
+	newSch.SetTargetRowSize(oldSch.GetTargetRowSize())
 
 	isModifyColumn := newColumn != nil && oldColumn != nil
 	var fkc *doltdb.ForeignKeyCollection
@@ -2235,6 +2242,7 @@ func modifyIndexesForTableRewrite(ctx *sql.Context, oldSch schema.Schema, oldCol
 				IsVector:           index.IsVector(),
 				IsUserDefined:      index.IsUserDefined(),
 				Comment:            index.Comment(),
+				Predicate:          index.Predicate(),
 				ColumnOrders:       index.ColumnOrders(),
 				OpClasses:          index.OpClasses(),
 				NullsNotDistinct:   index.NullsNotDistinct(),

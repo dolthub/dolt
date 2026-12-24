@@ -95,6 +95,77 @@ var CreateTableScripts = []queries.ScriptTest{
 
 var ModifyAndChangeColumnScripts = []queries.ScriptTest{
 	{
+		// https://github.com/dolthub/dolt/issues/13013
+		Name: "modify column changes the expression of an indexed generated column",
+		SetUpScript: []string{
+			"CREATE TABLE t (id INT PRIMARY KEY, j JSON, v VARCHAR(10) AS (j->>'$.b') VIRTUAL, INDEX iv (v));",
+			"INSERT INTO t (id, j) VALUES (1, '{\"a\": \"x\", \"b\": \"p\"}'), (2, '{\"a\": \"y\", \"b\": \"q\"}');",
+			"ALTER TABLE t MODIFY COLUMN v VARCHAR(10) AS (j->>'$.a') VIRTUAL;",
+			"CREATE TABLE s (id INT PRIMARY KEY, a INT, g INT AS (a + 1) STORED, INDEX ig (g));",
+			"INSERT INTO s (id, a) VALUES (1, 10), (2, 20);",
+			"ALTER TABLE s MODIFY COLUMN g INT AS (a + 2) STORED;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT id, v FROM t ORDER BY id;",
+				Expected: []sql.Row{{1, "x"}, {2, "y"}},
+			},
+			{
+				Query:    "SELECT id FROM t WHERE v = 'x';",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "SELECT id FROM t WHERE v = 'p';",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "SELECT id, g FROM s ORDER BY id;",
+				Expected: []sql.Row{{1, 12}, {2, 22}},
+			},
+			{
+				Query:    "SELECT id FROM s WHERE g = 12;",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "SELECT id FROM s WHERE g = 11;",
+				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/13013
+		Name: "modify virtual generated column expression preserves target row size",
+		SetUpScript: []string{
+			"CREATE TABLE r (id INT PRIMARY KEY, j JSON, v VARCHAR(10) AS (j->>'$.b') VIRTUAL, INDEX iv (v)) TARGET_ROW_SIZE=4096;",
+			"INSERT INTO r (id, j) VALUES (1, '{\"a\": \"x\", \"b\": \"p\"}'), (2, '{\"a\": \"y\", \"b\": \"q\"}');",
+			"ALTER TABLE r MODIFY COLUMN v VARCHAR(10) AS (j->>'$.a') VIRTUAL;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT id, v FROM r ORDER BY id;",
+				Expected: []sql.Row{{1, "x"}, {2, "y"}},
+			},
+			{
+				Query:    "SELECT id FROM r WHERE v = 'x';",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "SELECT id FROM r WHERE v = 'p';",
+				Expected: []sql.Row{},
+			},
+			{
+				Query: "SHOW CREATE TABLE r",
+				Expected: []sql.Row{{"r", "CREATE TABLE `r` (\n" +
+					"  `id` int NOT NULL,\n" +
+					"  `j` json,\n" +
+					"  `v` varchar(10) GENERATED ALWAYS AS (json_unquote(json_extract(`j`, '$.a'))),\n" +
+					"  PRIMARY KEY (`id`),\n" +
+					"  KEY `iv` (`v`)\n" +
+					") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin TARGET_ROW_SIZE=4096"}},
+			},
+		},
+	},
+	{
 		Name:        "alter modify column reorder middle",
 		SetUpScript: SimpsonsSetup,
 		Assertions: []queries.ScriptTestAssertion{
