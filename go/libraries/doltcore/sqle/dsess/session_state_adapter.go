@@ -17,7 +17,6 @@ package dsess
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/dolthub/go-mysql-server/sql"
 
@@ -121,7 +120,7 @@ func (s SessionStateAdapter) AddRemote(remote env.Remote) error {
 		return env.ErrRemoteAlreadyExists
 	}
 
-	if strings.IndexAny(remote.Name, env.InvalidRemoteNameCharacters) != -1 {
+	if !env.IsValidRemoteName(remote.Name) {
 		return env.ErrInvalidRemoteName
 	}
 
@@ -146,7 +145,7 @@ func (s SessionStateAdapter) AddRemote(remote env.Remote) error {
 }
 
 func (s SessionStateAdapter) AddBackup(remote env.Remote) error {
-	if remote.Name == "" || strings.IndexAny(remote.Name, env.InvalidRemoteNameCharacters) != -1 {
+	if remote.Name == "" || !env.IsValidRemoteName(remote.Name) {
 		return env.ErrBackupInvalidName.New(remote.Name)
 	}
 

@@ -111,6 +111,9 @@ func (cmd CloneCmd) Exec(ctx context.Context, commandStr string, args []string, 
 
 func clone(ctx context.Context, apr *argparser.ArgParseResults, dEnv *env.DoltEnv) errhand.VerboseError {
 	remoteName := apr.GetValueOrDefault(cli.RemoteParam, "origin")
+	if !env.IsValidRemoteName(remoteName) {
+		return errhand.BuildDError("error: invalid remote name: %s", remoteName).Build()
+	}
 	branch := apr.GetValueOrDefault(cli.BranchParam, "")
 	singleBranch := apr.Contains(cli.SingleBranchFlag)
 	dir, urlStr, verr := parseArgs(apr)
