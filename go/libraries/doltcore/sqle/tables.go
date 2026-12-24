@@ -2242,6 +2242,7 @@ func modifyIndexesForTableRewrite(ctx *sql.Context, oldSch schema.Schema, oldCol
 				IsVector:           index.IsVector(),
 				IsUserDefined:      index.IsUserDefined(),
 				Comment:            index.Comment(),
+				Predicate:          index.Predicate(),
 				ColumnOrders:       index.ColumnOrders(),
 				OpClasses:          index.OpClasses(),
 				NullsNotDistinct:   index.NullsNotDistinct(),
