@@ -927,7 +927,7 @@ const (
 // TODO: this should read/write a backup lock file specific to the client who created the backup
 // TODO     to prevent "restoring a remote", "cloning a backup", "syncing a remote" and "pushing
 // TODO     a backup." SyncRoots has more destructive potential than push right now.
-func SyncRoots(ctx context.Context, srcDb, destDb *doltdb.DoltDB, tempTableDir string, relationship SyncRootsDBRelationship, statsCh chan pull.Stats) error {
+func SyncRoots(ctx context.Context, srcDb, destDb *doltdb.DoltDB, tempTableDir string, relationship SyncRootsDBRelationship, statsCh chan pull.Stats, rsc *doltdb.ReplicationStatusController) error {
 	srcRoot, err := srcDb.NomsRoot(ctx)
 	if err != nil {
 		return fmt.Errorf("sync roots: failed to read source root: %w", err)
@@ -942,6 +942,13 @@ func SyncRoots(ctx context.Context, srcDb, destDb *doltdb.DoltDB, tempTableDir s
 		return pull.ErrDBUpToDate
 	}
 
+	// Clone and CommitRoot replace destDb's root on its chunk store, which does not run its commit hooks.
+	return destDb.ExecuteCommitHooksForRootUpdate(ctx, rsc, func() error {
+		return syncRoots(ctx, srcDb, destDb, srcRoot, destRoot, tempTableDir, relationship, statsCh)
+	})
+}
+
+func syncRoots(ctx context.Context, srcDb, destDb *doltdb.DoltDB, srcRoot, destRoot hash.Hash, tempTableDir string, relationship SyncRootsDBRelationship, statsCh chan pull.Stats) error {
 	canClone, err := canSyncRootsWithClone(ctx, srcDb, destDb, destRoot, relationship)
 	if err != nil {
 		return err
