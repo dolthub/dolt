@@ -29,6 +29,7 @@ import (
 	"github.com/cespare/xxhash/v2"
 	flatbuffers "github.com/dolthub/flatbuffers/v23/go"
 	"github.com/dolthub/go-mysql-server/sql"
+	lru "github.com/hashicorp/golang-lru/v2"
 
 	"github.com/dolthub/dolt/go/gen/fb/serial"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/durable"
@@ -778,10 +779,18 @@ func (root *rootValue) IterTables(ctx context.Context, cb func(name TableName, t
 }
 
 func (root *rootValue) withStorage(st rootValueStorage) *rootValue {
+	var fkc *ForeignKeyCollection
+	if root.st.GetForeignKeysAddr() == st.GetForeignKeysAddr() {
+		root.fkcLock.Lock()
+		fkc = root.fkc
+		root.fkcLock.Unlock()
+	}
+
 	return &rootValue{
 		vrw: root.vrw,
 		ns:  root.ns,
 		st:  st,
+		fkc: fkc,
 	}
 }
 
@@ -1169,7 +1178,7 @@ func (root *rootValue) RemoveTables(ctx context.Context, skipFKHandling bool, al
 	}
 
 	newRoot := root.withStorage(newStorage)
-	if skipFKHandling {
+	if skipFKHandling || newRoot.st.GetForeignKeysAddr().IsEmpty() {
 		return newRoot, nil
 	}
 
@@ -1178,17 +1187,35 @@ func (root *rootValue) RemoveTables(ctx context.Context, skipFKHandling bool, al
 		return nil, err
 	}
 
+	var updatedFkc *ForeignKeyCollection
 	if allowDroppingFKReferenced {
-		fkc, err = fkc.RemoveAndUnresolveTables(ctx, root, tables...)
+		updatedFkc, err = fkc.RemoveAndUnresolveTables(ctx, root, tables...)
 	} else {
-		fkc, err = fkc.RemoveTables(ctx, tables...)
+		updatedFkc, err = fkc.RemoveTables(ctx, tables...)
 	}
 
 	if err != nil {
 		return nil, err
 	}
 
-	return newRoot.PutForeignKeyCollection(ctx, fkc)
+	if updatedFkc == fkc {
+		return newRoot, nil
+	}
+
+	return newRoot.PutForeignKeyCollection(ctx, updatedFkc)
+}
+
+const fkCollectionCacheSize = 256
+
+var fkCollectionCache = mustNewFKCollectionCache()
+
+func mustNewFKCollectionCache() *lru.Cache[hash.Hash, *ForeignKeyCollection] {
+	cache, err := lru.New[hash.Hash, *ForeignKeyCollection](fkCollectionCacheSize)
+	if err != nil {
+		panic(err)
+	}
+
+	return cache
 }
 
 // GetForeignKeyCollection implements RootValue. The collection is loaded on first use, and shared by every caller.
@@ -1197,17 +1224,26 @@ func (root *rootValue) GetForeignKeyCollection(ctx context.Context) (*ForeignKey
 	defer root.fkcLock.Unlock()
 
 	if root.fkc == nil {
-		fkMap, ok, err := root.st.GetForeignKeys(ctx, root.vrw)
-		if err != nil {
-			return nil, err
-		}
-
-		if !ok {
-			root.fkc = newForeignKeyCollection()
+		addr := root.st.GetForeignKeysAddr()
+		if addr.IsEmpty() {
+			root.fkc = emptyForeignKeyCollection
+		} else if cached, ok := fkCollectionCache.Get(addr); ok {
+			root.fkc = cached
 		} else {
-			root.fkc, err = DeserializeForeignKeys(ctx, root.vrw.Format(), fkMap)
+			fkMap, ok, err := root.st.GetForeignKeys(ctx, root.vrw)
 			if err != nil {
 				return nil, err
+			}
+
+			if !ok {
+				root.fkc = emptyForeignKeyCollection
+			} else {
+				root.fkc, err = DeserializeForeignKeys(ctx, root.vrw.Format(), fkMap)
+				if err != nil {
+					return nil, err
+				}
+
+				fkCollectionCache.Add(addr, root.fkc)
 			}
 		}
 	}
@@ -1222,15 +1258,31 @@ func (root *rootValue) GetForeignKeyCollectionHash(ctx context.Context) (hash.Ha
 
 // PutForeignKeyCollection returns a new root with the given foreign key collection.
 func (root *rootValue) PutForeignKeyCollection(ctx context.Context, fkc *ForeignKeyCollection) (RootValue, error) {
+	root.fkcLock.Lock()
+	same := root.fkc == fkc
+	root.fkcLock.Unlock()
+
+	if same || (fkc.Count() == 0 && root.st.GetForeignKeysAddr().IsEmpty()) {
+		return root, nil
+	}
+
 	value, err := SerializeForeignKeys(ctx, root.vrw, fkc)
 	if err != nil {
 		return nil, err
 	}
+
 	newStorage, err := root.st.SetForeignKeyMap(ctx, root.vrw, value)
 	if err != nil {
 		return nil, err
 	}
-	return root.withStorage(newStorage), nil
+
+	newRoot := root.withStorage(newStorage)
+	newRoot.fkc = fkc
+	if addr := newStorage.GetForeignKeysAddr(); !addr.IsEmpty() {
+		fkCollectionCache.Add(addr, fkc)
+	}
+
+	return newRoot, nil
 }
 
 // ValidateForeignKeysOnSchemas ensures that all foreign keys' tables are present, removing any foreign keys where the declared
@@ -1242,44 +1294,116 @@ func ValidateForeignKeysOnSchemas(ctx *sql.Context, tableResolver TableResolver,
 		return nil, err
 	}
 
+	if fkCollection.Count() == 0 {
+		return root, nil
+	}
+
+	return validateForeignKeys(ctx, tableResolver, root, fkCollection, fkCollection.AllKeys())
+}
+
+// ValidateForeignKeysOnSchemasForTables validates the foreign keys declared on or referencing any table in |tables|,
+// as well as any unresolved foreign keys in |root|. Callers can use this when the foreign key collection is unchanged
+// from an already-validated root and only |tables| were added, dropped, renamed, or had schema changes.
+func ValidateForeignKeysOnSchemasForTables(ctx *sql.Context, tableResolver TableResolver, root RootValue, tables []TableName) (RootValue, error) {
+	fkCollection, err := root.GetForeignKeyCollection(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	if fkCollection.Count() == 0 || (len(tables) == 0 && !fkCollection.HasUnresolved()) {
+		return root, nil
+	}
+
+	var keysToCheck []ForeignKey
+	seen := make(map[foreignKeyID]struct{})
+	addKey := func(fk ForeignKey) {
+		id := idOf(fk)
+		if _, ok := seen[id]; ok {
+			return
+		}
+
+		seen[id] = struct{}{}
+		keysToCheck = append(keysToCheck, fk)
+	}
+
+	for _, tblName := range tables {
+		declared, referenced := fkCollection.KeysForTable(tblName)
+		for _, fk := range declared {
+			addKey(fk)
+		}
+
+		for _, fk := range referenced {
+			addKey(fk)
+		}
+	}
+
+	if fkCollection.HasUnresolved() {
+		for _, fk := range fkCollection.UnresolvedKeys() {
+			addKey(fk)
+		}
+	}
+
+	if len(keysToCheck) == 0 {
+		return root, nil
+	}
+
+	sortByName(keysToCheck)
+	return validateForeignKeys(ctx, tableResolver, root, fkCollection, keysToCheck)
+}
+
+func validateForeignKeys(
+	ctx *sql.Context,
+	tableResolver TableResolver,
+	root RootValue,
+	fkCollection *ForeignKeyCollection,
+	foreignKeys []ForeignKey,
+) (RootValue, error) {
 	allTablesSet := make(map[TableName]schema.Schema)
 	getTableSchema := func(tableName TableName) (schema.Schema, bool, error) {
 		if tableSch, ok := allTablesSet[tableName]; ok {
 			return tableSch, true, nil
 		}
+
 		tbl, ok, err := tableResolver.ResolveTable(ctx, root, tableName)
 		if err != nil {
 			return nil, false, err
 		}
+
 		if !ok {
 			return nil, false, nil
 		}
+
 		tblSch, err := tbl.GetSchema(ctx)
 		if err != nil {
 			return nil, false, err
 		}
+
 		allTablesSet[tableName] = tblSch
 		return tblSch, true, nil
 	}
 
+	var changed bool
 	// some of these checks are sanity checks and should never happen
-	allForeignKeys := fkCollection.AllKeys()
-	for _, foreignKey := range allForeignKeys {
+	for _, foreignKey := range foreignKeys {
 		tblSch, existsInRoot, err := getTableSchema(foreignKey.TableName)
 		if err != nil {
 			return nil, err
 		}
+
 		if existsInRoot {
 			if err := foreignKey.ValidateTableSchema(tblSch); err != nil {
 				return nil, err
 			}
+
 			parentSch, existsInRoot, err := getTableSchema(foreignKey.ReferencedTableName)
 			if err != nil {
 				return nil, err
 			}
+
 			if !existsInRoot {
 				return nil, fmt.Errorf("foreign key `%s` requires the referenced table `%s`", foreignKey.Name, foreignKey.ReferencedTableName)
 			}
+
 			if err := foreignKey.ValidateReferencedTableSchema(parentSch); err != nil {
 				return nil, err
 			}
@@ -1289,7 +1413,13 @@ func ValidateForeignKeysOnSchemas(ctx *sql.Context, tableResolver TableResolver,
 			if !removed {
 				return nil, fmt.Errorf("`%s` does not exist as a foreign key", foreignKey.Name)
 			}
+
+			changed = true
 		}
+	}
+
+	if !changed {
+		return root, nil
 	}
 
 	return root.PutForeignKeyCollection(ctx, fkCollection)
