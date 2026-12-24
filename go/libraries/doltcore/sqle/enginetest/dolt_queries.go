@@ -2128,7 +2128,7 @@ SELECT n, CONCAT('val-', n) FROM seq`,
 				Query:    "SELECT COUNT(DISTINCT id), COUNT(*) FROM (SELECT id, val FROM t ORDER BY RAND() LIMIT 5) s",
 				Expected: []sql.Row{{int64(5), int64(5)}},
 				ExpectedPlan: "Project\n" +
-					" ├─ columns: [count(distinct s.id):1!null->COUNT(DISTINCT id):0, count(1):0!null->COUNT(*):0]\n" +
+					" ├─ columns: [count(distinct s.id):1!null->COUNT(DISTINCT id), count(1):0!null->COUNT(*)]\n" +
 					" └─ GroupBy\n" +
 					"     ├─ select: COUNT(1 (bigint)), COUNT(DISTINCT s.id)\n" +
 					"     ├─ group: \n" +
@@ -2178,7 +2178,7 @@ SELECT n, CONCAT('val-', n) FROM seq`,
 				Query:    "SELECT COUNT(*) FROM (SELECT id FROM kl ORDER BY RAND() LIMIT 1) s",
 				Expected: []sql.Row{{int64(1)}},
 				ExpectedPlan: "Project\n" +
-					" ├─ columns: [count(1):0!null->COUNT(*):0]\n" +
+					" ├─ columns: [count(1):0!null->COUNT(*)]\n" +
 					" └─ GroupBy\n" +
 					"     ├─ select: COUNT(1 (bigint))\n" +
 					"     ├─ group: \n" +
