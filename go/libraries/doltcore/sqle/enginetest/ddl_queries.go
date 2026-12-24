@@ -95,6 +95,44 @@ var CreateTableScripts = []queries.ScriptTest{
 
 var ModifyAndChangeColumnScripts = []queries.ScriptTest{
 	{
+		// https://github.com/dolthub/dolt/issues/13013
+		Name: "modify column changes the expression of an indexed generated column",
+		SetUpScript: []string{
+			"CREATE TABLE t (id INT PRIMARY KEY, j JSON, v VARCHAR(10) AS (j->>'$.b') VIRTUAL, INDEX iv (v));",
+			"INSERT INTO t (id, j) VALUES (1, '{\"a\": \"x\", \"b\": \"p\"}'), (2, '{\"a\": \"y\", \"b\": \"q\"}');",
+			"ALTER TABLE t MODIFY COLUMN v VARCHAR(10) AS (j->>'$.a') VIRTUAL;",
+			"CREATE TABLE s (id INT PRIMARY KEY, a INT, g INT AS (a + 1) STORED, INDEX ig (g));",
+			"INSERT INTO s (id, a) VALUES (1, 10), (2, 20);",
+			"ALTER TABLE s MODIFY COLUMN g INT AS (a + 2) STORED;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT id, v FROM t ORDER BY id;",
+				Expected: []sql.Row{{1, "x"}, {2, "y"}},
+			},
+			{
+				Query:    "SELECT id FROM t WHERE v = 'x';",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "SELECT id FROM t WHERE v = 'p';",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "SELECT id, g FROM s ORDER BY id;",
+				Expected: []sql.Row{{1, 12}, {2, 22}},
+			},
+			{
+				Query:    "SELECT id FROM s WHERE g = 12;",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "SELECT id FROM s WHERE g = 11;",
+				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
 		Name:        "alter modify column reorder middle",
 		SetUpScript: SimpsonsSetup,
 		Assertions: []queries.ScriptTestAssertion{

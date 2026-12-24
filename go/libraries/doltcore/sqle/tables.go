@@ -1803,6 +1803,12 @@ func (t *AlterableDoltTable) columnChangeRequiresRewrite(oldColumn *sql.Column, 
 		return true
 	}
 
+	if newCol.Virtual && existingCol.Generated != newCol.Generated {
+		// A virtual column has no stored value, but secondary indexes on it store the values of its expression, so
+		// they must be rebuilt when the expression changes.
+		return true
+	}
+
 	if !existingCol.TypeInfo.Equals(newCol.TypeInfo) {
 		if schema.IsColSpatialType(newCol) {
 			// TODO: we need to do this because some spatial type changes require a full table check, but not all.
