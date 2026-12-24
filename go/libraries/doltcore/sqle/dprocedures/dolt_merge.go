@@ -645,7 +645,12 @@ func mergeRootToWorking(
 func applyChanges(ctx *sql.Context, root doltdb.RootValue, workingDiffs map[doltdb.TableName]hash.Hash) (doltdb.RootValue, error) {
 	var err error
 	for tblName, h := range workingDiffs {
-		root, err = root.SetTableHash(ctx, tblName, h)
+		if h.IsEmpty() {
+			// The table was dropped in the working set (see diffTableHashes): drop it from the merged root too.
+			root, err = root.RemoveTables(ctx, false, false, tblName)
+		} else {
+			root, err = root.SetTableHash(ctx, tblName, h)
+		}
 
 		if err != nil {
 			return nil, fmt.Errorf("failed to update table; %w", err)

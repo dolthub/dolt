@@ -97,6 +97,63 @@ var MergeScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		// An uncommitted DROP TABLE of a table the merged branch did not touch stays an uncommitted change (#13081).
+		Name: "dolt_merge keeps an uncommitted drop of a table the other branch did not touch",
+		SetUpScript: []string{
+			"CREATE TABLE a (id INT PRIMARY KEY);",
+			"CREATE TABLE t (id INT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"CALL DOLT_CHECKOUT('-b', 'side');",
+			"INSERT INTO t VALUES (1);",
+			"CALL DOLT_COMMIT('-Am', 'row');",
+			"CALL DOLT_CHECKOUT('main');",
+			"CREATE TABLE c (id INT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'diverge');",
+			"DROP TABLE a;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('side');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "SELECT id FROM t;",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "SELECT table_name, staged, status FROM dolt_status;",
+				Expected: []sql.Row{{"a", byte(0), "deleted"}},
+			},
+		},
+	},
+	{
+		Name: "dolt_merge fast-forward keeps an uncommitted drop of a table the other branch did not touch",
+		SetUpScript: []string{
+			"CREATE TABLE a (id INT PRIMARY KEY);",
+			"CREATE TABLE t (id INT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"CALL DOLT_CHECKOUT('-b', 'side');",
+			"INSERT INTO t VALUES (1);",
+			"CALL DOLT_COMMIT('-Am', 'row');",
+			"CALL DOLT_CHECKOUT('main');",
+			"DROP TABLE a;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('side');",
+				Expected: []sql.Row{{doltCommit, 1, 0, "merge successful"}},
+			},
+			{
+				Query:    "SELECT id FROM t;",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "SELECT table_name, staged, status FROM dolt_status;",
+				Expected: []sql.Row{{"a", byte(0), "deleted"}},
+			},
+		},
+	},
+	{
 		// main sets row 1's a to 4 and other sets its b to 6, each valid. Merged, g = a + b is 10, which duplicates row
 		// 2's g in the unique index on it, so the merge records a violation.
 		Name:    "merge whose generated value violates a unique key only once computed",
@@ -1378,7 +1435,7 @@ var MergeScripts = []queries.ScriptTest{
 		SetUpScript: []string{
 			"CREATE TABLE t (pk int primary key);",
 			"CALL DOLT_COMMIT('-Am', 'base');",
-			"CALL DOLT_CHECKOUT('-b', 'b');",
+			"CALL DOLT_CHECKOUT('-b', 'side');",
 			"INSERT INTO t VALUES (1);",
 			"CALL DOLT_COMMIT('-Am', 'commit on b');",
 			"CALL DOLT_CHECKOUT('main');",
