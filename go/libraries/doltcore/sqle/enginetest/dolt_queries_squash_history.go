@@ -329,6 +329,66 @@ var DoltSquashHistoryScriptTests = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "dolt_squash_history: ignored table in working set does not block squash",
+		SetUpScript: []string{
+			"create table t (pk int primary key);",
+			"insert into t values (1);",
+			"call dolt_commit('-Am', 'c1');",
+			"insert into t values (2);",
+			"call dolt_commit('-am', 'c2');",
+			"insert into dolt_ignore values ('scratch_%', true);",
+			"call dolt_commit('-Am', 'ignore pattern');",
+			"create table scratch_a (pk int primary key);",
+			"insert into scratch_a values (1);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select count(*) from dolt_status;",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "call dolt_squash_history('--message', 'squashed');",
+				Expected: []sql.Row{{doltCommit}},
+			},
+			{
+				Query:    "select count(*) from dolt_log;",
+				Expected: []sql.Row{{2}},
+			},
+			{
+				Query:    "select * from t order by pk;",
+				Expected: []sql.Row{{1}, {2}},
+			},
+			{
+				// The ignored table and its rows survive the squash, still ignored.
+				Query:    "select * from scratch_a;",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "select count(*) from dolt_status;",
+				Expected: []sql.Row{{0}},
+			},
+		},
+	},
+	{
+		Name: "dolt_squash_history: error with uncommitted changes alongside an ignored table",
+		SetUpScript: []string{
+			"create table t (pk int primary key);",
+			"call dolt_commit('-Am', 'c1');",
+			"insert into t values (1);",
+			"call dolt_commit('-am', 'c2');",
+			"insert into dolt_ignore values ('scratch_%', true);",
+			"call dolt_commit('-Am', 'ignore pattern');",
+			"create table scratch_a (pk int primary key);",
+			"insert into t values (2);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "call dolt_squash_history('--message', 'x');",
+				ExpectedErrStr: "cannot squash history with uncommitted changes",
+			},
+		},
+	},
+	{
 		Name: "dolt_squash_history: aborts when a merge is in progress",
 		SetUpScript: []string{
 			"create table t (pk int primary key, v int);",
