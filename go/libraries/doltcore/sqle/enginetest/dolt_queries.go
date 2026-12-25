@@ -5052,6 +5052,106 @@ var DoltResetTestScripts = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		// https://github.com/dolthub/dolt/issues/13099
+		Name: "dolt_reset('--hard') keeps the foreign keys of untracked and ignored tables",
+		SetUpScript: []string{
+			"create table parent (pk int primary key, code int, unique key code_idx (code));",
+			"insert into parent values (1, 10);",
+			"insert into dolt_ignore values ('ignored_%', true);",
+			"call dolt_commit('-Am', 'create parent');",
+			"create table untracked_child (pk int primary key, parent_pk int, constraint untracked_fk foreign key (parent_pk) references parent (pk));",
+			"create table ignored_child (pk int primary key, parent_code int, constraint ignored_fk foreign key (parent_code) references parent (code));",
+			"create table untracked_parent (pk int primary key);",
+			"create table untracked_pair (pk int primary key, other int, up int, " +
+				"constraint pair_fk foreign key (other) references untracked_parent (pk), " +
+				"constraint self_fk foreign key (up) references untracked_pair (pk));",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_reset('--hard');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query: "select constraint_name, table_name, referenced_table_name from information_schema.referential_constraints order by 1;",
+				Expected: []sql.Row{
+					{"ignored_fk", "ignored_child", "parent"},
+					{"pair_fk", "untracked_pair", "untracked_parent"},
+					{"self_fk", "untracked_pair", "untracked_pair"},
+					{"untracked_fk", "untracked_child", "parent"},
+				},
+			},
+			{
+				Query:       "insert into untracked_child values (1, 99);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:       "insert into ignored_child values (1, 99);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:       "insert into untracked_pair values (1, 99, null);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:    "insert into untracked_child values (1, 1);",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:       "delete from parent where pk = 1;",
+				ExpectedErr: sql.ErrForeignKeyParentViolation,
+			},
+		},
+	},
+	{
+		Name: "dolt_reset('--hard') keeps an untracked table's foreign key that has not been resolved",
+		SetUpScript: []string{
+			"set foreign_key_checks = 0;",
+			"create table child (pk int primary key, parent_pk int, constraint child_fk foreign key (parent_pk) references parent (pk));",
+			"set foreign_key_checks = 1;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_reset('--hard');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "select constraint_name, table_name, referenced_table_name from information_schema.referential_constraints;",
+				Expected: []sql.Row{{"child_fk", "child", "parent"}},
+			},
+		},
+	},
+	{
+		Name: "dolt_reset('--hard') drops an untracked table's foreign key when the reset removes what it references",
+		SetUpScript: []string{
+			"create table parent (pk int primary key);",
+			"create table other_parent (pk int primary key);",
+			"call dolt_commit('-Am', 'create parents');",
+			"alter table parent add column code int, add unique key code_idx (code);",
+			"create table new_column_child (pk int primary key, code int, constraint column_fk foreign key (code) references parent (code));",
+			"create table staged_parent (pk int primary key);",
+			"call dolt_add('staged_parent');",
+			"create table staged_child (pk int primary key, parent_pk int, constraint table_fk foreign key (parent_pk) references staged_parent (pk));",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_reset('--hard');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "select constraint_name from information_schema.referential_constraints;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "insert into new_column_child values (1, 99);",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "insert into staged_child values (1, 99);",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+		},
+	},
 }
 
 func gcSetup() []string {
