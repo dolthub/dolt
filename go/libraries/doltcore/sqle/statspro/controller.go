@@ -23,6 +23,7 @@ import (
 	"maps"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -300,6 +301,16 @@ func (sc *StatsController) GetTableStats(ctx *sql.Context, sch, db string, table
 	}
 	var ret []sql.Statistic
 	for _, s := range st {
+		// ALTER can replace the primary key between stats refreshes. The planner
+		// builds ranges from the cached columns and applies them to the live key.
+		if pk, ok := table.(sql.PrimaryKeyTable); ok && strings.EqualFold(s.Qualifier().Index(), "primary") {
+			schema := pk.PrimaryKeySchema(ctx)
+			if !slices.EqualFunc(schema.PkOrdinals, s.Columns(), func(ord int, col string) bool {
+				return strings.EqualFold(schema.Schema[ord].Name, col)
+			}) {
+				continue
+			}
+		}
 		ret = append(ret, s)
 	}
 	return ret, nil
@@ -368,7 +379,8 @@ func (sc *StatsController) GetStats(ctx *sql.Context, qual sql.StatQualifier, co
 		return nil, false
 	}
 	for _, s := range st {
-		if strings.EqualFold(s.Qualifier().Index(), qual.Index()) {
+		if strings.EqualFold(s.Qualifier().Index(), qual.Index()) &&
+			(len(cols) == 0 || slices.EqualFunc(s.Columns(), cols, strings.EqualFold)) {
 			return s, true
 		}
 	}
