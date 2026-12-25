@@ -38,6 +38,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/sirupsen/logrus"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	goerrors "gopkg.in/src-d/go-errors.v1"
 
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
@@ -784,6 +786,17 @@ func ConfigureServices(
 				ConcurrencyControl: remotesapi.PushConcurrencyControl_PUSH_CONCURRENCY_CONTROL_ASSERT_WORKING_SET,
 				Options:            sqlContextInterceptor.Options(),
 				HttpInterceptor:    sqlContextInterceptor.HTTP(nil),
+			}
+			if clusterController != nil {
+				// The cluster controller makes the engine read only whenever this server is not primary. Writes
+				// taken here would never reach the primary.
+				gmsEngine := sqlEngine.GetUnderlyingEngine()
+				args.WriteCheck = func() error {
+					if gmsEngine.IsReadOnly() {
+						return status.Error(codes.FailedPrecondition, "this server is not the cluster primary; it does not accept pushes")
+					}
+					return nil
+				}
 			}
 			var err error
 			args.FS = sqlEngine.FileSystem()

@@ -47,6 +47,7 @@ type filehandler struct {
 	dbCache      DBCache
 	fs           filesys.Filesys
 	readOnly     bool
+	writeCheck   func() error
 	lgr          *logrus.Entry
 	sealer       Sealer
 	writeErrBody bool
@@ -129,6 +130,13 @@ func (fh filehandler) ServeHTTP(respWr http.ResponseWriter, req *http.Request) {
 		if fh.readOnly {
 			respWr.WriteHeader(http.StatusForbidden)
 			return
+		}
+		if fh.writeCheck != nil {
+			if err := fh.writeCheck(); err != nil {
+				logger.WithError(err).Info("rejected table file upload")
+				respWr.WriteHeader(http.StatusForbidden)
+				return
+			}
 		}
 
 		i := strings.LastIndex(path, "/")

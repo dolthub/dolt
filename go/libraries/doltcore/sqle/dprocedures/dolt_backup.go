@@ -123,12 +123,33 @@ func doltBackup(ctx *sql.Context, args ...string) (sql.RowIter, error) {
 			forceParamUsage := []string{fmt.Sprintf("--%s", cli.ForceFlag)}
 			return nil, errDoltBackupUsage(funcParam, []string{"remote_url", "new_db_name"}, append(forceParamUsage, awsParamsUsage...))
 		}
+		if err = checkServerWritable(ctx); err != nil {
+			return nil, err
+		}
 		err = doltBackupRestore(ctx, dbData, doltSess, apr)
 	default:
 		return nil, fmt.Errorf("unrecognized %s parameter '%s'", DoltBackupProcedureName, funcParam)
 	}
 
 	return rowToIter(int64(0)), err
+}
+
+// checkServerWritable returns an error if the server is read only. dolt_backup is a read-only procedure, so the engine
+// runs it on a read-only server, but a restore writes a database. @@read_only reports the engine's read-only state,
+// which a cluster server has whenever it is not primary.
+func checkServerWritable(ctx *sql.Context) error {
+	_, val, ok := ctx.SystemVariables().GetGlobal("read_only")
+	if !ok {
+		return nil
+	}
+	readOnly, err := sql.ConvertToBool(ctx, val)
+	if err != nil || !readOnly {
+		return err
+	}
+	if _, role, ok := ctx.SystemVariables().GetGlobal(dsess.DoltClusterRoleVariable); ok && role != "primary" {
+		return fmt.Errorf("cannot restore a backup: the server is read only because its cluster role is %s", role)
+	}
+	return errors.New("cannot restore a backup: the server is read only")
 }
 
 // doltBackupAdd adds a new backup entry with the name and URL specified in |apr|. The URL is normalized to an absolute
