@@ -17,6 +17,7 @@ package actions
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/dolthub/go-mysql-server/sql"
@@ -71,9 +72,10 @@ func resetHardTables[C doltdb.Context](ctx C, dbData env.DbData[C], cSpecStr str
 }
 
 // MoveUntrackedTables copies tables present in |sourceWorking| but absent from |sourceStaged|
-// onto |target|, returning the resulting root and the untracked tables it did not move. Tables
-// that name-collide with one already in |target| are not moved so the target version wins.
-// Tables whose column tags collide with one in |target| are not moved either.
+// onto |target|, along with the foreign keys they declare, returning the resulting root and the
+// untracked tables it did not move. Tables that name-collide with one already in |target| are not
+// moved so the target version wins. Tables whose column tags collide with one in |target| are not
+// moved either.
 // TODO(elianddb): retag colliding columns instead of dropping the table.
 func MoveUntrackedTables(ctx context.Context, sourceWorking, sourceStaged, target doltdb.RootValue) (doltdb.RootValue, []doltdb.TableName, error) {
 	untracked, err := doltdb.GetAllSchemas(ctx, sourceWorking)
@@ -111,6 +113,7 @@ func MoveUntrackedTables(ctx context.Context, sourceWorking, sourceStaged, targe
 		}
 	}
 
+	var moved []doltdb.TableName
 	for name := range untracked {
 		// Skip when target has a table of the same name so the target version wins.
 		if _, exists := targetSchemas[name]; exists {
@@ -128,9 +131,110 @@ func MoveUntrackedTables(ctx context.Context, sourceWorking, sourceStaged, targe
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to write table back to database: %s", err)
 		}
+		moved = append(moved, name)
+	}
+
+	target, err = copyForeignKeys(ctx, sourceWorking, target, moved)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	return target, notMoved, nil
+}
+
+// copyForeignKeys returns |target| with the foreign keys that |tables| declare in |source|. A key is
+// left out if |target| already uses its name, or if its referenced table, columns or index are no longer
+// the same in |target|. A referenced column that has another name in |target| keeps the key, under that name.
+func copyForeignKeys(ctx context.Context, source, target doltdb.RootValue, tables []doltdb.TableName) (doltdb.RootValue, error) {
+	if len(tables) == 0 {
+		return target, nil
+	}
+
+	sourceFks, err := source.GetForeignKeyCollection(ctx)
+	if err != nil {
+		return nil, err
+	}
+	targetFks, err := target.GetForeignKeyCollection(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sourceSchemas, err := doltdb.GetAllSchemas(ctx, source)
+	if err != nil {
+		return nil, err
+	}
+	targetSchemas, err := doltdb.GetAllSchemas(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+
+	var keys []doltdb.ForeignKey
+	for _, table := range tables {
+		declared, _ := sourceFks.KeysForTable(table)
+		for _, fk := range declared {
+			if _, ok := targetFks.GetByNameCaseInsensitive(fk.Name, fk.TableName); ok {
+				continue
+			}
+			// An unresolved key is checked when it is resolved, so it needs no referenced table yet.
+			if fk.IsResolved() {
+				var ok bool
+				if fk, ok = retargetForeignKey(fk, sourceSchemas, targetSchemas); !ok {
+					continue
+				}
+			}
+			keys = append(keys, fk)
+		}
+	}
+	if len(keys) == 0 {
+		return target, nil
+	}
+
+	targetFks, err = targetFks.AddKeys(keys...)
+	if err != nil {
+		return nil, err
+	}
+	return target.PutForeignKeyCollection(ctx, targetFks)
+}
+
+// retargetForeignKey returns |fk| with the names that its referenced columns have in |targetSchemas|. It
+// returns false if those columns do not have the same types in |targetSchemas| as in |sourceSchemas|, or
+// are no longer covered by the index that |fk| uses.
+func retargetForeignKey(fk doltdb.ForeignKey, sourceSchemas, targetSchemas map[doltdb.TableName]schema.Schema) (doltdb.ForeignKey, bool) {
+	find := func(schemas map[doltdb.TableName]schema.Schema) (schema.Schema, bool) {
+		for name, sch := range schemas {
+			if name.EqualFold(fk.ReferencedTableName) {
+				return sch, true
+			}
+		}
+		return nil, false
+	}
+	sourceSch, inSource := find(sourceSchemas)
+	targetSch, inTarget := find(targetSchemas)
+	if !inSource || !inTarget || fk.ValidateReferencedTableSchema(targetSch) != nil {
+		return fk, false
+	}
+
+	names := make([]string, len(fk.ReferencedTableColumns))
+	for i, tag := range fk.ReferencedTableColumns {
+		sourceCol, inSource := sourceSch.GetAllCols().GetByTag(tag)
+		targetCol, inTarget := targetSch.GetAllCols().GetByTag(tag)
+		if !inSource || !inTarget || !sourceCol.TypeInfo.Equals(targetCol.TypeInfo) {
+			return fk, false
+		}
+		names[i] = targetCol.Name
+	}
+
+	// An empty index name means the key uses the primary key.
+	indexed := targetSch.GetPKCols().Tags
+	if fk.ReferencedTableIndex != "" {
+		indexed = targetSch.Indexes().GetByName(fk.ReferencedTableIndex).IndexedColumnTags()
+	}
+	n := len(fk.ReferencedTableColumns)
+	if len(indexed) < n || !slices.Equal(indexed[:n], fk.ReferencedTableColumns) {
+		return fk, false
+	}
+
+	fk.UnresolvedFKDetails.ReferencedTableColumns = names
+	return fk, true
 }
 
 func GetAllTableNames(ctx context.Context, root doltdb.RootValue) []doltdb.TableName {
