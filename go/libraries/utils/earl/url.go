@@ -126,16 +126,10 @@ func ParseRawWithAWSSupport(urlStr string) (*url.URL, error) {
 
 func parse(urlStr string) (*url.URL, error) {
 	if strIdx := strings.Index(urlStr, ":///"); strIdx != -1 && osutil.StartsWithWindowsVolume(urlStr[strIdx+4:]) {
-		return &url.URL{
-			Scheme: urlStr[:strIdx],
-			Path:   urlStr[strIdx+4:],
-		}, nil
+		return driveURL(urlStr[:strIdx], urlStr[strIdx+4:]), nil
 	}
 	if strIdx := strings.Index(urlStr, "://"); strIdx != -1 && osutil.StartsWithWindowsVolume(urlStr[strIdx+3:]) {
-		return &url.URL{
-			Scheme: urlStr[:strIdx],
-			Path:   urlStr[strIdx+3:],
-		}, nil
+		return driveURL(urlStr[:strIdx], urlStr[strIdx+3:]), nil
 	}
 
 	if strings.Index(urlStr, "://") == -1 {
@@ -150,6 +144,18 @@ func parse(urlStr string) (*url.URL, error) {
 	}
 
 	return ParseRawWithAWSSupport(urlStr)
+}
+
+// driveURL returns a url for a path that starts with a drive letter. The path of
+// a git remote is unescaped, as url.Parse does for every other path, because it is
+// escaped again when it is handed to git. Other schemes keep the path as written.
+func driveURL(scheme, path string) *url.URL {
+	if strings.HasPrefix(strings.ToLower(scheme), "git+") {
+		if p, err := url.PathUnescape(path); err == nil {
+			path = p
+		}
+	}
+	return &url.URL{Scheme: scheme, Path: path}
 }
 
 // FileUrlFromPath returns a url for the given path with the "file" scheme i.e. file://...

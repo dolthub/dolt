@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/dolthub/dolt/go/libraries/utils/earl"
 	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/datas"
 	"github.com/dolthub/dolt/go/store/hash"
@@ -125,6 +126,30 @@ func TestGitRemoteURLString(t *testing.T) {
 			require.NoError(t, err)
 			got := gitRemoteURLString(u)
 			require.Equal(t, tt.expected, got)
+		})
+	}
+}
+
+func TestGitRemoteURLStringDriveLetter(t *testing.T) {
+	for raw, expected := range map[string]string{
+		"git+file:///C:/q/plain/r.git":     "file://C:/q/plain/r.git",
+		"git+file:///C:/q/sp%20ace/r.git":  "file://C:/q/sp%20ace/r.git",
+		"git+file://C:/q/sp%20ace/r.git":   "file://C:/q/sp%20ace/r.git",
+		"git+file:///C:/q/sp ace/r.git":    "file://C:/q/sp%20ace/r.git",
+		"git+file:///C:/q/pc%2541x/r.git":  "file://C:/q/pc%2541x/r.git",
+		"git+file:///C:/q/ha%23sh/r.git":   "file://C:/q/ha%23sh/r.git",
+		"git+file:///C:/q/z%C3%B6e/r.git":  "file://C:/q/z%C3%B6e/r.git",
+		"git+file:///C:/q/100%/r.git":      "file://C:/q/100%25/r.git",
+		"git+file:///C$/q/sp%20ace/r.git":  "file://C:/q/sp%20ace/r.git",
+		"git+file:///C$/q/pc%2541x/r.git":  "file://C:/q/pc%2541x/r.git",
+		"git+file:///tmp/q/sp%20ace/r.git": "file:///tmp/q/sp%20ace/r.git",
+	} {
+		t.Run(raw, func(t *testing.T) {
+			u, err := earl.Parse(raw)
+			require.NoError(t, err)
+			remoteURL, _, err := parseGitRemoteFactoryURL(u, nil)
+			require.NoError(t, err)
+			require.Equal(t, expected, gitRemoteURLString(remoteURL))
 		})
 	}
 }
