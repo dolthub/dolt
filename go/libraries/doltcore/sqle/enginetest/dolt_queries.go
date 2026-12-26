@@ -4007,6 +4007,63 @@ var DoltCheckoutScripts = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		// https://github.com/dolthub/dolt/issues/13103
+		Name: "dolt_checkout --move during a conflicted merge changes nothing",
+		SetUpScript: []string{
+			"create table t (a int primary key, b int);",
+			"create table notes (a int primary key);",
+			"insert into t values (1, 10);",
+			"call dolt_commit('-Am', 'base');",
+			"call dolt_checkout('-b', 'other');",
+			"update t set b = 11;",
+			"call dolt_commit('-am', 'theirs');",
+			"call dolt_checkout('main');",
+			"update t set b = 12;",
+			"call dolt_commit('-am', 'ours');",
+			"call dolt_remote('add', 'origin', 'file://../remote-checkout-13103');",
+			"call dolt_push('origin', 'main:feature');",
+			"insert into notes values (1);",
+			"set dolt_allow_commit_conflicts = on;",
+			"call dolt_merge('other');",
+			"set dolt_allow_commit_conflicts = off;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				// Only origin/feature exists
+				Query:          "call dolt_checkout('--move', 'feature');",
+				ExpectedErrStr: "cannot switch branches with unresolved conflicts or constraint violations; resolve them or abort the merge first",
+			},
+			{
+				Query:    "select name from dolt_branches where name = 'feature';",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:          "call dolt_checkout('--move', 'other');",
+				ExpectedErrStr: "cannot switch branches with unresolved conflicts or constraint violations; resolve them or abort the merge first",
+			},
+			{
+				Query:          "call dolt_checkout('--move', '-b', 'b2');",
+				ExpectedErrStr: "cannot switch branches with unresolved conflicts or constraint violations; resolve them or abort the merge first",
+			},
+			{
+				Query:    "select active_branch();",
+				Expected: []sql.Row{{"main"}},
+			},
+			{
+				Query:    "select * from notes;",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "select is_merging from dolt_merge_status;",
+				Expected: []sql.Row{{true}},
+			},
+			{
+				Query:    "select name from dolt_branches where name = 'b2';",
+				Expected: []sql.Row{},
+			},
+		},
+	},
 }
 
 var DoltCheckoutReadOnlyScripts = []queries.ScriptTest{

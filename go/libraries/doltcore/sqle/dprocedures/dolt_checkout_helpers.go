@@ -19,6 +19,7 @@ import (
 
 	"github.com/dolthub/go-mysql-server/sql"
 
+	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env/actions"
@@ -52,6 +53,10 @@ func MoveWorkingSetToBranch(ctx *sql.Context, brName string, force bool, isNewBr
 
 	if ref.Equals(headRef, branchRef) {
 		return doltdb.ErrAlreadyOnBranch
+	}
+
+	if err = checkWorkingSetCanMove(ctx, dbName); err != nil {
+		return err
 	}
 
 	branchHead, err := actions.BranchHeadRoot(ctx, db, brName)
@@ -142,6 +147,34 @@ func MoveWorkingSetToBranch(ctx *sql.Context, brName string, force bool, isNewBr
 		}
 	}
 
+	return nil
+}
+
+// checkWorkingSetCanMove returns an error if the working set of the current branch has conflicts or constraint
+// violations that the transaction commit would reject. Moving a working set resets the old branch immediately, but
+// only saves the new branch when the transaction commits, so this has to be checked before changing anything.
+func checkWorkingSetCanMove(ctx *sql.Context, dbName string) error {
+	forceCommit, err := dsess.GetBooleanSystemVar(ctx, dsess.ForceTransactionCommit)
+	if err != nil || forceCommit {
+		return err
+	}
+	allowConflicts, err := dsess.GetBooleanSystemVar(ctx, dsess.AllowCommitConflicts)
+	if err != nil {
+		return err
+	}
+
+	roots, ok := dsess.DSessFromSess(ctx.Session).GetRoots(ctx, dbName)
+	if !ok {
+		return fmt.Errorf("unable to resolve roots for %s", dbName)
+	}
+	conflicts, violations, err := diff.TablesWithIntroducedConflictsAndViolations(ctx, roots.Head, roots.Working)
+	if err != nil {
+		return err
+	}
+
+	if len(violations) > 0 || (len(conflicts) > 0 && !allowConflicts) {
+		return fmt.Errorf("cannot switch branches with unresolved conflicts or constraint violations; resolve them or abort the merge first")
+	}
 	return nil
 }
 
