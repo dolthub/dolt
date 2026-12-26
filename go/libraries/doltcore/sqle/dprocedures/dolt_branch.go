@@ -140,6 +140,9 @@ func renameBranch(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *argpar
 	if err := branch_control.CanCreateBranch(ctx, newBranchName); err != nil {
 		return err
 	}
+	if err := validateBranchNotActiveInCaller(ctx, sess, dbName, oldBranchName); err != nil {
+		return err
+	}
 	force := apr.Contains(cli.ForceFlag)
 
 	if !force {
@@ -254,6 +257,11 @@ func deleteBranches(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *argp
 	if err = dsess.CheckWritePrivilege(ctx); err != nil {
 		return err
 	}
+	for _, branchName := range apr.Args {
+		if err = validateBranchNotActiveInCaller(ctx, sess, dbName, branchName); err != nil {
+			return err
+		}
+	}
 
 	dSess := dsess.DSessFromSess(ctx.Session)
 	for _, branchName := range apr.Args {
@@ -309,6 +317,22 @@ func shouldAllowDefaultBranchDeletion(ctx *sql.Context) bool {
 	return userVar != nil
 }
 
+// validateBranchNotActiveInCaller returns an error if a caller of the running stored routine is on the branch. Even
+// --force doesn't allow deleting or renaming it, since the session goes back to it when the routine ends.
+func validateBranchNotActiveInCaller(ctx *sql.Context, sess *dsess.DoltSession, dbName, branchName string) error {
+	baseName, _ := doltdb.SplitRevisionDbName(dbName)
+	callerHeads, err := sess.CallerHeads(ctx, baseName)
+	if err != nil {
+		return err
+	}
+	for _, head := range callerHeads {
+		if strings.EqualFold(head, branchName) {
+			return fmt.Errorf("cannot delete or rename branch '%s' in a stored routine whose caller is using it", branchName)
+		}
+	}
+	return nil
+}
+
 // validateBranchNotActiveInAnySession returns an error if the specified branch is currently
 // selected as the active branch for any active server sessions.
 func validateBranchNotActiveInAnySession(ctx *sql.Context, branchName string) error {
@@ -338,15 +362,17 @@ func validateBranchNotActiveInAnySession(ctx *sql.Context, branchName string) er
 			return false, fmt.Errorf("unexpected session type: %T", session)
 		}
 
-		activeHead, ok, err := sess.ActiveHead(ctx, currentDbName)
-		if err != nil || !ok {
-			// A session that's on another database, or whose head we can't resolve, isn't using this branch
+		activeHeads, err := sess.ActiveHeads(ctx, currentDbName)
+		if err != nil {
+			// A session whose head we can't resolve isn't using this branch
 			return false, nil
 		}
 
-		if strings.EqualFold(activeHead, branchName) {
-			return false, fmt.Errorf("unsafe to delete or rename branches in use in other sessions; " +
-				"use --force to force the change")
+		for _, activeHead := range activeHeads {
+			if strings.EqualFold(activeHead, branchName) {
+				return false, fmt.Errorf("unsafe to delete or rename branches in use in other sessions; " +
+					"use --force to force the change")
+			}
 		}
 
 		return false, nil
