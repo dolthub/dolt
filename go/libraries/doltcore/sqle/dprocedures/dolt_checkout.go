@@ -451,6 +451,13 @@ func checkoutNewBranch(
 		newBranchName = optionBBranch
 	}
 
+	if isMove {
+		// Check before creating the branch, so that a refused checkout leaves nothing behind
+		if err = checkWorkingSetCanMove(ctx, dbName); err != nil {
+			return "", "", err
+		}
+	}
+
 	if err = checkCanCreateBranch(ctx, newBranchName, createBranchForcibly); err != nil {
 		return "", "", err
 	}
