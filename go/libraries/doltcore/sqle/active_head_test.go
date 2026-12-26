@@ -53,16 +53,16 @@ func TestActiveHeadFromOtherSession(t *testing.T) {
 	otherCtx := NewTestSQLCtxWithProvider(ctx, owner.Provider(), config, nil, nil, owner.EngineVariables())
 
 	// Before the owner loads the database, its head is the default one.
-	head, ok, err := owner.ActiveHead(otherCtx, "dolt")
+	activeHeads, err := owner.ActiveHeads(otherCtx, "dolt")
 	require.NoError(t, err)
-	require.True(t, ok)
-	assert.Equal(t, "main", head)
-	_, ok, err = owner.CurrentHead(ownerCtx, "dolt")
+	assert.Equal(t, []string{"main"}, activeHeads)
+	_, ok, err := owner.CurrentHead(ownerCtx, "dolt")
 	require.NoError(t, err)
 	require.False(t, ok, "reading the active head loaded the database into the owner")
 
 	require.NoError(t, exec("call dolt_branch('b')"))
 
+	const enterMain = "enter dolt/main"
 	var done atomic.Bool
 	var eg errgroup.Group
 	eg.Go(func() error {
@@ -72,10 +72,15 @@ func TestActiveHeadFromOtherSession(t *testing.T) {
 				"call dolt_checkout('b')",
 				"call dolt_checkout('main')",
 				"use `dolt/b`",
+				enterMain,
 				"use dolt",
 				fmt.Sprintf("call dolt_branch('tmp%d')", i),
 				fmt.Sprintf("call dolt_branch('-d', 'tmp%d')", i),
 			} {
+				if q == enterMain {
+					owner.EnterDatabase("dolt/main")()
+					continue
+				}
 				if err := exec(q); err != nil {
 					return fmt.Errorf("%s: %w", q, err)
 				}
@@ -86,14 +91,14 @@ func TestActiveHeadFromOtherSession(t *testing.T) {
 	var heads []string
 	eg.Go(func() error {
 		for !done.Load() {
-			head, ok, err := owner.ActiveHead(otherCtx, "dolt")
+			active, err := owner.ActiveHeads(otherCtx, "dolt")
 			if err != nil {
 				return err
 			}
-			if !ok {
+			if len(active) == 0 {
 				return fmt.Errorf("owner is not on dolt")
 			}
-			heads = append(heads, head)
+			heads = append(heads, active...)
 		}
 		return nil
 	})
@@ -102,7 +107,68 @@ func TestActiveHeadFromOtherSession(t *testing.T) {
 		assert.Contains(t, []string{"main", "b"}, head)
 	}
 
-	_, ok, err = owner.ActiveHead(otherCtx, "other")
+	activeHeads, err = owner.ActiveHeads(otherCtx, "other")
 	require.NoError(t, err)
-	assert.False(t, ok)
+	assert.Empty(t, activeHeads)
+}
+
+// TestRoutineCallerHeads checks the heads that a session is using while stored routines run in other databases, and that
+// the routines can't delete or rename their callers' branches.
+func TestRoutineCallerHeads(t *testing.T) {
+	ctx := context.Background()
+	dEnv := CreateTestEnv()
+	defer dEnv.DoltDB(ctx).Close()
+
+	db, err := NewDatabase(ctx, "dolt", dEnv.DbData(ctx), editor.Options{})
+	require.NoError(t, err)
+	engine, sqlCtx, err := NewTestEngine(dEnv, ctx, db)
+	require.NoError(t, err)
+	exec := func(q string) error {
+		_, iter, _, err := engine.Query(sqlCtx, q)
+		if err != nil {
+			return err
+		}
+		return drainIter(sqlCtx, iter)
+	}
+	sess := dsess.DSessFromSess(sqlCtx.Session)
+	requireHeads := func(active, callers []string) {
+		t.Helper()
+		heads, err := sess.ActiveHeads(sqlCtx, "dolt")
+		require.NoError(t, err)
+		require.Equal(t, active, heads)
+		heads, err = sess.CallerHeads(sqlCtx, "dolt")
+		require.NoError(t, err)
+		require.Equal(t, callers, heads)
+	}
+
+	for _, branch := range []string{"b1", "b2", "b3"} {
+		require.NoError(t, exec("call dolt_branch('"+branch+"')"))
+	}
+	require.NoError(t, exec("call dolt_checkout('b1')"))
+	requireHeads([]string{"b1"}, nil)
+
+	exitB2 := sess.EnterDatabase("dolt/b2")
+	requireHeads([]string{"b1", "b2"}, []string{"b1"})
+	exitMain := sess.EnterDatabase("dolt/main")
+	requireHeads([]string{"b1", "b2", "main"}, []string{"b1", "b2"})
+
+	const callerErr = "in a stored routine whose caller is using it"
+	for _, q := range []string{
+		"call dolt_branch('-d', 'b1')",
+		"call dolt_branch('-df', 'b2')",
+		"call dolt_branch('-df', 'b3', 'B1')",
+		"call dolt_branch('-m', 'b1', 'renamed')",
+		"call dolt_branch('-mf', 'b2', 'renamed')",
+	} {
+		require.ErrorContains(t, exec(q), callerErr, q)
+	}
+	// This also checks that the delete of b3 and B1 above deleted neither.
+	require.NoError(t, exec("call dolt_branch('-d', 'b3')"))
+
+	exitMain()
+	requireHeads([]string{"b1", "b2"}, []string{"b1"})
+	exitB2()
+	requireHeads([]string{"b1"}, nil)
+	require.Equal(t, "dolt", sess.GetCurrentDatabase())
+	require.NoError(t, exec("call dolt_branch('-df', 'b2')"))
 }
