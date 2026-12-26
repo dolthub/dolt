@@ -4021,12 +4021,23 @@ var DoltCheckoutScripts = []queries.ScriptTest{
 			"call dolt_checkout('main');",
 			"update t set b = 12;",
 			"call dolt_commit('-am', 'ours');",
+			"call dolt_remote('add', 'origin', 'file://../remote-checkout-13103');",
+			"call dolt_push('origin', 'main:feature');",
 			"insert into notes values (1);",
 			"set dolt_allow_commit_conflicts = on;",
 			"call dolt_merge('other');",
 			"set dolt_allow_commit_conflicts = off;",
 		},
 		Assertions: []queries.ScriptTestAssertion{
+			{
+				// Only origin/feature exists
+				Query:          "call dolt_checkout('--move', 'feature');",
+				ExpectedErrStr: "cannot switch branches with unresolved conflicts or constraint violations; resolve them or abort the merge first",
+			},
+			{
+				Query:    "select name from dolt_branches where name = 'feature';",
+				Expected: []sql.Row{},
+			},
 			{
 				Query:          "call dolt_checkout('--move', 'other');",
 				ExpectedErrStr: "cannot switch branches with unresolved conflicts or constraint violations; resolve them or abort the merge first",

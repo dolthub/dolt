@@ -1303,7 +1303,10 @@ func RunDoltCheckoutTests(t *testing.T, h DoltEnginetestHarness) {
 		func() {
 			h := h.NewHarness(t)
 			defer h.Close()
-			if script.Name == "dolt_checkout with tracking branch and table with same name" {
+			// These push to a file remote
+			switch script.Name {
+			case "dolt_checkout with tracking branch and table with same name",
+				"dolt_checkout --move during a conflicted merge changes nothing":
 				h.UseLocalFileSystem()
 			}
 			enginetest.TestScript(t, h, script)
@@ -1327,7 +1330,10 @@ func RunDoltCheckoutPreparedTests(t *testing.T, h DoltEnginetestHarness) {
 		func() {
 			h := h.NewHarness(t)
 			defer h.Close()
-			if script.Name == "dolt_checkout with tracking branch and table with same name" {
+			// These push to a file remote
+			switch script.Name {
+			case "dolt_checkout with tracking branch and table with same name",
+				"dolt_checkout --move during a conflicted merge changes nothing":
 				h.UseLocalFileSystem()
 			}
 			enginetest.TestScript(t, h, script)

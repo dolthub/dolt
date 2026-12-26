@@ -348,6 +348,12 @@ func checkoutRemoteBranch(
 		return "", fmt.Errorf("error: could not find %s", branchName)
 	} else if len(remoteRefs) == 1 {
 		remoteRef := remoteRefs[0]
+		if apr.Contains(cli.MoveFlag) {
+			// Check before creating the branch, so that a refused checkout leaves nothing behind
+			if err = checkWorkingSetCanMove(ctx, dbName); err != nil {
+				return "", err
+			}
+		}
 		if err = checkCanCreateBranch(ctx, branchName, false); err != nil {
 			return "", err
 		}
