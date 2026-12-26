@@ -643,15 +643,32 @@ func mergeRootToWorking(
 }
 
 func applyChanges(ctx *sql.Context, root doltdb.RootValue, workingDiffs map[doltdb.TableName]hash.Hash) (doltdb.RootValue, error) {
-	var err error
+	// The tables dropped in the working set (see diffTableHashes) are removed from the
+	// merged root too. Collect them per schema and drop each group in one call:
+	// RemoveTables only allows dropping a referenced table when every referencing table
+	// is dropped in the same call, so a dropped parent and child (or two tables that
+	// reference each other) must not be removed one at a time.
+	droppedBySchema := make(map[string][]doltdb.TableName)
+	var schemas []string
 	for tblName, h := range workingDiffs {
 		if h.IsEmpty() {
-			// The table was dropped in the working set (see diffTableHashes): drop it from the merged root too.
-			root, err = root.RemoveTables(ctx, false, false, tblName)
-		} else {
-			root, err = root.SetTableHash(ctx, tblName, h)
+			if _, ok := droppedBySchema[tblName.Schema]; !ok {
+				schemas = append(schemas, tblName.Schema)
+			}
+			droppedBySchema[tblName.Schema] = append(droppedBySchema[tblName.Schema], tblName)
+			continue
 		}
 
+		var err error
+		root, err = root.SetTableHash(ctx, tblName, h)
+		if err != nil {
+			return nil, fmt.Errorf("failed to update table; %w", err)
+		}
+	}
+
+	for _, schema := range schemas {
+		var err error
+		root, err = root.RemoveTables(ctx, false, false, droppedBySchema[schema]...)
 		if err != nil {
 			return nil, fmt.Errorf("failed to update table; %w", err)
 		}

@@ -154,6 +154,43 @@ var MergeScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		// Two tables that reference each other are dropped uncommitted before a merge that does not touch
+		// them. Dropping them one at a time fails whichever comes first, so both must be removed together.
+		Name: "dolt_merge keeps an uncommitted drop of two tables that reference each other",
+		SetUpScript: []string{
+			"CREATE TABLE a (id INT PRIMARY KEY, b_id INT);",
+			"CREATE TABLE b (id INT PRIMARY KEY, a_id INT);",
+			"ALTER TABLE a ADD FOREIGN KEY (b_id) REFERENCES b(id);",
+			"ALTER TABLE b ADD FOREIGN KEY (a_id) REFERENCES a(id);",
+			"CREATE TABLE t (id INT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"CALL DOLT_CHECKOUT('-b', 'side');",
+			"INSERT INTO t VALUES (1);",
+			"CALL DOLT_COMMIT('-Am', 'row');",
+			"CALL DOLT_CHECKOUT('main');",
+			"CREATE TABLE c (id INT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'diverge');",
+			"SET FOREIGN_KEY_CHECKS = 0;",
+			"DROP TABLE a;",
+			"DROP TABLE b;",
+			"SET FOREIGN_KEY_CHECKS = 1;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('side');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "SELECT id FROM t;",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "SELECT table_name, staged, status FROM dolt_status ORDER BY table_name;",
+				Expected: []sql.Row{{"a", byte(0), "deleted"}, {"b", byte(0), "deleted"}},
+			},
+		},
+	},
+	{
 		// main sets row 1's a to 4 and other sets its b to 6, each valid. Merged, g = a + b is 10, which duplicates row
 		// 2's g in the unique index on it, so the merge records a violation.
 		Name:    "merge whose generated value violates a unique key only once computed",
