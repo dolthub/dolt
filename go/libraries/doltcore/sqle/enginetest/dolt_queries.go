@@ -5104,6 +5104,49 @@ var DoltResetTestScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "dolt_reset('--hard') keeps an untracked table's foreign key when the reset renames the referenced columns back",
+		SetUpScript: []string{
+			"create table parent (id int primary key, code int, unique key code_idx (code));",
+			"insert into parent values (1, 10);",
+			"call dolt_commit('-Am', 'create parent');",
+			"alter table parent rename column id to new_id;",
+			"alter table parent rename column code to new_code;",
+			"create table child (pk int primary key, parent_id int, parent_code int, " +
+				"constraint id_fk foreign key (parent_id) references parent (new_id), " +
+				"constraint code_fk foreign key (parent_code) references parent (new_code));",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_reset('--hard');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query: "select constraint_name, column_name, referenced_column_name from information_schema.key_column_usage " +
+					"where table_name = 'child' and referenced_table_name = 'parent' order by 1;",
+				Expected: []sql.Row{
+					{"code_fk", "parent_code", "code"},
+					{"id_fk", "parent_id", "id"},
+				},
+			},
+			{
+				Query:    "insert into child values (1, 1, 10);",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:       "insert into child values (2, 99, 10);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:       "insert into child values (3, 1, 99);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:       "delete from parent where id = 1;",
+				ExpectedErr: sql.ErrForeignKeyParentViolation,
+			},
+		},
+	},
+	{
 		Name: "dolt_reset('--hard') keeps an untracked table's foreign key that has not been resolved",
 		SetUpScript: []string{
 			"set foreign_key_checks = 0;",
