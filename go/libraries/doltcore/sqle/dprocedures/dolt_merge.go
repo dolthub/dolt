@@ -25,6 +25,7 @@ import (
 
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
 	"github.com/dolthub/dolt/go/libraries/doltcore/dconfig"
+	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env/actions"
@@ -398,7 +399,11 @@ func executeFFMerge(ctx *sql.Context, dbName string, squash bool, ws *doltdb.Wor
 	}
 	workingRoot := stagedRoot
 	if len(spec.WorkingDiffs) > 0 {
-		workingRoot, err = applyChanges(ctx, stagedRoot, spec.WorkingDiffs)
+		headRoot, err := spec.HeadC.GetRootValue(ctx)
+		if err != nil {
+			return ws, err
+		}
+		workingRoot, err = applyChanges(ctx, stagedRoot, spec.WorkingDiffs, headRoot, ws.WorkingRoot())
 		if err != nil {
 			return ws, err
 		}
@@ -608,7 +613,11 @@ func mergeRootToWorking(
 	var err error
 	staged, working := merged.Root, merged.Root
 	if len(workingDiffs) > 0 {
-		working, err = applyChanges(ctx, working, workingDiffs)
+		headRoot, err := headCommit.GetRootValue(ctx)
+		if err != nil {
+			return ws, err
+		}
+		working, err = applyChanges(ctx, working, workingDiffs, headRoot, ws.WorkingRoot())
 		if err != nil {
 			return ws, err
 		}
@@ -642,27 +651,28 @@ func mergeRootToWorking(
 	return ws, nil
 }
 
-func applyChanges(ctx *sql.Context, root doltdb.RootValue, workingDiffs map[doltdb.TableName]hash.Hash) (doltdb.RootValue, error) {
+func applyChanges(ctx *sql.Context, root doltdb.RootValue, workingDiffs map[doltdb.TableName]hash.Hash, headRoot, workingRoot doltdb.RootValue) (doltdb.RootValue, error) {
 	// An uncommitted table rename appears in these diffs as a drop of the old name (see diffTableHashes) plus
-	// an addition of the new name with the same table hash. Applying that as an ordinary drop and add would
-	// remove the foreign keys the working set moved to the new name, so reject it instead of losing them.
-	addedByHash := make(map[hash.Hash]doltdb.TableName)
-	for tblName, h := range workingDiffs {
-		if !h.IsEmpty() {
-			addedByHash[h] = tblName
+	// an addition of the new name. Applying that as an ordinary drop and add would remove the foreign keys the
+	// working set moved to the new name, so reject it instead of losing them. Compare the HEAD and working roots
+	// with table deltas so a rename whose table content also changed (for example a row inserted after the
+	// rename) still counts as a rename.
+	hasDrop, hasWrite := false, false
+	for _, h := range workingDiffs {
+		if h.IsEmpty() {
+			hasDrop = true
+		} else {
+			hasWrite = true
 		}
 	}
-	for tblName, h := range workingDiffs {
-		if !h.IsEmpty() {
-			continue
-		}
-		rootHash, ok, err := root.GetTableHash(ctx, tblName)
+	if hasDrop && hasWrite {
+		deltas, err := diff.GetTableDeltas(ctx, headRoot, workingRoot)
 		if err != nil {
 			return nil, fmt.Errorf("failed to update table; %w", err)
 		}
-		if ok {
-			if to, renamed := addedByHash[rootHash]; renamed && to != tblName {
-				return nil, fmt.Errorf("error: cannot merge with uncommitted table rename `%s` to `%s`; commit or discard it first", tblName.Name, to.Name)
+		for _, d := range deltas {
+			if d.IsRename() {
+				return nil, fmt.Errorf("error: cannot merge with uncommitted table rename `%s` to `%s`; commit or discard it first", d.FromName.Name, d.ToName.Name)
 			}
 		}
 	}

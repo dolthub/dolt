@@ -221,6 +221,39 @@ var MergeScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		// A row inserted after an uncommitted RENAME TABLE changes the table hash. The rename must still be
+		// detected from the HEAD and working roots, so the merge does not strip the foreign key from child2.
+		Name: "dolt_merge rejects an uncommitted table rename whose table content changed",
+		SetUpScript: []string{
+			"CREATE TABLE parent (id INT PRIMARY KEY);",
+			"CREATE TABLE child (id INT PRIMARY KEY, parent_id INT, CONSTRAINT fk_child FOREIGN KEY (parent_id) REFERENCES parent(id));",
+			"CREATE TABLE t (id INT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"CALL DOLT_CHECKOUT('-b', 'side');",
+			"INSERT INTO t VALUES (1);",
+			"CALL DOLT_COMMIT('-Am', 'row');",
+			"CALL DOLT_CHECKOUT('main');",
+			"CREATE TABLE c (id INT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'diverge');",
+			"RENAME TABLE child TO child2;",
+			"INSERT INTO child2 VALUES (2, NULL);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "CALL DOLT_MERGE('side');",
+				ExpectedErrStr: "error: cannot merge with uncommitted table rename `child` to `child2`; commit or discard it first",
+			},
+			{
+				Query:          "INSERT INTO child2 VALUES (1, 9);",
+				ExpectedErrStr: "cannot add or update a child row - Foreign key violation on fk: `fk_child`, table: `child2`, referenced table: `parent`, key: `[9]`",
+			},
+			{
+				Query:    "SELECT id, parent_id FROM child2;",
+				Expected: []sql.Row{{2, nil}},
+			},
+		},
+	},
+	{
 		// main sets row 1's a to 4 and other sets its b to 6, each valid. Merged, g = a + b is 10, which duplicates row
 		// 2's g in the unique index on it, so the merge records a violation.
 		Name:    "merge whose generated value violates a unique key only once computed",
