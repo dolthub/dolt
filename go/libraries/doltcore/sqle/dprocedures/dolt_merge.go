@@ -643,10 +643,56 @@ func mergeRootToWorking(
 }
 
 func applyChanges(ctx *sql.Context, root doltdb.RootValue, workingDiffs map[doltdb.TableName]hash.Hash) (doltdb.RootValue, error) {
-	var err error
+	// An uncommitted table rename appears in these diffs as a drop of the old name (see diffTableHashes) plus
+	// an addition of the new name with the same table hash. Applying that as an ordinary drop and add would
+	// remove the foreign keys the working set moved to the new name, so reject it instead of losing them.
+	addedByHash := make(map[hash.Hash]doltdb.TableName)
 	for tblName, h := range workingDiffs {
-		root, err = root.SetTableHash(ctx, tblName, h)
+		if !h.IsEmpty() {
+			addedByHash[h] = tblName
+		}
+	}
+	for tblName, h := range workingDiffs {
+		if !h.IsEmpty() {
+			continue
+		}
+		rootHash, ok, err := root.GetTableHash(ctx, tblName)
+		if err != nil {
+			return nil, fmt.Errorf("failed to update table; %w", err)
+		}
+		if ok {
+			if to, renamed := addedByHash[rootHash]; renamed && to != tblName {
+				return nil, fmt.Errorf("error: cannot merge with uncommitted table rename `%s` to `%s`; commit or discard it first", tblName.Name, to.Name)
+			}
+		}
+	}
 
+	// The tables dropped in the working set (see diffTableHashes) are removed from the
+	// merged root too. Collect them per schema and drop each group in one call:
+	// RemoveTables only allows dropping a referenced table when every referencing table
+	// is dropped in the same call, so a dropped parent and child (or two tables that
+	// reference each other) must not be removed one at a time.
+	droppedBySchema := make(map[string][]doltdb.TableName)
+	var schemas []string
+	for tblName, h := range workingDiffs {
+		if h.IsEmpty() {
+			if _, ok := droppedBySchema[tblName.Schema]; !ok {
+				schemas = append(schemas, tblName.Schema)
+			}
+			droppedBySchema[tblName.Schema] = append(droppedBySchema[tblName.Schema], tblName)
+			continue
+		}
+
+		var err error
+		root, err = root.SetTableHash(ctx, tblName, h)
+		if err != nil {
+			return nil, fmt.Errorf("failed to update table; %w", err)
+		}
+	}
+
+	for _, schema := range schemas {
+		var err error
+		root, err = root.RemoveTables(ctx, false, false, droppedBySchema[schema]...)
 		if err != nil {
 			return nil, fmt.Errorf("failed to update table; %w", err)
 		}

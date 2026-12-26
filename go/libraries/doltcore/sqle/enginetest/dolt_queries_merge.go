@@ -97,6 +97,130 @@ var MergeScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		// An uncommitted DROP TABLE of a table the merged branch did not touch stays an uncommitted change (#13081).
+		Name: "dolt_merge keeps an uncommitted drop of a table the other branch did not touch",
+		SetUpScript: []string{
+			"CREATE TABLE a (id INT PRIMARY KEY);",
+			"CREATE TABLE t (id INT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"CALL DOLT_CHECKOUT('-b', 'side');",
+			"INSERT INTO t VALUES (1);",
+			"CALL DOLT_COMMIT('-Am', 'row');",
+			"CALL DOLT_CHECKOUT('main');",
+			"CREATE TABLE c (id INT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'diverge');",
+			"DROP TABLE a;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('side');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "SELECT id FROM t;",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "SELECT table_name, staged, status FROM dolt_status;",
+				Expected: []sql.Row{{"a", byte(0), "deleted"}},
+			},
+		},
+	},
+	{
+		Name: "dolt_merge fast-forward keeps an uncommitted drop of a table the other branch did not touch",
+		SetUpScript: []string{
+			"CREATE TABLE a (id INT PRIMARY KEY);",
+			"CREATE TABLE t (id INT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"CALL DOLT_CHECKOUT('-b', 'side');",
+			"INSERT INTO t VALUES (1);",
+			"CALL DOLT_COMMIT('-Am', 'row');",
+			"CALL DOLT_CHECKOUT('main');",
+			"DROP TABLE a;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('side');",
+				Expected: []sql.Row{{doltCommit, 1, 0, "merge successful"}},
+			},
+			{
+				Query:    "SELECT id FROM t;",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "SELECT table_name, staged, status FROM dolt_status;",
+				Expected: []sql.Row{{"a", byte(0), "deleted"}},
+			},
+		},
+	},
+	{
+		// Two tables that reference each other are dropped uncommitted before a merge that does not touch
+		// them. Dropping them one at a time fails whichever comes first, so both must be removed together.
+		Name: "dolt_merge keeps an uncommitted drop of two tables that reference each other",
+		SetUpScript: []string{
+			"CREATE TABLE a (id INT PRIMARY KEY, b_id INT);",
+			"CREATE TABLE b (id INT PRIMARY KEY, a_id INT);",
+			"ALTER TABLE a ADD FOREIGN KEY (b_id) REFERENCES b(id);",
+			"ALTER TABLE b ADD FOREIGN KEY (a_id) REFERENCES a(id);",
+			"CREATE TABLE t (id INT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"CALL DOLT_CHECKOUT('-b', 'side');",
+			"INSERT INTO t VALUES (1);",
+			"CALL DOLT_COMMIT('-Am', 'row');",
+			"CALL DOLT_CHECKOUT('main');",
+			"CREATE TABLE c (id INT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'diverge');",
+			"SET FOREIGN_KEY_CHECKS = 0;",
+			"DROP TABLE a;",
+			"DROP TABLE b;",
+			"SET FOREIGN_KEY_CHECKS = 1;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('side');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "SELECT id FROM t;",
+				Expected: []sql.Row{{1}},
+			},
+			{
+				Query:    "SELECT table_name, staged, status FROM dolt_status ORDER BY table_name;",
+				Expected: []sql.Row{{"a", byte(0), "deleted"}, {"b", byte(0), "deleted"}},
+			},
+		},
+	},
+	{
+		// An uncommitted RENAME TABLE of a table that declares a foreign key shows up in the working diffs as a
+		// drop of the old name plus an addition of the new name with the same table hash. The merge must not apply
+		// that as a plain drop and add, which would silently strip the foreign key from the renamed table.
+		Name: "dolt_merge rejects an uncommitted table rename that would drop a foreign key",
+		SetUpScript: []string{
+			"CREATE TABLE parent (id INT PRIMARY KEY);",
+			"CREATE TABLE child (id INT PRIMARY KEY, parent_id INT, CONSTRAINT fk_child FOREIGN KEY (parent_id) REFERENCES parent(id));",
+			"CREATE TABLE t (id INT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"CALL DOLT_CHECKOUT('-b', 'side');",
+			"INSERT INTO t VALUES (1);",
+			"CALL DOLT_COMMIT('-Am', 'row');",
+			"CALL DOLT_CHECKOUT('main');",
+			"CREATE TABLE c (id INT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'diverge');",
+			"RENAME TABLE child TO child2;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "CALL DOLT_MERGE('side');",
+				ExpectedErrStr: "error: cannot merge with uncommitted table rename `child` to `child2`; commit or discard it first",
+			},
+			{
+				// the foreign key moved to child2 is intact, so an orphan row is still rejected
+				Query:          "INSERT INTO child2 VALUES (1, 9);",
+				ExpectedErrStr: "cannot add or update a child row - Foreign key violation on fk: `fk_child`, table: `child2`, referenced table: `parent`, key: `[9]`",
+			},
+		},
+	},
+	{
 		// main sets row 1's a to 4 and other sets its b to 6, each valid. Merged, g = a + b is 10, which duplicates row
 		// 2's g in the unique index on it, so the merge records a violation.
 		Name:    "merge whose generated value violates a unique key only once computed",
