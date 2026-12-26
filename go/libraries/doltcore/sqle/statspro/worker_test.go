@@ -154,6 +154,35 @@ func TestAnalyzeRevisionQualifiedTable(t *testing.T) {
 	}
 }
 
+func TestStatsAfterPrimaryKeyChange(t *testing.T) {
+	threads := sql.NewBackgroundThreads()
+	defer threads.Shutdown()
+	ctx, eng, sc := emptySetup(t, threads, true, false)
+
+	// The worker is stopped, so the old statistics stay in place after ALTER.
+	require.NoError(t, runQueries(ctx, eng,
+		"create table t (kind varchar(16), n int, id char(36) not null, primary key (kind, n), unique key uk (id))",
+		"insert into t values ('blocks', 1, 'a'), ('blocks', 2, 'b'), ('other', 3, 'c')",
+		"analyze table t",
+		"alter table t drop primary key, add primary key (id)",
+	))
+
+	for _, filter := range []string{"kind in ('blocks', 'conditional')", "kind = 'blocks'"} {
+		t.Run(filter, func(t *testing.T) {
+			rows, err := executeQueryResults(ctx, eng, "select count(*) from t where "+filter)
+			require.NoError(t, err)
+			require.Equal(t, []sql.Row{{int64(2)}}, rows)
+		})
+	}
+
+	primary := sql.NewStatQualifier("mydb", "", "t", "primary")
+	_, ok := sc.GetStats(ctx, primary, []string{"id"})
+	require.False(t, ok)
+	require.NoError(t, executeQuery(ctx, eng, "analyze table t"))
+	_, ok = sc.GetStats(ctx, primary, []string{"ID"})
+	require.True(t, ok)
+}
+
 // TestCommitHashRevisionUsesDefaultBranchStats verifies that a commit hash revision database, which has no statistics
 // of its own, uses those of the default branch.
 func TestCommitHashRevisionUsesDefaultBranchStats(t *testing.T) {
