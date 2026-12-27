@@ -125,7 +125,7 @@ func NewDataLocation(path, fileFmtStr string) DataLocation {
 			dataFmt = JsonlFile
 		case string(SqlFile):
 			dataFmt = SqlFile
-		case string(ParquetFile):
+		case string(ParquetFile), ".pq", ".parq":
 			dataFmt = ParquetFile
 		}
 	}

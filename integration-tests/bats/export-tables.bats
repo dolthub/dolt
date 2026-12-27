@@ -421,6 +421,14 @@ SQL
    [[ "$output" =~ "1,2021-06-02 15:37:24" ]] ||  false
 }
 
+@test "export-tables: infer parquet from .pq and .parq" {
+    dolt sql -q "INSERT INTO test_int VALUES (1, 2, 3, 4, 5, 6)"
+    for file in result.pq result.parq; do
+        dolt table export test_int "$file"
+        [ "$(head -c 4 "$file")" = "PAR1" ]
+    done
+}
+
 @test "export-tables: parquet file export check with parquet cli" {
     skiponwindows "Missing dependencies"
     dolt sql -q "CREATE TABLE test_table (pk int primary key, col1 text, col2 int);"
