@@ -671,25 +671,25 @@ func applyChanges(ctx *sql.Context, root doltdb.RootValue, workingDiffs map[dolt
 		if err != nil {
 			return nil, fmt.Errorf("failed to update table; %w", err)
 		}
-		var dropped, added []diff.TableDelta
+		var dropped, targets []diff.TableDelta
 		for _, d := range deltas {
 			if d.IsRename() {
 				return nil, fmt.Errorf("error: cannot merge with uncommitted table rename `%s` to `%s`; commit or discard it first", d.FromName.Name, d.ToName.Name)
 			}
 			if d.IsDrop() {
 				dropped = append(dropped, d)
-			} else if d.IsAdd() {
-				added = append(added, d)
+			} else if d.ToName.Name != "" {
+				targets = append(targets, d)
 			}
 		}
-		// A rename whose columns were also all renamed no longer matches by schema overlap, so the deltas
-		// show it as a dropped table plus an added one. If the pair shares a column tag or a foreign key
-		// name, treat it as a rename too: applying the drop and add would remove the foreign keys the
-		// working set moved to the new name.
+		// A rename whose columns were also all renamed, or that reuses an existing table name, no longer matches
+		// as a rename in the deltas: they show a dropped table plus an added or modified one. If a dropped table
+		// shares a column tag or a foreign key name with a table in the working root, treat it as a rename too:
+		// applying the drop and write would remove the foreign keys the working set moved to the new name.
 		for _, drop := range dropped {
-			for _, add := range added {
-				if tablesShareColumnTag(drop.FromSch, add.ToSch) || foreignKeysShareName(drop.FromFks, add.ToFks) {
-					return nil, fmt.Errorf("error: cannot merge with uncommitted table rename `%s` to `%s`; commit or discard it first", drop.FromName.Name, add.ToName.Name)
+			for _, target := range targets {
+				if tablesShareColumnTag(drop.FromSch, target.ToSch) || foreignKeysShareName(drop.FromFks, target.ToFks) {
+					return nil, fmt.Errorf("error: cannot merge with uncommitted table rename `%s` to `%s`; commit or discard it first", drop.FromName.Name, target.ToName.Name)
 				}
 			}
 		}
