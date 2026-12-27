@@ -30,6 +30,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env/actions"
 	"github.com/dolthub/dolt/go/libraries/doltcore/merge"
+	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
 	"github.com/dolthub/dolt/go/libraries/doltcore/table/editor"
 	"github.com/dolthub/dolt/go/libraries/utils/argparser"
@@ -670,9 +671,26 @@ func applyChanges(ctx *sql.Context, root doltdb.RootValue, workingDiffs map[dolt
 		if err != nil {
 			return nil, fmt.Errorf("failed to update table; %w", err)
 		}
+		var dropped, added []diff.TableDelta
 		for _, d := range deltas {
 			if d.IsRename() {
 				return nil, fmt.Errorf("error: cannot merge with uncommitted table rename `%s` to `%s`; commit or discard it first", d.FromName.Name, d.ToName.Name)
+			}
+			if d.IsDrop() {
+				dropped = append(dropped, d)
+			} else if d.IsAdd() {
+				added = append(added, d)
+			}
+		}
+		// A rename whose columns were also all renamed no longer matches by schema overlap, so the deltas
+		// show it as a dropped table plus an added one. If the pair shares a column tag or a foreign key
+		// name, treat it as a rename too: applying the drop and add would remove the foreign keys the
+		// working set moved to the new name.
+		for _, drop := range dropped {
+			for _, add := range added {
+				if tablesShareColumnTag(drop.FromSch, add.ToSch) || foreignKeysShareName(drop.FromFks, add.ToFks) {
+					return nil, fmt.Errorf("error: cannot merge with uncommitted table rename `%s` to `%s`; commit or discard it first", drop.FromName.Name, add.ToName.Name)
+				}
 			}
 		}
 	}
@@ -709,4 +727,38 @@ func applyChanges(ctx *sql.Context, root doltdb.RootValue, workingDiffs map[dolt
 	}
 
 	return root, nil
+}
+
+// tablesShareColumnTag reports whether two table schemas use any of the same column tags.
+func tablesShareColumnTag(a, b schema.Schema) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	tags := make(map[uint64]struct{}, len(a.GetAllCols().Tags))
+	for _, tag := range a.GetAllCols().Tags {
+		tags[tag] = struct{}{}
+	}
+	for _, tag := range b.GetAllCols().Tags {
+		if _, ok := tags[tag]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// foreignKeysShareName reports whether two foreign key lists declare a constraint with the same name.
+func foreignKeysShareName(a, b []doltdb.ForeignKey) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	names := make(map[string]struct{}, len(a))
+	for _, fk := range a {
+		names[fk.Name] = struct{}{}
+	}
+	for _, fk := range b {
+		if _, ok := names[fk.Name]; ok {
+			return true
+		}
+	}
+	return false
 }

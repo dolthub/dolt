@@ -254,6 +254,36 @@ var MergeScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		// A rename whose columns were also renamed no longer matches by schema overlap, so it shows up as a
+		// dropped table plus an added one. The shared column tag and foreign key name must still make the merge
+		// reject it instead of stripping the foreign key from child2.
+		Name: "dolt_merge rejects an uncommitted table rename whose columns were also renamed",
+		SetUpScript: []string{
+			"CREATE TABLE parent (id INT PRIMARY KEY);",
+			"CREATE TABLE child (id INT PRIMARY KEY, CONSTRAINT fk_child FOREIGN KEY (id) REFERENCES parent(id));",
+			"CREATE TABLE t (id INT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"CALL DOLT_CHECKOUT('-b', 'side');",
+			"INSERT INTO t VALUES (1);",
+			"CALL DOLT_COMMIT('-Am', 'row');",
+			"CALL DOLT_CHECKOUT('main');",
+			"CREATE TABLE c (id INT PRIMARY KEY);",
+			"CALL DOLT_COMMIT('-Am', 'diverge');",
+			"RENAME TABLE child TO child2;",
+			"ALTER TABLE child2 RENAME COLUMN id TO parent_id;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "CALL DOLT_MERGE('side');",
+				ExpectedErrStr: "error: cannot merge with uncommitted table rename `child` to `child2`; commit or discard it first",
+			},
+			{
+				Query:          "INSERT INTO child2 VALUES (9);",
+				ExpectedErrStr: "cannot add or update a child row - Foreign key violation on fk: `fk_child`, table: `child2`, referenced table: `parent`, key: `[9]`",
+			},
+		},
+	},
+	{
 		// main sets row 1's a to 4 and other sets its b to 6, each valid. Merged, g = a + b is 10, which duplicates row
 		// 2's g in the unique index on it, so the merge records a violation.
 		Name:    "merge whose generated value violates a unique key only once computed",
