@@ -4871,7 +4871,9 @@ var MergeScripts = []queries.ScriptTest{
 		},
 	},
 	{
-		Name: "merge keeps uncommitted foreign keys",
+		// Uses MySQL-specific key_column_usage.referenced_table_name.
+		Dialect: "mysql",
+		Name:    "merge keeps uncommitted foreign keys",
 		SetUpScript: []string{
 			"create table parent (id int primary key);",
 			"create table child (pk int primary key, p int, key (p));",
@@ -4947,7 +4949,9 @@ var MergeScripts = []queries.ScriptTest{
 		},
 	},
 	{
-		Name: "merge refuses to stomp or break uncommitted foreign keys",
+		// Uses MySQL-specific ALTER TABLE MODIFY COLUMN / DROP INDEX / DROP FOREIGN KEY syntax.
+		Dialect: "mysql",
+		Name:    "merge refuses to stomp or break uncommitted foreign keys",
 		SetUpScript: []string{
 			"create table parent (id int primary key);",
 			"create table child (pk int primary key, p int, key idx_p (p));",

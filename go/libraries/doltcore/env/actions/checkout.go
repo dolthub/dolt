@@ -464,7 +464,7 @@ func MergeWorkingForeignKeys(ctx context.Context, head, merged, target, working 
 		}
 	}
 	if stomped.Size() > 0 {
-		return nil, errMergeWouldStomp(stomped.AsStringSlice())
+		return nil, errMergeWouldStomp(doltdb.FlattenTableNames(stomped.AsSortedSlice()))
 	}
 
 	fkc, err := moveForeignKeys(ctx, head, target, working, false)
@@ -503,7 +503,7 @@ func MergeWorkingForeignKeys(ctx context.Context, head, merged, target, working 
 		}
 	}
 	if stomped.Size() > 0 {
-		return nil, errMergeWouldStomp(stomped.AsStringSlice())
+		return nil, errMergeWouldStomp(doltdb.FlattenTableNames(stomped.AsSortedSlice()))
 	}
 	if !updated {
 		return target, nil

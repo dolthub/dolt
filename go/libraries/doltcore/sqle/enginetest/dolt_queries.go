@@ -5054,7 +5054,9 @@ var DoltResetTestScripts = []queries.ScriptTest{
 	},
 	{
 		// https://github.com/dolthub/dolt/issues/13099
-		Name: "dolt_reset('--hard') keeps the foreign keys of untracked and ignored tables",
+		// Uses MySQL-specific foreign_key_checks, dolt_ignore, and key_column_usage.referenced_table_name.
+		Dialect: "mysql",
+		Name:    "dolt_reset('--hard') keeps the foreign keys of untracked and ignored tables",
 		SetUpScript: []string{
 			"create table nonlocal_parent (pk int primary key);",
 			"call dolt_commit('-Am', 'create nonlocal parent');",
@@ -5113,7 +5115,9 @@ var DoltResetTestScripts = []queries.ScriptTest{
 		},
 	},
 	{
-		Name: "dolt_reset('--hard') drops foreign keys that the reset tables no longer support",
+		// Uses MySQL-specific prefix/fulltext index syntax and per-table index names.
+		Dialect: "mysql",
+		Name:    "dolt_reset('--hard') drops foreign keys that the reset tables no longer support",
 		SetUpScript: []string{
 			"create table retyped (pk int primary key, v int, key v_idx (v));",
 			"create table reindexed (pk int primary key, v int, w int, key idx (w));",
@@ -5147,7 +5151,9 @@ var DoltResetTestScripts = []queries.ScriptTest{
 		},
 	},
 	{
-		Name: "dolt_reset('--hard') keeps foreign keys that any index of the reset tables supports",
+		// Uses MySQL-specific ALTER TABLE ADD/RENAME INDEX syntax and per-table index names.
+		Dialect: "mysql",
+		Name:    "dolt_reset('--hard') keeps foreign keys that any index of the reset tables supports",
 		SetUpScript: []string{
 			"create table both_orders (pk int primary key, a int, b int, key ab (a, b), key ba (b, a));",
 			"create table one_order (pk int primary key, a int, b int, key ab (a, b));",
