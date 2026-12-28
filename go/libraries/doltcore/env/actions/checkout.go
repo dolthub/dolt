@@ -558,7 +558,7 @@ func parentTableSchema(ctx context.Context, root doltdb.RootValue, name doltdb.T
 
 // reconcileForeignKey validates |fk| (whose parent schema came from |oldRoot|) against |target|. If |oldRoot| does not
 // have the parent (e.g. a nonlocal table), |fk| is kept as is. Otherwise it is removed from |moved| and re-added with
-// updated parent table casing and cleared cached column names iff |target| can still support it.
+// updated parent table casing and index, and cleared cached column names, iff |target| can still support it.
 func reconcileForeignKey(ctx context.Context, oldRoot, target doltdb.RootValue, moved *doltdb.ForeignKeyCollectionBuilder, fk doltdb.ForeignKey) (bool, error) {
 	oldParent, _, err := parentTableSchema(ctx, oldRoot, fk.ReferencedTableName)
 	if err != nil {
@@ -572,9 +572,11 @@ func reconcileForeignKey(ctx context.Context, oldRoot, target doltdb.RootValue, 
 		return true, nil // the root doesn't have the referenced table, e.g. because it is nonlocal
 	}
 	moved.RemoveKeyByName(fk.Name, fk.TableName)
-	if !canStillReference(fk, oldParent, newParent) {
+	index, ok := supportingIndex(fk, oldParent, newParent)
+	if !ok {
 		return false, nil
 	}
+	fk.ReferencedTableIndex = index
 	fk.ReferencedTableName.Name = newParentName
 	// The referenced columns may have other names in |target|. Without these, names are looked up by tag.
 	fk.UnresolvedFKDetails = doltdb.UnresolvedFKDetails{}
@@ -600,34 +602,35 @@ func putMovedForeignKeys(ctx context.Context, source, target doltdb.RootValue, f
 	return target.PutForeignKeyCollection(ctx, moved.Build())
 }
 
-// canStillReference returns whether the columns that |fk| references in |oldParent| have the same types in |newParent|,
-// and are still the leading columns (in order, without prefix or special index types) of the index that |fk| uses.
-func canStillReference(fk doltdb.ForeignKey, oldParent, newParent schema.Schema) bool {
-	if newParent == nil || fk.ValidateReferencedTableSchema(newParent) != nil {
-		return false
+// supportingIndex returns the name of the index in |newParent| for |fk| to use, which is its current one if possible.
+// Like the engine, it accepts any index that leads with the referenced columns in order. It returns false if there is
+// none, or if the referenced columns don't have the same types as in |oldParent|.
+func supportingIndex(fk doltdb.ForeignKey, oldParent, newParent schema.Schema) (string, bool) {
+	if newParent == nil {
+		return "", false
 	}
-	// An empty index name means the primary key.
-	indexed := newParent.GetPKCols().Tags
-	var prefixLengths []uint16
-	if fk.ReferencedTableIndex != "" {
-		idx := newParent.Indexes().GetByName(fk.ReferencedTableIndex)
-		if idx == nil || idx.IsFullText() || idx.IsSpatial() || idx.IsVector() || idx.Predicate() != "" {
-			return false
-		}
-		indexed = idx.IndexedColumnTags()
-		prefixLengths = idx.PrefixLengths()
-	}
-	if len(indexed) < len(fk.ReferencedTableColumns) {
-		return false
-	}
-	for i, tag := range fk.ReferencedTableColumns {
+	for _, tag := range fk.ReferencedTableColumns {
 		oldCol, oldOk := oldParent.GetAllCols().GetByTag(tag)
 		newCol, newOk := newParent.GetAllCols().GetByTag(tag)
-		if !oldOk || !newOk || indexed[i] != tag || (i < len(prefixLengths) && prefixLengths[i] != 0) || !oldCol.TypeInfo.Equals(newCol.TypeInfo) {
-			return false
+		if !oldOk || !newOk || !oldCol.TypeInfo.Equals(newCol.TypeInfo) {
+			return "", false
 		}
 	}
-	return true
+	supports := func(indexed []uint64) bool {
+		n := len(fk.ReferencedTableColumns)
+		return len(indexed) >= n && slices.Equal(indexed[:n], fk.ReferencedTableColumns)
+	}
+	// An empty index name means the primary key.
+	name, ok := "", supports(newParent.GetPKCols().Tags)
+	for _, idx := range newParent.Indexes().AllIndexes() {
+		if idx.IsFullText() || idx.IsSpatial() || idx.IsVector() || idx.Predicate() != "" || len(idx.PrefixLengths()) > 0 || !supports(idx.IndexedColumnTags()) {
+			continue
+		}
+		if !ok || strings.EqualFold(idx.Name(), fk.ReferencedTableIndex) {
+			name, ok = idx.Name(), true
+		}
+	}
+	return name, ok
 }
 
 // moveForeignKeys returns the foreign key collection that should be used for the new working set.

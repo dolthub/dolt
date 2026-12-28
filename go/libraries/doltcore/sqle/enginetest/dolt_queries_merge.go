@@ -4921,6 +4921,32 @@ var MergeScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "merge keeps uncommitted foreign keys when their index is renamed",
+		SetUpScript: []string{
+			"create table parent (pk int primary key, v int, key v_idx (v));",
+			"call dolt_commit('-Am', 'create parent');",
+			"call dolt_checkout('-b', 'other');",
+			"alter table parent rename index v_idx to new_idx;",
+			"call dolt_commit('-am', 'rename index');",
+			"call dolt_checkout('main');",
+			"create table child (pk int primary key, v int, constraint child_fk foreign key (v) references parent (v));",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('other');",
+				Expected: []sql.Row{{doltCommit, 1, 0, "merge successful"}},
+			},
+			{
+				Query:       "insert into child values (1, 1);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:            "call dolt_commit('-Am', 'create child');",
+				SkipResultsCheck: true,
+			},
+		},
+	},
+	{
 		Name: "merge refuses to stomp or break uncommitted foreign keys",
 		SetUpScript: []string{
 			"create table parent (id int primary key);",

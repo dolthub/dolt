@@ -5146,6 +5146,45 @@ var DoltResetTestScripts = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		Name: "dolt_reset('--hard') keeps foreign keys that any index of the reset tables supports",
+		SetUpScript: []string{
+			"create table both_orders (pk int primary key, a int, b int, key ab (a, b), key ba (b, a));",
+			"create table one_order (pk int primary key, a int, b int, key ab (a, b));",
+			"create table renamed (pk int primary key, v int, key v_idx (v));",
+			"insert into both_orders values (1, 1, 2);",
+			"insert into renamed values (1, 3);",
+			"call dolt_commit('-Am', 'create parents');",
+			"alter table one_order add index ba (b, a);",
+			"alter table renamed rename index v_idx to a_idx;",
+			"create table child (pk int primary key, b int, a int, v int, constraint kept_order foreign key (b, a) references both_orders (b, a), " +
+				"constraint lost_order foreign key (b, a) references one_order (b, a), constraint kept_rename foreign key (v) references renamed (v));",
+			"call dolt_reset('--hard');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select constraint_name from information_schema.referential_constraints order by 1;",
+				Expected: []sql.Row{{"kept_order"}, {"kept_rename"}},
+			},
+			{
+				Query:    "insert into child values (1, 2, 1, 3);",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:       "insert into child values (2, 1, 2, 3);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:       "insert into child values (2, 2, 1, 4);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				// Committing fails if a foreign key uses an index that doesn't exist.
+				Query:            "call dolt_commit('-Am', 'create child');",
+				SkipResultsCheck: true,
+			},
+		},
+	},
 }
 
 func gcSetup() []string {
