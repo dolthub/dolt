@@ -295,14 +295,80 @@ func (sc *StatsController) descError(d string, err error) {
 
 func (sc *StatsController) GetTableStats(ctx *sql.Context, sch, db string, table sql.Table) ([]sql.Statistic, error) {
 	st, err := sc.tableStats(ctx, sch, db, table.Name())
+	if err != nil || len(st) == 0 {
+		return nil, err
+	}
+	idxByName, err := tableIndexesByName(ctx, table)
 	if err != nil {
 		return nil, err
 	}
-	var ret []sql.Statistic
+	tablePrefix := strings.ToLower(table.Name()) + "."
+	ret := make([]sql.Statistic, 0, len(st))
 	for _, s := range st {
+		if idxByName != nil && s.Qualifier().Index() != "" {
+			idx, ok := idxByName[strings.ToLower(s.Qualifier().Index())]
+			if !ok || !statMatchesIndex(ctx, s, idx, tablePrefix) {
+				continue
+			}
+		}
 		ret = append(ret, s)
 	}
 	return ret, nil
+}
+
+func tableIndexesByName(ctx *sql.Context, table sql.Table) (map[string]sql.Index, error) {
+	for {
+		if idxTbl, ok := table.(sql.IndexAddressableTable); ok {
+			indexes, err := idxTbl.GetIndexes(ctx)
+			if err != nil {
+				return nil, err
+			}
+			byName := make(map[string]sql.Index, len(indexes))
+			for _, idx := range indexes {
+				byName[strings.ToLower(idx.ID())] = idx
+			}
+			return byName, nil
+		}
+		w, ok := table.(sql.TableWrapper)
+		if !ok {
+			return nil, nil
+		}
+		table = w.Underlying()
+	}
+}
+
+func statMatchesIndex(ctx *sql.Context, s *stats.Statistic, idx sql.Index, tablePrefix string) bool {
+	if idx.IsSpatial() || idx.IsFullText() || idx.IsGenerated() || idx.IsVector() {
+		return false
+	}
+	if !statColsMatch(s.Cols, idx.Expressions(), tablePrefix) {
+		return false
+	}
+	if len(s.Typs) > 0 {
+		cets := idx.ColumnExpressionTypes(ctx)
+		if len(s.Typs) != len(cets) {
+			return false
+		}
+		for i, cet := range cets {
+			if s.Typs[i] == nil || cet.Type == nil || !s.Typs[i].Equals(cet.Type) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func statColsMatch(statCols, cols []string, tablePrefix string) bool {
+	if len(statCols) != len(cols) {
+		return false
+	}
+	for i, c := range cols {
+		col := strings.TrimPrefix(strings.ToLower(c), tablePrefix)
+		if !strings.EqualFold(statCols[i], col) {
+			return false
+		}
+	}
+	return true
 }
 
 // AnalyzeTable implements sql.StatsProvider. |dbName| is the session's current database, not necessarily the database
@@ -367,8 +433,9 @@ func (sc *StatsController) GetStats(ctx *sql.Context, qual sql.StatQualifier, co
 	if err != nil {
 		return nil, false
 	}
+	tablePrefix := strings.ToLower(qual.Table()) + "."
 	for _, s := range st {
-		if strings.EqualFold(s.Qualifier().Index(), qual.Index()) {
+		if strings.EqualFold(s.Qualifier().Index(), qual.Index()) && (len(cols) == 0 || statColsMatch(s.Cols, cols, tablePrefix)) {
 			return s, true
 		}
 	}
