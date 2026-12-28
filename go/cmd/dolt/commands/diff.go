@@ -1074,7 +1074,7 @@ func allTableDiffStats(queryist cli.Queryist, sqlCtx *sql.Context, fromRef, toRe
 		return nil, nil, err
 	}
 	failed := failedDiffStatTables(sqlCtx.Session.Warnings())
-	cli.PrintWarnings(sqlCtx)
+	cli.PrintSessionWarnings(sqlCtx)
 	return stats, failed, nil
 }
 
@@ -1493,7 +1493,7 @@ func diffUserTable(
 			if err != nil {
 				return errhand.BuildDError("cannot retrieve diff stats between '%s' and '%s'", dArgs.fromRef, dArgs.toRef).AddCause(err).Build()
 			}
-			cli.PrintWarnings(sqlCtx)
+			cli.PrintSessionWarnings(sqlCtx)
 		}
 
 		err = dw.WriteTableDiffStats(sqlCtx, diffStats)
@@ -1518,7 +1518,7 @@ func diffUserTable(
 	if verr != nil {
 		return verr
 	}
-	cli.PrintWarnings(sqlCtx)
+	cli.PrintSessionWarnings(sqlCtx)
 
 	return nil
 }
