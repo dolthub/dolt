@@ -516,7 +516,7 @@ teardown() {
     dolt add .
     dolt commit -m "Initial commit"
 
-    dolt sql -q "CREATE TABLE ignored_table (id INT PRIMARY KEY)"
+    dolt sql -q "CREATE TABLE ignored_table (id INT PRIMARY KEY, FOREIGN KEY (id) REFERENCES t (id))"
     dolt sql -q "INSERT INTO ignored_table VALUES (1)"
 
     # Sanity check: ignored_table must not appear in dolt_status
@@ -551,6 +551,10 @@ teardown() {
     [ "$status" -eq 0 ]
     [[ ! "$output" =~ "ignored_table" ]] || false
     [[ ! "$output" =~ ",t," ]] || false
+
+    run dolt sql -q "INSERT INTO ignored_table VALUES (99)"
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ "Foreign key violation" ]] || false
 
     # Further writes to the ignored table do not block subsequent pushes.
     dolt sql -q "INSERT INTO ignored_table VALUES (2)"

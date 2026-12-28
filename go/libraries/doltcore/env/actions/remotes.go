@@ -140,7 +140,7 @@ func Push(ctx context.Context, tempTableDir string, mode ref.UpdateMode, destRef
 		roots, err := destDB.ResolveBranchRoots(ctx, destRef)
 		if err == nil {
 			if onlyIgnored, _ := diff.WorkingSetContainsOnlyIgnoredTables(ctx, roots); onlyIgnored {
-				newWorking, err = workingRootKeepingIgnoredTables(ctx, roots, commit)
+				newWorking, err = workingRootKeepingIgnoredTables(ctx, destDB, roots, commit)
 				if err != nil {
 					return nil, err
 				}
@@ -286,8 +286,18 @@ func buildReturnMsg(success, setUpstream, failed []string, remoteUrl string, err
 
 // workingRootKeepingIgnoredTables returns the root of |commit| with the ignored tables of
 // |roots.Working| added. It returns datas.ErrDirtyWorkspace if any of them cannot be added.
-func workingRootKeepingIgnoredTables(ctx context.Context, roots doltdb.Roots, commit *doltdb.Commit) (doltdb.RootValue, error) {
+// |destDB| must already have the chunks of |commit|, which may come from another database.
+func workingRootKeepingIgnoredTables(ctx context.Context, destDB *doltdb.DoltDB, roots doltdb.Roots, commit *doltdb.Commit) (doltdb.RootValue, error) {
 	commitRoot, err := commit.GetRootValue(ctx)
+	if err != nil {
+		return nil, err
+	}
+	commitRootHash, err := commitRoot.HashOf()
+	if err != nil {
+		return nil, err
+	}
+	// A root writes to the database it was read from, so read it from |destDB| before changing it.
+	commitRoot, err = destDB.ReadRootValue(ctx, commitRootHash)
 	if err != nil {
 		return nil, err
 	}
