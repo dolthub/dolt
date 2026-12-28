@@ -119,7 +119,11 @@ func revert(ctx context.Context, apr *argparser.ArgParseResults, cliCtx cli.CliC
 			author = fmt.Sprintf("%s <%s>", name, email)
 		}
 		params = append(params, author)
-		buffer.WriteString("CALL DOLT_REVERT('--author', ?, '--continue')")
+		buffer.WriteString("CALL DOLT_REVERT('--author', ?, '--continue'")
+		if apr.Contains(cli.SkipVerificationFlag) {
+			buffer.WriteString(", '--skip-verification'")
+		}
+		buffer.WriteString(")")
 	} else {
 		var author string
 		if apr.Contains(cli.AuthorParam) {
@@ -134,6 +138,9 @@ func revert(ctx context.Context, apr *argparser.ArgParseResults, cliCtx cli.CliC
 		}
 		params = append(params, author)
 		buffer.WriteString("CALL DOLT_REVERT('--author', ?")
+		if apr.Contains(cli.SkipVerificationFlag) {
+			buffer.WriteString(", '--skip-verification'")
+		}
 		for _, input := range apr.Args {
 			buffer.WriteString(", ?")
 			params = append(params, input)

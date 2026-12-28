@@ -471,4 +471,36 @@ end;
 			},
 		},
 	},
+	{
+		// https://github.com/dolthub/dolt/issues/13033
+		Name: "ORDER BY RAND() LIMIT on temporary table with primary key",
+		SetUpScript: []string{
+			"CREATE TEMPORARY TABLE tt (a INT PRIMARY KEY, b VARCHAR(16))",
+			`INSERT INTO tt
+WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 20)
+SELECT n, CONCAT('v', n) FROM seq`,
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT COUNT(DISTINCT a), COUNT(*) FROM (SELECT a, b FROM tt ORDER BY RAND() LIMIT 2) s",
+				Expected: []sql.Row{{int64(2), int64(2)}},
+			},
+			{
+				Query:    "DELETE FROM tt WHERE a > 3",
+				Expected: []sql.Row{{types.NewOkResult(17)}},
+			},
+			{
+				Query:    "SELECT COUNT(*) FROM (SELECT a, b FROM tt ORDER BY RAND() LIMIT 1) s WHERE b = CONCAT('v', a)",
+				Expected: []sql.Row{{int64(1)}},
+			},
+			{
+				Query:    "DELETE FROM tt",
+				Expected: []sql.Row{{types.NewOkResult(3)}},
+			},
+			{
+				Query:    "SELECT a FROM tt ORDER BY RAND() LIMIT 1",
+				Expected: []sql.Row{},
+			},
+		},
+	},
 }

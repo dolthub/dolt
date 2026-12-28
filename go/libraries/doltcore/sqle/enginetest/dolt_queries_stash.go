@@ -17,6 +17,7 @@ package enginetest
 import (
 	"github.com/dolthub/go-mysql-server/enginetest/queries"
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/go-mysql-server/sql/plan"
 	"github.com/dolthub/go-mysql-server/sql/types"
 )
 
@@ -657,6 +658,170 @@ var DoltStashTests = []queries.ScriptTest{
 					{"test2", byte(0), "new table"},
 					{"test1", byte(0), "new table"},
 				},
+			},
+		},
+	},
+	{
+		Name: "DOLT_STASH() push inside a transaction removes the stashed changes from the transaction",
+		SetUpScript: []string{
+			"CREATE TABLE t (k INT PRIMARY KEY, x INT)",
+			"INSERT INTO t VALUES (1, 1), (2, 2)",
+			"CALL DOLT_COMMIT('-Am', 'init')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:            "START TRANSACTION",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "UPDATE t SET x = 10 WHERE k = 1",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, Info: plan.UpdateInfo{Matched: 1, Updated: 1}}}},
+			},
+			{
+				Query:    "CALL DOLT_STASH('push', 's')",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SELECT * FROM t",
+				Expected: []sql.Row{{1, 1}, {2, 2}},
+			},
+			{
+				Query:    "UPDATE t SET x = 20 WHERE k = 2",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, Info: plan.UpdateInfo{Matched: 1, Updated: 1}}}},
+			},
+			{
+				Query:            "CALL DOLT_COMMIT('-am', 'only k = 2')",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "COMMIT",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "SELECT * FROM t AS OF 'HEAD'",
+				Expected: []sql.Row{{1, 1}, {2, 20}},
+			},
+			{
+				Query:    "SELECT count(*) FROM dolt_status",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "CALL DOLT_STASH('pop', 's')",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SELECT * FROM t",
+				Expected: []sql.Row{{1, 10}, {2, 20}},
+			},
+		},
+	},
+	{
+		Name: "DOLT_STASH() push inside a transaction is not undone by COMMIT",
+		SetUpScript: []string{
+			"CREATE TABLE t (k INT PRIMARY KEY, x INT)",
+			"INSERT INTO t VALUES (1, 1), (2, 2)",
+			"CALL DOLT_COMMIT('-Am', 'init')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:            "START TRANSACTION",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "UPDATE t SET x = 10 WHERE k = 1",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, Info: plan.UpdateInfo{Matched: 1, Updated: 1}}}},
+			},
+			{
+				Query:    "CALL DOLT_STASH('push', 's')",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:            "COMMIT",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "SELECT * FROM t",
+				Expected: []sql.Row{{1, 1}, {2, 2}},
+			},
+			{
+				Query:    "SELECT count(*) FROM dolt_status",
+				Expected: []sql.Row{{0}},
+			},
+		},
+	},
+	{
+		Name: "DOLT_STASH() pop inside a transaction keeps the transaction's changes",
+		SetUpScript: []string{
+			"CREATE TABLE t (k INT PRIMARY KEY, x INT)",
+			"INSERT INTO t VALUES (1, 1), (2, 2)",
+			"CALL DOLT_COMMIT('-Am', 'init')",
+			"UPDATE t SET x = 10 WHERE k = 1",
+			"CALL DOLT_STASH('push', 's')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:            "START TRANSACTION",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "UPDATE t SET x = 20 WHERE k = 2",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, Info: plan.UpdateInfo{Matched: 1, Updated: 1}}}},
+			},
+			{
+				Query:    "CALL DOLT_STASH('pop', 's')",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SELECT * FROM t",
+				Expected: []sql.Row{{1, 10}, {2, 20}},
+			},
+			{
+				Query:            "COMMIT",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "SELECT * FROM t",
+				Expected: []sql.Row{{1, 10}, {2, 20}},
+			},
+			{
+				Query:    "SELECT count(*) FROM dolt_stashes",
+				Expected: []sql.Row{{0}},
+			},
+		},
+	},
+	{
+		Name: "DOLT_STASH() apply inside a transaction keeps the transaction's changes",
+		SetUpScript: []string{
+			"CREATE TABLE t (k INT PRIMARY KEY, x INT)",
+			"INSERT INTO t VALUES (1, 1), (2, 2)",
+			"CALL DOLT_COMMIT('-Am', 'init')",
+			"UPDATE t SET x = 10 WHERE k = 1",
+			"CALL DOLT_STASH('push', 's')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:            "START TRANSACTION",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "UPDATE t SET x = 20 WHERE k = 2",
+				Expected: []sql.Row{{types.OkResult{RowsAffected: 1, Info: plan.UpdateInfo{Matched: 1, Updated: 1}}}},
+			},
+			{
+				Query:    "CALL DOLT_STASH('apply', 's')",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:            "COMMIT",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "SELECT * FROM t",
+				Expected: []sql.Row{{1, 10}, {2, 20}},
+			},
+			{
+				Query:    "SELECT count(*) FROM dolt_stashes",
+				Expected: []sql.Row{{1}},
 			},
 		},
 	},

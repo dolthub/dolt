@@ -16,11 +16,13 @@ package sqle
 
 import (
 	"math"
+	"strings"
 	"time"
 
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/types"
 	"github.com/dolthub/go-mysql-server/sql/variables"
+	"github.com/dolthub/vitess/go/mysql"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env/actions"
@@ -397,8 +399,24 @@ func newDoltSystemVariables() []sql.SystemVariable {
 // NewEngineVariables constructs a fresh GMS bundle with Dolt's definitions.
 func NewEngineVariables() *sql.EngineVariables {
 	vars := variables.NewEngineVariables()
+	if def, _, ok := vars.System.GetGlobal("transaction_isolation"); ok {
+		if msv, ok := def.(*sql.MysqlSystemVariable); ok {
+			msv.NotifyChanged = warnUnsupportedIsolationLevel
+		}
+	}
+
 	AddDoltSystemVariablesToRegistry(vars.System)
 	return vars
+}
+
+// warnUnsupportedIsolationLevel emits a session warning whenever the transaction isolation level is set to a level
+// other than REPEATABLE-READ, which is the only isolation level Dolt currently implements.
+func warnUnsupportedIsolationLevel(ctx *sql.Context, _ sql.SystemVariableScope, val sql.SystemVarValue) error {
+	if level, ok := val.Val.(string); ok && !strings.EqualFold(level, "REPEATABLE-READ") {
+		ctx.Warn(mysql.ERNotSupportedYet, "transaction isolation level %s is not supported yet; Dolt only supports REPEATABLE-READ", level)
+	}
+
+	return nil
 }
 
 // NewEngineVariablesForEnv returns a fresh bundle with the per-database

@@ -313,7 +313,11 @@ type indexedTempTable struct {
 	idx index.DoltIndex
 }
 
+// LookupPartitions implements [sql.IndexedTable].
 func (t *indexedTempTable) LookupPartitions(ctx *sql.Context, lookup sql.IndexLookup) (sql.PartitionIter, error) {
+	if lookup.IsOrdinalLookup {
+		return sql.PartitionsToPartitionIter(index.NewOrdinalPartition(lookup.Ordinal)), nil
+	}
 	return index.NewRangePartitionIter(ctx, t.TempTable, lookup)
 }
 

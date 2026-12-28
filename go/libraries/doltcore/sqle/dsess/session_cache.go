@@ -38,8 +38,9 @@ type CacheableDoltTable interface {
 
 // SessionCache caches various pieces of expensive to compute information to speed up future lookups in the session.
 type SessionCache struct {
-	// indexes is keyed by table schema hash
-	indexes map[doltdb.DataCacheKey]map[string][]sql.Index
+	// indexes maps a schema hash and exact [doltdb.TableName] to cached
+	// [sql.Index] slices so entries stay distinct by case and schema.
+	indexes map[doltdb.DataCacheKey]map[doltdb.TableName][]sql.Index
 	// tables is keyed by table root value
 	tables map[doltdb.DataCacheKey]map[TableCacheKey]CacheableDoltTable
 	// tableMaps is keyed by a digest of the table list of table names
@@ -96,15 +97,14 @@ func newDatabaseCache() *DatabaseCache {
 	}
 }
 
-// CacheTableIndexes caches all indexes for the table with the name given
-func (c *SessionCache) CacheTableIndexes(key doltdb.DataCacheKey, table string, indexes []sql.Index) {
+// CacheTableIndexes stores |indexes| under schema hash |key| and exact
+// |table| so entries do not alias across case-changing renames or schemas.
+func (c *SessionCache) CacheTableIndexes(key doltdb.DataCacheKey, table doltdb.TableName, indexes []sql.Index) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	table = strings.ToLower(table)
-
 	if c.indexes == nil {
-		c.indexes = make(map[doltdb.DataCacheKey]map[string][]sql.Index)
+		c.indexes = make(map[doltdb.DataCacheKey]map[doltdb.TableName][]sql.Index)
 	}
 	if len(c.indexes) > maxCachedKeys {
 		for k := range c.indexes {
@@ -114,15 +114,16 @@ func (c *SessionCache) CacheTableIndexes(key doltdb.DataCacheKey, table string, 
 
 	tableIndexes, ok := c.indexes[key]
 	if !ok {
-		tableIndexes = make(map[string][]sql.Index)
+		tableIndexes = make(map[doltdb.TableName][]sql.Index)
 		c.indexes[key] = tableIndexes
 	}
 
 	tableIndexes[table] = indexes
 }
 
-// GetTableIndexesCache returns the cached index information for the table named, and whether the cache was present
-func (c *SessionCache) GetTableIndexesCache(key doltdb.DataCacheKey, table string) ([]sql.Index, bool) {
+// GetTableIndexesCache returns the indexes stored by CacheTableIndexes for
+// |key| and |table|, reporting whether an entry was present.
+func (c *SessionCache) GetTableIndexesCache(key doltdb.DataCacheKey, table doltdb.TableName) ([]sql.Index, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
@@ -134,7 +135,6 @@ func (c *SessionCache) GetTableIndexesCache(key doltdb.DataCacheKey, table strin
 	if !ok {
 		return nil, false
 	}
-	table = strings.ToLower(table)
 
 	indexes, ok := tableIndexes[table]
 	return indexes, ok

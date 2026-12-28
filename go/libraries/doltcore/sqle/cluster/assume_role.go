@@ -57,7 +57,8 @@ func newAssumeRoleProcedure(controller *Controller) sql.ExternalStoredProcedureD
 			}
 			return sql.RowsToRowIter(sql.Row{0}), nil
 		},
-		ReadOnly: true,
+		ReadOnly:  true,
+		AdminOnly: true,
 	}
 }
 
@@ -120,5 +121,6 @@ func newTransitionToStandbyProcedure(controller *Controller) sql.ExternalStoredP
 				return nil, fmt.Errorf("failed to transition server to standby; it is already standby.")
 			}
 		},
+		AdminOnly: true,
 	}
 }

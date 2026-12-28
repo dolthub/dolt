@@ -692,4 +692,361 @@ var DoltCommitVerificationScripts = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		Name: "commit verification refuses unstaged changes",
+		SetUpScript: []string{
+			"SET GLOBAL dolt_commit_verification_groups = '*'",
+			"CREATE TABLE t (id INT PRIMARY KEY)",
+			"INSERT INTO t VALUES (1), (2)",
+			"INSERT INTO dolt_tests VALUES ('cnt', 'g', 'SELECT count(*) FROM t', 'expected_single_value', '==', '2')",
+			"CALL dolt_commit('-Am', 'base')",
+			"INSERT INTO t VALUES (3)",
+			"CALL dolt_add('t')",
+			"DELETE FROM t WHERE id = 3",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "CALL dolt_commit('-m', 'three rows')",
+				ExpectedErrStr: "cannot run commit verification with unstaged changes; commit or stash them first, or use --skip-verification",
+			},
+			{
+				Query:    "SELECT count(*) FROM t",
+				Expected: []sql.Row{{int64(2)}},
+			},
+			{
+				Query:    "SELECT count(*) FROM t AS OF 'STAGED'",
+				Expected: []sql.Row{{int64(3)}},
+			},
+			{
+				Query:    "SELECT count(*) FROM t AS OF 'HEAD'",
+				Expected: []sql.Row{{int64(2)}},
+			},
+			{
+				Query:    "CALL dolt_commit('--skip-verification', '-m', 'three rows')",
+				Expected: []sql.Row{{commitHash}},
+			},
+			{
+				Query:    "SELECT count(*) FROM t AS OF 'HEAD'",
+				Expected: []sql.Row{{int64(3)}},
+			},
+			{ // Test harness bleeds GLOBAL variable changes across tests, so reset after each test.
+				Query:            "SET GLOBAL dolt_commit_verification_groups = ''",
+				SkipResultsCheck: true,
+			},
+		},
+	},
+	{
+		Name: "commit verification refuses unstaged changes even when staged changes pass",
+		SetUpScript: []string{
+			"SET GLOBAL dolt_commit_verification_groups = '*'",
+			"CREATE TABLE t (id INT PRIMARY KEY)",
+			"INSERT INTO t VALUES (1), (2)",
+			"INSERT INTO dolt_tests VALUES ('cnt', 'g', 'SELECT count(*) FROM t', 'expected_single_value', '==', '2')",
+			"CALL dolt_commit('-Am', 'base')",
+			"INSERT INTO t VALUES (3)",
+			"DELETE FROM t WHERE id = 1",
+			"CALL dolt_add('t')",
+			"INSERT INTO t VALUES (4)",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "CALL dolt_commit('-m', 'two rows')",
+				ExpectedErrStr: "cannot run commit verification with unstaged changes; commit or stash them first, or use --skip-verification",
+			},
+			{
+				Query:            "CALL dolt_add('t')",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:          "CALL dolt_commit('-m', 'three rows')",
+				ExpectedErrStr: "commit verification failed: cnt (Assertion failed: expected_single_value equal to 2, got 3)",
+			},
+			{
+				Query:            "DELETE FROM t WHERE id = 4",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "CALL dolt_commit('-am', 'two rows')",
+				Expected: []sql.Row{{commitHash}},
+			},
+			{
+				Query:    "SELECT * FROM t AS OF 'HEAD' ORDER BY id",
+				Expected: []sql.Row{{2}, {3}},
+			},
+			{
+				Query:    "SELECT count(*) FROM dolt_status",
+				Expected: []sql.Row{{int64(0)}},
+			},
+			{ // Test harness bleeds GLOBAL variable changes across tests, so reset after each test.
+				Query:            "SET GLOBAL dolt_commit_verification_groups = ''",
+				SkipResultsCheck: true,
+			},
+		},
+	},
+	{
+		Name: "commit verification refuses unstaged dolt_tests changes",
+		SetUpScript: []string{
+			"SET GLOBAL dolt_commit_verification_groups = '*'",
+			"CREATE TABLE t (id INT PRIMARY KEY)",
+			"INSERT INTO t VALUES (1), (2)",
+			"INSERT INTO dolt_tests VALUES ('cnt', 'g', 'SELECT count(*) FROM t', 'expected_single_value', '==', '2')",
+			"CALL dolt_commit('-Am', 'base')",
+			"INSERT INTO t VALUES (3)",
+			"CALL dolt_add('t')",
+			"UPDATE dolt_tests SET assertion_value = '3'",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "CALL dolt_commit('-m', 'test not staged')",
+				ExpectedErrStr: "cannot run commit verification with unstaged changes; commit or stash them first, or use --skip-verification",
+			},
+			{
+				Query:    "CALL dolt_commit('-am', 'test staged')",
+				Expected: []sql.Row{{commitHash}},
+			},
+			{ // Test harness bleeds GLOBAL variable changes across tests, so reset after each test.
+				Query:            "SET GLOBAL dolt_commit_verification_groups = ''",
+				SkipResultsCheck: true,
+			},
+		},
+	},
+	{
+		Name: "commit verification refuses new tables left out by -a",
+		SetUpScript: []string{
+			"SET GLOBAL dolt_commit_verification_groups = '*'",
+			"CREATE TABLE t (id INT PRIMARY KEY)",
+			"INSERT INTO t VALUES (1), (2)",
+			"INSERT INTO dolt_tests VALUES ('cnt', 'g', 'SELECT count(*) FROM t', 'expected_single_value', '==', '2')",
+			"CALL dolt_commit('-Am', 'base')",
+			"CREATE TABLE u (id INT PRIMARY KEY)",
+			"INSERT INTO dolt_tests VALUES ('u_empty', 'g', 'SELECT count(*) FROM u', 'expected_single_value', '==', '0')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "CALL dolt_commit('-am', 'u is untracked')",
+				ExpectedErrStr: "cannot run commit verification with unstaged changes; commit or stash them first, or use --skip-verification",
+			},
+			{
+				Query:    "CALL dolt_commit('-Am', 'u is added')",
+				Expected: []sql.Row{{commitHash}},
+			},
+			{ // Test harness bleeds GLOBAL variable changes across tests, so reset after each test.
+				Query:            "SET GLOBAL dolt_commit_verification_groups = ''",
+				SkipResultsCheck: true,
+			},
+		},
+	},
+	{
+		Name: "commit verification allows new ignored tables",
+		SetUpScript: []string{
+			"SET GLOBAL dolt_commit_verification_groups = '*'",
+			"CREATE TABLE t (id INT PRIMARY KEY)",
+			"INSERT INTO t VALUES (1), (2)",
+			"INSERT INTO dolt_tests VALUES ('cnt', 'g', 'SELECT count(*) FROM t', 'expected_single_value', '==', '2')",
+			"CALL dolt_commit('-Am', 'base')",
+			"INSERT INTO dolt_ignore VALUES ('scratch_%', 1)",
+			"CALL dolt_commit('-Am', 'ignore scratch tables')",
+			"CREATE TABLE scratch_t (id INT PRIMARY KEY)",
+			"INSERT INTO scratch_t VALUES (1)",
+			"INSERT INTO t VALUES (3)",
+			"DELETE FROM t WHERE id = 1",
+			"CALL dolt_add('t')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL dolt_commit('-m', 'two rows')",
+				Expected: []sql.Row{{commitHash}},
+			},
+			{
+				Query:    "SELECT count(*) FROM scratch_t",
+				Expected: []sql.Row{{int64(1)}},
+			},
+			{ // Test harness bleeds GLOBAL variable changes across tests, so reset after each test.
+				Query:            "SET GLOBAL dolt_commit_verification_groups = ''",
+				SkipResultsCheck: true,
+			},
+		},
+	},
+	{
+		Name: "commit verification with autocommit off keeps the open transaction's changes",
+		SetUpScript: []string{
+			"SET GLOBAL dolt_commit_verification_groups = '*'",
+			"CREATE TABLE t (id INT PRIMARY KEY)",
+			"INSERT INTO t VALUES (1), (2)",
+			"INSERT INTO dolt_tests VALUES ('cnt', 'g', 'SELECT count(*) FROM t', 'expected_single_value', '==', '2')",
+			"CALL dolt_commit('-Am', 'base')",
+			"SET autocommit = 0",
+			"INSERT INTO t VALUES (3)",
+			"CALL dolt_add('t')",
+			"DELETE FROM t WHERE id IN (1, 3)",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "CALL dolt_commit('-m', 'three rows')",
+				ExpectedErrStr: "cannot run commit verification with unstaged changes; commit or stash them first, or use --skip-verification",
+			},
+			{
+				Query:    "SELECT * FROM t",
+				Expected: []sql.Row{{2}},
+			},
+			{
+				Query:    "SELECT * FROM t AS OF 'STAGED' ORDER BY id",
+				Expected: []sql.Row{{1}, {2}, {3}},
+			},
+			{
+				Query:            "COMMIT",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "SELECT * FROM t",
+				Expected: []sql.Row{{2}},
+			},
+			{ // Test harness bleeds GLOBAL variable changes across tests, so reset after each test.
+				Query:            "SET GLOBAL dolt_commit_verification_groups = ''",
+				SkipResultsCheck: true,
+			},
+		},
+	},
+	{
+		Name: "unstaged changes are allowed when commit verification is off",
+		SetUpScript: []string{
+			"SET GLOBAL dolt_commit_verification_groups = '*'",
+			"CREATE TABLE t (id INT PRIMARY KEY)",
+			"INSERT INTO t VALUES (1), (2)",
+			"INSERT INTO dolt_tests VALUES ('cnt', 'g', 'SELECT count(*) FROM t', 'expected_single_value', '==', '2')",
+			"CALL dolt_commit('-Am', 'base')",
+			"SET GLOBAL dolt_commit_verification_groups = ''",
+			"INSERT INTO t VALUES (3)",
+			"CALL dolt_add('t')",
+			"INSERT INTO t VALUES (4)",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL dolt_commit('-m', 'three rows')",
+				Expected: []sql.Row{{commitHash}},
+			},
+			{
+				Query:    "SELECT count(*) FROM t AS OF 'HEAD'",
+				Expected: []sql.Row{{int64(3)}},
+			},
+			{ // Test harness bleeds GLOBAL variable changes across tests, so reset after each test.
+				Query:            "SET GLOBAL dolt_commit_verification_groups = ''",
+				SkipResultsCheck: true,
+			},
+		},
+	},
+	{
+		Name: "revert with commit verification refuses unstaged changes in other tables",
+		SetUpScript: []string{
+			"SET GLOBAL dolt_commit_verification_groups = '*'",
+			"CREATE TABLE t (id INT PRIMARY KEY)",
+			"CREATE TABLE other (id INT PRIMARY KEY)",
+			"CREATE TABLE notes (id INT PRIMARY KEY)",
+			"INSERT INTO t VALUES (1), (2)",
+			"INSERT INTO dolt_tests VALUES ('cnt', 'g', 'SELECT count(*) FROM t', 'expected_single_value', '==', '2')",
+			"CALL dolt_commit('-Am', 'base')",
+			"INSERT INTO other VALUES (1)",
+			"CALL dolt_commit('-am', 'other row')",
+			"INSERT INTO notes VALUES (1)",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "CALL dolt_revert('HEAD')",
+				ExpectedErrStr: "cannot run commit verification with unstaged changes; commit or stash them first, or use --skip-verification",
+			},
+			{
+				Query:            "CALL dolt_revert('--skip-verification', 'HEAD')",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "SELECT message FROM dolt_log LIMIT 1",
+				Expected: []sql.Row{{"Revert \"other row\""}},
+			},
+			{
+				Query:    "SELECT count(*) FROM other",
+				Expected: []sql.Row{{int64(0)}},
+			},
+			{
+				Query:    "SELECT table_name, staged FROM dolt_status",
+				Expected: []sql.Row{{"notes", uint64(0)}},
+			},
+			{
+				Query:            "SET GLOBAL dolt_commit_verification_groups = ''",
+				SkipResultsCheck: true,
+			},
+		},
+	},
+	{
+		Name: "merge with commit verification refuses unstaged changes until they are stashed",
+		SetUpScript: []string{
+			"SET GLOBAL dolt_commit_verification_groups = '*'",
+			"CREATE TABLE t (id INT PRIMARY KEY)",
+			"CREATE TABLE other (id INT PRIMARY KEY)",
+			"CREATE TABLE notes (id INT PRIMARY KEY)",
+			"INSERT INTO t VALUES (1), (2)",
+			"INSERT INTO dolt_tests VALUES ('cnt', 'g', 'SELECT count(*) FROM t', 'expected_single_value', '==', '2')",
+			"CALL dolt_commit('-Am', 'base')",
+			"CALL dolt_checkout('-b', 'feature')",
+			"INSERT INTO other VALUES (1)",
+			"CALL dolt_commit('-am', 'feature row')",
+			"CALL dolt_checkout('main')",
+			"UPDATE t SET id = 3 WHERE id = 2",
+			"CALL dolt_commit('-am', 'main row')",
+			"INSERT INTO notes VALUES (1)",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "CALL dolt_merge('feature')",
+				ExpectedErrStr: "cannot run commit verification with unstaged changes; commit or stash them first, or use --skip-verification",
+			},
+			{
+				Query:            "CALL dolt_stash('push', 'wip')",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "CALL dolt_merge('feature')",
+				Expected: []sql.Row{{commitHash, int64(0), int64(0), "merge successful"}},
+			},
+			{
+				Query:            "CALL dolt_stash('pop', 'wip')",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "SELECT (SELECT count(*) FROM other), (SELECT count(*) FROM notes)",
+				Expected: []sql.Row{{int64(1), int64(1)}},
+			},
+			{
+				Query:            "SET GLOBAL dolt_commit_verification_groups = ''",
+				SkipResultsCheck: true,
+			},
+		},
+	},
+	{
+		Name: "commit verification reports unresolved conflicts before unstaged changes",
+		SetUpScript: []string{
+			"SET GLOBAL dolt_commit_verification_groups = '*'",
+			"SET dolt_allow_commit_conflicts = on",
+			"CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+			"INSERT INTO t VALUES (1, 1), (2, 2)",
+			"INSERT INTO dolt_tests VALUES ('cnt', 'g', 'SELECT count(*) FROM t', 'expected_single_value', '==', '2')",
+			"CALL dolt_commit('-Am', 'base')",
+			"CALL dolt_checkout('-b', 'feature')",
+			"UPDATE t SET v = 10 WHERE id = 1",
+			"CALL dolt_commit('-am', 'feature v')",
+			"CALL dolt_checkout('main')",
+			"UPDATE t SET v = 20 WHERE id = 1",
+			"CALL dolt_commit('-am', 'main v')",
+			"CALL dolt_merge('feature')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "CALL dolt_commit('-m', 'merge with conflicts')",
+				ExpectedErrStr: "error: the table(s) t are in conflict",
+			},
+			{
+				Query:            "SET GLOBAL dolt_commit_verification_groups = ''",
+				SkipResultsCheck: true,
+			},
+		},
+	},
 }

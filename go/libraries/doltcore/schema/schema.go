@@ -356,17 +356,19 @@ func ComparePrimaryKeys(fromSchema, toSchema Schema) PrimaryKeyComparisonType {
 // MapSchemaBasedOnTagAndName can be used to map column values from one schema
 // to another schema. A primary key column in |inSch| is mapped to |outSch| if
 // they share the same tag, or the same name and same type. A non-primary key
-// column in |inSch| is mapped to |outSch| purely based on the name. It returns
-// ordinal mappings that can be used to map key, value val.Tuple's of schema
-// |inSch| to |outSch|. The first ordinal map is for keys, and the second is
-// for values. If a column of |inSch| is missing in |outSch| then that column's
-// index in the ordinal map holds -1.
+// column in |inSch| is mapped to |outSch| purely based on the name. The first
+// ordinal map is for primary key columns, and the second is for non-primary key
+// columns. If a column of |inSch| is virtual, or is missing in |outSch|, then
+// that column's index in the ordinal map holds -1.
+//
+// The ordinals are column positions, which count virtual columns. They differ
+// from val.Tuple field positions when a schema has virtual columns.
 func MapSchemaBasedOnTagAndName(inSch, outSch Schema) (val.OrdinalMapping, val.OrdinalMapping, error) {
 	keyMapping := make([]int, inSch.GetPKCols().Size())
 
 	// if inSch or outSch is empty schema. This can be from added or dropped table.
 	if len(inSch.GetAllCols().cols) == 0 || len(outSch.GetAllCols().cols) == 0 {
-		return keyMapping, make([]int, inSch.GetNonPKCols().StoredSize()), nil
+		return keyMapping, make([]int, inSch.GetNonPKCols().Size()), nil
 	}
 
 	// Search for the PK by tag first; if not found, search by name, but ensure the type still matches
@@ -394,19 +396,18 @@ func MapSchemaBasedOnTagAndName(inSch, outSch Schema) (val.OrdinalMapping, val.O
 
 	inNonPKCols := inSch.GetNonPKCols()
 	outNonPKCols := outSch.GetNonPKCols()
-	valMapping := make([]int, inNonPKCols.StoredSize())
+	valMapping := make([]int, inSch.GetNonPKCols().Size())
 	err = inNonPKCols.Iter(func(tag uint64, col Column) (stop bool, err error) {
-		i, ok := inNonPKCols.StoredIndexByTag(col.Tag)
-		if !ok {
-			return false, nil
+		i := inNonPKCols.TagToIdx[col.Tag]
+		if col.Virtual {
+			valMapping[i] = -1
+		} else if col, ok := outNonPKCols.GetByName(col.Name); ok {
+			j := outNonPKCols.TagToIdx[col.Tag]
+			valMapping[i] = j
+		} else {
+			valMapping[i] = -1
 		}
-		if outCol, ok := outNonPKCols.GetByName(col.Name); ok {
-			if j, ok := outNonPKCols.StoredIndexByTag(outCol.Tag); ok {
-				valMapping[i] = j
-				return false, nil
-			}
-		}
-		valMapping[i] = -1
+
 		return false, nil
 	})
 	if err != nil {

@@ -17,6 +17,7 @@ package enginetest
 import (
 	"github.com/dolthub/go-mysql-server/enginetest/queries"
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/go-mysql-server/sql/types"
 )
 
 var DoltStatusTableScripts = []queries.ScriptTest{
@@ -903,6 +904,29 @@ WHERE z IN (
 			{
 				Query:    "SELECT IF(parent_hash IN (@main, @other), 'ok', 'bad') FROM dolt_commit_ancestors WHERE commit_hash = @merge;",
 				Expected: []sql.Row{{"ok"}, {"ok"}},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/13034
+		Name: "ORDER BY RAND() LIMIT reads working root after indexed dolt_history query",
+		SetUpScript: []string{
+			"CREATE TABLE s_hist (a INT PRIMARY KEY)",
+			"INSERT INTO s_hist VALUES (1)",
+			"CALL dolt_commit('-Am', 'seed one row')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT COUNT(*) FROM dolt_history_s_hist WHERE a = 1",
+				Expected: []sql.Row{{int64(1)}},
+			},
+			{
+				Query:    "INSERT INTO s_hist VALUES (2), (3), (4)",
+				Expected: []sql.Row{{types.NewOkResult(3)}},
+			},
+			{
+				Query:    "SELECT COUNT(DISTINCT a), COUNT(*) FROM (SELECT a FROM s_hist ORDER BY RAND() LIMIT 10) r",
+				Expected: []sql.Row{{int64(4), int64(4)}},
 			},
 		},
 	},

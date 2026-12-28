@@ -1,0 +1,60 @@
+#!/usr/bin/expect -f
+# A comment line read before a statement is dropped: it doesn't join the
+# statement's history entry, and a quit keyword after it still exits.
+
+set timeout 10
+set env(NO_COLOR) 1
+spawn dolt sql
+
+set prompt {dolt-repo-[0-9]+/main\*?> }
+
+expect {
+    -re $prompt {}
+    timeout { send_user "\nFAIL: no initial prompt\n"; exit 1 }
+}
+
+send -- "-- the answer\r"
+expect {
+    -re $prompt {}
+    timeout { send_user "\nFAIL: no prompt after comment line\n"; exit 1 }
+}
+
+send "select 42 as answer;\r"
+expect {
+    -re {\| +42 +\|} {}
+    timeout { send_user "\nFAIL: no result for select 42\n"; exit 1 }
+}
+expect {
+    -re $prompt {}
+    timeout { send_user "\nFAIL: no prompt after select 42\n"; exit 1 }
+}
+
+# Recall the last history entry with the up arrow and run it again.
+send "\033\[A"
+expect {
+    -re {main\*?> select 42 as answer;} {}
+    -re {main\*?> -- the answer} { send_user "\nFAIL: comment line joined the history entry\n"; exit 1 }
+    timeout { send_user "\nFAIL: up arrow did not recall select 42\n"; exit 1 }
+}
+send "\r"
+expect {
+    -re {\| +42 +\|} {}
+    timeout { send_user "\nFAIL: no result for recalled select 42\n"; exit 1 }
+}
+expect {
+    -re $prompt {}
+    timeout { send_user "\nFAIL: no prompt after recalled select 42\n"; exit 1 }
+}
+
+send -- "-- bye\r"
+expect {
+    -re $prompt {}
+    timeout { send_user "\nFAIL: no prompt after second comment line\n"; exit 1 }
+}
+
+send "exit;\r"
+expect {
+    -re "syntax error" { send_user "\nFAIL: exit after a comment line ran as SQL\n"; exit 1 }
+    eof {}
+    timeout { send_user "\nFAIL: exit after a comment line did not exit\n"; exit 1 }
+}

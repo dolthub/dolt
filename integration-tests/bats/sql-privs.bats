@@ -862,3 +862,26 @@ teardown() {
 
      stop_sql_server 1
 }
+
+@test "sql-privs: local dolt sql session uses the account that --user authenticates as" {
+     # https://github.com/dolthub/go-mysql-server/issues/4441
+     make_test_repo
+
+     dolt sql -q "CREATE USER user1@'%' IDENTIFIED BY 'pass1'"
+     dolt sql -q "CREATE USER user1@'10.9.9.%' IDENTIFIED BY 'other'"
+     dolt sql -q "GRANT ALL ON *.* TO user1@'10.9.9.%'"
+
+     run dolt -u user1 -p pass1 sql -r csv -q "SELECT CURRENT_USER()"
+     [ "$status" -eq 0 ]
+     [ "${lines[1]}" = "user1@%" ]
+
+     dolt -u user1 -p pass1 sql -q "ALTER USER user1@'%' IDENTIFIED BY 'pass2'"
+
+     run dolt -u user1 -p pass1 sql -q "SELECT 1"
+     [ "$status" -ne 0 ]
+     [[ "$output" =~ "Access denied for user 'user1'" ]] || false
+
+     run dolt -u user1 -p pass2 sql -r csv -q "SELECT CURRENT_USER()"
+     [ "$status" -eq 0 ]
+     [ "${lines[1]}" = "user1@%" ]
+}

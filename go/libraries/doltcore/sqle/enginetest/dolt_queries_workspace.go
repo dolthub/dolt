@@ -442,15 +442,17 @@ var DoltWorkspaceScriptTests = []queries.ScriptTest{
 				},
 			},
 			{
-				Query: "select sum(y) from tbl AS OF STAGED",
+				Query:           "select sum(y) from tbl AS OF STAGED",
+				ExpectedColumns: sql.Schema{{Name: "sum(y)", Type: types.MustCreateColumnDecimalType(32, 0)}},
 				Expected: []sql.Row{
-					{float64(95)},
+					{"95"},
 				},
 			},
 			{
-				Query: "select sum(y) from tbl AS OF WORKING",
+				Query:           "select sum(y) from tbl AS OF WORKING",
+				ExpectedColumns: sql.Schema{{Name: "sum(y)", Type: types.MustCreateColumnDecimalType(32, 0)}},
 				Expected: []sql.Row{
-					{float64(162)},
+					{"162"},
 				},
 			},
 			{

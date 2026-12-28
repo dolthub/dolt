@@ -30,6 +30,7 @@ import (
 	"github.com/dolthub/go-mysql-server/sql/analyzer"
 	"github.com/dolthub/go-mysql-server/sql/binlogreplication"
 	"github.com/dolthub/go-mysql-server/sql/mysql_db"
+	gmstypes "github.com/dolthub/go-mysql-server/sql/types"
 	"github.com/dolthub/vitess/go/vt/sqlparser"
 	"github.com/sirupsen/logrus"
 
@@ -178,7 +179,7 @@ func NewSqlEngine(
 		return nil, err
 	}
 	bootstrapCtx := sql.NewContextWithVariables(ctx, engineVars)
-	err := applySystemVariables(bootstrapCtx, config.SystemVariables)
+	err := applySystemVariables(bootstrapCtx, withoutReadOnly(config.SystemVariables))
 	if err != nil {
 		return nil, err
 	}
@@ -273,25 +274,18 @@ func NewSqlEngine(
 	}).WithBackgroundThreads(bThreads)
 	sqlEngine.engine = engine
 
+	// Registered after any persisted read_only was loaded, so this definition wins.
+	vars.AddSystemVariables([]sql.SystemVariable{readOnlySystemVariable(engine)})
+	if _, err := mrEnv.Config().GetString(env.SqlServerGlobalsPrefix + "." + readOnlySysVarName); err == nil {
+		logrus.Warnf("ignoring persisted system variable %s; use behavior.read_only to configure read only mode", readOnlySysVarName)
+	}
+
 	configureBinlogPrimaryController(engine)
 
 	config.ClusterController.SetIsStandbyCallback(func(isStandby bool) {
 		pro.SetIsStandby(isStandby)
-
-		// Standbys are read only, primaries respect the config. Update both engine.ReadOnly and the read_only system
-		// variable.
-		readOnly := isStandby || config.IsReadOnly
-		engine.ReadOnly.Store(readOnly)
-
-		readOnlyInt := int8(0)
-		if readOnly {
-			readOnlyInt = 1
-		}
-		if err := applySystemVariables(sql.NewContextWithVariables(context.Background(), engineVars), map[string]interface{}{
-			"read_only": readOnlyInt,
-		}); err != nil {
-			logrus.WithError(err).Warn("could not update read_only system variable")
-		}
+		// Standbys are read only, primaries respect the config.
+		engine.ReadOnly.Store(isStandby || config.IsReadOnly)
 	})
 
 	// Load in privileges from file, if it exists
@@ -427,6 +421,43 @@ func NewSqlEngine(
 
 	initialized = true
 	return sqlEngine, nil
+}
+
+const readOnlySysVarName = "read_only"
+
+// readOnlySystemVariable defines @@read_only as a view of |engine|.ReadOnly, which config and the cluster role
+// control. It has a ValueFunction, so it cannot be set.
+func readOnlySystemVariable(engine *gms.Engine) sql.SystemVariable {
+	return &sql.MysqlSystemVariable{
+		Name:              readOnlySysVarName,
+		Scope:             sql.GetMysqlScope(sql.SystemVariableScope_Global),
+		Dynamic:           false,
+		SetVarHintApplies: false,
+		Type:              gmstypes.NewSystemBoolType(readOnlySysVarName),
+		Default:           int8(0),
+		ValueFunction: func() (interface{}, error) {
+			if engine.ReadOnly.Load() {
+				return int8(1), nil
+			}
+			return int8(0), nil
+		},
+	}
+}
+
+// withoutReadOnly returns |cfg| without read_only, which reflects the engine and is not assignable.
+func withoutReadOnly(cfg SystemVariables) SystemVariables {
+	var out SystemVariables
+	for name, val := range cfg {
+		if strings.EqualFold(name, readOnlySysVarName) {
+			logrus.Warnf("ignoring %s in system_variables; use behavior.read_only to configure read only mode", name)
+			continue
+		}
+		if out == nil {
+			out = make(SystemVariables, len(cfg))
+		}
+		out[name] = val
+	}
+	return out
 }
 
 func applySystemVariables(ctx *sql.Context, cfg SystemVariables) error {

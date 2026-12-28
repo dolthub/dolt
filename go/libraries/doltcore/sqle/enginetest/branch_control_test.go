@@ -2662,18 +2662,19 @@ var BranchControlTests = []BranchControlTest{
 				Query:       "CALL DOLT_REVERT();",
 				ExpectedErr: branch_control.ErrIncorrectPermissions,
 			},
-			// Merge permission allows create branch/tag
+			// Merge permission allows create branch
 			{
 				User:     "testuser",
 				Host:     "localhost",
 				Query:    "CALL DOLT_BRANCH('new_branch');",
 				Expected: []sql.Row{{0}},
 			},
+			// DOLT_TAG is AdminOnly
 			{
-				User:     "testuser",
-				Host:     "localhost",
-				Query:    "CALL DOLT_TAG('v0');",
-				Expected: []sql.Row{{0}},
+				User:        "testuser",
+				Host:        "localhost",
+				Query:       "CALL DOLT_TAG('v0');",
+				ExpectedErr: sql.ErrPrivilegeCheckFailed,
 			},
 			// Merge permission allows DOLT_MERGE (FF merge)
 			{

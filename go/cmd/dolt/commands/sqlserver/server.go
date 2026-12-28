@@ -392,26 +392,7 @@ func ConfigureServices(
 				mrEnv,
 				config,
 			)
-			if err != nil {
-				return err
-			}
-
-			// Set the read_only system variable based on the engine configuration. If cluster replication is enabled,
-			// the read_only value is managed by the cluster role callback instead.
-			if config.ClusterController != nil {
-				return nil
-			}
-
-			sqlCtx := sql.NewContextWithVariables(ctx, cfg.EngineVariables)
-			readOnlyValue := int8(0)
-			if config.IsReadOnly {
-				readOnlyValue = int8(1)
-			}
-			if err := vars.SetGlobal(sqlCtx, "read_only", readOnlyValue); err != nil {
-				// A failed InitF never gets its StopF, so close the engine here.
-				return errors.Join(err, sqlEngine.Close())
-			}
-			return nil
+			return err
 		},
 		StopF: func(_ svcs.RunState) error {
 			sqlEngine.Close()

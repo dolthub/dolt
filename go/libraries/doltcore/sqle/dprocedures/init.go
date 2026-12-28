@@ -52,7 +52,7 @@ var DoltProcedures = []sql.ExternalStoredProcedureDetails{
 	{Name: "dolt_revert", Schema: doltRevertSchema, Function: doltRevert, NotAllowedInSubStatement: true},
 	{Name: "dolt_squash_history", Schema: stringSchema("hash"), Function: doltSquashHistory, NotAllowedInSubStatement: true},
 	{Name: "dolt_stash", Schema: int64Schema("status"), Function: doltStash},
-	{Name: "dolt_tag", Schema: int64Schema("status"), Function: doltTag},
+	{Name: "dolt_tag", Schema: int64Schema("status"), Function: doltTag, AdminOnly: true},
 	{Name: "dolt_verify_constraints", Schema: int64Schema("violations"), Function: doltVerifyConstraints},
 
 	{Name: "dolt_stats_restart", Schema: statsFuncSchema, Function: statsFunc(statsRestart)},

@@ -304,9 +304,9 @@ func newLateBindingEngine(
 			return res, err
 		}
 
-		var dbUser string
+		client := sql.Client{User: DefaultUser, Address: config.ServerHost}
 		if creds.Specified {
-			dbUser = creds.Username
+			client.User = creds.Username
 
 			// When running in local mode, we want to attempt respect the user/pwd they provided. If they didn't provide
 			// one, we'll give then super user privs. Respecting the user/pwd is not a security stance - it's there
@@ -315,17 +315,19 @@ func newLateBindingEngine(
 			authResponse := buildAuthResponse(salt, config.ServerPass)
 
 			// This engine runs in-process for the CLI, so the client really is local.
-			err := passwordValidate(rawDb, salt, dbUser, authResponse, config.ServerHost)
+			account, err := passwordValidate(rawDb, salt, creds.Username, authResponse, config.ServerHost)
 			if err != nil {
 				se.Close()
 				return res, err
 			}
-
+			// Without any accounts, the result only holds the client's address.
+			if rawDb.Enabled() {
+				client = sql.Client{User: account.User, Address: account.Host}
+			}
 		} else {
 			// Ensure a root user exists, with superuser privs
-			dbUser = DefaultUser
 			ed := rawDb.Editor()
-			rawDb.AddEphemeralSuperUser(ed, dbUser, config.ServerHost, "")
+			rawDb.AddEphemeralSuperUser(ed, client.User, client.Address, "")
 			ed.Close()
 		}
 
@@ -339,7 +341,7 @@ func newLateBindingEngine(
 		sqlCtx.SetCurrentDatabase(database)
 
 		// SetClient must come before InitClientCommitIdentSession since it requires an authenticated client on the context.
-		sqlCtx.Session.SetClient(sql.Client{User: dbUser, Address: config.ServerHost, Capabilities: 0})
+		sqlCtx.Session.SetClient(client)
 
 		// For now, we treat the entire lifecycle of this
 		// sqlCtx as one big session-in-use window.
@@ -484,27 +486,27 @@ func getTimestampColAsUint64(col interface{}) (uint64, error) {
 	}
 }
 
-// passwordValidate validates the password for the given user, connecting from |host|. This is a helper function
-// around ValidateHash. Returns nil if the user is authenticated, an error otherwise.
+// passwordValidate returns the account that |user| authenticates as from |host|.
 //
 // Accounts are scoped to the host pattern they are created for, so |host| must be the host of the client these
-// credentials came from.
-func passwordValidate(rawDb *mysql_db.MySQLDb, salt []byte, user string, authResponse []byte, host string) error {
+// credentials came from. The returned account holds that host pattern.
+func passwordValidate(rawDb *mysql_db.MySQLDb, salt []byte, user string, authResponse []byte, host string) (sql.MysqlConnectionUser, error) {
 	// The port is meaningless here. It's going to be stripped in the ValidateHash function.
 	addr, err := net.ResolveTCPAddr("tcp", net.JoinHostPort(host, "0"))
 	if err != nil {
-		return fmt.Errorf("unable to resolve host %s for user %s: %w", host, user, err)
+		return sql.MysqlConnectionUser{}, fmt.Errorf("unable to resolve host %s for user %s: %w", host, user, err)
 	}
 
 	authenticated, err := rawDb.ValidateHash(salt, user, authResponse, addr)
 	if err != nil {
-		return err
+		return sql.MysqlConnectionUser{}, err
 	}
-	if authenticated == nil {
+	account, ok := authenticated.(sql.MysqlConnectionUser)
+	if !ok {
 		// Shouldn't happen - err above should happen instead. But just in case...
-		return fmt.Errorf("unable to authenticate user %s", user)
+		return sql.MysqlConnectionUser{}, fmt.Errorf("unable to authenticate user %s", user)
 	}
-	return nil
+	return account, nil
 }
 
 // buildAuthResponse takes the user password and server salt to construct an authResponse. This is the client
@@ -549,7 +551,8 @@ func ValidatePasswordWithAuthResponse(rawDb *mysql_db.MySQLDb, user, password, h
 	}
 
 	authResponse := buildAuthResponse(salt, password)
-	return passwordValidate(rawDb, salt, user, authResponse, host)
+	_, err = passwordValidate(rawDb, salt, user, authResponse, host)
+	return err
 }
 
 // GetDoltStatus retrieves the status of the current working set of changes in the working set, and returns two
