@@ -111,6 +111,10 @@ func MoveUntrackedTables(ctx context.Context, sourceWorking, sourceStaged, targe
 		}
 	}
 
+	if len(untracked) == 0 {
+		return target, notMoved, nil
+	}
+
 	sourceFks, err := sourceWorking.GetForeignKeyCollection(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -120,6 +124,7 @@ func MoveUntrackedTables(ctx context.Context, sourceWorking, sourceStaged, targe
 		return nil, nil, err
 	}
 	fks := targetFks.Builder()
+	movedAnyFk := false
 	for name := range untracked {
 		// Skip when target has a table of the same name so the target version wins.
 		if _, exists := targetSchemas[name]; exists {
@@ -146,12 +151,15 @@ func MoveUntrackedTables(ctx context.Context, sourceWorking, sourceStaged, targe
 			if err = fks.AddKeys(fk); err != nil {
 				return nil, nil, err
 			}
+			movedAnyFk = true
 		}
 	}
 
-	target, err = putMovedForeignKeys(ctx, sourceWorking, target, fks.Build())
-	if err != nil {
-		return nil, nil, err
+	if movedAnyFk {
+		target, err = putMovedForeignKeys(ctx, sourceWorking, target, fks.Build())
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	return target, notMoved, nil
 }

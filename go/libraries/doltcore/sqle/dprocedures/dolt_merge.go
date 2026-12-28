@@ -643,6 +643,18 @@ func applyChanges(ctx *sql.Context, root doltdb.RootValue, head *doltdb.Commit, 
 	if err != nil {
 		return nil, err
 	}
+	headHash, err := headRoot.HashOf()
+	if err != nil {
+		return nil, err
+	}
+	workingHash, err := working.HashOf()
+	if err != nil {
+		return nil, err
+	}
+	if headHash == workingHash {
+		return root, nil
+	}
+	mergedRoot := root
 	for tblName, h := range workingDiffs {
 		root, err = root.SetTableHash(ctx, tblName, h)
 
@@ -651,5 +663,5 @@ func applyChanges(ctx *sql.Context, root doltdb.RootValue, head *doltdb.Commit, 
 		}
 	}
 
-	return actions.MergeWorkingForeignKeys(ctx, headRoot, root, working)
+	return actions.MergeWorkingForeignKeys(ctx, headRoot, mergedRoot, root, working, workingDiffs)
 }
