@@ -16,6 +16,9 @@ package actions
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -386,6 +389,82 @@ func CheckOverwrittenIgnoredTables(ctx context.Context, roots doltdb.Roots, bran
 		return ErrCheckoutWouldOverwriteIgnoredTables.New(strings.Join(overwritten, "\n\t"))
 	}
 	return nil
+}
+
+// MergeWorkingForeignKeys returns |merged| with the foreign key changes made between |head| and |working| applied to it.
+// It returns an error if |merged| also changed the foreign keys of one of the same tables.
+func MergeWorkingForeignKeys(ctx context.Context, head, merged, working doltdb.RootValue) (doltdb.RootValue, error) {
+	fkc, err := moveForeignKeys(ctx, head, merged, working, false)
+	if conflict := (ErrCheckoutWouldOverwrite{}); errors.As(err, &conflict) {
+		return nil, fmt.Errorf("error: local changes would be stomped by merge:\n\t%s\n Please commit your changes before you merge.", strings.Join(conflict.tables, "\n\t"))
+	} else if err != nil {
+		return nil, err
+	}
+	return putMovedForeignKeys(ctx, working, merged, fkc)
+}
+
+// putMovedForeignKeys returns |target| with the foreign keys in |fkc|, some of which come from |source|. Those are left
+// out if their referenced table is in |source|, but |target| has no version of it that they can reference.
+func putMovedForeignKeys(ctx context.Context, source, target doltdb.RootValue, fkc *doltdb.ForeignKeyCollection) (doltdb.RootValue, error) {
+	targetFks, err := target.GetForeignKeyCollection(ctx)
+	if err != nil {
+		return nil, err
+	}
+	parentSchema := func(root doltdb.RootValue, fk doltdb.ForeignKey) (schema.Schema, error) {
+		tbl, _, ok, err := doltdb.GetTableInsensitive(ctx, root, fk.ReferencedTableName)
+		if err != nil || !ok {
+			return nil, err
+		}
+		return tbl.GetSchema(ctx)
+	}
+
+	moved := fkc.Builder()
+	for _, fk := range fkc.AllKeys() {
+		if existing, ok := targetFks.GetByNameCaseInsensitive(fk.Name, fk.TableName); !fk.IsResolved() || (ok && existing.DeepEquals(fk)) {
+			continue
+		}
+		oldParent, err := parentSchema(source, fk)
+		if err != nil {
+			return nil, err
+		}
+		newParent, err := parentSchema(target, fk)
+		if err != nil {
+			return nil, err
+		}
+		if oldParent == nil {
+			continue // the root doesn't have the referenced table, e.g. because it is nonlocal
+		}
+		moved.RemoveKeyByName(fk.Name, fk.TableName)
+		if newParent != nil && canStillReference(fk, oldParent, newParent) {
+			// The referenced columns may have other names in |target|. Without these, names are looked up by tag.
+			fk.UnresolvedFKDetails = doltdb.UnresolvedFKDetails{}
+			if err = moved.AddKeys(fk); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return target.PutForeignKeyCollection(ctx, moved.Build())
+}
+
+// canStillReference returns whether the columns that |fk| references in |oldParent| have the same types in |newParent|,
+// and are still the leading columns of the index that |fk| uses.
+func canStillReference(fk doltdb.ForeignKey, oldParent, newParent schema.Schema) bool {
+	if fk.ValidateReferencedTableSchema(newParent) != nil {
+		return false
+	}
+	// An empty index name means the primary key.
+	indexed := newParent.GetPKCols().Tags
+	if fk.ReferencedTableIndex != "" {
+		indexed = newParent.Indexes().GetByName(fk.ReferencedTableIndex).IndexedColumnTags()
+	}
+	for _, tag := range fk.ReferencedTableColumns {
+		oldCol, _ := oldParent.GetAllCols().GetByTag(tag)
+		newCol, _ := newParent.GetAllCols().GetByTag(tag)
+		if i := slices.Index(indexed, tag); i < 0 || i >= len(fk.ReferencedTableColumns) || !oldCol.TypeInfo.Equals(newCol.TypeInfo) {
+			return false
+		}
+	}
+	return true
 }
 
 // moveForeignKeys returns the foreign key collection that should be used for the new working set.

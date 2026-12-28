@@ -71,9 +71,9 @@ func resetHardTables[C doltdb.Context](ctx C, dbData env.DbData[C], cSpecStr str
 }
 
 // MoveUntrackedTables copies tables present in |sourceWorking| but absent from |sourceStaged|
-// onto |target|, returning the resulting root and the untracked tables it did not move. Tables
-// that name-collide with one already in |target| are not moved so the target version wins.
-// Tables whose column tags collide with one in |target| are not moved either.
+// onto |target| with their foreign keys, returning the resulting root and the untracked tables it did
+// not move. Tables that name-collide with one already in |target| are not moved so the target version
+// wins. Tables whose column tags collide with one in |target| are not moved either.
 // TODO(elianddb): retag colliding columns instead of dropping the table.
 func MoveUntrackedTables(ctx context.Context, sourceWorking, sourceStaged, target doltdb.RootValue) (doltdb.RootValue, []doltdb.TableName, error) {
 	untracked, err := doltdb.GetAllSchemas(ctx, sourceWorking)
@@ -111,6 +111,15 @@ func MoveUntrackedTables(ctx context.Context, sourceWorking, sourceStaged, targe
 		}
 	}
 
+	sourceFks, err := sourceWorking.GetForeignKeyCollection(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	targetFks, err := target.GetForeignKeyCollection(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	fks := targetFks.Builder()
 	for name := range untracked {
 		// Skip when target has a table of the same name so the target version wins.
 		if _, exists := targetSchemas[name]; exists {
@@ -128,8 +137,22 @@ func MoveUntrackedTables(ctx context.Context, sourceWorking, sourceStaged, targe
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to write table back to database: %s", err)
 		}
+		declared, _ := sourceFks.KeysForTable(name)
+		for _, fk := range declared {
+			// Skip when target has a foreign key of the same name so the target version wins.
+			if _, exists := fks.GetByNameCaseInsensitive(fk.Name, fk.TableName); exists {
+				continue
+			}
+			if err = fks.AddKeys(fk); err != nil {
+				return nil, nil, err
+			}
+		}
 	}
 
+	target, err = putMovedForeignKeys(ctx, sourceWorking, target, fks.Build())
+	if err != nil {
+		return nil, nil, err
+	}
 	return target, notMoved, nil
 }
 

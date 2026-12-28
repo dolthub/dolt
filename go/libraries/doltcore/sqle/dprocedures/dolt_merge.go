@@ -396,12 +396,9 @@ func executeFFMerge(ctx *sql.Context, dbName string, squash bool, ws *doltdb.Wor
 	if err != nil {
 		return ws, err
 	}
-	workingRoot := stagedRoot
-	if len(spec.WorkingDiffs) > 0 {
-		workingRoot, err = applyChanges(ctx, stagedRoot, spec.WorkingDiffs)
-		if err != nil {
-			return ws, err
-		}
+	workingRoot, err := applyChanges(ctx, stagedRoot, spec.HeadC, ws.WorkingRoot(), spec.WorkingDiffs)
+	if err != nil {
+		return ws, err
 	}
 
 	sess := dsess.DSessFromSess(ctx.Session)
@@ -605,13 +602,10 @@ func mergeRootToWorking(
 	cm2Spec string,
 	headCommit *doltdb.Commit,
 ) (*doltdb.WorkingSet, error) {
-	var err error
-	staged, working := merged.Root, merged.Root
-	if len(workingDiffs) > 0 {
-		working, err = applyChanges(ctx, working, workingDiffs)
-		if err != nil {
-			return ws, err
-		}
+	staged := merged.Root
+	working, err := applyChanges(ctx, merged.Root, headCommit, ws.WorkingRoot(), workingDiffs)
+	if err != nil {
+		return ws, err
 	}
 
 	if !squash || merged.HasSchemaConflicts() {
@@ -642,8 +636,13 @@ func mergeRootToWorking(
 	return ws, nil
 }
 
-func applyChanges(ctx *sql.Context, root doltdb.RootValue, workingDiffs map[doltdb.TableName]hash.Hash) (doltdb.RootValue, error) {
-	var err error
+// applyChanges returns |root| with the uncommitted changes in |working|: the tables in |workingDiffs|, and the foreign
+// keys that differ from those in |head|. Tables don't store their foreign keys, so |workingDiffs| doesn't cover those.
+func applyChanges(ctx *sql.Context, root doltdb.RootValue, head *doltdb.Commit, working doltdb.RootValue, workingDiffs map[doltdb.TableName]hash.Hash) (doltdb.RootValue, error) {
+	headRoot, err := head.GetRootValue(ctx)
+	if err != nil {
+		return nil, err
+	}
 	for tblName, h := range workingDiffs {
 		root, err = root.SetTableHash(ctx, tblName, h)
 
@@ -652,5 +651,5 @@ func applyChanges(ctx *sql.Context, root doltdb.RootValue, workingDiffs map[dolt
 		}
 	}
 
-	return root, nil
+	return actions.MergeWorkingForeignKeys(ctx, headRoot, root, working)
 }

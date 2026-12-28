@@ -4870,6 +4870,157 @@ var MergeScripts = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		Name: "fast-forward merge keeps uncommitted foreign keys",
+		SetUpScript: []string{
+			"create table t (pk int primary key);",
+			"create table parent (id int primary key);",
+			"create table child (pk int primary key, p int, key (p));",
+			"insert into parent values (1);",
+			"call dolt_commit('-Am', 'create tables');",
+			"call dolt_checkout('-b', 'other');",
+			"insert into t values (1);",
+			"alter table parent rename column id to new_id;",
+			"call dolt_commit('-am', 'change other');",
+			"call dolt_checkout('main');",
+			"alter table child add constraint child_fk foreign key (p) references parent (id);",
+			"create table untracked_child (pk int primary key, p int, constraint untracked_fk foreign key (p) references parent (id));",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('other');",
+				Expected: []sql.Row{{doltCommit, 1, 0, "merge successful"}},
+			},
+			{
+				Query: "select constraint_name, column_name, referenced_column_name from information_schema.key_column_usage where referenced_table_name is not null order by 1;",
+				Expected: []sql.Row{
+					{"child_fk", "p", "new_id"},
+					{"untracked_fk", "p", "new_id"},
+				},
+			},
+			{
+				Query:       "insert into child values (1, 99);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:       "insert into untracked_child values (1, 99);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:    "select table_name, staged, status from dolt_status order by 1;",
+				Expected: []sql.Row{{"child", byte(0), "modified"}, {"untracked_child", byte(0), "new table"}},
+			},
+		},
+	},
+	{
+		Name: "no-ff merge keeps uncommitted foreign keys",
+		SetUpScript: []string{
+			"create table t (pk int primary key);",
+			"create table parent (id int primary key);",
+			"create table child (pk int primary key, p int, key (p));",
+			"insert into parent values (1);",
+			"call dolt_commit('-Am', 'create tables');",
+			"call dolt_checkout('-b', 'other');",
+			"insert into t values (1);",
+			"alter table parent rename column id to new_id;",
+			"call dolt_commit('-am', 'change other');",
+			"call dolt_checkout('main');",
+			"alter table child add constraint child_fk foreign key (p) references parent (id);",
+			"create table untracked_child (pk int primary key, p int, constraint untracked_fk foreign key (p) references parent (id));",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('other', '--no-ff', '-m', 'merge other');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query: "select constraint_name, column_name, referenced_column_name from information_schema.key_column_usage where referenced_table_name is not null order by 1;",
+				Expected: []sql.Row{
+					{"child_fk", "p", "new_id"},
+					{"untracked_fk", "p", "new_id"},
+				},
+			},
+			{
+				Query:       "insert into child values (1, 99);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:       "insert into untracked_child values (1, 99);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:    "select table_name, staged, status from dolt_status order by 1;",
+				Expected: []sql.Row{{"child", byte(0), "modified"}, {"untracked_child", byte(0), "new table"}},
+			},
+		},
+	},
+	{
+		Name: "three-way merge keeps uncommitted foreign keys",
+		SetUpScript: []string{
+			"create table t (pk int primary key);",
+			"create table parent (id int primary key);",
+			"create table child (pk int primary key, p int, key (p));",
+			"insert into parent values (1);",
+			"call dolt_commit('-Am', 'create tables');",
+			"call dolt_checkout('-b', 'other');",
+			"insert into t values (1);",
+			"alter table parent rename column id to new_id;",
+			"call dolt_commit('-am', 'change other');",
+			"call dolt_checkout('main');",
+			"insert into t values (2);",
+			"call dolt_commit('-am', 'change main');",
+			"alter table child add constraint child_fk foreign key (p) references parent (id);",
+			"create table untracked_child (pk int primary key, p int, constraint untracked_fk foreign key (p) references parent (id));",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('other');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query: "select constraint_name, column_name, referenced_column_name from information_schema.key_column_usage where referenced_table_name is not null order by 1;",
+				Expected: []sql.Row{
+					{"child_fk", "p", "new_id"},
+					{"untracked_fk", "p", "new_id"},
+				},
+			},
+			{
+				Query:       "insert into child values (1, 99);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:       "insert into untracked_child values (1, 99);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:    "select table_name, staged, status from dolt_status order by 1;",
+				Expected: []sql.Row{{"child", byte(0), "modified"}, {"untracked_child", byte(0), "new table"}},
+			},
+		},
+	},
+	{
+		Name: "merge refuses to overwrite uncommitted foreign keys",
+		SetUpScript: []string{
+			"create table parent (id int primary key);",
+			"create table child (pk int primary key, p int, key (p));",
+			"call dolt_commit('-Am', 'create tables');",
+			"call dolt_checkout('-b', 'other');",
+			"alter table child add constraint other_fk foreign key (p) references parent (id);",
+			"call dolt_commit('-am', 'add foreign key');",
+			"call dolt_checkout('main');",
+			"alter table child add constraint main_fk foreign key (p) references parent (id) on delete cascade;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "call dolt_merge('other');",
+				ExpectedErrStr: "error: local changes would be stomped by merge:\n\tchild\n Please commit your changes before you merge.",
+			},
+			{
+				Query:    "select constraint_name from information_schema.referential_constraints;",
+				Expected: []sql.Row{{"main_fk"}},
+			},
+		},
+	},
 }
 
 var KeylessMergeCVsAndConflictsScripts = []queries.ScriptTest{
