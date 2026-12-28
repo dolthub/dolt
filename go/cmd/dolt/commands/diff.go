@@ -1066,16 +1066,13 @@ func diffUserTables(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs)
 }
 
 // allTableDiffStats fetches diff stats for all tables between |fromRef| and
-// |toRef|, prints any new warnings, and returns tables skipped due to an
-// incompatible primary key change.
+// |toRef|, and returns tables skipped due to an incompatible primary key change.
 func allTableDiffStats(queryist cli.Queryist, sqlCtx *sql.Context, fromRef, toRef string) ([]diffStatistics, *set.StrSet, error) {
 	stats, err := getTableDiffStats(queryist, sqlCtx, fromRef, toRef, "")
 	if err != nil {
 		return nil, nil, err
 	}
-	failed := failedDiffStatTables(sqlCtx.Session.Warnings())
-	cli.PrintSessionWarnings(sqlCtx)
-	return stats, failed, nil
+	return stats, failedDiffStatTables(sqlCtx.Session.Warnings()), nil
 }
 
 // failedDiffStatTables returns the names of tables skipped due to an
@@ -1368,6 +1365,9 @@ func getTableDiffStats(queryist cli.Queryist, sqlCtx *sql.Context, fromRef, toRe
 	if err != nil {
 		return nil, fmt.Errorf("error running diff stats query: %w", err)
 	}
+	for _, w := range sqlCtx.Session.Warnings() {
+		cli.PrintErrf("Warning (Code %d): %s\n", w.Code, w.Message)
+	}
 
 	allStats := []diffStatistics{}
 	for _, row := range rows {
@@ -1493,7 +1493,6 @@ func diffUserTable(
 			if err != nil {
 				return errhand.BuildDError("cannot retrieve diff stats between '%s' and '%s'", dArgs.fromRef, dArgs.toRef).AddCause(err).Build()
 			}
-			cli.PrintSessionWarnings(sqlCtx)
 		}
 
 		err = dw.WriteTableDiffStats(sqlCtx, diffStats)
@@ -1518,7 +1517,6 @@ func diffUserTable(
 	if verr != nil {
 		return verr
 	}
-	cli.PrintSessionWarnings(sqlCtx)
 
 	return nil
 }

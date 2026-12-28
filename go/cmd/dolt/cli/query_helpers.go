@@ -164,10 +164,3 @@ func WithQueryWarningsLocked(sqlCtx *sql.Context, queryist Queryist, fn func() e
 	}
 	return runErr
 }
-
-// PrintSessionWarnings prints |ctx|'s session warnings to stderr.
-func PrintSessionWarnings(ctx *sql.Context) {
-	for _, w := range ctx.Session.Warnings() {
-		PrintErrf("Warning (Code %d): %s\n", w.Code, w.Message)
-	}
-}

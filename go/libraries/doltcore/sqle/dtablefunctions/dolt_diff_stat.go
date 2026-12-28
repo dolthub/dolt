@@ -313,12 +313,11 @@ func (ds *DiffStatTableFunction) RowIter(ctx *sql.Context, row sql.Row) (sql.Row
 		if !hasDiff {
 			return NewDiffStatTableFunctionRowIter([]diffStatNode{}), nil
 		}
-		dtables.WarnUnmatchedRows(ctx, node.diffStat.Unmatched, fromRefDetails.refStr, toRefDetails.refStr)
+		dtables.WarnUnmatchedRows(ctx, node.diffStat.Unmatched, node.tblName.String(), fromRefDetails.refStr, toRefDetails.refStr)
 		return NewDiffStatTableFunctionRowIter([]diffStatNode{node}), nil
 	}
 
 	var diffStats []diffStatNode
-	var unmatched diff.UnmatchedFlags
 	for _, delta := range deltas {
 		if strings.HasPrefix(delta.FromName.Name, diff.DBPrefix) || strings.HasPrefix(delta.ToName.Name, diff.DBPrefix) {
 			continue
@@ -337,11 +336,10 @@ func (ds *DiffStatTableFunction) RowIter(ctx *sql.Context, row sql.Row) (sql.Row
 		}
 		if hasDiff {
 			diffStats = append(diffStats, node)
-			unmatched |= node.diffStat.Unmatched
+			dtables.WarnUnmatchedRows(ctx, node.diffStat.Unmatched, node.tblName.String(), fromRefDetails.refStr, toRefDetails.refStr)
 		}
 	}
 
-	dtables.WarnUnmatchedRows(ctx, unmatched, fromRefDetails.refStr, toRefDetails.refStr)
 	return NewDiffStatTableFunctionRowIter(diffStats), nil
 }
 

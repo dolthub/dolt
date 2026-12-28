@@ -82,16 +82,14 @@ var PrimaryKeyChangeWarning = "cannot render full diff between commits %s and %s
 
 const PrimaryKeyChangeWarningCode = mysql.ERUnknownError
 
-// WarnUnmatchedRows warns once for each kind of unmatched rows in the diff
-// between commits |from| and |to| described by |unmatched|.
-//
-// The warnings name no table, so each covers every table of the diff.
-func WarnUnmatchedRows(ctx *sql.Context, unmatched diff.UnmatchedFlags, from, to string) {
+// WarnUnmatchedRows warns for each reason in |unmatched| that rows of |table|
+// could not be paired between commits |from| and |to|.
+func WarnUnmatchedRows(ctx *sql.Context, unmatched diff.UnmatchedFlags, table, from, to string) {
 	if unmatched&diff.UnmatchedKeyConflict != 0 {
-		ctx.Warn(PrimaryKeyChangeWarningCode, "primary key changed between commits %s and %s: rows with NULL or duplicate key values are reported as removed and added", from, to)
+		ctx.Warn(PrimaryKeyChangeWarningCode, "primary key of table %s changed between commits %s and %s: rows with NULL or duplicate key values are reported as removed and added", table, from, to)
 	}
 	if unmatched&diff.UnmatchedDisjointKeys != 0 {
-		ctx.Warn(PrimaryKeyChangeWarningCode, "primary key changed between commits %s and %s: no common key column exists, so all rows are reported as removed and added", from, to)
+		ctx.Warn(PrimaryKeyChangeWarningCode, "primary key of table %s changed between commits %s and %s: no common key column exists, so all rows are reported as removed and added", table, from, to)
 	}
 }
 

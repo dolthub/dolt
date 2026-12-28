@@ -760,12 +760,23 @@ SQL
     ! [[ "$output" =~ "rows_unmodified" ]] || false
     ! [[ "$output" =~ "Warning (Code 1105):" ]] || false
 
-    [ "$(cat err.txt)" = "Warning (Code 1105): primary key changed between commits HEAD~1 and HEAD: no common key column exists, so all rows are reported as removed and added" ]
+    [ "$(cat err.txt)" = "Warning (Code 1105): primary key of table t changed between commits HEAD~1 and HEAD: no common key column exists, so all rows are reported as removed and added" ]
 
     dolt diff --summary HEAD~1 HEAD > out.txt 2> err.txt
     run cat out.txt
     [[ "$output" =~ "| t          | modified  | 1           | 1             |" ]] || false
     [ ! -s err.txt ]
+
+    # each affected table is warned about exactly once
+    dolt sql -q "CREATE TABLE t2 (a INT PRIMARY KEY); INSERT INTO t2 VALUES (1); ALTER TABLE t ADD PRIMARY KEY (a)"
+    dolt commit -Am "add t2"
+    dolt sql -q "ALTER TABLE t DROP PRIMARY KEY; ALTER TABLE t2 DROP PRIMARY KEY"
+    for tables in "" "t t2"; do
+        dolt diff --stat $tables >/dev/null 2> err.txt
+        [ "$(wc -l < err.txt)" -eq 2 ]
+        [ "$(grep -c "primary key of table t changed" err.txt)" -eq 1 ]
+        [ "$(grep -c "primary key of table t2 changed" err.txt)" -eq 1 ]
+    done
 }
 
 @test "primary-key-changes: fast-forward merge and log --stat succeed with warning on incompatible pk type change" {
