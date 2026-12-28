@@ -4920,6 +4920,105 @@ var MergeScripts = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		Name: "merge refuses to stomp or break uncommitted foreign keys",
+		SetUpScript: []string{
+			"create table parent (id int primary key);",
+			"create table child (pk int primary key, p int, key idx_p (p));",
+			"insert into parent values (1);",
+			"call dolt_commit('-Am', 'create tables');",
+			"call dolt_checkout('-b', 'drop_child');",
+			"drop table child;",
+			"call dolt_commit('-am', 'drop child');",
+			"call dolt_checkout('main');",
+			"call dolt_checkout('-b', 'drop_col');",
+			"alter table child drop index idx_p, drop column p;",
+			"call dolt_commit('-am', 'drop col');",
+			"call dolt_checkout('main');",
+			"call dolt_checkout('-b', 'drop_idx');",
+			"alter table child drop index idx_p;",
+			"call dolt_commit('-am', 'drop idx');",
+			"call dolt_checkout('main');",
+			"call dolt_checkout('-b', 'retype_child');",
+			"alter table child modify column p bigint;",
+			"call dolt_commit('-am', 'retype child');",
+			"call dolt_checkout('main');",
+			"call dolt_checkout('-b', 'drop_parent');",
+			"drop table parent;",
+			"call dolt_commit('-am', 'drop parent');",
+			"call dolt_checkout('main');",
+			"call dolt_checkout('-b', 'retype_parent');",
+			"alter table parent modify column id bigint;",
+			"call dolt_commit('-am', 'retype parent');",
+			"call dolt_checkout('main');",
+			"call dolt_checkout('-b', 'add_fk');",
+			"alter table child add constraint branch_fk foreign key (p) references parent (id);",
+			"call dolt_commit('-am', 'add fk');",
+			"call dolt_checkout('main');",
+			"alter table child add constraint child_fk foreign key (p) references parent (id);",
+			"create table untracked_child (pk int primary key, p int, constraint untracked_fk foreign key (p) references parent (id));",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "call dolt_merge('drop_child');",
+				ExpectedErrStr: "error: local changes would be stomped by merge:\n\tchild\n Please commit your changes before you merge.",
+			},
+			{
+				Query:          "call dolt_merge('drop_col');",
+				ExpectedErrStr: "error: local changes would be stomped by merge:\n\tchild\n Please commit your changes before you merge.",
+			},
+			{
+				Query:          "call dolt_merge('drop_idx');",
+				ExpectedErrStr: "error: local changes would be stomped by merge:\n\tchild\n Please commit your changes before you merge.",
+			},
+			{
+				Query:          "call dolt_merge('retype_child');",
+				ExpectedErrStr: "error: local changes would be stomped by merge:\n\tchild\n Please commit your changes before you merge.",
+			},
+			{
+				Query:          "call dolt_merge('drop_parent');",
+				ExpectedErrStr: "error: local changes would be stomped by merge:\n\tchild\n\tuntracked_child\n Please commit your changes before you merge.",
+			},
+			{
+				Query:          "call dolt_merge('retype_parent');",
+				ExpectedErrStr: "error: local changes would be stomped by merge:\n\tchild\n\tuntracked_child\n Please commit your changes before you merge.",
+			},
+			{
+				Query:    "select constraint_name, table_name from information_schema.referential_constraints order by 1;",
+				Expected: []sql.Row{{"child_fk", "child"}, {"untracked_fk", "untracked_child"}},
+			},
+			{
+				// Reverse direction: merged branch adds FK on child while working alters child.
+				Query:    "drop table untracked_child;",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:    "alter table child drop foreign key child_fk;",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:    "alter table child modify column p bigint;",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:          "call dolt_merge('add_fk');",
+				ExpectedErrStr: "error: local changes would be stomped by merge:\n\tchild\n Please commit your changes before you merge.",
+			},
+			{
+				// Reverse direction: merged branch adds FK referencing parent while working retypes parent.
+				Query:    "call dolt_reset('--hard');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "alter table parent modify column id bigint;",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:          "call dolt_merge('add_fk');",
+				ExpectedErrStr: "error: local changes would be stomped by merge:\n\tparent\n Please commit your changes before you merge.",
+			},
+		},
+	},
 }
 
 var KeylessMergeCVsAndConflictsScripts = []queries.ScriptTest{

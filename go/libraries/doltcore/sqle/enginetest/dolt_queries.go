@@ -5064,11 +5064,15 @@ var DoltResetTestScripts = []queries.ScriptTest{
 			"insert into dolt_ignore values ('ignored_%', true);",
 			"create table parent (id int primary key, a int, b int, key ab (a, b));",
 			"insert into parent values (1, 10, 100);",
+			"create table CaseParent (id int primary key);",
+			"insert into CaseParent values (1);",
 			"call dolt_commit('-Am', 'create parent');",
 			"alter table parent rename column id to new_id;",
+			"rename table CaseParent to tmp_case_parent;",
+			"rename table tmp_case_parent to caseparent;",
 			"create table untracked_child (pk int primary key, constraint nonlocal_fk foreign key (pk) references nonlocal_parent (pk));",
-			"create table ignored_child (p int primary key, a int, b int, constraint pk_fk foreign key (p) references parent (new_id), " +
-				"constraint index_fk foreign key (a, b) references parent (a, b));",
+			"create table ignored_child (p int primary key, a int, b int, c int, constraint pk_fk foreign key (p) references parent (new_id), " +
+				"constraint index_fk foreign key (a, b) references parent (a, b), constraint case_fk foreign key (c) references caseparent (id));",
 			"set foreign_key_checks = 0;",
 			"create table unresolved_child (p int primary key, constraint unresolved_fk foreign key (p) references late_parent (pk));",
 			"create table late_parent (pk int primary key);",
@@ -5082,6 +5086,7 @@ var DoltResetTestScripts = []queries.ScriptTest{
 			{
 				Query: "select constraint_name, column_name, referenced_column_name from information_schema.key_column_usage where referenced_table_name is not null order by 1, 2;",
 				Expected: []sql.Row{
+					{"case_fk", "c", "id"},
 					{"index_fk", "a", "a"},
 					{"index_fk", "b", "b"},
 					{"nonlocal_fk", "pk", "pk"},
@@ -5090,11 +5095,15 @@ var DoltResetTestScripts = []queries.ScriptTest{
 				},
 			},
 			{
-				Query:    "insert into ignored_child values (1, 10, 100);",
+				Query:       "insert into ignored_child values (1, 10, 100, 2);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:    "insert into ignored_child values (1, 10, 100, 1);",
 				Expected: []sql.Row{{types.NewOkResult(1)}},
 			},
 			{
-				Query:       "insert into ignored_child values (2, 10, 100);",
+				Query:       "insert into ignored_child values (2, 10, 100, 1);",
 				ExpectedErr: sql.ErrForeignKeyChildViolation,
 			},
 			{
@@ -5108,15 +5117,22 @@ var DoltResetTestScripts = []queries.ScriptTest{
 		SetUpScript: []string{
 			"create table retyped (pk int primary key, v int, key v_idx (v));",
 			"create table reindexed (pk int primary key, v int, w int, key idx (w));",
+			"create table reordered (pk int primary key, a int, b int, key ab (b, a));",
+			"create table prefixed (pk int primary key, v varchar(20), key idx (v(5)));",
+			"create table fulltexted (pk int primary key, v varchar(20), fulltext key idx (v));",
 			"create table tracked (pk int primary key, constraint taken foreign key (pk) references retyped (pk));",
 			"call dolt_commit('-Am', 'create parents');",
 			"alter table tracked drop foreign key taken;",
 			"alter table retyped modify column v bigint;",
 			"alter table reindexed drop index idx, add index idx (v);",
+			"alter table reordered drop index ab, add index ab (a, b);",
+			"alter table prefixed drop index idx, add index idx (v);",
+			"alter table fulltexted drop index idx, add index idx (v);",
 			"create table staged (pk int primary key);",
 			"call dolt_add('staged');",
-			"create table child (pk int primary key, a bigint, b int, c int, " +
-				"constraint taken foreign key (pk) references retyped (pk), foreign key (a) references retyped (v), foreign key (b) references reindexed (v), foreign key (c) references staged (pk));",
+			"create table child (pk int primary key, a bigint, b int, c int, oa int, ob int, pv varchar(20), fv varchar(20), " +
+				"constraint taken foreign key (pk) references retyped (pk), foreign key (a) references retyped (v), foreign key (b) references reindexed (v), foreign key (c) references staged (pk), " +
+				"foreign key (oa, ob) references reordered (a, b), foreign key (pv) references prefixed (v), foreign key (fv) references fulltexted (v));",
 			"call dolt_reset('--hard');",
 		},
 		Assertions: []queries.ScriptTestAssertion{
@@ -5125,7 +5141,7 @@ var DoltResetTestScripts = []queries.ScriptTest{
 				Expected: []sql.Row{{"taken", "tracked"}},
 			},
 			{
-				Query:    "insert into child values (1, 2, 3, 4);",
+				Query:    "insert into child values (1, 2, 3, 4, 5, 6, 'abcdef', 'hello');",
 				Expected: []sql.Row{{types.NewOkResult(1)}},
 			},
 		},
