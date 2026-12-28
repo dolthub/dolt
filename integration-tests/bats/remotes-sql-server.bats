@@ -516,7 +516,7 @@ teardown() {
     dolt add .
     dolt commit -m "Initial commit"
 
-    dolt sql -q "CREATE TABLE ignored_table (id INT PRIMARY KEY, FOREIGN KEY (id) REFERENCES t (id))"
+    dolt sql -q "CREATE TABLE ignored_table (id INT PRIMARY KEY)"
     dolt sql -q "INSERT INTO ignored_table VALUES (1)"
 
     # Sanity check: ignored_table must not appear in dolt_status
@@ -552,10 +552,6 @@ teardown() {
     [[ ! "$output" =~ "ignored_table" ]] || false
     [[ ! "$output" =~ ",t," ]] || false
 
-    run dolt sql -q "INSERT INTO ignored_table VALUES (99)"
-    [ "$status" -eq 1 ]
-    [[ "$output" =~ "Foreign key violation" ]] || false
-
     # Further writes to the ignored table do not block subsequent pushes.
     dolt sql -q "INSERT INTO ignored_table VALUES (2)"
     cd ../local_repo
@@ -572,6 +568,36 @@ teardown() {
     run dolt sql -q "SELECT count(*) FROM t" -r csv
     [ "$status" -eq 0 ]
     [[ "${lines[1]}" = "3" ]] || false
+}
+
+@test "remotes-sql-server: push keeps the foreign keys of ignored tables on remote sql-server" {
+    skiponwindows "Missing dependencies"
+
+    make_repo remote_repo
+    cd remote_repo
+    dolt sql -q "CREATE TABLE t (id INT PRIMARY KEY)"
+    dolt sql -q "INSERT INTO dolt_ignore VALUES ('ignored_table', true)"
+    dolt add .
+    dolt commit -m "Initial commit"
+    dolt sql -q "CREATE TABLE ignored_table (id INT PRIMARY KEY, FOREIGN KEY (id) REFERENCES t (id))"
+
+    REMOTESAPI_PORT=$(definePORT)
+    start_sql_server_with_args --host 0.0.0.0 --remotesapi-port="$REMOTESAPI_PORT"
+
+    cd ..
+    dolt clone "http://localhost:$REMOTESAPI_PORT/remote_repo" local_repo
+    cd local_repo
+    dolt sql -q "INSERT INTO t VALUES (1)"
+    dolt commit -am "Second commit"
+    run dolt push origin main
+    [ "$status" -eq 0 ]
+
+    # The foreign key must still be enforced, against the rows that were pushed.
+    cd ../remote_repo
+    dolt sql -q "INSERT INTO ignored_table VALUES (1)"
+    run dolt sql -q "INSERT INTO ignored_table VALUES (2)"
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ "Foreign key violation" ]] || false
 }
 
 @test "remotes-sql-server: push fails rather than overwrite an ignored table that the pushed commit adds" {
