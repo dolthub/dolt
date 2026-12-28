@@ -190,8 +190,13 @@ func (t tabularDiffWriter) printKeylessStat(s diffStatistics) {
 	insertions := pluralize("Row Added", "Rows Added", s.RowsAdded)
 	deletions := pluralize("Row Deleted", "Rows Deleted", s.RowsDeleted)
 
+	cli.Println("NULL Rows Unmodified")
 	cli.Printf("%s\n", insertions)
 	cli.Printf("%s\n", deletions)
+	cli.Println("NULL Rows Modified")
+	cli.Println("NULL Cells Added")
+	cli.Println("NULL Cells Deleted")
+	cli.Println("NULL Cells Modified")
 }
 
 func (t tabularDiffWriter) RowWriter(ctx context.Context, fromTableInfo, toTableInfo *diff.TableInfo, tds diff.TableDeltaSummary, unionSch sql.Schema) (diff.SqlRowDiffWriter, error) {
