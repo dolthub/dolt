@@ -151,6 +151,10 @@ var ErrCheckoutWouldOverwriteIgnoredTables = goerrors.NewKind(
 		"Please move or remove them before you switch branches.\n" +
 		"Use --overwrite-ignore to force.\n")
 
+var ErrCheckoutDuringUnresolvedMerge = goerrors.NewKind(
+	"these tables have merge conflicts or constraint violations:\n\t%s\n" +
+		"Resolve them, or abort the operation that caused them (such as with `dolt merge --abort`), before you switch branches.")
+
 type NothingStaged struct {
 	NotStagedTbls []diff.TableDelta
 }

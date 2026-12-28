@@ -118,6 +118,11 @@ func doDoltCheckout(ctx *sql.Context, args []string) (statusCode int, successMes
 
 	// Checking out new branch.
 	if branchOrTrack {
+		if updateHead {
+			if err = refuseIfMergeUnresolved(ctx, dSess, currentDbName); err != nil {
+				return 1, "", err
+			}
+		}
 		newBranch, upstream, err := checkoutNewBranch(ctx, currentDbName, dbData, apr, &rsc, updateHead, overwriteIgnore)
 		if err != nil {
 			return 1, "", err
@@ -347,6 +352,11 @@ func checkoutRemoteBranch(
 	if len(remoteRefs) == 0 {
 		return "", fmt.Errorf("error: could not find %s", branchName)
 	} else if len(remoteRefs) == 1 {
+		if apr.Contains(cli.MoveFlag) {
+			if err = refuseIfMergeUnresolved(ctx, dSess, dbName); err != nil {
+				return "", err
+			}
+		}
 		remoteRef := remoteRefs[0]
 		if err = checkCanCreateBranch(ctx, branchName, false); err != nil {
 			return "", err
@@ -646,6 +656,19 @@ func checkoutExistingBranchWithWorkingSetFallback(
 	dbData, ok := dSess.GetDbData(ctx, dbName)
 	if !ok {
 		return fmt.Errorf("could not load database %s", dbName)
+	}
+
+	if apr.Contains(cli.MoveFlag) {
+		currentHead, err := dSess.CWBHeadRef(ctx, dbName)
+		if err != nil {
+			return err
+		}
+		// Only the default branch changes when the session is already on the branch, so no working set moves.
+		if currentHead.GetPath() != branchName {
+			if err = refuseIfMergeUnresolved(ctx, dSess, dbName); err != nil {
+				return err
+			}
+		}
 	}
 
 	err := checkoutExistingBranch(ctx, dbName, branchName, apr, overwriteIgnore)

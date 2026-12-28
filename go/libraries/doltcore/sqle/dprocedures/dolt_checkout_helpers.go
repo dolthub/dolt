@@ -15,10 +15,13 @@
 package dprocedures
 
 import (
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/dolthub/go-mysql-server/sql"
 
+	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env/actions"
@@ -143,6 +146,40 @@ func MoveWorkingSetToBranch(ctx *sql.Context, brName string, force bool, isNewBr
 	}
 
 	return nil
+}
+
+// refuseIfMergeUnresolved returns ErrCheckoutDuringUnresolvedMerge if the session's working set has schema conflicts,
+// or data conflicts or constraint violations that aren't in HEAD. These can't move to another branch: committing them
+// there fails after the current branch has been reset, which loses all uncommitted changes. Call this before creating
+// the branch to check out.
+func refuseIfMergeUnresolved(ctx *sql.Context, dSess *dsess.DoltSession, dbName string) error {
+	ws, err := dSess.WorkingSet(ctx, dbName)
+	if errors.Is(err, doltdb.ErrWorkingSetNotFound) || errors.Is(err, doltdb.ErrOperationNotSupportedInDetachedHead) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+
+	roots, ok := dSess.GetRoots(ctx, dbName)
+	if !ok {
+		return fmt.Errorf("unable to resolve roots for %s", dbName)
+	}
+
+	conflicted, violating, err := diff.TablesWithIntroducedConflictsAndViolations(ctx, roots.Head, ws.WorkingRoot())
+	if err != nil {
+		return err
+	}
+
+	unresolved := doltdb.NewTableNameSet(conflicted)
+	unresolved.Add(violating...)
+	if ws.MergeActive() {
+		unresolved.Add(ws.MergeState().TablesWithSchemaConflicts()...)
+	}
+	if unresolved.Size() == 0 {
+		return nil
+	}
+
+	return actions.ErrCheckoutDuringUnresolvedMerge.New(strings.Join(unresolved.AsStringSlice(), "\n\t"))
 }
 
 // transferWorkingChanges computes new roots for `branchRef` by applying the changes from the staged and working sets
