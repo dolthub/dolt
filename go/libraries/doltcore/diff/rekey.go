@@ -72,61 +72,6 @@ func (r RekeyedIndexes) Close() error {
 	return r.closer.Close()
 }
 
-var errDiffFound = errors.New("diff found")
-
-// Equal reports whether both sides of |r| contain identical row data.
-//
-// Any unmatched row makes the sides unequal. Otherwise it returns true on
-// equal root hashes, falling back to a logical diff when hashes differ so rows
-// whose adaptive encodings differ (inline vs out-of-band) still compare equal.
-func (r RekeyedIndexes) Equal(ctx context.Context) (bool, error) {
-	if r.FromUnmatched != nil || r.ToUnmatched != nil {
-		return false, nil
-	}
-	if r.From == nil && r.To == nil {
-		return true, nil
-	}
-	if r.From == nil {
-		return r.To.Empty()
-	}
-	if r.To == nil {
-		return r.From.Empty()
-	}
-	fromHash, err := r.From.HashOf()
-	if err != nil {
-		return false, err
-	}
-	toHash, err := r.To.HashOf()
-	if err != nil {
-		return false, err
-	}
-	if fromHash.Equal(toHash) {
-		return true, nil
-	}
-	return indexesLogicallyEqual(ctx, r.From, r.To)
-}
-
-func indexesLogicallyEqual(ctx context.Context, from, to durable.Index) (bool, error) {
-	fromMap, err := durable.ProllyMapFromIndex(from)
-	if err != nil {
-		return false, err
-	}
-	toMap, err := durable.ProllyMapFromIndex(to)
-	if err != nil {
-		return false, err
-	}
-	err = prolly.DiffMaps(ctx, fromMap, toMap, false, func(context.Context, tree.Diff) error {
-		return errDiffFound
-	})
-	if errors.Is(err, errDiffFound) {
-		return false, nil
-	}
-	if err != nil && !errors.Is(err, io.EOF) {
-		return false, err
-	}
-	return true, nil
-}
-
 // RekeyPrimaryIndexes aligns |from| and |to| onto a common primary key via
 // [schema.PlanCommonPrimaryKey], [rekeyMap], and [unmatchedPrimaryIndexes].
 //

@@ -83,8 +83,6 @@ type TableDeltaSummary struct {
 	FromTableName doltdb.TableName
 	ToTableName   doltdb.TableName
 	AlterStmts    []string
-	// Unmatched reports rows that could not be paired on a primary key change.
-	Unmatched UnmatchedFlags
 }
 
 // IsAdd returns true if the table was added between the fromRoot and toRoot.
@@ -740,6 +738,13 @@ func (td TableDelta) HasChangesIgnoringColumnTags(ctx context.Context) (bool, er
 	return !schema.SchemasAreEqual(fromSchema, toSchema), nil
 }
 
+// HasDataChanged reports whether the table's stored rows changed, by comparing
+// their hashes rather than their values.
+//
+// A primary key change therefore counts as a data change even when no value was
+// edited, since rows are stored by key and every one is rewritten. The exceptions
+// are empty tables and rows whose encoding is the same under both keys. To find
+// the rows whose values changed, use [StatForTableDelta].
 func (td TableDelta) HasDataChanged(ctx context.Context) (bool, error) {
 	// Database collation change is not a data change
 	if td.FromTable == nil && td.ToTable == nil && td.FromRootObject == nil && td.ToRootObject == nil {

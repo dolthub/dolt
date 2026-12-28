@@ -166,16 +166,13 @@ func WithQueryWarningsLocked(sqlCtx *sql.Context, queryist Queryist, fn func() e
 }
 
 // WarningPrinter writes each distinct SQL session warning to stderr once across
-// multiple CLI queries. A nil receiver is a no-op.
+// multiple CLI queries.
 type WarningPrinter struct {
 	seen map[string]struct{}
 }
 
 // Print writes any unseen warnings from |ctx|'s session to stderr.
 func (p *WarningPrinter) Print(ctx *sql.Context) {
-	if p == nil {
-		return
-	}
 	if p.seen == nil {
 		p.seen = make(map[string]struct{})
 	}

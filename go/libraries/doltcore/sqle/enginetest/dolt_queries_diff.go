@@ -3311,7 +3311,7 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 			},
 			{
 				Query:    "SELECT * FROM dolt_diff_summary(@editBeforeKeyChange, @keyChanged, 't');",
-				Expected: []sql.Row{{"t", "t", "modified", false, true}},
+				Expected: []sql.Row{{"t", "t", "modified", true, true}},
 			},
 		},
 	},
@@ -3358,7 +3358,10 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 			pkChangeWarnAssertion("SELECT * from dolt_diff_stat('HEAD~2', 'HEAD~1') ORDER BY table_name;", warnDisjointKeys, []sql.Row{{"t", 0, 1, 1, 0, 2, 2, 0, 1, 1, 2, 2}, {"t2", 0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 1}}),
 			pkChangeWarnAssertion("SELECT * from dolt_diff_stat('HEAD~2', 'HEAD~1', 't');", warnDisjointKeys, []sql.Row{{"t", 0, 1, 1, 0, 2, 2, 0, 1, 1, 2, 2}}),
 			pkChangeWarnAssertion("SELECT * from dolt_diff_stat('HEAD~2', 'HEAD', 't');", warnDisjointKeys, []sql.Row{{"t", 0, 1, 1, 0, 3, 2, 0, 1, 1, 2, 3}}),
-			pkChangeWarnAssertion("SELECT * FROM dolt_diff_summary('HEAD~2', 'HEAD~1') ORDER BY to_table_name;", warnDisjointKeys, []sql.Row{{"t", "t", "modified", true, true}, {"t2", "t2", "modified", true, false}}),
+			{
+				Query:    "SELECT * FROM dolt_diff_summary('HEAD~2', 'HEAD~1') ORDER BY to_table_name;",
+				Expected: []sql.Row{{"t", "t", "modified", true, true}, {"t2", "t2", "modified", true, false}},
+			},
 		},
 	},
 	{
@@ -3374,6 +3377,10 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 		},
 		Assertions: []queries.ScriptTestAssertion{
 			pkChangeWarnAssertion("SELECT table_name, rows_unmodified, rows_added, rows_deleted, rows_modified FROM dolt_diff_stat('HEAD', 'WORKING');", "failed to compute diff stat for table bad", []sql.Row{{"good", 1, 1, 0, 0}}),
+			{
+				Query:    "SELECT * FROM dolt_diff_summary('HEAD', 'WORKING') ORDER BY to_table_name;",
+				Expected: []sql.Row{{"bad", "bad", "modified", true, true}, {"good", "good", "modified", true, false}},
+			},
 			{
 				Query:          "SELECT * FROM dolt_diff_stat('HEAD', 'WORKING', 'bad');",
 				ExpectedErrStr: "failed to compute diff stat for table bad: primary key set changed: column a is int on the from side and bigint on the to side, so rows cannot be paired across the change",
@@ -3397,11 +3404,10 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 				Query:          "SELECT * FROM dolt_diff_stat('HEAD', 'WORKING', 't');",
 				ExpectedErrStr: "failed to compute diff stat for table t: primary key set changed: column g is a virtual generated column on the from side, so its value is not stored and rows cannot be paired across the change",
 			},
-			pkChangeWarnAssertion(
-				"SELECT from_table_name, to_table_name, diff_type, data_change, schema_change FROM dolt_diff_summary('HEAD', 'WORKING', 't');",
-				"virtual generated column on the from side",
-				[]sql.Row{{"t", "t", "modified", true, true}},
-			),
+			{
+				Query:    "SELECT * FROM dolt_diff_summary('HEAD', 'WORKING', 't');",
+				Expected: []sql.Row{{"t", "t", "modified", true, true}},
+			},
 		},
 	},
 	{
@@ -4152,7 +4158,7 @@ var DiffSummaryTableFunctionScriptTests = []queries.ScriptTest{
 		},
 	},
 	{
-		Name: "adding a primary key column pairs rows by the old key for 3 argument dolt_diff_summary",
+		Name: "pk set change should be a data change for 3 argument dolt_diff_summary",
 		SetUpScript: []string{
 			"CREATE table t (pk int primary key);",
 			"INSERT INTO t values (1);",
@@ -4170,7 +4176,7 @@ var DiffSummaryTableFunctionScriptTests = []queries.ScriptTest{
 		},
 	},
 	{
-		Name: "adding a primary key column pairs rows by the old key for 2 argument dolt_diff_summary",
+		Name: "pk set change should be a data change for 2 argument dolt_diff_summary",
 		SetUpScript: []string{
 			"CREATE table t (pk int primary key);",
 			"INSERT INTO t values (1);",
@@ -4191,6 +4197,33 @@ var DiffSummaryTableFunctionScriptTests = []queries.ScriptTest{
 		},
 	},
 	{
+		// Rows are stored by key, so a primary key change rewrites them even when no value was edited.
+		Name: "pk set change without edited values is a data change unless the table is empty",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT PRIMARY KEY, b INT NOT NULL, v INT);",
+			"INSERT INTO t VALUES (1, 9, 10), (2, 8, 20);",
+			"CREATE TABLE no_rows (a INT PRIMARY KEY, b INT NOT NULL, v INT);",
+			"CALL DOLT_COMMIT('-Am', 'key (a)');",
+			"ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (b, a);",
+			"ALTER TABLE no_rows DROP PRIMARY KEY, ADD PRIMARY KEY (b, a);",
+			"CALL DOLT_COMMIT('-am', 'key (b, a)');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT * FROM dolt_diff_summary('HEAD~1', 'HEAD') ORDER BY to_table_name;",
+				Expected: []sql.Row{{"no_rows", "no_rows", "modified", false, true}, {"t", "t", "modified", true, true}},
+			},
+			{
+				Query:    "SELECT table_name, data_change, schema_change FROM dolt_diff WHERE message = 'key (b, a)' ORDER BY table_name;",
+				Expected: []sql.Row{{"no_rows", false, true}, {"t", true, true}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_diff_stat('HEAD~1', 'HEAD');",
+				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
 		Name: "changing the primary key to a column with a NULL leaves that row unpaired",
 		SetUpScript: []string{
 			"CREATE TABLE t (a INT PRIMARY KEY, b INT);",
@@ -4201,12 +4234,15 @@ var DiffSummaryTableFunctionScriptTests = []queries.ScriptTest{
 			"CALL DOLT_COMMIT('-am', 'key (b)');",
 		},
 		Assertions: []queries.ScriptTestAssertion{
-			pkChangeWarnAssertion("SELECT * FROM dolt_diff_summary('HEAD~1', 'HEAD', 't');", warnKeyConflict, []sql.Row{{"t", "t", "modified", true, true}}),
+			{
+				Query:    "SELECT * FROM dolt_diff_summary('HEAD~1', 'HEAD', 't');",
+				Expected: []sql.Row{{"t", "t", "modified", true, true}},
+			},
 			pkChangeWarnAssertion("SELECT table_name, rows_added, rows_deleted FROM dolt_diff_stat('HEAD~1', 'HEAD', 't');", warnKeyConflict, []sql.Row{{"t", 1, 1}}),
 		},
 	},
 	{
-		Name: "partial primary key subset with duplicate values and differing row counts warns in both stat and summary",
+		Name: "partial primary key subset with duplicate values and differing row counts warns in stat",
 		SetUpScript: []string{
 			"CREATE TABLE t (a INT NOT NULL, b INT NOT NULL, v INT, PRIMARY KEY (a, b));",
 			"INSERT INTO t VALUES (1, 1, 10), (1, 2, 20), (1, 3, 30), (2, 1, 40);",
@@ -4218,7 +4254,10 @@ var DiffSummaryTableFunctionScriptTests = []queries.ScriptTest{
 			"CALL DOLT_COMMIT('-am', 'key (a, c)');",
 		},
 		Assertions: []queries.ScriptTestAssertion{
-			pkChangeWarnAssertion("SELECT * FROM dolt_diff_summary('HEAD~1', 'HEAD', 't');", warnKeyConflict, []sql.Row{{"t", "t", "modified", true, true}}),
+			{
+				Query:    "SELECT * FROM dolt_diff_summary('HEAD~1', 'HEAD', 't');",
+				Expected: []sql.Row{{"t", "t", "modified", true, true}},
+			},
 			pkChangeWarnAssertion("SELECT table_name, rows_unmodified, rows_added, rows_deleted, rows_modified FROM dolt_diff_stat('HEAD~1', 'HEAD', 't');", warnKeyConflict, []sql.Row{{"t", 0, 4, 3, 1}}),
 		},
 	},
@@ -4238,7 +4277,7 @@ var DiffSummaryTableFunctionScriptTests = []queries.ScriptTest{
 			},
 			{
 				Query:    "SELECT * FROM dolt_diff_summary('HEAD~1', 'HEAD', 't');",
-				Expected: []sql.Row{{"t", "t", "modified", false, true}},
+				Expected: []sql.Row{{"t", "t", "modified", true, true}},
 			},
 			{
 				Query:    "SELECT table_name, rows_unmodified, rows_added, rows_deleted, rows_modified FROM dolt_diff_stat('HEAD', 'HEAD~1', 't');",
@@ -4246,7 +4285,7 @@ var DiffSummaryTableFunctionScriptTests = []queries.ScriptTest{
 			},
 			{
 				Query:    "SELECT * FROM dolt_diff_summary('HEAD', 'HEAD~1', 't');",
-				Expected: []sql.Row{{"t", "t", "modified", false, true}},
+				Expected: []sql.Row{{"t", "t", "modified", true, true}},
 			},
 		},
 	},
@@ -4285,11 +4324,11 @@ var DiffSummaryTableFunctionScriptTests = []queries.ScriptTest{
 		Assertions: []queries.ScriptTestAssertion{
 			{
 				Query:    "SELECT data_change, schema_change FROM dolt_diff_summary('HEAD~2', 'HEAD~1', 't');",
-				Expected: []sql.Row{{false, true}},
+				Expected: []sql.Row{{true, true}},
 			},
 			{
 				Query:    "SELECT data_change, schema_change FROM dolt_diff_summary('HEAD~1', 'HEAD~2', 't');",
-				Expected: []sql.Row{{false, true}},
+				Expected: []sql.Row{{true, true}},
 			},
 			{
 				Query:    "SELECT table_name, rows_modified FROM dolt_diff_stat('HEAD~2', 'HEAD~1', 't');",
@@ -4297,11 +4336,11 @@ var DiffSummaryTableFunctionScriptTests = []queries.ScriptTest{
 			},
 			{
 				Query:    "SELECT data_change, schema_change FROM dolt_diff_summary('HEAD~2', 'HEAD', 't');",
-				Expected: []sql.Row{{false, true}},
+				Expected: []sql.Row{{true, true}},
 			},
 			{
 				Query:    "SELECT data_change, schema_change FROM dolt_diff_summary('HEAD', 'HEAD~2', 't');",
-				Expected: []sql.Row{{false, true}},
+				Expected: []sql.Row{{true, true}},
 			},
 		},
 	},
@@ -4318,14 +4357,17 @@ var DiffSummaryTableFunctionScriptTests = []queries.ScriptTest{
 		},
 		Assertions: []queries.ScriptTestAssertion{
 			pkChangeWarnAssertion("SELECT table_name, rows_unmodified, rows_added, rows_deleted, rows_modified FROM dolt_diff_stat('HEAD~1', 'HEAD', 't');", warnKeyConflict, []sql.Row{{"t", 1, 3, 3, 0}}),
-			pkChangeWarnAssertion("SELECT * FROM dolt_diff_summary('HEAD~1', 'HEAD', 't');", warnKeyConflict, []sql.Row{{"t", "t", "modified", true, true}}),
+			{
+				Query:    "SELECT * FROM dolt_diff_summary('HEAD~1', 'HEAD', 't');",
+				Expected: []sql.Row{{"t", "t", "modified", true, true}},
+			},
 		},
 	},
 	{
 		Name: "renaming an old column and adding a new primary key column with its old name treats keys as disjoint",
 		SetUpScript: []string{
 			"CREATE TABLE t (a INT PRIMARY KEY, b INT);",
-			"INSERT INTO t VALUES (1, 10);",
+			"INSERT INTO t VALUES (2, 10);",
 			"CALL DOLT_COMMIT('-Am', 'key (a)');",
 			"ALTER TABLE t RENAME COLUMN b TO c;",
 			"ALTER TABLE t DROP PRIMARY KEY, DROP COLUMN a, ADD COLUMN b INT NOT NULL DEFAULT 1, ADD PRIMARY KEY (b);",
@@ -4333,7 +4375,10 @@ var DiffSummaryTableFunctionScriptTests = []queries.ScriptTest{
 		},
 		Assertions: []queries.ScriptTestAssertion{
 			pkChangeWarnAssertion("SELECT table_name, rows_added, rows_deleted FROM dolt_diff_stat('HEAD~1', 'HEAD', 't');", warnDisjointKeys, []sql.Row{{"t", 1, 1}}),
-			pkChangeWarnAssertion("SELECT * FROM dolt_diff_summary('HEAD~1', 'HEAD', 't');", warnDisjointKeys, []sql.Row{{"t", "t", "modified", true, true}}),
+			{
+				Query:    "SELECT * FROM dolt_diff_summary('HEAD~1', 'HEAD', 't');",
+				Expected: []sql.Row{{"t", "t", "modified", true, true}},
+			},
 		},
 	},
 	{

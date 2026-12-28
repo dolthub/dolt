@@ -762,8 +762,10 @@ SQL
 
     [ "$(cat err.txt)" = "Warning (Code 1105): primary key changed between commits HEAD~1 and HEAD: no common key column exists, so all rows are reported as removed and added" ]
 
-    dolt diff --summary HEAD~1 HEAD >/dev/null 2> err.txt
-    [ "$(cat err.txt)" = "Warning (Code 1105): primary key changed between commits HEAD~1 and HEAD: no common key column exists, so all rows are reported as removed and added" ]
+    dolt diff --summary HEAD~1 HEAD > out.txt 2> err.txt
+    run cat out.txt
+    [[ "$output" =~ "| t          | modified  | true        | true          |" ]] || false
+    [ ! -s err.txt ]
 }
 
 @test "primary-key-changes: fast-forward merge and log --stat succeed with warning on incompatible pk type change" {
@@ -794,27 +796,6 @@ SQL
     [[ "$output" =~ "good" ]] || false
     ! [[ "$output" =~ "No data changes" ]] || false
     [ "$(cat err.txt)" = "Warning (Code 1105): failed to compute diff stat for table bad: primary key set changed: column a is int on the from side and bigint on the to side, so rows cannot be paired across the change" ]
-}
-
-@test "primary-key-changes: diff --summary prints warnings for all specified tables" {
-    dolt sql <<SQL
-CREATE TABLE bad (a INT PRIMARY KEY, b INT NOT NULL);
-INSERT INTO bad VALUES (1, 10), (2, 10);
-CREATE TABLE good (a INT PRIMARY KEY, v INT);
-INSERT INTO good VALUES (1, 10);
-SQL
-    dolt commit -Am "init"
-    dolt sql <<SQL
-UPDATE bad SET b = 20 WHERE a = 2;
-ALTER TABLE bad DROP PRIMARY KEY, ADD PRIMARY KEY (b);
-INSERT INTO good VALUES (2, 20);
-SQL
-
-    dolt diff --summary bad good >/dev/null 2> err.txt
-    [ "$(cat err.txt)" = "Warning (Code 1105): primary key changed between commits STAGED and WORKING: rows with NULL or duplicate key values are reported as removed and added" ]
-
-    dolt diff --summary good bad >/dev/null 2> err.txt
-    [ "$(cat err.txt)" = "Warning (Code 1105): primary key changed between commits STAGED and WORKING: rows with NULL or duplicate key values are reported as removed and added" ]
 }
 
 @test "primary-key-changes: diff --schema -r sql emits view changes and diff -r sql preserves table order" {
