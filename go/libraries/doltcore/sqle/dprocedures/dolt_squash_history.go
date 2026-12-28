@@ -20,8 +20,8 @@ import (
 	"github.com/dolthub/go-mysql-server/sql"
 
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
+	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
-	"github.com/dolthub/dolt/go/libraries/doltcore/env/actions"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env/actions/commitwalk"
 	"github.com/dolthub/dolt/go/libraries/doltcore/ref"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
@@ -91,11 +91,11 @@ func doDoltSquashHistory(ctx *sql.Context, args []string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("Could not load database %s", dbName)
 	}
-	hasChanges, _, _, err := actions.RootHasUncommittedChanges(roots)
+	wsOnlyHasIgnoredTables, err := diff.WorkingSetContainsOnlyIgnoredTables(ctx, roots)
 	if err != nil {
 		return "", err
 	}
-	if hasChanges {
+	if !wsOnlyHasIgnoredTables {
 		return "", fmt.Errorf("cannot squash history with uncommitted changes")
 	}
 
@@ -127,9 +127,9 @@ func doDoltSquashHistory(ctx *sql.Context, args []string) (string, error) {
 		return "", err
 	}
 
-	// HEAD's tree is preserved, so the working and staged roots already match the new HEAD and need
-	// no modification. Committing the transaction starts a fresh one so the session observes the
-	// moved HEAD.
+	// HEAD's tree is preserved, so the staged root already matches the new HEAD and the working
+	// root needs no modification; any ignored tables in it remain ignored. Committing the
+	// transaction starts a fresh one so the session observes the moved HEAD.
 	if err = commitTransaction(ctx, dSess, nil); err != nil {
 		return "", err
 	}

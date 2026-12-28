@@ -329,6 +329,73 @@ var DoltSquashHistoryScriptTests = []queries.ScriptTest{
 		},
 	},
 	{
+		// https://github.com/dolthub/dolt/issues/13100
+		// dolt_ignore does not work properly in Doltgres yet.
+		Dialect: "mysql",
+		Name:    "dolt_squash_history: ignored table in working set does not block squash",
+		SetUpScript: []string{
+			"create table t (pk int primary key);",
+			"insert into t values (1);",
+			"call dolt_commit('-Am', 'c1');",
+			"insert into t values (2);",
+			"call dolt_commit('-am', 'c2');",
+			"insert into dolt_ignore values ('scratch_%', true);",
+			"call dolt_commit('-Am', 'ignore pattern');",
+			"create table scratch_a (pk int primary key);",
+			"insert into scratch_a values (10), (20);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select count(*) from dolt_status;",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "call dolt_squash_history('--message', 'squashed');",
+				Expected: []sql.Row{{doltCommit}},
+			},
+			{
+				Query:    "select count(*) from dolt_log;",
+				Expected: []sql.Row{{2}},
+			},
+			{
+				Query:    "select * from scratch_a order by pk;",
+				Expected: []sql.Row{{10}, {20}},
+			},
+			{
+				Query:            "insert into t values (3);",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:          "call dolt_squash_history('--message', 'x');",
+				ExpectedErrStr: "cannot squash history with uncommitted changes",
+			},
+			{
+				Query:            "call dolt_add('t');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:          "call dolt_squash_history('--message', 'x');",
+				ExpectedErrStr: "cannot squash history with uncommitted changes",
+			},
+			{
+				Query:            "call dolt_commit('-m', 'c3');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "call dolt_squash_history('--message', 'squashed2');",
+				Expected: []sql.Row{{doltCommit}},
+			},
+			{
+				Query:    "select * from t order by pk;",
+				Expected: []sql.Row{{1}, {2}, {3}},
+			},
+			{
+				Query:    "select * from scratch_a order by pk;",
+				Expected: []sql.Row{{10}, {20}},
+			},
+		},
+	},
+	{
 		Name: "dolt_squash_history: aborts when a merge is in progress",
 		SetUpScript: []string{
 			"create table t (pk int primary key, v int);",
