@@ -143,6 +143,7 @@ type diffStatistics struct {
 	NewRowCount    uint64
 	OldCellCount   uint64
 	NewCellCount   uint64
+	Keyless        bool
 }
 
 // diffTypeFilter manages which diff types should be included in the output.
@@ -941,7 +942,6 @@ func diffUserTables(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs)
 	if c, ok := queryist.(cli.ShellServerQueryist); ok {
 		c.EnableGatherWarnings()
 	}
-	var warnings cli.WarningPrinter
 	deltas, err := getDeltasBetweenRefs(queryist, sqlCtx, dArgs.fromRef, dArgs.toRef)
 	if err != nil {
 		return errhand.BuildDError("error: unable to get diff summary").AddCause(err).Build()
@@ -961,7 +961,7 @@ func diffUserTables(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs)
 	var statCache map[string][]diffStatistics
 	var failedStats *set.StrSet
 	if dArgs.diffParts&Stat != 0 && !dArgs.explicitTables {
-		allStats, failed, err := allTableDiffStats(queryist, sqlCtx, dArgs.fromRef, dArgs.toRef, &warnings)
+		allStats, failed, err := allTableDiffStats(queryist, sqlCtx, dArgs.fromRef, dArgs.toRef)
 		if err != nil {
 			return errhand.BuildDError("cannot retrieve diff stats between '%s' and '%s'", dArgs.fromRef, dArgs.toRef).AddCause(err).Build()
 		}
@@ -1037,7 +1037,7 @@ func diffUserTables(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs)
 			if failedStats.Contains(delta.ToTableName.Name) {
 				continue
 			}
-			verr := diffUserTable(queryist, sqlCtx, delta, dArgs, dw, &warnings, statCache)
+			verr := diffUserTable(queryist, sqlCtx, delta, dArgs, dw, statCache)
 			if verr != nil {
 				cli.PrintErrln(verr.Verbose())
 				hasdiffErrors = true
@@ -1068,13 +1068,13 @@ func diffUserTables(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs)
 // allTableDiffStats fetches diff stats for all tables between |fromRef| and
 // |toRef|, prints any new warnings, and returns tables skipped due to an
 // incompatible primary key change.
-func allTableDiffStats(queryist cli.Queryist, sqlCtx *sql.Context, fromRef, toRef string, warnings *cli.WarningPrinter) ([]diffStatistics, *set.StrSet, error) {
+func allTableDiffStats(queryist cli.Queryist, sqlCtx *sql.Context, fromRef, toRef string) ([]diffStatistics, *set.StrSet, error) {
 	stats, err := getTableDiffStats(queryist, sqlCtx, fromRef, toRef, "")
 	if err != nil {
 		return nil, nil, err
 	}
 	failed := failedDiffStatTables(sqlCtx.Session.Warnings())
-	warnings.Print(sqlCtx)
+	cli.PrintWarnings(sqlCtx)
 	return stats, failed, nil
 }
 
@@ -1429,6 +1429,8 @@ func getTableDiffStats(queryist cli.Queryist, sqlCtx *sql.Context, fromRef, toRe
 			NewRowCount:    newRowCount,
 			OldCellCount:   oldCellCount,
 			NewCellCount:   newCellCount,
+			// dolt_diff_stat only counts added and deleted rows for keyless tables.
+			Keyless: row[1] == nil,
 		}
 		allStats = append(allStats, stats)
 	}
@@ -1448,7 +1450,6 @@ func diffUserTable(
 	tableSummary diff.TableDeltaSummary,
 	dArgs *diffArgs,
 	dw diffWriter,
-	warnings *cli.WarningPrinter,
 	statCache map[string][]diffStatistics,
 ) errhand.VerboseError {
 	fromTable := tableSummary.FromTableName
@@ -1484,9 +1485,6 @@ func diffUserTable(
 	}
 
 	if dArgs.diffParts&Stat != 0 {
-		keyless := (fromTableInfo != nil && schema.IsKeyless(fromTableInfo.Sch)) ||
-			(toTableInfo != nil && schema.IsKeyless(toTableInfo.Sch))
-
 		var diffStats []diffStatistics
 		if statCache != nil {
 			diffStats = statCache[cmp.Or(toTable.Name, fromTable.Name)]
@@ -1495,10 +1493,10 @@ func diffUserTable(
 			if err != nil {
 				return errhand.BuildDError("cannot retrieve diff stats between '%s' and '%s'", dArgs.fromRef, dArgs.toRef).AddCause(err).Build()
 			}
-			warnings.Print(sqlCtx)
+			cli.PrintWarnings(sqlCtx)
 		}
 
-		err = dw.WriteTableDiffStats(sqlCtx, diffStats, keyless)
+		err = dw.WriteTableDiffStats(sqlCtx, diffStats)
 		if err != nil {
 			return errhand.VerboseErrorFromError(err)
 		}
@@ -1520,7 +1518,7 @@ func diffUserTable(
 	if verr != nil {
 		return verr
 	}
-	warnings.Print(sqlCtx)
+	cli.PrintWarnings(sqlCtx)
 
 	return nil
 }

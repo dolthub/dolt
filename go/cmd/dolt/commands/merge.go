@@ -517,7 +517,7 @@ func calculateMergeStats(queryist cli.Queryist, sqlCtx *sql.Context, mergeStats 
 		if c, ok := queryist.(cli.ShellServerQueryist); ok {
 			c.EnableGatherWarnings()
 		}
-		allStats, failedStats, err := allTableDiffStats(queryist, sqlCtx, fromRef, toRef, &cli.WarningPrinter{})
+		allStats, failedStats, err := allTableDiffStats(queryist, sqlCtx, fromRef, toRef)
 		if err != nil {
 			return nil, false, err
 		}
