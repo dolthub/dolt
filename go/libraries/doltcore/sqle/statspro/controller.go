@@ -23,6 +23,7 @@ import (
 	"maps"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -298,16 +299,24 @@ func (sc *StatsController) GetTableStats(ctx *sql.Context, sch, db string, table
 	if err != nil || len(st) == 0 {
 		return nil, err
 	}
-	idxByName, err := tableIndexesByName(ctx, table)
-	if err != nil {
-		return nil, err
+	var indexes map[string]sql.Index
+	if t, ok := table.(sql.IndexAddressableTable); ok {
+		idxs, err := t.GetIndexes(ctx)
+		if err != nil {
+			return nil, err
+		}
+		indexes = make(map[string]sql.Index, len(idxs))
+		for _, idx := range idxs {
+			indexes[strings.ToLower(idx.ID())] = idx
+		}
 	}
-	tablePrefix := strings.ToLower(table.Name()) + "."
+	tableSch := table.Schema(ctx)
 	ret := make([]sql.Statistic, 0, len(st))
 	for _, s := range st {
-		if idxByName != nil && s.Qualifier().Index() != "" {
-			idx, ok := idxByName[strings.ToLower(s.Qualifier().Index())]
-			if !ok || !statMatchesIndex(ctx, s, idx, tablePrefix) {
+		name := s.Qualifier().Index()
+		if indexes != nil && name != "" {
+			idx, ok := indexes[strings.ToLower(name)]
+			if !ok || !isCurrent(ctx, s, table.Name(), tableSch, idx) {
 				continue
 			}
 		}
@@ -316,56 +325,30 @@ func (sc *StatsController) GetTableStats(ctx *sql.Context, sch, db string, table
 	return ret, nil
 }
 
-func tableIndexesByName(ctx *sql.Context, table sql.Table) (map[string]sql.Index, error) {
-	for {
-		if idxTbl, ok := table.(sql.IndexAddressableTable); ok {
-			indexes, err := idxTbl.GetIndexes(ctx)
-			if err != nil {
-				return nil, err
-			}
-			byName := make(map[string]sql.Index, len(indexes))
-			for _, idx := range indexes {
-				byName[strings.ToLower(idx.ID())] = idx
-			}
-			return byName, nil
-		}
-		w, ok := table.(sql.TableWrapper)
-		if !ok {
-			return nil, nil
-		}
-		table = w.Underlying()
-	}
-}
-
-func statMatchesIndex(ctx *sql.Context, s *stats.Statistic, idx sql.Index, tablePrefix string) bool {
-	if idx.IsSpatial() || idx.IsFullText() || idx.IsGenerated() || idx.IsVector() {
+// isCurrent returns whether |s| still matches |idx|'s columns, types, and strict-key nullability.
+// An ALTER TABLE can change any of these before statistics are refreshed.
+func isCurrent(ctx *sql.Context, s *stats.Statistic, tableName string, sch sql.Schema, idx sql.Index) bool {
+	cets := idx.ColumnExpressionTypes(ctx)
+	if !slices.EqualFunc(cets, s.Cols, func(e sql.ColumnExpressionType, col string) bool {
+		return strings.EqualFold(e.Expression, tableName+"."+col)
+	}) {
 		return false
 	}
-	if !statColsMatch(s.Cols, idx.Expressions(), tablePrefix) {
+	if len(s.Typs) > 0 && !slices.EqualFunc(cets, s.Typs, func(e sql.ColumnExpressionType, typ sql.Type) bool {
+		return e.Type != nil && typ != nil && e.Type.Equals(typ)
+	}) {
 		return false
 	}
-	if len(s.Typs) > 0 {
-		cets := idx.ColumnExpressionTypes(ctx)
-		if len(s.Typs) != len(cets) {
-			return false
-		}
-		for i, cet := range cets {
-			if s.Typs[i] == nil || cet.Type == nil || !s.Typs[i].Equals(cet.Type) {
+	if s.Fds != nil {
+		if _, strict := s.Fds.StrictKey(); strict {
+			if !idx.IsUnique() {
 				return false
 			}
-		}
-	}
-	return true
-}
-
-func statColsMatch(statCols, cols []string, tablePrefix string) bool {
-	if len(statCols) != len(cols) {
-		return false
-	}
-	for i, c := range cols {
-		col := strings.TrimPrefix(strings.ToLower(c), tablePrefix)
-		if !strings.EqualFold(statCols[i], col) {
-			return false
+			for _, col := range s.Cols {
+				if i := sch.IndexOfColName(col); i < 0 || sch[i].Nullable {
+					return false
+				}
+			}
 		}
 	}
 	return true
@@ -433,9 +416,8 @@ func (sc *StatsController) GetStats(ctx *sql.Context, qual sql.StatQualifier, co
 	if err != nil {
 		return nil, false
 	}
-	tablePrefix := strings.ToLower(qual.Table()) + "."
 	for _, s := range st {
-		if strings.EqualFold(s.Qualifier().Index(), qual.Index()) && (len(cols) == 0 || statColsMatch(s.Cols, cols, tablePrefix)) {
+		if strings.EqualFold(s.Qualifier().Index(), qual.Index()) && (len(cols) == 0 || slices.EqualFunc(s.Cols, cols, strings.EqualFold)) {
 			return s, true
 		}
 	}

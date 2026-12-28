@@ -1244,7 +1244,7 @@ func TestStaleIndexStatsSkippedAfterAlter(t *testing.T) {
 		"create table t (type varchar(32) not null, created_by varchar(64) not null, issue_id varchar(64) not null, id char(36) not null, unique key uk (id), primary key (type, created_by, issue_id))",
 		"insert into t values ('blocks','tester','p-1','id-1'),('blocks','tester','p-2','id-2'),('blocks','tester','p-3','id-3'),('blocks','tester','p-4','id-4')",
 		"create table s (id int primary key, kind varchar(16) not null, job varchar(16) not null, key ix (kind, job))",
-		"insert into s values (1,'a','x'),(2,'a','y'),(3,'a','x'),(4,'a','y')",
+		"insert into s values (1,'a','x'),(2,'a','y'),(3,'b','x'),(4,'b','y')",
 		"create table ref (k varchar(32) primary key)",
 		"insert into ref values ('blocks'), ('x')",
 		"analyze table t, s",
@@ -1261,7 +1261,7 @@ func TestStaleIndexStatsSkippedAfterAlter(t *testing.T) {
 		{"select count(*) from t join ref on t.type = ref.k", 4},
 		{"select count(*) from s where job in ('x', 'y')", 4},
 		{"select count(*) from s where job = 'x'", 2},
-		{"select count(*) from s where kind = 'a' and job in ('x', 'y')", 4},
+		{"select count(*) from s where kind = 'a' and job in ('x', 'y')", 2},
 		{"select count(*) from s join ref on s.job = ref.k", 2},
 	} {
 		rows, err := executeQueryResults(ctx, sqlEng, q.sql)
@@ -1277,11 +1277,31 @@ func TestStaleIndexStatsSkippedAfterAlter(t *testing.T) {
 	_, ok = sc.GetStats(ctx, sql.NewStatQualifier("mydb", "", "t", "uk"), []string{"id"})
 	require.True(t, ok)
 
+	// Swapping an index to another column of the exact same type must still invalidate cached stats.
+	require.NoError(t, runQueries(ctx, sqlEng,
+		"analyze table s",
+		"alter table s drop index ix, add index ix (job)",
+	))
+	for _, q := range []struct {
+		sql  string
+		want int64
+	}{
+		{"select count(*) from s where kind in ('a', 'b')", 4},
+		{"select count(*) from s where kind = 'a'", 2},
+	} {
+		rows, err := executeQueryResults(ctx, sqlEng, q.sql)
+		require.NoError(t, err, q.sql)
+		require.Equal(t, []sql.Row{{q.want}}, rows, q.sql)
+	}
+	idRows, err := executeQueryResults(ctx, sqlEng, "select id from s where kind = 'a' order by id")
+	require.NoError(t, err)
+	require.Equal(t, []sql.Row{{int32(1)}, {int32(2)}}, idRows)
+
 	// Modifying an indexed column's type invalidates that index's cached statistic.
 	require.NoError(t, runQueries(ctx, sqlEng,
 		"analyze table s",
 		"delete from s",
-		"alter table s modify column kind int not null",
+		"alter table s modify column job int not null",
 	))
 	db, err := dsess.DSessFromSess(ctx.Session).Provider().Database(ctx, "mydb")
 	require.NoError(t, err)
@@ -1292,5 +1312,22 @@ func TestStaleIndexStatsSkippedAfterAlter(t *testing.T) {
 	require.NoError(t, err)
 	for _, st := range tableStats {
 		require.NotEqual(t, "ix", strings.ToLower(st.Qualifier().Index()))
+	}
+
+	// Making a uniquely indexed NOT NULL column nullable invalidates its strict-key cached statistic.
+	require.NoError(t, runQueries(ctx, sqlEng,
+		"create table u (a int not null, id int primary key, unique key k (a))",
+		"insert into u values (1, 1), (2, 2)",
+		"analyze table u",
+		"alter table u modify column a int null",
+		"insert into u values (null, 3), (null, 4)",
+	))
+	uTbl, found, err := db.GetTableInsensitive(ctx, "u")
+	require.NoError(t, err)
+	require.True(t, found)
+	uStats, err := sc.GetTableStats(ctx, "", "mydb", uTbl)
+	require.NoError(t, err)
+	for _, st := range uStats {
+		require.NotEqual(t, "k", strings.ToLower(st.Qualifier().Index()))
 	}
 }
