@@ -383,10 +383,11 @@ func rekeyPlan(src, target schema.Schema) (schema.RekeyPlan, bool, error) {
 // diff against it.
 func rekeyMap(ctx context.Context, name doltdb.TableName, ns tree.NodeStore, rrk *durable.RowRekeyer, srcMap prolly.Map, targetSch schema.Schema) (prolly.Map, error) {
 	targetKD, targetVD := targetSch.GetMapDescriptors(ns)
-	mutMap, err := prolly.NewEmptyMutableMap(ctx, ns, targetKD, targetVD)
+	m, err := prolly.NewMapFromTuples(ctx, ns, targetKD, targetVD)
 	if err != nil {
 		return prolly.Map{}, err
 	}
+	mutMap := m.Mutate()
 	iter, err := srcMap.IterAll(ctx)
 	if err != nil {
 		return prolly.Map{}, err

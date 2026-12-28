@@ -3393,6 +3393,78 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 		},
 	},
 	{
+		Name: "edit that only changes case is a change alongside a schema or pk set change",
+		SetUpScript: []string{
+			"CREATE TABLE t (id INT PRIMARY KEY, k INT NOT NULL, name VARCHAR(20) COLLATE utf8mb4_0900_ai_ci);",
+			"INSERT INTO t VALUES (1, 5, 'alice'), (2, 6, 'bob');",
+			"CREATE TABLE t2 LIKE t;",
+			"INSERT INTO t2 SELECT * FROM t;",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"DELETE FROM t WHERE id = 1;",
+			"INSERT INTO t VALUES (1, 5, 'ALICE');",
+			"ALTER TABLE t ADD COLUMN c INT;",
+			"DELETE FROM t2 WHERE id = 1;",
+			"INSERT INTO t2 VALUES (1, 5, 'ALICE');",
+			"ALTER TABLE t2 DROP PRIMARY KEY, ADD PRIMARY KEY (k, id);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT table_name, rows_unmodified, rows_modified FROM dolt_diff_stat('HEAD', 'WORKING') ORDER BY table_name;",
+				Expected: []sql.Row{{"t", 1, 1}, {"t2", 1, 1}},
+			},
+			{
+				Query:    "SELECT from_name, to_name FROM dolt_diff('HEAD', 'WORKING', 't');",
+				Expected: []sql.Row{{"alice", "ALICE"}},
+			},
+		},
+	},
+	{
+		Name: "pk set change with a renamed column compares the column by its tag",
+		SetUpScript: []string{
+			"CREATE TABLE t (a INT PRIMARY KEY, b INT NOT NULL, v INT);",
+			"INSERT INTO t VALUES (1, 9, 10), (2, 8, 20);",
+			"CALL DOLT_COMMIT('-Am', 'base');",
+			"ALTER TABLE t RENAME COLUMN v TO w;",
+			"ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (b, a);",
+			"UPDATE t SET w = 11 WHERE a = 1;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT rows_unmodified, rows_added, rows_deleted, rows_modified, cells_modified FROM dolt_diff_stat('HEAD', 'WORKING', 't');",
+				Expected: []sql.Row{{1, 0, 0, 1, 1}},
+			},
+		},
+	},
+	{
+		// 20,000 rows are enough to be compared in several key ranges.
+		Name: "pk set change on a large table counts edits, NULL keys and duplicate keys",
+		SetUpScript: []string{
+			"CREATE TABLE d (i INT PRIMARY KEY);",
+			"INSERT INTO d VALUES (0), (1), (2), (3), (4), (5), (6), (7), (8), (9);",
+			"CREATE TABLE t (a INT PRIMARY KEY, b INT, v INT);",
+			"INSERT INTO t SELECT x.n, 30000 - x.n, x.n FROM (SELECT d1.i + 10*d2.i + 100*d3.i + 1000*d4.i + 10000*d5.i AS n FROM d d1, d d2, d d3, d d4, d d5 WHERE d5.i < 2) x;",
+			"UPDATE t SET b = NULL WHERE a = 5;",
+			"UPDATE t SET b = 20000 WHERE a = 9999;", // duplicates a = 10000
+			"CALL DOLT_COMMIT('-Am', 'key (a)');",
+			"UPDATE t SET b = 1 WHERE a = 5;",
+			"UPDATE t SET b = 2 WHERE a = 9999;",
+			"UPDATE t SET v = v + 1 WHERE a IN (0, 7000, 13000, 19999);",
+			"DELETE FROM t WHERE a IN (100, 15000);",
+			"INSERT INTO t VALUES (50000, 50000, 0);",
+			"ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (b);",
+			"CALL DOLT_COMMIT('-am', 'key (b)');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			// a = 5, 9999 and 10000 cannot be paired, so each is removed and added.
+			pkChangeWarnAssertion("SELECT rows_unmodified, rows_added, rows_deleted, rows_modified, old_row_count, new_row_count FROM dolt_diff_stat('HEAD~1', 'HEAD', 't');", warnKeyConflict, []sql.Row{{19991, 4, 5, 4, 20000, 19999}}),
+			{
+				// Rows pair by the to side's key (a), which every row has.
+				Query:    "SELECT rows_unmodified, rows_added, rows_deleted, rows_modified, old_row_count, new_row_count FROM dolt_diff_stat('HEAD', 'HEAD~1', 't');",
+				Expected: []sql.Row{{19992, 2, 1, 6, 19999, 20000}},
+			},
+		},
+	},
+	{
 		Name: "keyed and keyless transitions count every row as deleted and added and preserve duplicate multiplicity",
 		SetUpScript: []string{
 			"CREATE TABLE t (pk int primary key, v int);",

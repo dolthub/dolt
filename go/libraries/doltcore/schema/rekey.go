@@ -46,9 +46,8 @@ type RekeyOptions struct {
 // Fields are unexported so only NewRekeyPlan can construct a valid plan. The
 // zero value is invalid.
 type RekeyPlan struct {
-	src     Schema
-	target  Schema
-	ordered bool
+	src    Schema
+	target Schema
 }
 
 // Source returns the source schema that the plan rekeys from.
@@ -56,9 +55,6 @@ func (p RekeyPlan) Source() Schema { return p.src }
 
 // Target returns the rekeyed schema with the target primary key.
 func (p RekeyPlan) Target() Schema { return p.target }
-
-// Ordered reports whether the source primary key is a prefix of the target primary key, preserving sort order.
-func (p RekeyPlan) Ordered() bool { return p.ordered }
 
 // NewRekeyPlan returns a validated [RekeyPlan] rekeying |src| to the primary
 // key of |target| under |opts|, or false if |src| cannot be rekeyed.
@@ -85,7 +81,7 @@ func NewRekeyPlan(src, target Schema, opts RekeyOptions) (RekeyPlan, bool, error
 	targetPKColl := target.GetPKCols()
 	targetPKOrdinals := make([]int, targetPKColl.Size())
 	for i, tc := range targetPKColl.cols {
-		srcIdx, ok := opts.sourceColumnIndex(srcCols, targetCols, tc)
+		srcIdx, ok := opts.MatchColumn(srcCols, targetCols, tc)
 		if !ok {
 			return RekeyPlan{}, false, nil
 		}
@@ -97,11 +93,9 @@ func NewRekeyPlan(src, target Schema, opts RekeyOptions) (RekeyPlan, bool, error
 	}
 
 	cols := srcCols.GetColumns()
-	srcPK := src.GetPkOrdinals()
-	for _, idx := range srcPK {
+	for _, idx := range src.GetPkOrdinals() {
 		cols[idx].IsPartOfPK = false
 	}
-	ordered := len(targetPKOrdinals) >= len(srcPK) && slices.Equal(targetPKOrdinals[:len(srcPK)], srcPK)
 	for i, srcIdx := range targetPKOrdinals {
 		col := &cols[srcIdx]
 		if col.IsNullable() {
@@ -126,7 +120,7 @@ func NewRekeyPlan(src, target Schema, opts RekeyOptions) (RekeyPlan, bool, error
 		// trailing PK tags to the new primary key.
 		rekeyed.Indexes().AddIndex(src.Indexes().AllIndexes()...)
 	}
-	return RekeyPlan{src: src, target: rekeyed, ordered: ordered}, true, nil
+	return RekeyPlan{src: src, target: rekeyed}, true, nil
 }
 
 // PlanCommonPrimaryKey chooses the minimal pair of [RekeyPlan] values that put
@@ -164,7 +158,7 @@ func primaryKeySubsetSchema(fromSch, toSch Schema, opts RekeyOptions) (Schema, e
 	fromCols, toCols := fromSch.GetAllCols(), toSch.GetAllCols()
 	var ordinals []int
 	for _, tc := range toSch.GetPKCols().GetColumns() {
-		idx, ok := opts.sourceColumnIndex(fromCols, toCols, tc)
+		idx, ok := opts.MatchColumn(fromCols, toCols, tc)
 		if !ok {
 			continue
 		}
@@ -175,7 +169,7 @@ func primaryKeySubsetSchema(fromSch, toSch Schema, opts RekeyOptions) (Schema, e
 	}
 	if len(ordinals) == 0 {
 		for _, sc := range fromSch.GetPKCols().GetColumns() {
-			idx, ok := opts.sourceColumnIndex(toCols, fromCols, sc)
+			idx, ok := opts.MatchColumn(toCols, fromCols, sc)
 			if !ok {
 				continue
 			}
@@ -229,8 +223,9 @@ func isBinaryCoercible(src, target Column) bool {
 	return compat.Compatible && !compat.RewriteRows && !compat.InvalidateSecondaryIndexes
 }
 
-// sourceColumnIndex resolves |targetCol|'s ordinal in |src| per [RekeyOptions].
-func (opts RekeyOptions) sourceColumnIndex(src, target *ColCollection, targetCol Column) (int, bool) {
+// MatchColumn returns the ordinal in |src| of the column that |targetCol| of
+// |target| corresponds to.
+func (opts RekeyOptions) MatchColumn(src, target *ColCollection, targetCol Column) (int, bool) {
 	if idx, ok := src.TagToIdx[targetCol.Tag]; ok {
 		return idx, true
 	}

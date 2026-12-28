@@ -66,24 +66,11 @@ func StatForTableDelta(ctx context.Context, ch chan DiffStatProgress, td TableDe
 		return err
 	}
 
-	if fromRows != nil && toRows != nil {
-		rekeyed, err := RekeyPrimaryIndexes(ctx, fromRows, toRows, fromSch, toSch)
-		if err != nil {
+	if fromRows != nil && toRows != nil && schema.ComparePrimaryKeys(fromSch, toSch) == schema.PrimaryKeysDiffer {
+		if err = statPrimaryKeyChange(ctx, ch, fromRows, toRows, fromSch, toSch); err != nil {
 			return fmt.Errorf("failed to compute diff stat for table %s: %w", td.CurName(), err)
 		}
-		defer rekeyed.Close()
-		if rekeyed.Unmatched != 0 {
-			if err := sendProgress(ctx, ch, DiffStatProgress{Unmatched: rekeyed.Unmatched}); err != nil {
-				return err
-			}
-		}
-		if err := statUnmatched(ctx, ch, rekeyed.FromUnmatched, fromSch, true); err != nil {
-			return err
-		}
-		if err := statUnmatched(ctx, ch, rekeyed.ToUnmatched, toSch, false); err != nil {
-			return err
-		}
-		fromRows, toRows, fromSch, toSch = rekeyed.From, rekeyed.To, rekeyed.FromSch, rekeyed.ToSch
+		return nil
 	}
 
 	if fromRows == nil {
