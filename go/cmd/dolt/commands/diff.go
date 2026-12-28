@@ -126,7 +126,8 @@ func (d *diffDatasets) hasWorkingSet() bool {
 type diffArgs struct {
 	*diffDisplaySettings
 	*diffDatasets
-	tableSet       *set.StrSet
+	tableSet *set.StrSet
+	// explicitTables is true when the user named the tables in |tableSet|.
 	explicitTables bool
 }
 

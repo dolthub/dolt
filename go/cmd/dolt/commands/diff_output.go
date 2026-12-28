@@ -190,6 +190,7 @@ func (t tabularDiffWriter) printKeylessStat(s diffStatistics) {
 	insertions := pluralize("Row Added", "Rows Added", s.RowsAdded)
 	deletions := pluralize("Row Deleted", "Rows Deleted", s.RowsDeleted)
 
+	// Rows without a primary key cannot be matched, so these stats are unknown.
 	cli.Println("NULL Rows Unmodified")
 	cli.Printf("%s\n", insertions)
 	cli.Printf("%s\n", deletions)
@@ -584,7 +585,6 @@ func (j *jsonDiffWriter) WriteTableDiffStats(ctx context.Context, diffStats []di
 	j.wr.Write([]byte(fmt.Sprintf(`"rows_added":%d,`, s.RowsAdded)))
 	j.wr.Write([]byte(fmt.Sprintf(`"rows_deleted":%d,`, s.RowsDeleted)))
 	if s.Keyless {
-		// Match the NULLs dolt_diff_stat returns, since rows without a key cannot be paired.
 		j.wr.Write([]byte(`"rows_modified":null,"rows_unmodified":null,"cells_added":null,"cells_deleted":null,"cells_modified":null`))
 	} else {
 		j.wr.Write([]byte(fmt.Sprintf(`"rows_modified":%d,`, s.RowsModified)))
