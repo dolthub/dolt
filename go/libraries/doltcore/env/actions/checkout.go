@@ -435,7 +435,7 @@ func putMovedForeignKeys(ctx context.Context, source, target doltdb.RootValue, f
 			continue // the root doesn't have the referenced table, e.g. because it is nonlocal
 		}
 		moved.RemoveKeyByName(fk.Name, fk.TableName)
-		if newParent != nil && canStillReference(fk, oldParent, newParent) {
+		if canStillReference(fk, oldParent, newParent) {
 			// The referenced columns may have other names in |target|. Without these, names are looked up by tag.
 			fk.UnresolvedFKDetails = doltdb.UnresolvedFKDetails{}
 			if err = moved.AddKeys(fk); err != nil {
@@ -449,7 +449,7 @@ func putMovedForeignKeys(ctx context.Context, source, target doltdb.RootValue, f
 // canStillReference returns whether the columns that |fk| references in |oldParent| have the same types in |newParent|,
 // and are still the leading columns of the index that |fk| uses.
 func canStillReference(fk doltdb.ForeignKey, oldParent, newParent schema.Schema) bool {
-	if fk.ValidateReferencedTableSchema(newParent) != nil {
+	if newParent == nil || fk.ValidateReferencedTableSchema(newParent) != nil {
 		return false
 	}
 	// An empty index name means the primary key.

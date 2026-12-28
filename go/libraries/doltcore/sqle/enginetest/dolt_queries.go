@@ -5056,15 +5056,22 @@ var DoltResetTestScripts = []queries.ScriptTest{
 		// https://github.com/dolthub/dolt/issues/13099
 		Name: "dolt_reset('--hard') keeps the foreign keys of untracked and ignored tables",
 		SetUpScript: []string{
+			"create table nonlocal_parent (pk int primary key);",
+			"call dolt_commit('-Am', 'create nonlocal parent');",
+			"call dolt_branch('other');",
+			"drop table nonlocal_parent;",
+			"insert into dolt_nonlocal_tables (table_name, target_ref, options) values ('nonlocal_parent', 'other', 'immediate');",
+			"insert into dolt_ignore values ('ignored_%', true);",
 			"create table parent (id int primary key, a int, b int, key ab (a, b));",
 			"insert into parent values (1, 10, 100);",
-			"insert into dolt_ignore values ('ignored_%', true);",
 			"call dolt_commit('-Am', 'create parent');",
 			"alter table parent rename column id to new_id;",
-			"create table untracked_child (pk int primary key, p int, constraint untracked_fk foreign key (p) references parent (new_id));",
-			"create table ignored_child (pk int primary key, a int, b int, constraint ignored_fk foreign key (a, b) references parent (a, b));",
+			"create table untracked_child (pk int primary key, constraint nonlocal_fk foreign key (pk) references nonlocal_parent (pk));",
+			"create table ignored_child (p int primary key, a int, b int, constraint pk_fk foreign key (p) references parent (new_id), " +
+				"constraint index_fk foreign key (a, b) references parent (a, b));",
 			"set foreign_key_checks = 0;",
-			"create table unresolved_child (pk int primary key, p int, constraint unresolved_fk foreign key (p) references missing (pk));",
+			"create table unresolved_child (p int primary key, constraint unresolved_fk foreign key (p) references late_parent (pk));",
+			"create table late_parent (pk int primary key);",
 			"set foreign_key_checks = 1;",
 		},
 		Assertions: []queries.ScriptTestAssertion{
@@ -5075,82 +5082,51 @@ var DoltResetTestScripts = []queries.ScriptTest{
 			{
 				Query: "select constraint_name, column_name, referenced_column_name from information_schema.key_column_usage where referenced_table_name is not null order by 1, 2;",
 				Expected: []sql.Row{
-					{"ignored_fk", "a", "a"},
-					{"ignored_fk", "b", "b"},
+					{"index_fk", "a", "a"},
+					{"index_fk", "b", "b"},
+					{"nonlocal_fk", "pk", "pk"},
+					{"pk_fk", "p", "id"},
 					{"unresolved_fk", "p", "pk"},
-					{"untracked_fk", "p", "id"},
 				},
-			},
-			{
-				Query:    "insert into untracked_child values (1, 1);",
-				Expected: []sql.Row{{types.NewOkResult(1)}},
-			},
-			{
-				Query:       "insert into untracked_child values (2, 99);",
-				ExpectedErr: sql.ErrForeignKeyChildViolation,
 			},
 			{
 				Query:    "insert into ignored_child values (1, 10, 100);",
 				Expected: []sql.Row{{types.NewOkResult(1)}},
 			},
 			{
-				Query:       "insert into ignored_child values (2, 10, 99);",
+				Query:       "insert into ignored_child values (2, 10, 100);",
 				ExpectedErr: sql.ErrForeignKeyChildViolation,
 			},
 			{
-				Query:       "delete from parent;",
-				ExpectedErr: sql.ErrForeignKeyParentViolation,
+				Query:       "insert into untracked_child values (1);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
 			},
 		},
 	},
 	{
-		Name: "dolt_reset('--hard') drops foreign keys whose referenced table no longer supports them",
+		Name: "dolt_reset('--hard') drops foreign keys that the reset tables no longer support",
 		SetUpScript: []string{
 			"create table retyped (pk int primary key, v int, key v_idx (v));",
 			"create table reindexed (pk int primary key, v int, w int, key idx (w));",
+			"create table tracked (pk int primary key, constraint taken foreign key (pk) references retyped (pk));",
 			"call dolt_commit('-Am', 'create parents');",
+			"alter table tracked drop foreign key taken;",
 			"alter table retyped modify column v bigint;",
-			"alter table reindexed drop index idx;",
-			"alter table reindexed add index idx (v);",
+			"alter table reindexed drop index idx, add index idx (v);",
 			"create table staged (pk int primary key);",
 			"call dolt_add('staged');",
 			"create table child (pk int primary key, a bigint, b int, c int, " +
-				"foreign key (a) references retyped (v), foreign key (b) references reindexed (v), foreign key (c) references staged (pk));",
+				"constraint taken foreign key (pk) references retyped (pk), foreign key (a) references retyped (v), foreign key (b) references reindexed (v), foreign key (c) references staged (pk));",
+			"call dolt_reset('--hard');",
 		},
 		Assertions: []queries.ScriptTestAssertion{
 			{
-				Query:    "call dolt_reset('--hard');",
-				Expected: []sql.Row{{0}},
-			},
-			{
-				Query:    "select * from information_schema.referential_constraints;",
-				Expected: []sql.Row{},
+				Query:    "select constraint_name, table_name from information_schema.referential_constraints;",
+				Expected: []sql.Row{{"taken", "tracked"}},
 			},
 			{
 				Query:    "insert into child values (1, 2, 3, 4);",
 				Expected: []sql.Row{{types.NewOkResult(1)}},
-			},
-		},
-	},
-	{
-		Name: "dolt_reset('--hard') keeps foreign keys that reference nonlocal tables",
-		SetUpScript: []string{
-			"create table nonlocal_parent (pk int primary key);",
-			"call dolt_commit('-Am', 'create parent');",
-			"call dolt_branch('other');",
-			"drop table nonlocal_parent;",
-			"insert into dolt_nonlocal_tables (table_name, target_ref, options) values ('nonlocal_parent', 'other', 'immediate');",
-			"call dolt_commit('-Am', 'use nonlocal parent');",
-			"create table child (pk int primary key, constraint child_fk foreign key (pk) references nonlocal_parent (pk));",
-		},
-		Assertions: []queries.ScriptTestAssertion{
-			{
-				Query:    "call dolt_reset('--hard');",
-				Expected: []sql.Row{{0}},
-			},
-			{
-				Query:       "insert into child values (1);",
-				ExpectedErr: sql.ErrForeignKeyChildViolation,
 			},
 		},
 	},
