@@ -577,9 +577,12 @@ func (j *jsonDiffWriter) WriteTableDiffStats(ctx context.Context, diffStats []di
 
 	s := diffStats[0]
 	j.wr.Write([]byte(fmt.Sprintf(`"rows_added":%d,`, s.RowsAdded)))
-	j.wr.Write([]byte(fmt.Sprintf(`"rows_deleted":%d`, s.RowsDeleted)))
-	if !s.Keyless {
-		j.wr.Write([]byte(fmt.Sprintf(`,"rows_modified":%d,`, s.RowsModified)))
+	j.wr.Write([]byte(fmt.Sprintf(`"rows_deleted":%d,`, s.RowsDeleted)))
+	if s.Keyless {
+		// Match the NULLs dolt_diff_stat returns, since rows without a key cannot be paired.
+		j.wr.Write([]byte(`"rows_modified":null,"rows_unmodified":null,"cells_added":null,"cells_deleted":null,"cells_modified":null`))
+	} else {
+		j.wr.Write([]byte(fmt.Sprintf(`"rows_modified":%d,`, s.RowsModified)))
 		j.wr.Write([]byte(fmt.Sprintf(`"rows_unmodified":%d,`, s.RowsUnmodified)))
 		j.wr.Write([]byte(fmt.Sprintf(`"cells_added":%d,`, s.CellsAdded)))
 		j.wr.Write([]byte(fmt.Sprintf(`"cells_deleted":%d,`, s.CellsDeleted)))

@@ -756,8 +756,7 @@ SQL
     dolt diff --stat --result-format=json HEAD~1 HEAD > out.json 2> err.txt
     run cat out.json
     [ "$status" -eq 0 ]
-    [[ "$output" =~ '"stats":{"rows_added":2,"rows_deleted":2}' ]] || false
-    ! [[ "$output" =~ "rows_unmodified" ]] || false
+    [[ "$output" =~ '"stats":{"rows_added":2,"rows_deleted":2,"rows_modified":null,"rows_unmodified":null,"cells_added":null,"cells_deleted":null,"cells_modified":null}' ]] || false
     ! [[ "$output" =~ "Warning (Code 1105):" ]] || false
 
     [ "$(cat err.txt)" = "Warning (Code 1105): primary key of table t changed between commits HEAD~1 and HEAD: no common key column exists, so all rows are reported as removed and added" ]
