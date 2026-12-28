@@ -764,7 +764,7 @@ SQL
 
     dolt diff --summary HEAD~1 HEAD > out.txt 2> err.txt
     run cat out.txt
-    [[ "$output" =~ "| t          | modified  | true        | true          |" ]] || false
+    [[ "$output" =~ "| t          | modified  | 1           | 1             |" ]] || false
     [ ! -s err.txt ]
 }
 
