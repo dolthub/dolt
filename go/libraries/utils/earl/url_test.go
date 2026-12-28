@@ -252,6 +252,22 @@ func TestParse(t *testing.T) {
 			false,
 		},
 		{
+			"file:///C:/My%20Files/datasets",
+			url.URL{
+				Scheme: "file",
+				Path:   "C:/My%20Files/datasets",
+			},
+			false,
+		},
+		{
+			"git+file:///C:/My%20Files/r.git",
+			url.URL{
+				Scheme: "git+file",
+				Path:   "C:/My Files/r.git",
+			},
+			false,
+		},
+		{
 			"file://localhost/C$/Users/name/datasets",
 			url.URL{
 				Scheme: "file",
