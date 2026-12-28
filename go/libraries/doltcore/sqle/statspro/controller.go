@@ -23,6 +23,7 @@ import (
 	"maps"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -295,14 +296,62 @@ func (sc *StatsController) descError(d string, err error) {
 
 func (sc *StatsController) GetTableStats(ctx *sql.Context, sch, db string, table sql.Table) ([]sql.Statistic, error) {
 	st, err := sc.tableStats(ctx, sch, db, table.Name())
-	if err != nil {
+	if err != nil || len(st) == 0 {
 		return nil, err
 	}
-	var ret []sql.Statistic
+	var indexes map[string]sql.Index
+	if t, ok := table.(sql.IndexAddressableTable); ok {
+		idxs, err := t.GetIndexes(ctx)
+		if err != nil {
+			return nil, err
+		}
+		indexes = make(map[string]sql.Index, len(idxs))
+		for _, idx := range idxs {
+			indexes[strings.ToLower(idx.ID())] = idx
+		}
+	}
+	tableSch := table.Schema(ctx)
+	ret := make([]sql.Statistic, 0, len(st))
 	for _, s := range st {
+		name := s.Qualifier().Index()
+		if indexes != nil && name != "" {
+			idx, ok := indexes[strings.ToLower(name)]
+			if !ok || !isCurrent(ctx, s, table.Name(), tableSch, idx) {
+				continue
+			}
+		}
 		ret = append(ret, s)
 	}
 	return ret, nil
+}
+
+// isCurrent returns whether |s| still matches |idx|'s columns, types, and strict-key nullability.
+// An ALTER TABLE can change any of these before statistics are refreshed.
+func isCurrent(ctx *sql.Context, s *stats.Statistic, tableName string, sch sql.Schema, idx sql.Index) bool {
+	cets := idx.ColumnExpressionTypes(ctx)
+	if !slices.EqualFunc(cets, s.Cols, func(e sql.ColumnExpressionType, col string) bool {
+		return strings.EqualFold(e.Expression, tableName+"."+col)
+	}) {
+		return false
+	}
+	if len(s.Typs) > 0 && !slices.EqualFunc(cets, s.Typs, func(e sql.ColumnExpressionType, typ sql.Type) bool {
+		return e.Type != nil && typ != nil && e.Type.Equals(typ)
+	}) {
+		return false
+	}
+	if s.Fds != nil {
+		if _, strict := s.Fds.StrictKey(); strict {
+			if !idx.IsUnique() {
+				return false
+			}
+			for _, col := range s.Cols {
+				if i := sch.IndexOfColName(col); i < 0 || sch[i].Nullable {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 // AnalyzeTable implements sql.StatsProvider. |dbName| is the session's current database, not necessarily the database
@@ -368,7 +417,7 @@ func (sc *StatsController) GetStats(ctx *sql.Context, qual sql.StatQualifier, co
 		return nil, false
 	}
 	for _, s := range st {
-		if strings.EqualFold(s.Qualifier().Index(), qual.Index()) {
+		if strings.EqualFold(s.Qualifier().Index(), qual.Index()) && (len(cols) == 0 || slices.EqualFunc(s.Cols, cols, strings.EqualFold)) {
 			return s, true
 		}
 	}
