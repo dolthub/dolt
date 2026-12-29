@@ -60,3 +60,25 @@ func IsPathNotFound(err error) bool {
 	var e *PathNotFoundError
 	return errors.As(err, &e)
 }
+
+// PushLeaseError indicates that a push with --force-with-lease was rejected because
+// the remote ref changed concurrently (stale lease or server-side CAS mismatch).
+type PushLeaseError struct {
+	Remote string
+	Ref    string
+	Cause  error
+}
+
+func (e *PushLeaseError) Error() string {
+	if e.Cause != nil {
+		return e.Cause.Error()
+	}
+	return fmt.Sprintf("git push lease rejected: %s %s", e.Remote, e.Ref)
+}
+
+func (e *PushLeaseError) Unwrap() error { return e.Cause }
+
+func IsPushLeaseError(err error) bool {
+	var e *PushLeaseError
+	return errors.As(err, &e)
+}

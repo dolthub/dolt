@@ -1017,6 +1017,9 @@ func TestGitAPIImpl_PushRefWithLease_SucceedsThenRejectsStaleLease(t *testing.T)
 	if err == nil {
 		t.Fatalf("expected stale lease push to fail")
 	}
+	if !IsPushLeaseError(err) {
+		t.Fatalf("expected PushLeaseError on stale lease, got %T: %v", err, err)
+	}
 	got, err = remoteAPI.ResolveRefCommit(ctx, remoteDataRef)
 	if err != nil {
 		t.Fatal(err)
@@ -1068,6 +1071,156 @@ func TestGitAPIImpl_PushRefWithLease_CreatesWhenMissing(t *testing.T) {
 	}
 	if got != l1 {
 		t.Fatalf("remote ref mismatch after bootstrap push: got %q, want %q", got, l1)
+	}
+
+	// Pushing a new commit with empty expected OID now that the remote ref exists should fail with PushLeaseError.
+	l2, err := localAPI.CommitTree(ctx, treeOID, nil, "l2", testAuthor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := localAPI.UpdateRef(ctx, srcRef, l2, "advance local src"); err != nil {
+		t.Fatal(err)
+	}
+	err = localAPI.PushRefWithLease(ctx, "origin", srcRef, srcRef, "")
+	if err == nil {
+		t.Fatalf("expected create-if-missing push to fail once ref exists")
+	}
+	if !IsPushLeaseError(err) {
+		t.Fatalf("expected PushLeaseError when remote ref already exists, got %T: %v", err, err)
+	}
+}
+
+func TestGitAPIImpl_PushRefWithLease_NonLeaseErrorIsNotPushLeaseError(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	_, localRunner, localAPI := newTestRepo(t, ctx)
+
+	missingRemote := filepath.Join(t.TempDir(), "missing.git")
+	_, err := localRunner.Run(ctx, RunOptions{}, "remote", "add", "origin", missingRemote)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	indexFile := tempIndexFile(t)
+	if err := localAPI.ReadTreeEmpty(ctx, indexFile); err != nil {
+		t.Fatal(err)
+	}
+	treeOID, err := localAPI.WriteTree(ctx, indexFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l1, err := localAPI.CommitTree(ctx, treeOID, nil, "l1", testAuthor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcRef := "refs/dolt/data"
+	if err := localAPI.UpdateRef(ctx, srcRef, l1, "set local src"); err != nil {
+		t.Fatal(err)
+	}
+
+	err = localAPI.PushRefWithLease(ctx, "origin", srcRef, srcRef, "")
+	if err == nil {
+		t.Fatalf("expected push to missing remote to fail")
+	}
+	if IsPushLeaseError(err) {
+		t.Fatalf("expected non-lease push failure not to be PushLeaseError, got %T: %v", err, err)
+	}
+}
+
+func TestIsPushLeaseRejectionErr(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "client stale info",
+			err: &CmdError{
+				ExitCode: 1,
+				Output:   []byte("To /tmp/remote.git\n!\trefs/dolt/data:refs/dolt/data\t[rejected] (stale info)\nDone\nerror: failed to push some refs\n"),
+			},
+			want: true,
+		},
+		{
+			name: "server incorrect old value",
+			err: &CmdError{
+				ExitCode: 1,
+				Output:   []byte("remote: error: cannot lock ref 'refs/dolt/data': is at aaa but expected bbb\nTo /tmp/remote.git\n!\trefs/dolt/data:refs/dolt/data\t[remote rejected] (incorrect old value provided)\nDone\n"),
+			},
+			want: true,
+		},
+		{
+			name: "server failed to lock",
+			err: &CmdError{
+				ExitCode: 1,
+				Output:   []byte("To /tmp/remote.git\n!\trefs/dolt/data:refs/dolt/data\t[remote rejected] (failed to lock)\nDone\n"),
+			},
+			want: true,
+		},
+		{
+			name: "fetch first and CRLF",
+			err: &CmdError{
+				ExitCode: 1,
+				Output:   []byte("To /tmp/remote.git\r\n!\trefs/dolt/data:refs/dolt/data\t[rejected] (fetch first)\r\nDone\r\n"),
+			},
+			want: true,
+		},
+		{
+			name: "non-fast-forward",
+			err: &CmdError{
+				ExitCode: 1,
+				Output:   []byte("To /tmp/remote.git\n!\trefs/dolt/data:refs/dolt/data\t[rejected] (non-fast-forward)\nDone\n"),
+			},
+			want: true,
+		},
+		{
+			name: "reference already exists",
+			err: &CmdError{
+				ExitCode: 1,
+				Output:   []byte("To /tmp/remote.git\n!\trefs/dolt/data:refs/dolt/data\t[remote rejected] (reference already exists)\nDone\n"),
+			},
+			want: true,
+		},
+		{
+			name: "pre-receive hook declined even with misleading remote text",
+			err: &CmdError{
+				ExitCode: 1,
+				Output:   []byte("remote: stale info mentioned by hook\nTo /tmp/remote.git\n!\trefs/dolt/data:refs/dolt/data\t[remote rejected] (pre-receive hook declined)\nDone\n"),
+			},
+			want: false,
+		},
+		{
+			name: "large file rejection",
+			err: &CmdError{
+				ExitCode: 1,
+				Output:   []byte("To https://example.com/repo.git\n!\trefs/dolt/data:refs/dolt/data\t[remote rejected] (GH001: Large files detected)\nDone\n"),
+			},
+			want: false,
+		},
+		{
+			name: "transport disconnect",
+			err: &CmdError{
+				ExitCode: 128,
+				Output:   []byte("fatal: the remote end hung up unexpectedly\n"),
+			},
+			want: false,
+		},
+		{
+			name: "non-cmd error",
+			err:  errors.New("stale info"),
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isPushLeaseRejectionErr(tc.err); got != tc.want {
+				t.Fatalf("isPushLeaseRejectionErr() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

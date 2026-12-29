@@ -427,9 +427,11 @@ type hookPushGitAPI struct {
 	git.GitAPI
 	onFirstPush func(ctx context.Context)
 	did         atomic.Bool
+	pushCalls   atomic.Int32
 }
 
 func (h *hookPushGitAPI) PushRefWithLease(ctx context.Context, remote string, srcRef string, dstRef string, expectedDstOID git.OID) error {
+	h.pushCalls.Add(1)
 	if h.onFirstPush != nil && !h.did.Swap(true) {
 		h.onFirstPush(ctx)
 	}
@@ -468,7 +470,7 @@ func TestGitBlobstore_RemoteManaged_PutRetriesOnLeaseFailure(t *testing.T) {
 	var externalHead atomic.Value // git.OID
 
 	// Advance the remote right before the first push to force a lease failure and trigger a retry.
-	bs.api = &hookPushGitAPI{
+	hook := &hookPushGitAPI{
 		GitAPI: bs.api,
 		onFirstPush: func(ctx context.Context) {
 			oid, _ := writeKeyToRef(ctx, remoteAPI, DoltDataRef, "external", []byte("external\n"), testIdentity())
@@ -477,6 +479,7 @@ func TestGitBlobstore_RemoteManaged_PutRetriesOnLeaseFailure(t *testing.T) {
 			}
 		},
 	}
+	bs.api = hook
 
 	// Put is deferred (no push). The retry happens during CheckAndPut flush.
 	ver, err := PutBytes(ctx, bs, "k", []byte("after retry\n"))
@@ -485,6 +488,7 @@ func TestGitBlobstore_RemoteManaged_PutRetriesOnLeaseFailure(t *testing.T) {
 
 	_, err = bs.CheckAndPutManifest(ctx, "", []byte("xxx\n"))
 	require.NoError(t, err)
+	require.Equal(t, int32(2), hook.pushCalls.Load(), "stale lease failure should be retried once")
 
 	remoteHead, err := remoteAPI.ResolveRefCommit(ctx, DoltDataRef)
 	require.NoError(t, err)
@@ -506,6 +510,54 @@ func TestGitBlobstore_RemoteManaged_PutRetriesOnLeaseFailure(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, rc.Close())
 	require.Equal(t, []byte("after retry\n"), got)
+}
+
+func TestGitBlobstore_RemoteManaged_DoesNotRetryNonLeasePushFailure(t *testing.T) {
+	requireGitOnPath(t)
+
+	ctx := context.Background()
+
+	remoteRepo, err := gitrepo.InitBare(ctx, t.TempDir()+"/remote.git")
+	require.NoError(t, err)
+
+	remoteRunner, err := git.NewRunner(remoteRepo.GitDir)
+	require.NoError(t, err)
+	remoteAPI := git.NewGitAPIImpl(remoteRunner)
+
+	_, err = writeKeyToRef(ctx, remoteAPI, DoltDataRef, "base", []byte("base\n"), testIdentity())
+	require.NoError(t, err)
+
+	localRepo, err := gitrepo.InitBare(ctx, t.TempDir()+"/local.git")
+	require.NoError(t, err)
+	localRunner, err := git.NewRunner(localRepo.GitDir)
+	require.NoError(t, err)
+	_, err = localRunner.Run(ctx, git.RunOptions{}, "remote", "add", "origin", remoteRepo.GitDir)
+	require.NoError(t, err)
+
+	bs, err := NewGitBlobstoreWithOptions(localRepo.GitDir, DoltDataRef, GitBlobstoreOptions{
+		RemoteName: "origin",
+		Identity:   testIdentity(),
+	})
+	require.NoError(t, err)
+
+	// Point origin at a nonexistent path right before the push so fetch succeeds
+	// and git push fails with a non-lease transport/repository error.
+	missingRemote := filepath.Join(t.TempDir(), "missing.git")
+	hook := &hookPushGitAPI{
+		GitAPI: bs.api,
+		onFirstPush: func(ctx context.Context) {
+			_, _ = localRunner.Run(ctx, git.RunOptions{}, "remote", "set-url", "origin", missingRemote)
+		},
+	}
+	bs.api = hook
+
+	_, err = PutBytes(ctx, bs, "k", []byte("payload\n"))
+	require.NoError(t, err)
+
+	_, err = bs.CheckAndPutManifest(ctx, "", []byte("manifest\n"))
+	require.Error(t, err)
+	require.False(t, git.IsPushLeaseError(err))
+	require.Equal(t, int32(1), hook.pushCalls.Load(), "non-lease push failure should not be retried")
 }
 
 func TestGitBlobstore_RemoteManaged_ManifestReadsDoNotBlockDuringPush(t *testing.T) {

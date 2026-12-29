@@ -132,6 +132,7 @@ type GitAPI interface {
 	// PushRefWithLease pushes |srcRef| to |dstRef| on |remote|, but only if the remote's |dstRef|
 	// equals |expectedDstOID| (force-with-lease). If |expectedDstOID| is empty, it enforces that
 	// the remote |dstRef| is missing (bootstrap / create-if-missing semantics).
+	// Returns *PushLeaseError if the push is rejected due to a lease/CAS conflict.
 	// Equivalent plumbing: GIT_DIR=... git push --force-with-lease=<dstRef>:<expectedDstOID> <remote> <srcRef>:<dstRef>
 	PushRefWithLease(ctx context.Context, remote string, srcRef string, dstRef string, expectedDstOID OID) error
 
