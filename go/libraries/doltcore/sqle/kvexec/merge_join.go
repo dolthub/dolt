@@ -31,6 +31,7 @@ func newMergeKvIter(
 	leftState, rightState mergeState,
 	joiner *prollyToSqlJoiner,
 	lrComparer, llComparer func(val.Tuple, val.Tuple, val.Tuple, val.Tuple) (int, error),
+	leftField, rightField mergeField,
 	joinFilters []sql.Expression,
 	isLeftJoin bool,
 	excludeNulls bool,
@@ -41,6 +42,8 @@ func newMergeKvIter(
 		joiner:       joiner,
 		lrCmp:        lrComparer,
 		llCmp:        llComparer,
+		leftField:    leftField,
+		rightField:   rightField,
 		leftNorm:     leftState.norm,
 		rightNorm:    rightState.norm,
 		joinFilters:  joinFilters,
@@ -70,6 +73,10 @@ type mergeJoinKvIter struct {
 
 	lrCmp func(val.Tuple, val.Tuple, val.Tuple, val.Tuple) (int, error)
 	llCmp func(val.Tuple, val.Tuple, val.Tuple, val.Tuple) (int, error)
+
+	// leftField and rightField locate the fields compared by |lrCmp|
+	leftField  mergeField
+	rightField mergeField
 
 	lookaheadBuf [][]byte
 	// TODO: we want to build KV-side static expression implementations
@@ -132,14 +139,9 @@ compare:
 	// if equal continue to match buffer stage
 	// if unequal increment one side
 	for {
-		cmp, cmpErr := l.lrCmp(l.leftKey, l.leftVal, l.rightKey, l.rightVal)
+		cmp, cmpErr := l.compareLeftRight()
 		if cmpErr != nil {
 			return nil, cmpErr
-		}
-		// merge_join assumes left and right iterators are sorted in ascending order, so need to flip comparison for
-		// iterators that are sorted in descending order.
-		if l.isReversed {
-			cmp = -cmp
 		}
 		switch cmp {
 		case -1:
@@ -305,6 +307,29 @@ match:
 	}
 }
 
+// compareLeftRight compares the current left and right rows. A negative result means that the left side should advance, a
+// positive result means that the right side should advance, and zero means that the rows match.
+func (l *mergeJoinKvIter) compareLeftRight() (int, error) {
+	// A NULL never matches, so always advance past it. The two indexes may order NULLs differently, so neither index's
+	// comparator can decide which side to advance.
+	if l.leftField.isNull(l.leftKey, l.leftVal) {
+		return -1, nil
+	}
+	if l.rightField.isNull(l.rightKey, l.rightVal) {
+		return 1, nil
+	}
+	cmp, err := l.lrCmp(l.leftKey, l.leftVal, l.rightKey, l.rightVal)
+	if err != nil {
+		return 0, err
+	}
+	// merge_join assumes left and right iterators are sorted in ascending order, so need to flip comparison for
+	// iterators that are sorted in descending order.
+	if l.isReversed {
+		cmp = -cmp
+	}
+	return cmp, nil
+}
+
 // buildResultRow combines a set of key/value tuples into an output row
 // and checks it against filter expressions. Return the row, a boolean
 // that indicates whether it passed filter checks, and an error.
@@ -435,12 +460,28 @@ func (l *mergeJoinKvIter) initialize(ctx *sql.Context) error {
 
 var defCmp = val.DefaultTupleComparator{}
 
+// mergeField is the location of a merge join's comparison column within an index's key or value tuple.
+type mergeField struct {
+	idx   int
+	inVal bool
+}
+
+// isNull returns whether the field is NULL in the given index entry.
+func (f mergeField) isNull(key, value val.Tuple) bool {
+	if f.inVal {
+		return value.FieldIsNull(f.idx)
+	}
+	return key.FieldIsNull(f.idx)
+}
+
+// mergeComparer returns functions that compare a left row to a right row, and a left row to another left row, along with
+// the locations of the compared fields. Returns false if the filter or its columns are not supported.
 func mergeComparer(
 	ctx context.Context,
 	filter sql.Expression,
 	lState, rState mergeState,
 	projections []uint64,
-) (lrCmp, llCmp func(leftKey, leftVal, rightKey, rightVal val.Tuple) (int, error), ok bool) {
+) (lrCmp, llCmp func(leftKey, leftVal, rightKey, rightVal val.Tuple) (int, error), leftField, rightField mergeField, ok bool) {
 	// first filter expression needs to be evaluated
 	// can accept a subset of types -- (cmp GF GF)
 	// need to map expression id to key or value position
@@ -452,10 +493,10 @@ func mergeComparer(
 			var err error
 			cmp, err = equality.ToComparer(sqlCtx)
 			if err != nil {
-				return nil, nil, false
+				return nil, nil, mergeField{}, mergeField{}, false
 			}
 		} else {
-			return nil, nil, false
+			return nil, nil, mergeField{}, mergeField{}, false
 		}
 	}
 
@@ -469,7 +510,7 @@ func mergeComparer(
 	}
 
 	if lIdx == rIdx {
-		return nil, nil, false
+		return nil, nil, mergeField{}, mergeField{}, false
 	}
 
 	// |projections| and idx are in terms of output projections,
@@ -511,7 +552,7 @@ func mergeComparer(
 				return lKeyDesc.Comparator().CompareValues(ctx, lKeyIdx, leftKey.GetField(lKeyIdx), rightVal.GetField(rValIdx), lTyp)
 			}
 		} else {
-			return nil, nil, false
+			return nil, nil, mergeField{}, mergeField{}, false
 		}
 	} else if lValOk {
 		lValDesc := lState.idxMap.ValDesc()
@@ -530,17 +571,26 @@ func mergeComparer(
 				return lValDesc.Comparator().CompareValues(ctx, lValIdx, leftVal.GetField(lValIdx), rightVal.GetField(rValIdx), lTyp)
 			}
 		} else {
-			return nil, nil, false
+			return nil, nil, mergeField{}, mergeField{}, false
 		}
 	} else {
-		return nil, nil, false
+		return nil, nil, mergeField{}, mergeField{}, false
 	}
 
 	if lTyp.Enc != rTyp.Enc {
-		return nil, nil, false
+		return nil, nil, mergeField{}, mergeField{}, false
 	}
 
-	return lrCmp, llCmp, true
+	leftField = mergeField{idx: lKeyIdx}
+	if !lKeyOk {
+		leftField = mergeField{idx: lValIdx, inVal: true}
+	}
+	rightField = mergeField{idx: rKeyIdx}
+	if !rKeyOk {
+		rightField = mergeField{idx: rValIdx, inVal: true}
+	}
+
+	return lrCmp, llCmp, leftField, rightField, true
 }
 
 // schemaIsCovering returns true if all projection tags are found in the

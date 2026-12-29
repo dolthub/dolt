@@ -112,11 +112,11 @@ func (b *Builder) Build(ctx *sql.Context, n sql.Node, r sql.Row) (sql.RowIter, e
 					// - usually key tuple, but for keyless tables it's val tuple.
 					// - use primary table projections as reference for comparison
 					//   filter indexes.
-					if lrCmp, llCmp, ok := mergeComparer(ctx, filters[0], leftState, rightState, projections); ok {
+					if lrCmp, llCmp, leftField, rightField, ok := mergeComparer(ctx, filters[0], leftState, rightState, projections); ok {
 						split := len(leftState.tags)
 						var rowJoiner *prollyToSqlJoiner
 						rowJoiner = newRowJoiner(ctx, []schema.Schema{leftState.priSch, rightState.priSch}, []int{split}, projections, []tree.NodeStore{leftState.idxMap.NodeStore(), rightState.idxMap.NodeStore()})
-						if iter, err := newMergeKvIter(leftState, rightState, rowJoiner, lrCmp, llCmp, filters, n.Op.IsLeftOuter(), n.Op.IsExcludeNulls()); err == nil {
+						if iter, err := newMergeKvIter(leftState, rightState, rowJoiner, lrCmp, llCmp, leftField, rightField, filters, n.Op.IsLeftOuter(), n.Op.IsExcludeNulls()); err == nil {
 							iter.isReversed = n.IsReversed
 							return iter, nil
 						}
