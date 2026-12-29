@@ -5050,7 +5050,9 @@ var MergeScripts = []queries.ScriptTest{
 		},
 	},
 	{
-		Name: "merging a foreign key while its parent has uncommitted rows does not block later merges",
+		// DoltgreSQL qualifies dolt_status.table_name with the schema name ("public.parent").
+		Dialect: "mysql",
+		Name:    "merging a foreign key while its parent has uncommitted rows does not block later merges",
 		SetUpScript: []string{
 			"create table parent (id int primary key);",
 			"create table child (pk int primary key, p int, key (p));",
