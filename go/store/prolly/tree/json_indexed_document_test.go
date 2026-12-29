@@ -753,3 +753,15 @@ func TestIndexedJsonDocument_MutateEscapedKey(t *testing.T) {
 		})
 	}
 }
+
+// MySQL 8.4 rejects an emoji in an unquoted member name with ER_INVALID_JSON_PATH (3143).
+func TestIndexedJsonDocument_LookupInvalidUnquotedName(t *testing.T) {
+	ctx := sql.NewEmptyContext()
+	const doc = `{"\ud83d\ude00": 1}`
+	const path = "$.\U0001F600"
+
+	_, err := types.MustJSON(doc).Lookup(ctx, path)
+	require.Error(t, err)
+	_, err = newIndexedJsonDocumentFromValue(t, ctx, NewTestNodeStore(), doc).Lookup(ctx, path)
+	require.Error(t, err)
+}
