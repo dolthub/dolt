@@ -20,8 +20,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"slices"
 	gosort "sort"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/sync/errgroup"
 
@@ -34,9 +36,6 @@ import (
 	"github.com/dolthub/dolt/go/store/util/tempfiles"
 	"github.com/dolthub/dolt/go/store/val"
 )
-
-// ErrPrimaryKeySetChanged aliases [schema.ErrPrimaryKeySetChanged].
-var ErrPrimaryKeySetChanged = schema.ErrPrimaryKeySetChanged
 
 // UnmatchedFlags reports why rows could not be matched on a primary key change.
 type UnmatchedFlags uint8
@@ -56,8 +55,6 @@ const (
 	minRowsPerRange = 4096
 	// maxSpillFiles is how many spill files one range keeps before merging them.
 	maxSpillFiles = 8
-	// cancelCheckInterval amortizes ctx.Err checks across row iterations.
-	cancelCheckInterval = 256
 )
 
 var diffRekeyOpts = schema.RekeyOptions{
@@ -108,7 +105,7 @@ func statPrimaryKeyChange(ctx context.Context, ch chan DiffStatProgress, from, t
 			return err
 		}
 	}
-	if nulls := (DiffStatProgress{Removes: fromSide.nulls, Adds: toSide.nulls}); nulls.Removes+nulls.Adds > 0 {
+	if nulls := (DiffStatProgress{Removes: fromSide.nulls.Load(), Adds: toSide.nulls.Load()}); nulls.Removes+nulls.Adds > 0 {
 		nulls.Unmatched = UnmatchedKeyConflict
 		if err = sendProgress(ctx, ch, nulls); err != nil {
 			return err
@@ -164,9 +161,9 @@ func statRange(ctx context.Context, from, to *keyedSide, cmp rowComparer, i int)
 	}
 	defer toRows.close()
 
-	for n := 0; ; n++ {
-		if n%cancelCheckInterval == 0 && ctx.Err() != nil {
-			return stat, ctx.Err()
+	for {
+		if err = ctx.Err(); err != nil {
+			return stat, err
 		}
 		var order int
 		switch {
@@ -232,14 +229,14 @@ type keyedSide struct {
 	project []fieldLoc
 
 	ranges []keyRange
-	nulls  uint64
+	// nulls counts the rows with a NULL in the common key.
+	nulls atomic.Uint64
 }
 
 // keyRange sorts the rows of one key range that are not stored in key order.
 type keyRange struct {
 	mu     sync.Mutex
 	sorter *sort.TupleSorter
-	cmpErr error
 }
 
 func newKeyedSide(idx durable.Index, sch schema.Schema, plan schema.RekeyPlan) (*keyedSide, error) {
@@ -290,21 +287,17 @@ func (s *keyedSide) splitKeys(ctx context.Context) ([]val.Tuple, error) {
 		if err != nil {
 			return nil, err
 		}
-		key := s.commonKey(fields, k, v)
-		if key != nil {
+		if key := s.commonKey(fields, k, v); key != nil {
 			splits = append(splits, key)
 		}
 	}
-	if s.project != nil {
-		var cmpErr error
-		gosort.Slice(splits, func(i, j int) bool {
-			c, err := s.keyDesc.Compare(ctx, splits[i], splits[j])
-			cmpErr = errors.Join(cmpErr, err)
-			return c < 0
-		})
-		return splits, cmpErr
-	}
-	return splits, nil
+	var cmpErr error
+	slices.SortFunc(splits, func(l, r val.Tuple) int {
+		c, err := s.keyDesc.Compare(ctx, l, r)
+		cmpErr = errors.Join(cmpErr, err)
+		return c
+	})
+	return splits, cmpErr
 }
 
 // parts returns how many equal parts to divide the side's rows into.
@@ -325,52 +318,43 @@ func (s *keyedSide) partition(ctx context.Context, splits []val.Tuple) error {
 	s.ranges = make([]keyRange, len(splits)+1)
 	batchSize := int(memlimit.MemtableSize()) / 2 / len(s.ranges)
 	for i := range s.ranges {
-		r := &s.ranges[i]
-		r.sorter = sort.NewTupleSorter(batchSize, maxSpillFiles, func(a, b val.Tuple) bool {
-			c, err := s.keyDesc.Compare(ctx, unpackKey(a), unpackKey(b))
-			if err != nil {
-				r.cmpErr = err
-			}
-			return c < 0
+		s.ranges[i].sorter = sort.NewTupleSorter(batchSize, maxSpillFiles, func(l, r val.Tuple) (int, error) {
+			return s.keyDesc.Compare(ctx, unpackKey(l), unpackKey(r))
 		}, tempfiles.MovableTempFileProvider)
 	}
 
-	var mu sync.Mutex
 	parts := s.parts()
 	eg, ctx := errgroup.WithContext(ctx)
 	for part := range parts {
 		eg.Go(func() error {
 			start, stop := s.partBounds(part, parts)
-			nulls, err := s.partitionRows(ctx, splits, start, stop)
-			mu.Lock()
-			defer mu.Unlock()
-			s.nulls += nulls
-			return err
+			return s.partitionRows(ctx, splits, start, stop)
 		})
 	}
 	return eg.Wait()
 }
 
-func (s *keyedSide) partitionRows(ctx context.Context, splits []val.Tuple, start, stop uint64) (nulls uint64, err error) {
+func (s *keyedSide) partitionRows(ctx context.Context, splits []val.Tuple, start, stop uint64) error {
 	iter, err := s.m.IterOrdinalRange(ctx, start, stop)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	fields := make([][]byte, len(s.project))
-	for n := 0; ; n++ {
-		if n%cancelCheckInterval == 0 && ctx.Err() != nil {
-			return nulls, ctx.Err()
+	var packed val.Tuple
+	for {
+		if err = ctx.Err(); err != nil {
+			return err
 		}
 		k, v, err := iter.Next(ctx)
 		if errors.Is(err, io.EOF) {
-			return nulls, nil
+			return nil
 		}
 		if err != nil {
-			return nulls, err
+			return err
 		}
 		key := s.commonKey(fields, k, v)
 		if key == nil {
-			nulls++
+			s.nulls.Add(1)
 			continue
 		}
 		var cmpErr error
@@ -380,18 +364,17 @@ func (s *keyedSide) partitionRows(ctx context.Context, splits []val.Tuple, start
 			return c < 0
 		})
 		if cmpErr != nil {
-			return nulls, cmpErr
+			return cmpErr
 		}
-		if err = s.ranges[i].insert(ctx, packRow(key, k, v)); err != nil {
-			return nulls, err
+		packed = packRow(packed[:0], key, k, v)
+		r := &s.ranges[i]
+		r.mu.Lock()
+		err = r.sorter.Insert(ctx, packed)
+		r.mu.Unlock()
+		if err != nil {
+			return err
 		}
 	}
-}
-
-func (r *keyRange) insert(ctx context.Context, row val.Tuple) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return errors.Join(r.sorter.Insert(ctx, row), r.cmpErr)
 }
 
 func (s *keyedSide) close() {
@@ -416,7 +399,7 @@ func (s *keyedSide) rows(ctx context.Context, i int) (*keyGroupIter, error) {
 		return it, it.start(ctx)
 	}
 	sorted, err := s.ranges[i].sorter.Flush(ctx)
-	if err = errors.Join(err, s.ranges[i].cmpErr); err != nil {
+	if err != nil {
 		return nil, err
 	}
 	iter, err := sorted.IterAll(ctx)
@@ -445,8 +428,8 @@ type keyGroupIter struct {
 	row   keyedRow
 	count uint64
 
+	// ahead is the row after the group. Its key is nil at the end.
 	ahead keyedRow
-	done  bool
 }
 
 func (it *keyGroupIter) start(ctx context.Context) error {
@@ -459,15 +442,14 @@ func (it *keyGroupIter) start(ctx context.Context) error {
 func (it *keyGroupIter) read(ctx context.Context) (err error) {
 	it.ahead, err = it.next(ctx)
 	if errors.Is(err, io.EOF) {
-		it.done = true
-		return nil
+		it.ahead, err = keyedRow{}, nil
 	}
 	return err
 }
 
 func (it *keyGroupIter) advance(ctx context.Context) error {
 	it.count = 0
-	for !it.done {
+	for it.ahead.key != nil {
 		if it.count == 0 {
 			it.row = it.ahead
 		} else if c, err := it.desc.Compare(ctx, it.row.key, it.ahead.key); err != nil || c != 0 {
@@ -487,9 +469,8 @@ func (it *keyGroupIter) close() {
 	}
 }
 
-// packRow encodes a [keyedRow] as one tuple for [sort.TupleSorter].
-func packRow(key, srcKey, srcValue val.Tuple) val.Tuple {
-	buf := make([]byte, 0, 8+len(key)+len(srcKey)+len(srcValue))
+// packRow appends a [keyedRow] to |buf| as one tuple for [sort.TupleSorter].
+func packRow(buf, key, srcKey, srcValue val.Tuple) val.Tuple {
 	buf = binary.BigEndian.AppendUint32(buf, uint32(len(key)))
 	buf = binary.BigEndian.AppendUint32(buf, uint32(len(srcKey)))
 	buf = append(buf, key...)
@@ -577,7 +558,7 @@ func (c rowComparer) compare(ctx context.Context, from, to keyedRow) (changed bo
 		equal := enc == locs[1].desc.Types[locs[1].idx].Enc
 		if equal {
 			l, r := locs[0].get(from.srcKey, from.srcValue), locs[1].get(to.srcKey, to.srcValue)
-			equal = bytes.Equal(l, r) && (l == nil) == (r == nil)
+			equal = bytes.Equal(l, r)
 			if !equal && l != nil && r != nil && val.IsAdaptiveEncoding(enc) {
 				// The same value can be stored inline on one side and
 				// out-of-band on the other.

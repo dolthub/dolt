@@ -15,6 +15,7 @@
 package sort
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
@@ -91,10 +92,10 @@ func TestFlush(t *testing.T) {
 				require.True(t, km.insert(k))
 			}
 
-			keyCmp := func(l, r val.Tuple) bool {
+			keyCmp := func(l, r val.Tuple) int {
 				cmp, err := tt.td.Compare(ctx, l, r)
 				require.NoError(t, err)
-				return cmp <= 0
+				return cmp
 			}
 
 			t.Run("sorting", func(t *testing.T) {
@@ -178,10 +179,10 @@ func TestMerge(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(name(tt.td, tt.counts), func(t *testing.T) {
-			keyCmp := func(l, r val.Tuple) bool {
+			keyCmp := func(l, r val.Tuple) int {
 				cmp, err := tt.td.Compare(ctx, l, r)
 				require.NoError(t, err)
-				return cmp <= 0
+				return cmp
 			}
 
 			var keyMems []keyIterable
@@ -286,10 +287,10 @@ func TestCompact(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(name(tt.td, tt.fileCnt), func(t *testing.T) {
-			keyCmp := func(l, r val.Tuple) bool {
+			keyCmp := func(l, r val.Tuple) int {
 				cmp, err := tt.td.Compare(ctx, l, r)
 				require.NoError(t, err)
-				return cmp <= 0
+				return cmp
 			}
 
 			var keyFiles []keyIterable
@@ -311,7 +312,7 @@ func TestCompact(t *testing.T) {
 			ctx := sql.NewEmptyContext()
 
 			t.Run("file compact", func(t *testing.T) {
-				s := NewTupleSorter(batchSize, tt.fileCnt, keyCmp, tmpProv)
+				s := NewTupleSorter(batchSize, tt.fileCnt, compareWith(ctx, tt.td), tmpProv)
 				defer s.Close()
 				s.files = append(s.files, keyFiles)
 				err := s.compact(ctx, 0)
@@ -424,15 +425,15 @@ func TestFileE2E(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(fmt.Sprintf("%s %d-rows %d-batch %d-files", tt.name, tt.rows, tt.batchSize, tt.fileMax), func(t *testing.T) {
-			keyCmp := func(l, r val.Tuple) bool {
+			keyCmp := func(l, r val.Tuple) int {
 				cmp, err := tt.td.Compare(ctx, l, r)
 				require.NoError(t, err)
-				return cmp <= 0
+				return cmp
 			}
 
 			ctx := sql.NewEmptyContext()
 			keys := testTuples(ns, tt.td, tt.rows)
-			s := NewTupleSorter(tt.batchSize, tt.fileMax, keyCmp, tmpProv)
+			s := NewTupleSorter(tt.batchSize, tt.fileMax, compareWith(ctx, tt.td), tmpProv)
 			defer s.Close()
 			expSize := 0
 			for _, k := range keys {
@@ -454,7 +455,7 @@ func TestFileE2E(t *testing.T) {
 					break
 				}
 				if lastKey != nil {
-					require.True(t, keyCmp(lastKey, k))
+					require.LessOrEqual(t, keyCmp(lastKey, k), 0)
 				}
 				cnt++
 				size += len(k)
@@ -471,12 +472,7 @@ func TestFileE2E(t *testing.T) {
 		defer tmpProv.Clean()
 
 		td := val.NewTupleDescriptor(val.Type{Enc: val.Int64Enc, Nullable: false})
-		keyCmp := func(l, r val.Tuple) bool {
-			cmp, err := td.Compare(ctx, l, r)
-			require.NoError(t, err)
-			return cmp < 0
-		}
-		s := NewTupleSorter(128, 16, keyCmp, tmpProv)
+		s := NewTupleSorter(128, 16, compareWith(ctx, td), tmpProv)
 		defer s.Close()
 
 		for _, k := range testTuples(ns, td, 64) {
@@ -515,9 +511,13 @@ func testTuples(ns tree.NodeStore, kd *val.TupleDesc, cnt int) []val.Tuple {
 	return keys
 }
 
-func ensureSorted(t *testing.T, keys []val.Tuple, cmp func(val.Tuple, val.Tuple) bool) {
+func compareWith(ctx context.Context, td *val.TupleDesc) func(l, r val.Tuple) (int, error) {
+	return func(l, r val.Tuple) (int, error) { return td.Compare(ctx, l, r) }
+}
+
+func ensureSorted(t *testing.T, keys []val.Tuple, cmp func(l, r val.Tuple) int) {
 	for i := 0; i < len(keys)-1; i += 2 {
-		require.True(t, cmp(keys[i], keys[i+1]))
+		require.LessOrEqual(t, cmp(keys[i], keys[i+1]), 0)
 	}
 }
 

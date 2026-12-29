@@ -328,7 +328,7 @@ func (ds *DiffStatTableFunction) RowIter(ctx *sql.Context, row sql.Row) (sql.Row
 		}
 		node, hasDiff, err := getDiffStatNodeFromDelta(ctx, delta, fromRefDetails.root, toRefDetails.root, tblName)
 		if err != nil {
-			if errors.Is(err, diff.ErrPrimaryKeySetChanged) {
+			if errors.Is(err, schema.ErrPrimaryKeySetChanged) {
 				ctx.Warn(dtables.PrimaryKeyChangeWarningCode, "%s", err.Error())
 				continue
 			}

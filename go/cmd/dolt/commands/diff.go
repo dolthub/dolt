@@ -1060,7 +1060,7 @@ func allTableDiffStats(queryist cli.Queryist, sqlCtx *sql.Context, fromRef, toRe
 // incompatible primary key change in |warnings|.
 func failedDiffStatTables(warnings []*sql.Warning) *set.StrSet {
 	const prefix = "failed to compute diff stat for table "
-	suffix := ": " + diff.ErrPrimaryKeySetChanged.Error()
+	suffix := ": " + schema.ErrPrimaryKeySetChanged.Error()
 	failed := set.NewEmptyStrSet()
 	for _, w := range warnings {
 		if w.Code != dtables.PrimaryKeyChangeWarningCode {

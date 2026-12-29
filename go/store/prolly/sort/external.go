@@ -23,7 +23,7 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"sort"
+	"slices"
 
 	"github.com/dolthub/dolt/go/store/util/tempfiles"
 	"github.com/dolthub/dolt/go/store/val"
@@ -36,7 +36,8 @@ import (
 // The maximum memory used will be |fileMax| * |batchSize|.
 type TupleSorter struct {
 	tmpProv   tempfiles.TempFileProvider
-	keyCmp    func(val.Tuple, val.Tuple) bool
+	keyCmp    func(l, r val.Tuple) int
+	cmpErr    error
 	inProg    *keyMem
 	files     [][]keyIterable
 	fileMax   int
@@ -44,7 +45,9 @@ type TupleSorter struct {
 	batchSize int
 }
 
-func NewTupleSorter(batchSize, fileMax int, keyCmp func(val.Tuple, val.Tuple) bool, tmpProv tempfiles.TempFileProvider) *TupleSorter {
+// NewTupleSorter returns a [TupleSorter] that orders tuples by |keyCmp|. Errors
+// from |keyCmp| are returned by the next Insert or Flush.
+func NewTupleSorter(batchSize, fileMax int, keyCmp func(l, r val.Tuple) (int, error), tmpProv tempfiles.TempFileProvider) *TupleSorter {
 	if fileMax%2 == 1 {
 		// round down to even
 		// fileMax/2 will be compact parallelism
@@ -53,8 +56,14 @@ func NewTupleSorter(batchSize, fileMax int, keyCmp func(val.Tuple, val.Tuple) bo
 	ret := &TupleSorter{
 		fileMax:   fileMax,
 		batchSize: batchSize,
-		keyCmp:    keyCmp,
 		tmpProv:   tmpProv,
+	}
+	ret.keyCmp = func(l, r val.Tuple) int {
+		c, err := keyCmp(l, r)
+		if err != nil {
+			ret.cmpErr = err
+		}
+		return c
 	}
 	ret.inProg = newKeyMem(batchSize)
 	return ret
@@ -66,7 +75,7 @@ func (a *TupleSorter) Flush(ctx context.Context) (iter keyIterable, err error) {
 
 	if len(a.files) == 0 {
 		// don't go to disk if we didn't reach a mem flush
-		return a.inProg, nil
+		return a.inProg, a.cmpErr
 	}
 
 	var iterables []keyIterable
@@ -93,7 +102,7 @@ func (a *TupleSorter) Flush(ctx context.Context) (iter keyIterable, err error) {
 		return nil, err
 	}
 	defer m.Close()
-	if err := m.run(ctx); err != nil {
+	if err = errors.Join(m.run(ctx), a.cmpErr); err != nil {
 		return nil, err
 	}
 	return allKeys, nil
@@ -106,7 +115,7 @@ func (a *TupleSorter) Insert(ctx context.Context, k val.Tuple) (err error) {
 		}
 		a.inProg.insert(k)
 	}
-	return
+	return a.cmpErr
 }
 func (a *TupleSorter) Close() {
 	for _, level := range a.files {
@@ -199,8 +208,14 @@ func newKeyMem(size int) *keyMem {
 	return &keyMem{byteLim: size}
 }
 
+// keyBlockSize is the size of the blocks that [keyMem] copies tuples into.
+const keyBlockSize = 64 * 1024
+
 type keyMem struct {
-	keys    []val.Tuple
+	keys []val.Tuple
+	// block holds the latest keys. Keeping keys next to each other makes sorting
+	// them much faster than when each is its own allocation.
+	block   []byte
 	byteCnt int
 	byteLim int
 }
@@ -210,12 +225,16 @@ func (k *keyMem) insert(key val.Tuple) bool {
 		return false
 	}
 
-	k.keys = append(k.keys, key)
+	if len(key) > cap(k.block)-len(k.block) {
+		k.block = make([]byte, 0, max(len(key), keyBlockSize))
+	}
+	k.block = append(k.block, key...)
+	k.keys = append(k.keys, k.block[len(k.block)-len(key):])
 	k.byteCnt += len(key) + int(keyLenSz)
 	return true
 }
 
-func (k *keyMem) flush(f *os.File, cmp func(val.Tuple, val.Tuple) bool) (*keyFile, error) {
+func (k *keyMem) flush(f *os.File, cmp func(l, r val.Tuple) int) (*keyFile, error) {
 	k.sort(cmp)
 	kf := newKeyFile(f, k.byteLim)
 	for _, k := range k.keys {
@@ -260,10 +279,8 @@ func (k *keyMem) Len() int {
 }
 
 // sort sorts the tuples in memory without flushing to disk
-func (k *keyMem) sort(cmp func(val.Tuple, val.Tuple) bool) {
-	sort.Slice(k.keys, func(i, j int) bool {
-		return cmp(k.keys[i], k.keys[j])
-	})
+func (k *keyMem) sort(cmp func(l, r val.Tuple) int) {
+	slices.SortFunc(k.keys, cmp)
 }
 
 const keyFileWriteBufSize = 64 * 1024
@@ -400,7 +417,7 @@ func newMergeFileReader(ctx context.Context, iter KeyIter) (*mergeFileReader, er
 }
 
 type mergeQueue struct {
-	keyCmp func(val.Tuple, val.Tuple) bool
+	keyCmp func(l, r val.Tuple) int
 	files  []*mergeFileReader
 }
 
@@ -408,7 +425,7 @@ func (mq mergeQueue) Len() int { return len(mq.files) }
 
 func (mq mergeQueue) Less(i, j int) bool {
 	// We want Pop to give us the lowest, not highest, priority so we use less than here.
-	return mq.keyCmp(mq.files[i].head, mq.files[j].head)
+	return mq.keyCmp(mq.files[i].head, mq.files[j].head) < 0
 }
 
 func (mq mergeQueue) Swap(i, j int) {
@@ -434,7 +451,7 @@ type fileMerger struct {
 	out *keyFile
 }
 
-func newFileMerger(ctx context.Context, keyCmp func(val.Tuple, val.Tuple) bool, target *keyFile, files ...keyIterable) (m *fileMerger, err error) {
+func newFileMerger(ctx context.Context, keyCmp func(l, r val.Tuple) int, target *keyFile, files ...keyIterable) (m *fileMerger, err error) {
 	var fileHeads []*mergeFileReader
 	defer func() {
 		if err != nil {
