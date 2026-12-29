@@ -164,3 +164,90 @@ func TestGetTableDeltasForeignKeysAndShortCircuit(t *testing.T) {
 	assert.Equal(t, childName, deltas[0].ToName)
 	assert.True(t, deltas[0].HasFKChanges())
 }
+
+func TestWorkingSetContainsOnlyIgnoredTables(t *testing.T) {
+	ctx := context.Background()
+	cs := &chunks.TestStorage{}
+	ts := cs.NewViewWithDefaultFormat()
+	vrw := types.NewValueStore(ts)
+	ns := tree.NewNodeStore(ts)
+
+	base, err := doltdb.EmptyRootValue(ctx, vrw, ns)
+	require.NoError(t, err)
+	base, err = base.CreateDatabaseSchema(ctx, schema.DatabaseSchema{Name: "public"})
+	require.NoError(t, err)
+
+	withNewSchema, err := base.CreateDatabaseSchema(ctx, schema.DatabaseSchema{Name: "newschema"})
+	require.NoError(t, err)
+
+	withDroppedSchema, err := withNewSchema.DropDatabaseSchema(ctx, schema.DatabaseSchema{Name: "newschema"})
+	require.NoError(t, err)
+
+	withNewCollation, err := base.SetCollation(ctx, schema.Collation_utf8mb4_general_ci)
+	require.NoError(t, err)
+
+	tblSch := schema.MustSchemaFromCols(schema.NewColCollection(
+		schema.NewColumn("id", 10, types.IntKind, true),
+	))
+	rowData, err := durable.NewEmptyPrimaryIndex(ctx, vrw, ns, tblSch)
+	require.NoError(t, err)
+	tbl, err := doltdb.NewTable(ctx, vrw, ns, tblSch, rowData, nil, nil)
+	require.NoError(t, err)
+	withUnignoredTable, err := base.PutTable(ctx, doltdb.TableName{Name: "t1", Schema: "public"}, tbl)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name     string
+		roots    doltdb.Roots
+		expected bool
+	}{
+		{
+			name:     "clean working set",
+			roots:    doltdb.Roots{Head: base, Staged: base, Working: base},
+			expected: true,
+		},
+		{
+			name:     "unstaged new schema",
+			roots:    doltdb.Roots{Head: base, Staged: base, Working: withNewSchema},
+			expected: false,
+		},
+		{
+			name:     "staged new schema",
+			roots:    doltdb.Roots{Head: base, Staged: withNewSchema, Working: withNewSchema},
+			expected: false,
+		},
+		{
+			name:     "unstaged dropped schema",
+			roots:    doltdb.Roots{Head: withNewSchema, Staged: withNewSchema, Working: withDroppedSchema},
+			expected: false,
+		},
+		{
+			name:     "staged dropped schema",
+			roots:    doltdb.Roots{Head: withNewSchema, Staged: withDroppedSchema, Working: withDroppedSchema},
+			expected: false,
+		},
+		{
+			name:     "unstaged collation change",
+			roots:    doltdb.Roots{Head: base, Staged: base, Working: withNewCollation},
+			expected: false,
+		},
+		{
+			name:     "staged collation change",
+			roots:    doltdb.Roots{Head: base, Staged: withNewCollation, Working: withNewCollation},
+			expected: false,
+		},
+		{
+			name:     "unstaged unignored table",
+			roots:    doltdb.Roots{Head: base, Staged: base, Working: withUnignoredTable},
+			expected: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			onlyIgnored, err := WorkingSetContainsOnlyIgnoredTables(ctx, tc.roots)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected, onlyIgnored)
+		})
+	}
+}
