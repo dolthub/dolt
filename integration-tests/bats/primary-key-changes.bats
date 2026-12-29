@@ -869,3 +869,23 @@ SQL
     [ "$status" -eq 0 ]
     [[ "$output" =~ "INSERT INTO" ]] || false
 }
+
+@test "primary-key-changes: diff stats across a primary key change write nothing to storage" {
+    dolt sql <<SQL
+CREATE TABLE t (a INT PRIMARY KEY, b INT NOT NULL, v INT);
+CREATE TABLE other (id INT PRIMARY KEY);
+INSERT INTO t WITH RECURSIVE s(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM s WHERE n < 99) SELECT x.n * 100 + y.n, 10000 - x.n * 100 - y.n, 0 FROM s x, s y;
+SQL
+    dolt commit -Am "base"
+    # edit first, so storage never holds the old rows under the new key
+    dolt sql -q "UPDATE t SET v = 1; ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (b, a)"
+
+    # the insert persists any chunks the diffs leave behind in the same process
+    insert="INSERT INTO other VALUES (1)"
+    cp -r .dolt without_diffs
+    dolt sql -q "$insert"
+    want=$(wc -c < .dolt/noms/vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv)
+    rm -rf .dolt && mv without_diffs .dolt
+    dolt sql -q "SELECT * FROM dolt_diff_summary('HEAD', 'WORKING'); SELECT * FROM dolt_diff_stat('HEAD', 'WORKING'); $insert"
+    [ "$(wc -c < .dolt/noms/vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv)" -eq "$want" ]
+}
