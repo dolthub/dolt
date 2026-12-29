@@ -638,3 +638,46 @@ EOF
     [ "$status" -ne 0 ]
     [[ "$output" =~ "only supported with" ]] || false
 }
+
+@test "backup: restore, clone and fetch only need read access to a file remote" {
+    if [ "$IS_WINDOWS" == true ]; then
+        skip "chmod does not make a directory unwritable on Windows"
+    fi
+    if [ "$(id -u)" -eq 0 ]; then
+        skip "root ignores directory permissions"
+    fi
+
+    cd repo1
+    dolt backup sync-url file://../bac1
+    cd ..
+    dolt clone file://./bac1 fetcher
+    cd repo1
+    dolt commit --allow-empty -m "second commit"
+    dolt backup sync-url file://../bac1
+    dolt commit --allow-empty -m "never backed up"
+    cd ..
+    chmod -R a-w bac1
+
+    dolt backup restore file://./bac1 restored
+    cd restored
+    run dolt log --oneline
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "second commit" ]] || false
+    cd ..
+
+    dolt clone file://./bac1 cloned
+
+    cd fetcher
+    dolt fetch
+    run dolt log --oneline origin/main
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "second commit" ]] || false
+    cd ../repo1
+
+    run dolt backup sync-url file://../bac1
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ "permission denied" ]] || false
+
+    chmod -R u+w ../bac1
+    dolt backup sync-url file://../bac1
+}
