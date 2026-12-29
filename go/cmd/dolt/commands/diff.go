@@ -1376,7 +1376,7 @@ func getTableDiffStats(queryist cli.Queryist, sqlCtx *sql.Context, tableName, fr
 			NewRowCount:    newRowCount,
 			OldCellCount:   oldCellCount,
 			NewCellCount:   newCellCount,
-			// rows_unmodified is NULL only for keyless tables.
+			// Rows without a primary key cannot be matched, so this is NULL.
 			Keyless: row[1] == nil,
 		}
 		allStats = append(allStats, stats)
