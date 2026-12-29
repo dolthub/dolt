@@ -1376,7 +1376,7 @@ func getTableDiffStats(queryist cli.Queryist, sqlCtx *sql.Context, tableName, fr
 			NewRowCount:    newRowCount,
 			OldCellCount:   oldCellCount,
 			NewCellCount:   newCellCount,
-			// dolt_diff_stat only counts added and deleted rows for keyless tables.
+			// rows_unmodified is NULL only for keyless tables.
 			Keyless: row[1] == nil,
 		}
 		allStats = append(allStats, stats)
