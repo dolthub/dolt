@@ -647,6 +647,7 @@ func TestIndexedJsonDocument_LookupParity(t *testing.T) {
 	docs := []string{
 		`{"a": [10, 20, 30, 40], "b": {"c": 1, "d": 2}, "": "empty", "k\"q": "quote", "k\\b": "slash", "key with spaces": 7}`,
 		`{"a": 5, "b": null, "c": {"x": {"c": 9}}, "d": []}`,
+		"{\"\U0001f600\": 1, \"a\u20ac\": 2}",
 		`[1, [2, 3], {"a": 4}]`,
 		`42`,
 		`null`,
@@ -681,6 +682,7 @@ func TestIndexedJsonDocument_LookupParity(t *testing.T) {
 		`$."key with spaces"`,
 		" $.a ",
 		"$.a[ 0 ]",
+		"$.a\u20ac",
 		// Invalid MySQL paths must error consistently
 		"",
 		"a",
@@ -690,6 +692,7 @@ func TestIndexedJsonDocument_LookupParity(t *testing.T) {
 		"$.key with spaces",
 		"$.key'with'squotes",
 		"$.123",
+		"$.\U0001f600",
 		"$[",
 		"$**",
 	}
