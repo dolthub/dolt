@@ -634,7 +634,3 @@ teardown() {
     [ "$status" -eq 0 ]
     [[ "${lines[1]}" = "1" ]] || false
 }
-
-get_head_commit() {
-    dolt log -n 1 | grep -m 1 commit | cut -c 13-44
-}

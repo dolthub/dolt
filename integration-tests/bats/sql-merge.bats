@@ -1274,10 +1274,6 @@ SQL
     [[ "$output" =~ "add pk 8 to test" ]] || false
 }
 
-get_head_commit() {
-    dolt log -n 1 | grep -m 1 commit | cut -c 13-44
-}
-
 get_working_hash() {
   dolt sql -q "select @@dolt_repo_$$_working" | sed -n 4p | sed -e 's/|//' -e 's/|//'  -e 's/ //'
 }

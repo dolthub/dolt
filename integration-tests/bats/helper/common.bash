@@ -58,9 +58,9 @@ current_dolt_user_email() {
 get_head_commit() {
   branch=$1
   if [ -z "$branch" ]; then
-    dolt log -n 1 | grep -m 1 commit | cut -c 13-44
+    dolt sql -r csv -q "SELECT HASHOF('HEAD')" | tail -n 1
   else
-    dolt --branch "$branch" log -n 1 | grep -m 1 commit | cut -c 13-44
+    dolt --branch "$branch" sql -r csv -q "SELECT HASHOF('HEAD')" | tail -n 1
   fi
 }
 

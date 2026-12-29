@@ -2805,10 +2805,6 @@ SQL
     [[ "$output" =~ "4,5,6" ]] || false
 }
 
-get_head_commit() {
-    dolt log -n 1 | grep -m 1 commit | cut -c 13-44
-}
-
 @test "sql: sql -q query vertical format check" {
     run dolt sql -r vertical -q "show tables"
     [ "$status" -eq 0 ]
