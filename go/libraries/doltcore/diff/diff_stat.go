@@ -20,12 +20,26 @@ import (
 	"fmt"
 	"io"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/dolthub/dolt/go/cmd/dolt/errhand"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/durable"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/store/prolly"
 	"github.com/dolthub/dolt/go/store/prolly/tree"
 	"github.com/dolthub/dolt/go/store/val"
+)
+
+// UnmatchedFlags reports why rows could not be matched on a primary key change.
+type UnmatchedFlags uint8
+
+const (
+	// UnmatchedNullKey reports rows with a NULL in the common key.
+	UnmatchedNullKey UnmatchedFlags = 1 << iota
+	// UnmatchedDuplicateKey reports rows that share a common key.
+	UnmatchedDuplicateKey
+	// UnmatchedDisjointKeys reports schemas that share no primary key column.
+	UnmatchedDisjointKeys
 )
 
 type DiffStatProgress struct {
@@ -79,6 +93,142 @@ func StatForTableDelta(ctx context.Context, ch chan DiffStatProgress, td TableDe
 		return nil
 	}
 	return diffProllyTrees(ctx, ch, fromRows, toRows, fromSch, toSch)
+}
+
+// statPrimaryKeyChange sends the diff stats of |from| and |to|, whose primary
+// keys differ, on |ch|.
+//
+// A primary key change reorders every row, so the prolly trees share no
+// subtrees to skip. Instead, rows are split into ranges of the key columns both
+// sides have in common, and each range is sorted and compared on its own. No
+// tree is built, so nothing is written to the database's NodeStore.
+func statPrimaryKeyChange(ctx context.Context, ch chan DiffStatProgress, from, to durable.Index, fromSch, toSch schema.Schema) error {
+	fromPlan, toPlan, ok, err := schema.PlanCommonPrimaryKey(fromSch, toSch, diffRekeyOpts)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return statDisjointKeys(ctx, ch, from, to, fromSch, toSch)
+	}
+	if err = sendSizes(ctx, ch, from, to, fromSch, toSch); err != nil {
+		return err
+	}
+	fromSide, err := newKeyedSide(from, fromSch, fromPlan)
+	if err != nil {
+		return err
+	}
+	toSide, err := newKeyedSide(to, toSch, toPlan)
+	if err != nil {
+		return err
+	}
+	defer fromSide.close()
+	defer toSide.close()
+	numRanges, err := partitionByCommonKey(ctx, fromSide, toSide)
+	if err != nil {
+		return err
+	}
+	if removes, adds := fromSide.nullKeys.Load(), toSide.nullKeys.Load(); removes+adds > 0 {
+		if err = sendProgress(ctx, ch, DiffStatProgress{Removes: removes, Adds: adds, Unmatched: UnmatchedNullKey}); err != nil {
+			return err
+		}
+	}
+
+	cmp := newRowComparer(fromSide, toSide)
+	eg, ctx := errgroup.WithContext(ctx)
+	for i := range numRanges {
+		eg.Go(func() error {
+			stat, err := statRange(ctx, fromSide, toSide, cmp, i)
+			if err != nil {
+				return err
+			}
+			return sendProgress(ctx, ch, stat)
+		})
+	}
+	return eg.Wait()
+}
+
+// statDisjointKeys reports every row of |from| as removed and of |to| as added.
+func statDisjointKeys(ctx context.Context, ch chan DiffStatProgress, from, to durable.Index, fromSch, toSch schema.Schema) error {
+	fromEmpty, err := from.Empty()
+	if err != nil {
+		return err
+	}
+	toEmpty, err := to.Empty()
+	if err != nil {
+		return err
+	}
+	if !fromEmpty && !toEmpty {
+		if err = sendProgress(ctx, ch, DiffStatProgress{Unmatched: UnmatchedDisjointKeys}); err != nil {
+			return err
+		}
+	}
+	if err = statUnmatched(ctx, ch, from, fromSch, tree.RemovedDiff); err != nil {
+		return err
+	}
+	return statUnmatched(ctx, ch, to, toSch, tree.AddedDiff)
+}
+
+// statRange compares the rows of both sides in key range |i|. Rows are paired
+// only when their common key is unique on both sides.
+func statRange(ctx context.Context, from, to *keyedSide, cmp rowComparer, i int) (stat DiffStatProgress, err error) {
+	fromGroups, err := from.keyGroups(ctx, i)
+	if err != nil {
+		return stat, err
+	}
+	defer fromGroups.close()
+	toGroups, err := to.keyGroups(ctx, i)
+	if err != nil {
+		return stat, err
+	}
+	defer toGroups.close()
+
+	for fromGroups.count > 0 || toGroups.count > 0 {
+		if err = ctx.Err(); err != nil {
+			return stat, err
+		}
+		var order int
+		switch {
+		case fromGroups.count == 0:
+			order = 1
+		case toGroups.count == 0:
+			order = -1
+		default:
+			if order, err = to.keyDesc.Compare(ctx, fromGroups.row.key, toGroups.row.key); err != nil {
+				return stat, err
+			}
+		}
+		if fromGroups.count > 1 || toGroups.count > 1 {
+			stat.Unmatched |= UnmatchedDuplicateKey
+		}
+		if order == 0 && fromGroups.count == 1 && toGroups.count == 1 {
+			changed, cells, err := cmp.compare(ctx, fromGroups.row, toGroups.row)
+			if err != nil {
+				return stat, err
+			}
+			if changed {
+				stat.Changes++
+				stat.CellChanges += cells
+			}
+		} else {
+			if order <= 0 {
+				stat.Removes += fromGroups.count
+			}
+			if order >= 0 {
+				stat.Adds += toGroups.count
+			}
+		}
+		if order <= 0 {
+			if err = fromGroups.advance(ctx); err != nil {
+				return stat, err
+			}
+		}
+		if order >= 0 {
+			if err = toGroups.advance(ctx); err != nil {
+				return stat, err
+			}
+		}
+	}
+	return stat, nil
 }
 
 // statUnmatched reports every row of |idx| as |diffType|, which is

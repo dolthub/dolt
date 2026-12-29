@@ -15,7 +15,6 @@
 package diff
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -32,21 +31,8 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/store/prolly"
 	"github.com/dolthub/dolt/go/store/prolly/sort"
-	"github.com/dolthub/dolt/go/store/prolly/tree"
 	"github.com/dolthub/dolt/go/store/util/tempfiles"
 	"github.com/dolthub/dolt/go/store/val"
-)
-
-// UnmatchedFlags reports why rows could not be matched on a primary key change.
-type UnmatchedFlags uint8
-
-const (
-	// UnmatchedNullKey reports rows with a NULL in the common key.
-	UnmatchedNullKey UnmatchedFlags = 1 << iota
-	// UnmatchedDuplicateKey reports rows that share a common key.
-	UnmatchedDuplicateKey
-	// UnmatchedDisjointKeys reports schemas that share no primary key column.
-	UnmatchedDisjointKeys
 )
 
 const (
@@ -62,153 +48,6 @@ const (
 var diffRekeyOpts = schema.RekeyOptions{
 	MatchColumnNames:       true,
 	IgnoreSecondaryIndexes: true,
-}
-
-// statPrimaryKeyChange sends the diff stats of |from| and |to|, whose primary
-// keys differ, on |ch|.
-//
-// A primary key change reorders every row, so the prolly trees share no
-// subtrees to skip. Instead, rows are split into ranges of the key columns both
-// sides have in common, and each range is sorted and compared on its own. No
-// tree is built, so nothing is written to the database's NodeStore.
-func statPrimaryKeyChange(ctx context.Context, ch chan DiffStatProgress, from, to durable.Index, fromSch, toSch schema.Schema) error {
-	fromPlan, toPlan, ok, err := schema.PlanCommonPrimaryKey(fromSch, toSch, diffRekeyOpts)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return statDisjointKeys(ctx, ch, from, to, fromSch, toSch)
-	}
-	if err = sendSizes(ctx, ch, from, to, fromSch, toSch); err != nil {
-		return err
-	}
-	fromSide, err := newKeyedSide(from, fromSch, fromPlan)
-	if err != nil {
-		return err
-	}
-	toSide, err := newKeyedSide(to, toSch, toPlan)
-	if err != nil {
-		return err
-	}
-	// Only a side already in common key order has ranges that are contiguous in
-	// its tree, so it decides the ranges when there is one.
-	splitter := toSide
-	if fromSide.keyProj == nil {
-		splitter = fromSide
-	}
-	splits, err := splitter.splitKeys(ctx)
-	if err != nil {
-		return err
-	}
-	defer fromSide.close()
-	defer toSide.close()
-	for _, side := range []*keyedSide{fromSide, toSide} {
-		if err = side.partition(ctx, splits); err != nil {
-			return err
-		}
-	}
-	if removes, adds := fromSide.nullKeys.Load(), toSide.nullKeys.Load(); removes+adds > 0 {
-		if err = sendProgress(ctx, ch, DiffStatProgress{Removes: removes, Adds: adds, Unmatched: UnmatchedNullKey}); err != nil {
-			return err
-		}
-	}
-
-	cmp := newRowComparer(fromSide, toSide)
-	eg, ctx := errgroup.WithContext(ctx)
-	for i := range len(splits) + 1 {
-		eg.Go(func() error {
-			stat, err := statRange(ctx, fromSide, toSide, cmp, i)
-			if err != nil {
-				return err
-			}
-			return sendProgress(ctx, ch, stat)
-		})
-	}
-	return eg.Wait()
-}
-
-// statDisjointKeys reports every row of |from| as removed and of |to| as added.
-func statDisjointKeys(ctx context.Context, ch chan DiffStatProgress, from, to durable.Index, fromSch, toSch schema.Schema) error {
-	fromEmpty, err := from.Empty()
-	if err != nil {
-		return err
-	}
-	toEmpty, err := to.Empty()
-	if err != nil {
-		return err
-	}
-	if !fromEmpty && !toEmpty {
-		if err = sendProgress(ctx, ch, DiffStatProgress{Unmatched: UnmatchedDisjointKeys}); err != nil {
-			return err
-		}
-	}
-	if err = statUnmatched(ctx, ch, from, fromSch, tree.RemovedDiff); err != nil {
-		return err
-	}
-	return statUnmatched(ctx, ch, to, toSch, tree.AddedDiff)
-}
-
-// statRange compares the rows of both sides in key range |i|. Rows are paired
-// only when their common key is unique on both sides.
-func statRange(ctx context.Context, from, to *keyedSide, cmp rowComparer, i int) (stat DiffStatProgress, err error) {
-	fromGroups, err := from.keyGroups(ctx, i)
-	if err != nil {
-		return stat, err
-	}
-	defer fromGroups.close()
-	toGroups, err := to.keyGroups(ctx, i)
-	if err != nil {
-		return stat, err
-	}
-	defer toGroups.close()
-
-	for fromGroups.count > 0 || toGroups.count > 0 {
-		if err = ctx.Err(); err != nil {
-			return stat, err
-		}
-		var order int
-		switch {
-		case fromGroups.count == 0:
-			order = 1
-		case toGroups.count == 0:
-			order = -1
-		default:
-			if order, err = to.keyDesc.Compare(ctx, fromGroups.row.key, toGroups.row.key); err != nil {
-				return stat, err
-			}
-		}
-		if fromGroups.count > 1 || toGroups.count > 1 {
-			stat.Unmatched |= UnmatchedDuplicateKey
-		}
-		if order == 0 && fromGroups.count == 1 && toGroups.count == 1 {
-			changed, cells, err := cmp.compare(ctx, fromGroups.row, toGroups.row)
-			if err != nil {
-				return stat, err
-			}
-			if changed {
-				stat.Changes++
-				stat.CellChanges += cells
-			}
-		} else {
-			if order <= 0 {
-				stat.Removes += fromGroups.count
-			}
-			if order >= 0 {
-				stat.Adds += toGroups.count
-			}
-		}
-		if order <= 0 {
-			if err = fromGroups.advance(ctx); err != nil {
-				return stat, err
-			}
-		}
-		if order >= 0 {
-			if err = toGroups.advance(ctx); err != nil {
-				return stat, err
-			}
-		}
-	}
-	return stat, nil
 }
 
 // keyedRow is a stored row along with its value for the common key.
@@ -267,6 +106,27 @@ func newKeyedSide(idx durable.Index, sch schema.Schema, plan schema.RekeyPlan) (
 		}
 	}
 	return s, nil
+}
+
+// partitionByCommonKey divides the rows of |from| and |to| into the same ranges
+// of the common key and returns the number of ranges.
+func partitionByCommonKey(ctx context.Context, from, to *keyedSide) (numRanges int, err error) {
+	// Only a side already in common key order has ranges that are contiguous in
+	// its tree, so it decides the ranges when there is one.
+	splitter := to
+	if from.keyProj == nil {
+		splitter = from
+	}
+	splits, err := splitter.splitKeys(ctx)
+	if err != nil {
+		return 0, err
+	}
+	for _, side := range []*keyedSide{from, to} {
+		if err = side.partition(ctx, splits); err != nil {
+			return 0, err
+		}
+	}
+	return len(splits) + 1, nil
 }
 
 // commonKey returns the common key of a stored row, or nil when it has a NULL.
@@ -519,79 +379,4 @@ func (s *keyedSide) projection(tag uint64) (fieldProjection, bool) {
 	}
 	i, ok := s.sch.GetNonPKCols().StoredIndexByTag(tag)
 	return fieldProjection{desc: vd, idx: i, inValue: true}, ok
-}
-
-// rowComparer compares stored rows whose columns may be in different positions,
-// or in the key on one side and the value on the other.
-type rowComparer struct {
-	ns             tree.NodeStore
-	shared         []sharedColumn
-	dropped, added []fieldProjection
-}
-
-// sharedColumn is a column that both sides store.
-type sharedColumn struct {
-	from, to fieldProjection
-}
-
-func newRowComparer(from, to *keyedSide) rowComparer {
-	c := rowComparer{ns: from.m.NodeStore()}
-	fromCols, toCols := from.sch.GetAllCols(), to.sch.GetAllCols()
-	matched := make(map[uint64]bool)
-	for _, col := range fromCols.GetColumns() {
-		fromProj, ok := from.projection(col.Tag)
-		if !ok {
-			continue
-		}
-		if i, ok := diffRekeyOpts.MatchColumn(toCols, fromCols, col); ok {
-			toTag := toCols.GetByIndex(i).Tag
-			if toProj, ok := to.projection(toTag); ok {
-				matched[toTag] = true
-				c.shared = append(c.shared, sharedColumn{from: fromProj, to: toProj})
-				continue
-			}
-		}
-		c.dropped = append(c.dropped, fromProj)
-	}
-	for _, col := range toCols.GetColumns() {
-		if proj, ok := to.projection(col.Tag); ok && !matched[col.Tag] {
-			c.added = append(c.added, proj)
-		}
-	}
-	return c
-}
-
-// compare reports whether two rows differ and how many cells changed. A dropped
-// or added column is a change only when its value is not NULL.
-func (c rowComparer) compare(ctx context.Context, from, to keyedRow) (changed bool, cells uint64, err error) {
-	for _, col := range c.shared {
-		equal := false
-		if enc := col.from.desc.Types[col.from.idx].Enc; enc == col.to.desc.Types[col.to.idx].Enc {
-			equal, err = c.equal(ctx, enc, col.from.get(from.srcKey, from.srcValue), col.to.get(to.srcKey, to.srcValue))
-			if err != nil {
-				return false, 0, err
-			}
-		}
-		if !equal {
-			cells++
-		}
-	}
-	changed = cells > 0 ||
-		slices.ContainsFunc(c.dropped, func(p fieldProjection) bool { return p.get(from.srcKey, from.srcValue) != nil }) ||
-		slices.ContainsFunc(c.added, func(p fieldProjection) bool { return p.get(to.srcKey, to.srcValue) != nil })
-	return changed, cells + uint64(len(c.added)), nil
-}
-
-// equal reports whether two fields encoded as |enc| hold the same value. Values
-// are compared as stored, without collations, so a case-only edit counts.
-func (c rowComparer) equal(ctx context.Context, enc val.Encoding, l, r []byte) (bool, error) {
-	if bytes.Equal(l, r) {
-		return true, nil
-	}
-	if l == nil || r == nil || !val.IsAdaptiveEncoding(enc) {
-		return false, nil
-	}
-	// The same value can be inline on one side and out-of-band on the other.
-	order, err := c.ns.CompareAdaptive(ctx, l, r, enc)
-	return order == 0, err
 }
