@@ -402,7 +402,7 @@ func (a *GitAPIImpl) FetchRef(ctx context.Context, remote string, srcRef string,
 	if !unsupported {
 		args = append(args, "--no-write-fetch-head")
 	}
-	args = append(args, "--refmap=", remote, refspec)
+	args = append(args, "--refmap=", "--", remote, refspec)
 	_, err := a.r.Run(ctx, RunOptions{}, args...)
 	if err != nil && !unsupported && isUnknownOptionErr(err, "no-write-fetch-head") {
 		a.noWriteFetchHeadUnsupported.Store(true)
@@ -427,7 +427,7 @@ func (a *GitAPIImpl) PushRefWithLease(ctx context.Context, remote string, srcRef
 	srcRef = strings.TrimPrefix(srcRef, "+")
 	refspec := srcRef + ":" + dstRef
 	lease := "--force-with-lease=" + dstRef + ":" + expectedDstOID.String()
-	_, err := a.r.Run(ctx, RunOptions{}, "push", "--porcelain", lease, remote, refspec)
+	_, err := a.r.Run(ctx, RunOptions{}, "push", "--porcelain", lease, "--", remote, refspec)
 	return err
 }
 
@@ -443,7 +443,7 @@ func (a *GitAPIImpl) ForcePushRef(ctx context.Context, remote, srcRef, dstRef st
 	}
 	srcRef = strings.TrimPrefix(srcRef, "+")
 	refspec := srcRef + ":" + dstRef
-	_, err := a.r.Run(ctx, RunOptions{}, "push", "--force", remote, refspec)
+	_, err := a.r.Run(ctx, RunOptions{}, "push", "--force", "--", remote, refspec)
 	return err
 }
 

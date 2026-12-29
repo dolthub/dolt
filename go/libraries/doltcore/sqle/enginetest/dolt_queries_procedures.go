@@ -367,6 +367,28 @@ var DoltBackupProcedureScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		// Git remotes pass the remote name to the git command line, so it must not look like an option.
+		Name: "dolt_clone, dolt_remote and dolt_backup reject invalid remote names",
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          fmt.Sprintf("call dolt_clone('--remote', '--upload-pack=false', '%s', 'clone_remote_names');", fileUrl("dolt_remote_names")),
+				ExpectedErrStr: env.ErrInvalidRemoteName.Error(),
+			},
+			{
+				Query:          fmt.Sprintf("call dolt_clone('--remote', '-origin', '%s', 'clone_remote_names');", fileUrl("dolt_remote_names")),
+				ExpectedErrStr: env.ErrInvalidRemoteName.Error(),
+			},
+			{
+				Query:          fmt.Sprintf("call dolt_remote('add', '--', '-origin', '%s');", fileUrl("dolt_remote_names")),
+				ExpectedErrStr: env.ErrInvalidRemoteName.Error(),
+			},
+			{
+				Query:       fmt.Sprintf("call dolt_backup('add', '--', '-origin', '%s');", fileUrl("dolt_remote_names")),
+				ExpectedErr: env.ErrBackupInvalidName,
+			},
+		},
+	},
+	{
 		// A database name is also a directory, so these must fail before anything touches disk. --force is only used
 		// with names that do not exist, so that a regression cannot delete anything.
 		Name: "dolt_clone and dolt_backup restore reject invalid database names",

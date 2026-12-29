@@ -1104,12 +1104,18 @@ func CheckRemoteAddressConflict(absUrl string, remotes *concurrentmap.Map[string
 	return NoRemote, false
 }
 
+// IsValidRemoteName returns whether |name| can be used as the name of a new remote or backup. A leading "-" is
+// rejected because git remotes pass the name to the git command line, where it could be read as an option.
+func IsValidRemoteName(name string) bool {
+	return !strings.HasPrefix(name, "-") && !strings.ContainsAny(name, InvalidRemoteNameCharacters)
+}
+
 func (dEnv *DoltEnv) AddRemote(r Remote) error {
 	if _, ok := dEnv.RepoState.Remotes.Get(r.Name); ok {
 		return ErrRemoteAlreadyExists
 	}
 
-	if strings.IndexAny(r.Name, InvalidRemoteNameCharacters) != -1 {
+	if !IsValidRemoteName(r.Name) {
 		return ErrInvalidRemoteName
 	}
 
@@ -1141,7 +1147,7 @@ func (dEnv *DoltEnv) AddBackup(r Remote) error {
 		return ErrBackupAlreadyExists.New(r.Name)
 	}
 
-	if strings.IndexAny(r.Name, InvalidRemoteNameCharacters) != -1 {
+	if !IsValidRemoteName(r.Name) {
 		return ErrBackupInvalidName.New(r.Name)
 	}
 

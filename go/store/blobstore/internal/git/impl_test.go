@@ -1243,6 +1243,50 @@ func TestGitAPIImpl_FetchRef_SucceedsWithUnopenableFetchHead(t *testing.T) {
 	requireTrackingRef(t, ctx, localAPI, remoteHead)
 }
 
+func TestGitAPIImpl_RemoteNameIsNotAnOption(t *testing.T) {
+	t.Parallel()
+
+	const dataRef = "refs/dolt/data"
+	const trackingRef = "refs/dolt/remotes/origin/data"
+	for _, tc := range []struct {
+		name   string
+		option string
+		run    func(ctx context.Context, api GitAPI, remote string, head OID) error
+	}{
+		{"FetchRef", "--upload-pack", func(ctx context.Context, api GitAPI, remote string, head OID) error {
+			return api.FetchRef(ctx, remote, dataRef, trackingRef)
+		}},
+		{"PushRefWithLease", "--receive-pack", func(ctx context.Context, api GitAPI, remote string, head OID) error {
+			return api.PushRefWithLease(ctx, remote, trackingRef, dataRef, head)
+		}},
+		{"ForcePushRef", "--receive-pack", func(ctx context.Context, api GitAPI, remote string, head OID) error {
+			return api.ForcePushRef(ctx, remote, trackingRef, dataRef)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := context.Background()
+			_, localRunner, localAPI, remoteHead := newFetchableRepos(t, ctx)
+			if err := localAPI.FetchRef(ctx, "origin", dataRef, trackingRef); err != nil {
+				t.Fatal(err)
+			}
+			url, err := localRunner.Run(ctx, RunOptions{}, "remote", "get-url", "origin")
+			if err != nil {
+				t.Fatal(err)
+			}
+			remote := tc.option + "=false"
+			if _, err := localRunner.Run(ctx, RunOptions{}, "remote", "add", "--", remote, strings.TrimSpace(string(url))); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := tc.run(ctx, localAPI, remote, remoteHead); err != nil {
+				t.Fatalf("remote %q was not used as a remote name: %v", remote, err)
+			}
+		})
+	}
+}
+
 func newFetchableRepos(t *testing.T, ctx context.Context) (localRepo *gitrepo.Repo, localRunner *Runner, localAPI GitAPI, remoteHead OID) {
 	t.Helper()
 

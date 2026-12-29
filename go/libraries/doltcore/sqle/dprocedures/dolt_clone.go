@@ -40,6 +40,9 @@ func doltClone(ctx *sql.Context, args ...string) (sql.RowIter, error) {
 	}
 
 	remoteName := apr.GetValueOrDefault(cli.RemoteParam, "origin")
+	if !env.IsValidRemoteName(remoteName) {
+		return nil, env.ErrInvalidRemoteName
+	}
 	branch := apr.GetValueOrDefault(cli.BranchParam, "")
 	dir, urlStr, err := getDirectoryAndUrlString(apr)
 	if err != nil {
