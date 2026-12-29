@@ -367,7 +367,7 @@ func (m *mockDiffWriter) WriteViewDiff(_ /* ctx */ context.Context, _ /* viewNam
 	return nil
 }
 
-func (m *mockDiffWriter) WriteTableDiffStats(context.Context, []diffStatistics) error {
+func (m *mockDiffWriter) WriteTableDiffStats(context.Context, *diffStatistics) error {
 	return nil
 }
 

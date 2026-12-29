@@ -128,8 +128,8 @@ type diffArgs struct {
 	tableSet *set.StrSet
 }
 
+// diffStatistics holds one table's row from dolt_diff_stat.
 type diffStatistics struct {
-	TableName      string
 	RowsUnmodified uint64
 	RowsAdded      uint64
 	RowsDeleted    uint64
@@ -1298,9 +1298,9 @@ func schemaFromCreateTableStmt(createTableStmt string) (schema.Schema, error) {
 	return sch, err
 }
 
-// getTableDiffStats returns the diff stats of |tableName| and prints any
-// warnings to stderr.
-func getTableDiffStats(queryist cli.Queryist, sqlCtx *sql.Context, tableName, fromRef, toRef string) ([]diffStatistics, error) {
+// tableDiffStats returns the diff stats of |tableName|, or nil if its data
+// did not change, and prints any warnings to stderr.
+func tableDiffStats(queryist cli.Queryist, sqlCtx *sql.Context, tableName, fromRef, toRef string) (*diffStatistics, error) {
 	if c, ok := queryist.(cli.ShellServerQueryist); ok {
 		c.EnableGatherWarnings()
 	}
@@ -1316,72 +1316,27 @@ func getTableDiffStats(queryist cli.Queryist, sqlCtx *sql.Context, tableName, fr
 		cli.PrintErrf("Warning (Code %d): %s\n", w.Code, w.Message)
 	}
 
-	allStats := []diffStatistics{}
-	for _, row := range rows {
-		rowsUnmodified, err := coallesceNilToUint64(row[1])
-		if err != nil {
-			return nil, err
-		}
-		rowsAdded, err := coallesceNilToUint64(row[2])
-		if err != nil {
-			return nil, err
-		}
-		rowsDeleted, err := coallesceNilToUint64(row[3])
-		if err != nil {
-			return nil, err
-		}
-		rowsModified, err := coallesceNilToUint64(row[4])
-		if err != nil {
-			return nil, err
-		}
-		cellsAdded, err := coallesceNilToUint64(row[5])
-		if err != nil {
-			return nil, err
-		}
-		cellsDeleted, err := coallesceNilToUint64(row[6])
-		if err != nil {
-			return nil, err
-		}
-		cellsModified, err := coallesceNilToUint64(row[7])
-		if err != nil {
-			return nil, err
-		}
-		oldRowCount, err := coallesceNilToUint64(row[8])
-		if err != nil {
-			return nil, err
-		}
-		newRowCount, err := coallesceNilToUint64(row[9])
-		if err != nil {
-			return nil, err
-		}
-		oldCellCount, err := coallesceNilToUint64(row[10])
-		if err != nil {
-			return nil, err
-		}
-		newCellCount, err := coallesceNilToUint64(row[11])
-		if err != nil {
-			return nil, err
-		}
-
-		stats := diffStatistics{
-			TableName:      row[0].(string),
-			RowsUnmodified: rowsUnmodified,
-			RowsAdded:      rowsAdded,
-			RowsDeleted:    rowsDeleted,
-			RowsModified:   rowsModified,
-			CellsAdded:     cellsAdded,
-			CellsDeleted:   cellsDeleted,
-			CellsModified:  cellsModified,
-			OldRowCount:    oldRowCount,
-			NewRowCount:    newRowCount,
-			OldCellCount:   oldCellCount,
-			NewCellCount:   newCellCount,
-			// Rows without a primary key cannot be matched, so this is NULL.
-			Keyless: row[1] == nil,
-		}
-		allStats = append(allStats, stats)
+	if len(rows) == 0 {
+		return nil, nil
 	}
-	return allStats, nil
+
+	row := rows[0]
+	stats := &diffStatistics{
+		// Rows without a primary key cannot be matched, so this is NULL.
+		Keyless: row[1] == nil,
+	}
+	// in dolt_diff_stat column order, after table_name
+	for i, count := range []*uint64{
+		&stats.RowsUnmodified, &stats.RowsAdded, &stats.RowsDeleted, &stats.RowsModified,
+		&stats.CellsAdded, &stats.CellsDeleted, &stats.CellsModified,
+		&stats.OldRowCount, &stats.NewRowCount, &stats.OldCellCount, &stats.NewCellCount,
+	} {
+		*count, err = coallesceNilToUint64(row[i+1])
+		if err != nil {
+			return nil, err
+		}
+	}
+	return stats, nil
 }
 
 func coallesceNilToUint64(val interface{}) (uint64, error) {
@@ -1431,12 +1386,12 @@ func diffUserTable(
 	}
 
 	if dArgs.diffParts&Stat != 0 {
-		diffStats, err := getTableDiffStats(queryist, sqlCtx, tableName.Name, dArgs.fromRef, dArgs.toRef)
+		stats, err := tableDiffStats(queryist, sqlCtx, tableName.Name, dArgs.fromRef, dArgs.toRef)
 		if err != nil {
 			return errhand.BuildDError("cannot retrieve diff stats between '%s' and '%s'", dArgs.fromRef, dArgs.toRef).AddCause(err).Build()
 		}
 
-		err = dw.WriteTableDiffStats(sqlCtx, diffStats)
+		err = dw.WriteTableDiffStats(sqlCtx, stats)
 		if err != nil {
 			return errhand.VerboseErrorFromError(err)
 		}

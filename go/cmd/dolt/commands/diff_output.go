@@ -50,8 +50,8 @@ type diffWriter interface {
 	WriteTriggerDiff(ctx context.Context, triggerName, oldDefn, newDefn string) error
 	// WriteViewDiff is called to write a view diff
 	WriteViewDiff(ctx context.Context, viewName, oldDefn, newDefn string) error
-	// WriteTableDiffStats is called to write the diff stats for the table given
-	WriteTableDiffStats(ctx context.Context, diffStats []diffStatistics) error
+	// WriteTableDiffStats is called to write a table's diff stats, or nil if its data did not change
+	WriteTableDiffStats(ctx context.Context, stats *diffStatistics) error
 	// RowWriter returns a row writer for the table delta provided, which will have Close() called on it when rows are
 	// done being written.
 	RowWriter(ctx context.Context, fromTableInfo, toTableInfo *diff.TableInfo, tds diff.TableDeltaSummary, unionSch sql.Schema) (diff.SqlRowDiffWriter, error)
@@ -141,15 +141,15 @@ func (t tabularDiffWriter) WriteViewDiff(ctx context.Context, viewName, oldDefn,
 	return nil
 }
 
-func (t tabularDiffWriter) WriteTableDiffStats(ctx context.Context, diffStats []diffStatistics) error {
-	if len(diffStats) == 0 {
+func (t tabularDiffWriter) WriteTableDiffStats(ctx context.Context, stats *diffStatistics) error {
+	if stats == nil {
 		cli.Println("No data changes. See schema changes by using -s or --schema.")
 		return nil
 	}
-	if diffStats[0].Keyless {
-		t.printKeylessStat(diffStats[0])
+	if stats.Keyless {
+		t.printKeylessStat(*stats)
 	} else {
-		t.printStat(diffStats[0])
+		t.printStat(*stats)
 	}
 	return nil
 }
@@ -279,7 +279,7 @@ func (s sqlDiffWriter) WriteViewDiff(ctx context.Context, viewName, oldDefn, new
 	return nil
 }
 
-func (s sqlDiffWriter) WriteTableDiffStats(ctx context.Context, diffStats []diffStatistics) error {
+func (s sqlDiffWriter) WriteTableDiffStats(ctx context.Context, stats *diffStatistics) error {
 	return errors.New("invalid output format: sql. SQL format diffs only rendered for schema or data changes")
 }
 
@@ -574,24 +574,23 @@ func (j *jsonDiffWriter) WriteViewDiff(ctx context.Context, viewName, oldDefn, n
 const jsonDiffStatsHeader = `"stats":{`
 const jsonDiffStatsFooter = `}`
 
-func (j *jsonDiffWriter) WriteTableDiffStats(ctx context.Context, diffStats []diffStatistics) error {
+func (j *jsonDiffWriter) WriteTableDiffStats(ctx context.Context, stats *diffStatistics) error {
 	j.wr.Write([]byte(jsonDiffStatsHeader))
-	if len(diffStats) == 0 {
+	if stats == nil {
 		j.wr.Write([]byte(jsonDiffStatsFooter))
 		return nil
 	}
 
-	s := diffStats[0]
-	j.wr.Write([]byte(fmt.Sprintf(`"rows_added":%d,`, s.RowsAdded)))
-	j.wr.Write([]byte(fmt.Sprintf(`"rows_deleted":%d,`, s.RowsDeleted)))
-	if s.Keyless {
+	j.wr.Write([]byte(fmt.Sprintf(`"rows_added":%d,`, stats.RowsAdded)))
+	j.wr.Write([]byte(fmt.Sprintf(`"rows_deleted":%d,`, stats.RowsDeleted)))
+	if stats.Keyless {
 		j.wr.Write([]byte(`"rows_modified":null,"rows_unmodified":null,"cells_added":null,"cells_deleted":null,"cells_modified":null`))
 	} else {
-		j.wr.Write([]byte(fmt.Sprintf(`"rows_modified":%d,`, s.RowsModified)))
-		j.wr.Write([]byte(fmt.Sprintf(`"rows_unmodified":%d,`, s.RowsUnmodified)))
-		j.wr.Write([]byte(fmt.Sprintf(`"cells_added":%d,`, s.CellsAdded)))
-		j.wr.Write([]byte(fmt.Sprintf(`"cells_deleted":%d,`, s.CellsDeleted)))
-		j.wr.Write([]byte(fmt.Sprintf(`"cells_modified":%d`, s.CellsModified)))
+		j.wr.Write([]byte(fmt.Sprintf(`"rows_modified":%d,`, stats.RowsModified)))
+		j.wr.Write([]byte(fmt.Sprintf(`"rows_unmodified":%d,`, stats.RowsUnmodified)))
+		j.wr.Write([]byte(fmt.Sprintf(`"cells_added":%d,`, stats.CellsAdded)))
+		j.wr.Write([]byte(fmt.Sprintf(`"cells_deleted":%d,`, stats.CellsDeleted)))
+		j.wr.Write([]byte(fmt.Sprintf(`"cells_modified":%d`, stats.CellsModified)))
 	}
 
 	j.wr.Write([]byte(jsonDiffStatsFooter))
