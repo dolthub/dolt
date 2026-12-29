@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -1739,6 +1740,20 @@ func areValueSetsDiffable(fromSch, toSch schema.Schema) bool {
 	return true
 }
 
+// primaryKeyMoved reports whether the primary key uses different columns in
+// |fromSch| and |toSch|, ignoring renames. [schema.ComparePrimaryKeys] cannot
+// tell when both were parsed from CREATE TABLE statements, which have no tags.
+func primaryKeyMoved(ctx *sql.Context, tds diff.TableDeltaSummary, fromSch, toSch schema.Schema) bool {
+	if fromSch == nil || toSch == nil {
+		return false
+	}
+	formatter := overrides.SchemaFormatterFromContext(ctx)
+	return !slices.EqualFunc(fromSch.GetPKCols().GetColumnNames(), toSch.GetPKCols().GetColumnNames(), func(from, to string) bool {
+		return strings.EqualFold(from, to) ||
+			slices.Contains(tds.AlterStmts, sqlfmt.AlterTableRenameColStmt(formatter, tds.ToTableName.Name, from, to))
+	})
+}
+
 func diffRows(
 	queryist cli.Queryist,
 	sqlCtx *sql.Context,
@@ -1806,7 +1821,11 @@ func diffRows(
 		rowWriter = realWriter
 	}
 
-	if schema.ComparePrimaryKeys(fromSch, toSch) == schema.PrimaryKeysDiffer {
+	pksDiffer := schema.ComparePrimaryKeys(fromSch, toSch) == schema.PrimaryKeysDiffer
+	if dArgs.diffOutput == SQLDiffOutput && dArgs.diffParts&DataOnlyDiff != 0 {
+		pksDiffer = pksDiffer || primaryKeyMoved(sqlCtx, tableSummary, fromSch, toSch)
+	}
+	if pksDiffer {
 		err := rowWriter.Close(sqlCtx)
 		if err != nil {
 			return errhand.VerboseErrorFromError(err)

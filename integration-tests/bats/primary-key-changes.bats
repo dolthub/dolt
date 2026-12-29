@@ -836,3 +836,33 @@ SQL
         [ "$a_line" -lt "$b_line" ]
     done
 }
+
+@test "primary-key-changes: diff -r sql fails instead of writing a data patch across a primary key change" {
+    dolt sql <<SQL
+CREATE TABLE t (a INT PRIMARY KEY, b INT NOT NULL);
+INSERT INTO t VALUES (1, 2), (2, 2);
+CREATE TABLE renamed (a INT PRIMARY KEY, b INT NOT NULL);
+SQL
+    dolt commit -Am "base"
+    dolt sql <<SQL
+UPDATE t SET b = 4 WHERE a = 2;
+ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (b);
+ALTER TABLE renamed RENAME COLUMN a TO c;
+INSERT INTO renamed VALUES (1, 1);
+SQL
+
+    # b was not unique before the update, so the patch would add the key too early
+    run dolt diff -r sql t
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ "Primary key sets differ between revisions for table 't', skipping data diff" ]] || false
+    ! [[ "$output" =~ "INSERT INTO" ]] || false
+
+    run dolt diff --schema -r sql t
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "ADD PRIMARY KEY (b);" ]] || false
+
+    # renaming a key column does not change the key
+    run dolt diff -r sql renamed
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "INSERT INTO" ]] || false
+}
