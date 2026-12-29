@@ -220,8 +220,10 @@ type keyMem struct {
 	byteLim int
 }
 
+// insert adds |key|, or returns false when it does not fit. An empty [keyMem]
+// takes a key of any size.
 func (k *keyMem) insert(key val.Tuple) bool {
-	if len(key)+int(keyLenSz)+k.byteCnt > k.byteLim {
+	if k.Len() > 0 && len(key)+int(keyLenSz)+k.byteCnt > k.byteLim {
 		return false
 	}
 
@@ -283,6 +285,7 @@ func (k *keyMem) sort(cmp func(l, r val.Tuple) int) {
 	slices.SortFunc(k.keys, cmp)
 }
 
+// keyFileWriteBufSize is the most a [keyFile] buffers before writing to disk.
 const keyFileWriteBufSize = 64 * 1024
 
 func newKeyFile(f *os.File, batchSize int) *keyFile {

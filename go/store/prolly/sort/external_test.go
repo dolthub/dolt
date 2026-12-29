@@ -494,6 +494,23 @@ func TestFileE2E(t *testing.T) {
 		require.True(t, ok)
 		require.Nil(t, kf.buf)
 	})
+
+	t.Run("keeps a tuple larger than a batch", func(t *testing.T) {
+		tmpProv := newProv(t)
+		defer tmpProv.Clean()
+
+		td := val.NewTupleDescriptor(val.Type{Enc: val.Int64Enc, Nullable: false})
+		s := NewTupleSorter(1, 2, compareWith(ctx, td), tmpProv)
+		defer s.Close()
+
+		for _, k := range testTuples(ns, td, 5) {
+			require.NoError(t, s.Insert(ctx, k))
+		}
+		sorted, err := s.Flush(ctx)
+		require.NoError(t, err)
+		cnt, _ := drainIterCntSize(t, sorted)
+		require.Equal(t, 5, cnt)
+	})
 }
 
 func testTuples(ns tree.NodeStore, kd *val.TupleDesc, cnt int) []val.Tuple {
