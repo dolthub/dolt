@@ -1157,6 +1157,78 @@ var DoltScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		// The left join column's collation differs from that of the first field in its tuple, so comparing with the first
+		// field's collation instead of the join column's gives wrong results.
+		Name: "merge join on a column that is not the first field of the index tuple",
+		SetUpScript: []string{
+			"create table l (id int primary key, a varchar(10) collate utf8mb4_0900_bin, b varchar(10) collate utf8mb4_0900_ai_ci, key ab (a, b))",
+			"create table r (id int primary key, b varchar(10) collate utf8mb4_0900_ai_ci, key b (b))",
+			"insert into l values (1,'x','apple'),(2,'x','BANANA'),(3,'x','cherry'),(4,'x','Date'),(5,'y','apple')",
+			"insert into r values (1,'APPLE'),(2,'banana'),(3,'Cherry'),(4,'elderberry')",
+
+			"create table l_int (id int primary key, a int, b varchar(10) collate utf8mb4_0900_ai_ci, key ab (a, b))",
+			"insert into l_int values (1,1,'apple'),(2,1,'BANANA'),(3,1,'cherry'),(4,1,'Date'),(5,2,'apple')",
+
+			// the first field of a keyless table's value tuple is the row's cardinality
+			"create table l_keyless (b varchar(10) collate utf8mb4_0900_ai_ci, id int, key b (b))",
+			"create table r_keyless (id int, b varchar(10) collate utf8mb4_0900_ai_ci, key b (b))",
+			"insert into l_keyless values ('apple',1),('BANANA',2),('cherry',3),('Date',4)",
+			"insert into r_keyless values (1,'APPLE'),(2,'banana'),(3,'Cherry'),(4,'elderberry')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				// left key, right key
+				Query:    "select /*+ JOIN_ORDER(l, r) MERGE_JOIN(l, r) */ l.id, r.id from l join r on l.b = r.b where l.a = 'x' order by 1",
+				Expected: []sql.Row{{1, 1}, {2, 2}, {3, 3}},
+			},
+			{
+				Query:    "select /*+ JOIN_ORDER(l, r) MERGE_JOIN(l, r) */ l.id, r.id from l left join r on l.b = r.b where l.a = 'x' order by 1",
+				Expected: []sql.Row{{1, 1}, {2, 2}, {3, 3}, {4, nil}},
+			},
+			{
+				Query:    "select /*+ JOIN_ORDER(l_int, r) MERGE_JOIN(l_int, r) */ l_int.id, r.id from l_int join r on l_int.b = r.b where l_int.a = 1 order by 1",
+				Expected: []sql.Row{{1, 1}, {2, 2}, {3, 3}},
+			},
+			{
+				// left key, right value
+				Query:    "select /*+ JOIN_ORDER(l, r_keyless) MERGE_JOIN(l, r_keyless) */ l.id, r_keyless.id from l join r_keyless on l.b = r_keyless.b where l.a = 'x' order by 1",
+				Expected: []sql.Row{{1, 1}, {2, 2}, {3, 3}},
+			},
+			{
+				// left value, right key
+				Query:    "select /*+ JOIN_ORDER(l_keyless, r) MERGE_JOIN(l_keyless, r) */ l_keyless.id, r.id from l_keyless join r on l_keyless.b = r.b order by 1",
+				Expected: []sql.Row{{1, 1}, {2, 2}, {3, 3}},
+			},
+			{
+				// left value, right value
+				Query:    "select /*+ JOIN_ORDER(l_keyless, r_keyless) MERGE_JOIN(l_keyless, r_keyless) */ l_keyless.id, r_keyless.id from l_keyless join r_keyless on l_keyless.b = r_keyless.b order by 1",
+				Expected: []sql.Row{{1, 1}, {2, 2}, {3, 3}},
+			},
+		},
+	},
+	{
+		// The left rows only differ by case, so the right rows matching the first must be reused for the second.
+		Name: "merge join with equivalent left values in a column that is not the first field of the index tuple",
+		SetUpScript: []string{
+			"create table l (id int primary key, a varchar(10) collate utf8mb4_0900_bin, b varchar(10) collate utf8mb4_0900_ai_ci, key ab (a, b))",
+			"create table l_keyless (id int, b varchar(10) collate utf8mb4_0900_ai_ci, key b (b))",
+			"create table r (id int primary key, b varchar(10) collate utf8mb4_0900_ai_ci, key b (b))",
+			"insert into l values (1,'x','apple'),(2,'x','APPLE'),(3,'x','banana')",
+			"insert into l_keyless values (1,'apple'),(2,'APPLE'),(3,'banana')",
+			"insert into r values (1,'apple'),(2,'APPLE'),(3,'Banana')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select /*+ JOIN_ORDER(l, r) MERGE_JOIN(l, r) */ l.id, r.id from l join r on l.b = r.b where l.a = 'x' order by 1, 2",
+				Expected: []sql.Row{{1, 1}, {1, 2}, {2, 1}, {2, 2}, {3, 3}},
+			},
+			{
+				Query:    "select /*+ JOIN_ORDER(l_keyless, r) MERGE_JOIN(l_keyless, r) */ l_keyless.id, r.id from l_keyless join r on l_keyless.b = r.b order by 1, 2",
+				Expected: []sql.Row{{1, 1}, {1, 2}, {2, 1}, {2, 2}, {3, 3}},
+			},
+		},
+	},
+	{
 		Name: "Show create table with various keys and constraints",
 		SetUpScript: []string{
 			"create table t1(a int primary key, b varchar(10) not null default 'abc')",
