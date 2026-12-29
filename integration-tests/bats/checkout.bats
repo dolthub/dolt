@@ -1494,3 +1494,112 @@ SQL
     [ "$status" -eq 0 ]
     [[ "$output" =~ "1,42" ]] || false
 }
+
+# Leaves main with an uncommitted row in notes. Other branches: "theirs" conflicts with main, "same_head" is at the same
+# commit as main, "elsewhere" is at a different commit, and "remote_only" exists only on origin.
+setup_uncommitted_row_before_merge() {
+    local base="$1" theirs="$2" ours="$3"
+    dolt sql -q "CREATE TABLE notes (id int PRIMARY KEY, txt varchar(20)); $base"
+    dolt commit -Am "base"
+    dolt branch theirs
+    dolt sql -q "$ours"
+    dolt commit -am "ours"
+    dolt checkout theirs
+    dolt sql -q "$theirs"
+    dolt commit -am "theirs"
+    dolt checkout main
+    dolt branch same_head
+    dolt checkout -b elsewhere
+    dolt commit --allow-empty -m "elsewhere"
+    dolt checkout main
+    mkdir origin_repo
+    dolt remote add origin file://./origin_repo
+    dolt push origin main:remote_only
+    dolt fetch origin
+    dolt sql -q "INSERT INTO notes VALUES (1, 'my work')"
+}
+
+assert_checkout_refused_without_changes() {
+    local unresolved_table="$1"
+    # dolt status doesn't list tables in a stable order
+    local status_before="$(dolt status | sort)"
+    local branches_before="$(dolt branch)"
+    local checkout_args
+    for checkout_args in "same_head" "elsewhere" "-f same_head" "-b fresh" "-b fresh elsewhere" "-B fresh" "remote_only" "--track origin/remote_only"; do
+        run dolt checkout $checkout_args
+        echo "checkout $checkout_args: $output"
+        [ "$status" -eq 1 ]
+        [[ "$output" =~ "cannot switch to branch" ]] || false
+        [[ "$output" =~ "$unresolved_table" ]] || false
+        [ "$(dolt status | sort)" = "$status_before" ]
+        [ "$(dolt branch)" = "$branches_before" ]
+    done
+
+    run dolt sql -r csv -q "SELECT txt FROM notes"
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "my work" ]] || false
+    run dolt sql -r csv -q "SELECT is_merging FROM dolt_merge_status"
+    [[ "$output" =~ "1" ]] || false
+}
+
+@test "checkout: refuses to switch branches with unresolved data conflicts" {
+    setup_uncommitted_row_before_merge \
+        "CREATE TABLE orders (id int PRIMARY KEY, qty int); INSERT INTO orders VALUES (1, 10)" \
+        "UPDATE orders SET qty = 11" \
+        "UPDATE orders SET qty = 12"
+    run dolt merge theirs
+    [[ "$output" =~ "CONFLICT (content)" ]] || false
+
+    assert_checkout_refused_without_changes orders
+
+    # Checking out the current branch and checking out a table don't switch branches
+    dolt checkout main
+    dolt checkout notes
+    dolt sql -q "INSERT INTO notes VALUES (2, 'more work')"
+
+    dolt conflicts resolve --ours orders
+    dolt checkout -b fresh
+    run dolt sql -r csv -q "SELECT txt FROM notes"
+    [[ "$output" =~ "more work" ]] || false
+}
+
+@test "checkout: refuses to switch branches with unresolved schema conflicts" {
+    setup_uncommitted_row_before_merge \
+        "CREATE TABLE orders (id int PRIMARY KEY, qty int)" \
+        "ALTER TABLE orders MODIFY qty bigint" \
+        "ALTER TABLE orders MODIFY qty varchar(20)"
+    run dolt merge theirs
+    [[ "$output" =~ "CONFLICT (schema)" ]] || false
+
+    assert_checkout_refused_without_changes orders
+
+    dolt merge --abort
+    dolt checkout -b fresh
+    run dolt sql -r csv -q "SELECT txt FROM notes"
+    [[ "$output" =~ "my work" ]] || false
+}
+
+@test "checkout: refuses to switch branches with unresolved constraint violations" {
+    setup_uncommitted_row_before_merge \
+        "CREATE TABLE parent (id int PRIMARY KEY); CREATE TABLE child (id int PRIMARY KEY, pid int, FOREIGN KEY (pid) REFERENCES parent(id)); INSERT INTO parent VALUES (1)" \
+        "DELETE FROM parent" \
+        "INSERT INTO child VALUES (1, 1)"
+    run dolt merge theirs
+    [[ "$output" =~ "CONSTRAINT VIOLATION (content)" ]] || false
+
+    assert_checkout_refused_without_changes child
+}
+
+@test "checkout: constraint violations committed to HEAD don't block switching branches" {
+    dolt sql -q "CREATE TABLE parent (id int PRIMARY KEY); CREATE TABLE child (id int PRIMARY KEY, pid int, FOREIGN KEY (pid) REFERENCES parent(id)); CREATE TABLE notes (id int PRIMARY KEY)"
+    dolt commit -Am "base"
+    dolt sql -q "SET foreign_key_checks = 0; INSERT INTO child VALUES (1, 1)"
+    dolt constraints verify --all || true
+    dolt add -A
+    dolt commit --force -m "commit violation"
+    dolt sql -q "INSERT INTO notes VALUES (1)"
+
+    dolt checkout -b fresh
+    run dolt sql -r csv -q "SELECT (SELECT count(*) FROM notes), num_violations FROM dolt_constraint_violations"
+    [[ "$output" =~ "1,1" ]] || false
+}

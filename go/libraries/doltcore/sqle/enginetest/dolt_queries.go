@@ -4007,6 +4007,50 @@ var DoltCheckoutScripts = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		Name: "dolt_checkout --move refuses to leave unresolved conflicts, even when they could be committed",
+		SetUpScript: []string{
+			"create table inventory (sku int primary key, amount int);",
+			"insert into inventory values (7, 100);",
+			"call dolt_commit('-Am', 'create inventory');",
+			"call dolt_branch('restock');",
+			"update inventory set amount = 80;",
+			"call dolt_commit('-am', 'sold some');",
+			"call dolt_checkout('restock');",
+			"update inventory set amount = 150;",
+			"call dolt_commit('-am', 'restocked');",
+			"call dolt_checkout('main');",
+			"set @@dolt_force_transaction_commit = 1;",
+			"call dolt_merge('restock');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:       "call dolt_checkout('--move', 'restock');",
+				ExpectedErr: actions.ErrCheckoutDuringUnresolvedMerge,
+			},
+			{
+				Query:       "call dolt_checkout('--move', '-b', 'fresh');",
+				ExpectedErr: actions.ErrCheckoutDuringUnresolvedMerge,
+			},
+			{
+				Query:    "select name from dolt_branches order by name;",
+				Expected: []sql.Row{{"main"}, {"restock"}},
+			},
+			{
+				Query:    "select active_branch(), is_merging from dolt_merge_status;",
+				Expected: []sql.Row{{"main", true}},
+			},
+			{
+				// Without --move the working set stays where it is, so nothing is at risk
+				Query:            "call dolt_checkout('restock');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "select active_branch(), is_merging from dolt_merge_status;",
+				Expected: []sql.Row{{"restock", false}},
+			},
+		},
+	},
 }
 
 var DoltCheckoutReadOnlyScripts = []queries.ScriptTest{

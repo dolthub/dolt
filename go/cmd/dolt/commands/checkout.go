@@ -232,6 +232,8 @@ func handleErrors(branchName string, err error) errhand.VerboseError {
 		return errhand.VerboseErrorFromError(err)
 	} else if actions.IsCheckoutWouldOverwrite(err) {
 		return errhand.VerboseErrorFromError(err)
+	} else if actions.ErrCheckoutDuringUnresolvedMerge.Is(err) {
+		return errhand.BuildDError("error: cannot switch to branch '%s'", branchName).AddCause(err).Build()
 	} else if actions.ErrCheckoutWouldOverwriteIgnoredTables.Is(err) {
 		return errhand.VerboseErrorFromError(err)
 	} else if err.Error() == actions.ErrWorkingSetsOnBothBranches.Error() {
