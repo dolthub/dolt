@@ -379,6 +379,40 @@ var DescribeTableAsOfScriptTest = queries.ScriptTest{
 // this slice into others with good names as it grows.
 var DoltScripts = []queries.ScriptTest{
 	{
+		// https://github.com/dolthub/dolt/issues/13144
+		Name: "CREATE TABLE refuses a name that differs from an existing table only in case",
+		SetUpScript: []string{
+			"CREATE TABLE t1 (pk int primary key);",
+			"CREATE TABLE idx (pk int primary key, v int, key (v));",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:       "CREATE TABLE T1 (pk int primary key);",
+				ExpectedErr: sql.ErrTableAlreadyExists,
+			},
+			{
+				Query:       "CREATE TABLE `T1` (pk int primary key, v int, key (v));",
+				ExpectedErr: sql.ErrTableAlreadyExists,
+			},
+			{
+				Query:       "CREATE TABLE IDX (pk int primary key);",
+				ExpectedErr: sql.ErrTableAlreadyExists,
+			},
+			{
+				Query:       "CREATE TABLE T1 AS SELECT * FROM t1;",
+				ExpectedErr: sql.ErrTableAlreadyExists,
+			},
+			{
+				Query:    "CREATE TABLE IF NOT EXISTS T1 (pk int primary key);",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:    "SHOW TABLES;",
+				Expected: []sql.Row{{"idx"}, {"t1"}},
+			},
+		},
+	},
+	{
 		Name: "dolt_status_ignored basic tests",
 		SetUpScript: []string{
 			"CREATE TABLE t (pk int primary key);",

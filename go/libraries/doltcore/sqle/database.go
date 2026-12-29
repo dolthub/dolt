@@ -2225,7 +2225,8 @@ func (db Database) createTransformedSqlTable(ctx *sql.Context, table string, sch
 	tableName := doltdb.TableName{Name: table, Schema: schemaName}
 	// TODO: This check is also done in createDoltTable, which is called at the end of this function, meaning it's done
 	// multiple times. Consider refactoring out.
-	if exists, err := root.HasTable(ctx, tableName); err != nil {
+	// Table names resolve without regard to case, so a name that differs only in case is taken too.
+	if _, exists, err := root.ResolveTableName(ctx, tableName); err != nil {
 		return err
 	} else if exists {
 		return sql.ErrTableAlreadyExists.New(table)
@@ -2288,7 +2289,8 @@ func (db Database) createIndexedSqlTable(ctx *sql.Context, table string, schemaN
 	tableName := doltdb.TableName{Name: table, Schema: schemaName}
 	// TODO: This check is also done in createDoltTable, which is called at the end of this function, meaning it's done
 	// multiple times. Consider refactoring out.
-	if exists, err := root.HasTable(ctx, tableName); err != nil {
+	// Table names resolve without regard to case, so a name that differs only in case is taken too.
+	if _, exists, err := root.ResolveTableName(ctx, tableName); err != nil {
 		return err
 	} else if exists {
 		return sql.ErrTableAlreadyExists.New(tableName.Name)
@@ -2336,7 +2338,8 @@ func (db Database) createIndexedSqlTable(ctx *sql.Context, table string, schemaN
 func (db Database) createDoltTable(ctx *sql.Context, tableName string, schemaName string, root doltdb.RootValue, doltSch schema.Schema) error {
 	// TODO: This check is also done in createSqlTable and createIndexedSqlTable, which both call createDoltTable,
 	// meaning it's done multiple times. Consider refactoring.
-	if exists, err := root.HasTable(ctx, doltdb.TableName{Name: tableName, Schema: schemaName}); err != nil {
+	// Table names resolve without regard to case, so a name that differs only in case is taken too.
+	if _, exists, err := root.ResolveTableName(ctx, doltdb.TableName{Name: tableName, Schema: schemaName}); err != nil {
 		return err
 	} else if exists {
 		return sql.ErrTableAlreadyExists.New(tableName)
