@@ -4870,6 +4870,283 @@ var MergeScripts = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		// Uses MySQL-specific key_column_usage.referenced_table_name.
+		Dialect: "mysql",
+		Name:    "merge keeps uncommitted foreign keys",
+		SetUpScript: []string{
+			"create table parent (id int primary key);",
+			"create table child (pk int primary key, p int, key (p));",
+			"call dolt_commit('-Am', 'create tables');",
+			"call dolt_checkout('-b', 'rename');",
+			"alter table parent rename column id to new_id;",
+			"call dolt_commit('-am', 'rename column');",
+			"call dolt_checkout('-b', 'insert');",
+			"insert into parent values (1);",
+			"call dolt_commit('-am', 'insert row');",
+			"call dolt_checkout('-b', 'conflict');",
+			"alter table child add constraint other_fk foreign key (p) references parent (new_id);",
+			"call dolt_commit('-am', 'add foreign key');",
+			"call dolt_checkout('main');",
+			"alter table child add constraint child_fk foreign key (p) references parent (id);",
+			"create table untracked_child (pk int primary key, p int, constraint untracked_fk foreign key (p) references parent (id));",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('rename');",
+				Expected: []sql.Row{{doltCommit, 1, 0, "merge successful"}},
+			},
+			{
+				Query:    "select constraint_name, referenced_column_name from information_schema.key_column_usage where referenced_table_name is not null order by 1;",
+				Expected: []sql.Row{{"child_fk", "new_id"}, {"untracked_fk", "new_id"}},
+			},
+			{
+				Query:    "call dolt_merge('insert', '--no-ff', '-m', 'merge insert');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:          "call dolt_merge('conflict');",
+				ExpectedErrStr: "error: local changes would be stomped by merge:\n\tchild\n Please commit your changes before you merge.",
+			},
+			{
+				Query:    "select constraint_name, referenced_column_name from information_schema.key_column_usage where referenced_table_name is not null order by 1;",
+				Expected: []sql.Row{{"child_fk", "new_id"}, {"untracked_fk", "new_id"}},
+			},
+			{
+				Query:    "insert into child values (1, 1);",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:       "insert into untracked_child values (1, 99);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+		},
+	},
+	{
+		Name: "merge keeps uncommitted foreign keys when their index is renamed",
+		SetUpScript: []string{
+			"create table parent (pk int primary key, v int, key v_idx (v));",
+			"call dolt_commit('-Am', 'create parent');",
+			"call dolt_checkout('-b', 'other');",
+			"alter table parent rename index v_idx to new_idx;",
+			"call dolt_commit('-am', 'rename index');",
+			"call dolt_checkout('main');",
+			"create table child (pk int primary key, v int, constraint child_fk foreign key (v) references parent (v));",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('other');",
+				Expected: []sql.Row{{doltCommit, 1, 0, "merge successful"}},
+			},
+			{
+				Query:       "insert into child values (1, 1);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:            "call dolt_commit('-Am', 'create child');",
+				SkipResultsCheck: true,
+			},
+		},
+	},
+	{
+		// Uses MySQL-specific ALTER TABLE MODIFY COLUMN / DROP INDEX / DROP FOREIGN KEY syntax.
+		Dialect: "mysql",
+		Name:    "merge refuses to stomp or break uncommitted foreign keys",
+		SetUpScript: []string{
+			"create table parent (id int primary key);",
+			"create table child (pk int primary key, p int, key idx_p (p));",
+			"insert into parent values (1);",
+			"call dolt_commit('-Am', 'create tables');",
+			"call dolt_checkout('-b', 'drop_child');",
+			"drop table child;",
+			"call dolt_commit('-am', 'drop child');",
+			"call dolt_checkout('main');",
+			"call dolt_checkout('-b', 'drop_col');",
+			"alter table child drop index idx_p, drop column p;",
+			"call dolt_commit('-am', 'drop col');",
+			"call dolt_checkout('main');",
+			"call dolt_checkout('-b', 'drop_idx');",
+			"alter table child drop index idx_p;",
+			"call dolt_commit('-am', 'drop idx');",
+			"call dolt_checkout('main');",
+			"call dolt_checkout('-b', 'retype_child');",
+			"alter table child modify column p bigint;",
+			"call dolt_commit('-am', 'retype child');",
+			"call dolt_checkout('main');",
+			"call dolt_checkout('-b', 'drop_parent');",
+			"drop table parent;",
+			"call dolt_commit('-am', 'drop parent');",
+			"call dolt_checkout('main');",
+			"call dolt_checkout('-b', 'retype_parent');",
+			"alter table parent modify column id bigint;",
+			"call dolt_commit('-am', 'retype parent');",
+			"call dolt_checkout('main');",
+			"call dolt_checkout('-b', 'add_fk');",
+			"alter table child add constraint branch_fk foreign key (p) references parent (id);",
+			"call dolt_commit('-am', 'add fk');",
+			"call dolt_checkout('main');",
+			"alter table child add constraint child_fk foreign key (p) references parent (id);",
+			"create table untracked_child (pk int primary key, p int, constraint untracked_fk foreign key (p) references parent (id));",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "call dolt_merge('drop_child');",
+				ExpectedErrStr: "error: local changes would be stomped by merge:\n\tchild\n Please commit your changes before you merge.",
+			},
+			{
+				Query:          "call dolt_merge('drop_col');",
+				ExpectedErrStr: "error: local changes would be stomped by merge:\n\tchild\n Please commit your changes before you merge.",
+			},
+			{
+				Query:          "call dolt_merge('drop_idx');",
+				ExpectedErrStr: "error: local changes would be stomped by merge:\n\tchild\n Please commit your changes before you merge.",
+			},
+			{
+				Query:          "call dolt_merge('retype_child');",
+				ExpectedErrStr: "error: local changes would be stomped by merge:\n\tchild\n Please commit your changes before you merge.",
+			},
+			{
+				Query:          "call dolt_merge('drop_parent');",
+				ExpectedErrStr: "error: local changes would be stomped by merge:\n\tchild\n\tuntracked_child\n Please commit your changes before you merge.",
+			},
+			{
+				Query:          "call dolt_merge('retype_parent');",
+				ExpectedErrStr: "error: local changes would be stomped by merge:\n\tchild\n\tuntracked_child\n Please commit your changes before you merge.",
+			},
+			{
+				Query:    "select constraint_name, table_name from information_schema.referential_constraints order by 1;",
+				Expected: []sql.Row{{"child_fk", "child"}, {"untracked_fk", "untracked_child"}},
+			},
+			{
+				// Reverse direction: merged branch adds FK on child while working alters child.
+				Query:    "drop table untracked_child;",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:    "alter table child drop foreign key child_fk;",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:    "alter table child modify column p bigint;",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:          "call dolt_merge('add_fk');",
+				ExpectedErrStr: "error: local changes would be stomped by merge:\n\tchild\n Please commit your changes before you merge.",
+			},
+			{
+				// Reverse direction: merged branch adds FK referencing parent while working retypes parent.
+				Query:    "call dolt_reset('--hard');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "alter table parent modify column id bigint;",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:          "call dolt_merge('add_fk');",
+				ExpectedErrStr: "error: local changes would be stomped by merge:\n\tparent\n Please commit your changes before you merge.",
+			},
+		},
+	},
+	{
+		// DoltgreSQL qualifies dolt_status.table_name with the schema name ("public.parent").
+		Dialect: "mysql",
+		Name:    "merging a foreign key while its parent has uncommitted rows does not block later merges",
+		SetUpScript: []string{
+			"create table parent (id int primary key);",
+			"create table child (pk int primary key, p int, key (p));",
+			"call dolt_commit('-Am', 'create tables');",
+			"call dolt_branch('add_row');",
+			"call dolt_checkout('-b', 'add_fk');",
+			"alter table child add constraint child_fk foreign key (p) references parent (id);",
+			"call dolt_commit('-am', 'add foreign key');",
+			"call dolt_checkout('add_row');",
+			"call dolt_merge('add_fk');",
+			"insert into child values (1, null);",
+			"call dolt_commit('-am', 'insert child row');",
+			"call dolt_checkout('main');",
+			"insert into parent values (1);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('add_fk');",
+				Expected: []sql.Row{{doltCommit, 1, 0, "merge successful"}},
+			},
+			{
+				Query:    "select table_name from dolt_status;",
+				Expected: []sql.Row{{"parent"}},
+			},
+			{
+				// Only parent has local changes, so this merge, which only changes child, must not be refused.
+				Query:    "call dolt_merge('add_row');",
+				Expected: []sql.Row{{doltCommit, 1, 0, "merge successful"}},
+			},
+			{
+				Query:    "select * from child;",
+				Expected: []sql.Row{{1, nil}},
+			},
+		},
+	},
+	{
+		// Uses MySQL-specific key_column_usage.referenced_table_name.
+		Dialect: "mysql",
+		Name:    "merging a foreign key while its parent has a renamed column does not block later merges",
+		SetUpScript: []string{
+			"create table parent (id int primary key);",
+			"create table child (pk int primary key, p int, key (p));",
+			"call dolt_commit('-Am', 'create tables');",
+			"call dolt_branch('add_row');",
+			"call dolt_checkout('-b', 'add_fk');",
+			"alter table child add constraint child_fk foreign key (p) references parent (id);",
+			"call dolt_commit('-am', 'add foreign key');",
+			"call dolt_checkout('add_row');",
+			"call dolt_merge('add_fk');",
+			"insert into child values (1, null);",
+			"call dolt_commit('-am', 'insert child row');",
+			"call dolt_checkout('main');",
+			"alter table parent rename column id to new_id;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('add_fk');",
+				Expected: []sql.Row{{doltCommit, 1, 0, "merge successful"}},
+			},
+			{
+				Query:    "select table_name from dolt_status;",
+				Expected: []sql.Row{{"parent"}},
+			},
+			{
+				Query:    "select constraint_name, referenced_column_name from information_schema.key_column_usage where referenced_table_name is not null;",
+				Expected: []sql.Row{{"child_fk", "new_id"}},
+			},
+			{
+				// Only parent has local changes, so this merge, which only changes child, must not be refused.
+				Query:    "call dolt_merge('add_row');",
+				Expected: []sql.Row{{doltCommit, 1, 0, "merge successful"}},
+			},
+			{
+				Query:    "select * from child;",
+				Expected: []sql.Row{{1, nil}},
+			},
+			{
+				Query:    "select constraint_name, referenced_column_name from information_schema.key_column_usage where referenced_table_name is not null;",
+				Expected: []sql.Row{{"child_fk", "new_id"}},
+			},
+			{
+				Query:    "insert into parent values (1);",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "insert into child values (2, 1);",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:       "insert into child values (3, 99);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+		},
+	},
 }
 
 var KeylessMergeCVsAndConflictsScripts = []queries.ScriptTest{

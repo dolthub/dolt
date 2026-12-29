@@ -16,6 +16,8 @@ package actions
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -386,6 +388,326 @@ func CheckOverwrittenIgnoredTables(ctx context.Context, roots doltdb.Roots, bran
 		return ErrCheckoutWouldOverwriteIgnoredTables.New(strings.Join(overwritten, "\n\t"))
 	}
 	return nil
+}
+
+// MergeWorkingForeignKeys returns |target| (which is |merged| with |workingDiffs| applied) with the foreign key
+// changes made between |head| and |working| applied to it. It returns a stomp error if |merged| also modified a table
+// whose foreign keys changed locally, if |workingDiffs| modified a table whose foreign keys changed in |merged|, or if
+// a foreign key can no longer reference its parent table in |target|.
+func MergeWorkingForeignKeys(ctx context.Context, head, merged, target, working doltdb.RootValue, workingDiffs map[doltdb.TableName]hash.Hash) (doltdb.RootValue, error) {
+	headFkHash, err := head.GetForeignKeyCollectionHash(ctx)
+	if err != nil {
+		return nil, err
+	}
+	mergedFkHash, err := merged.GetForeignKeyCollectionHash(ctx)
+	if err != nil {
+		return nil, err
+	}
+	workingFkHash, err := working.GetForeignKeyCollectionHash(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if headFkHash == workingFkHash && headFkHash == mergedFkHash {
+		return target, nil
+	}
+
+	headFks, err := head.GetForeignKeyCollection(ctx)
+	if err != nil {
+		return nil, err
+	}
+	mergedFks, err := merged.GetForeignKeyCollection(ctx)
+	if err != nil {
+		return nil, err
+	}
+	workingFks, err := working.GetForeignKeyCollection(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var workingFkChanged, mergedFkChanged map[doltdb.TableName]doltdb.TableName
+	if headFkHash != workingFkHash {
+		workingFkChanged = fkChangedTables(headFks, workingFks)
+	}
+	if headFkHash != mergedFkHash {
+		mergedFkChanged = fkChangedTables(headFks, mergedFks)
+	}
+
+	stomped := doltdb.NewTableNameSet(nil)
+	for folded, name := range workingFkChanged {
+		if _, ok := mergedFkChanged[folded]; ok {
+			stomped.Add(name)
+			continue
+		}
+		headH, _, err := head.GetTableHash(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		mergedH, _, err := merged.GetTableHash(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		if headH != mergedH {
+			stomped.Add(name)
+		}
+	}
+	workingChanged := make(map[doltdb.TableName]struct{}, len(workingDiffs))
+	for name := range workingDiffs {
+		folded := name.FoldCase()
+		workingChanged[folded] = struct{}{}
+		if _, ok := mergedFkChanged[folded]; ok {
+			stomped.Add(name)
+		}
+	}
+	if stomped.Size() > 0 {
+		return nil, errMergeWouldStomp(doltdb.FlattenTableNames(stomped.AsSortedSlice()))
+	}
+
+	moved := mergedFks.Builder()
+	updated := false
+
+	// Replace foreign keys for every table whose foreign keys changed locally, and reconcile them against |target|.
+	// Remove all old keys before adding new ones so a constraint name moved between tables doesn't collide.
+	for _, name := range workingFkChanged {
+		declared, _ := mergedFks.KeysForTable(name)
+		for _, fk := range declared {
+			moved.RemoveKeyByName(fk.Name, fk.TableName)
+			updated = true
+		}
+	}
+	for _, name := range workingFkChanged {
+		declared, _ := workingFks.KeysForTable(name)
+		for _, fk := range declared {
+			if err := moved.AddKeys(fk); err != nil {
+				return nil, err
+			}
+			updated = true
+			if !fk.IsResolved() {
+				continue
+			}
+			ok, _, err := reconcileForeignKey(ctx, working, target, moved, fk)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				stomped.Add(fk.TableName)
+			}
+		}
+	}
+
+	// Reconcile merged foreign keys whose parent table changed locally, and sync cached column names on unchanged
+	// foreign keys whose child or parent table changed locally.
+	for _, fk := range mergedFks.AllKeys() {
+		if !fk.IsResolved() {
+			continue
+		}
+		tableFolded := fk.TableName.FoldCase()
+		if _, inWorking := workingFkChanged[tableFolded]; inWorking {
+			continue
+		}
+		_, tableChanged := workingChanged[tableFolded]
+		_, parentChanged := workingChanged[fk.ReferencedTableName.FoldCase()]
+		if _, inMerged := mergedFkChanged[tableFolded]; inMerged {
+			if parentChanged {
+				ok, changed, err := reconcileForeignKey(ctx, merged, target, moved, fk)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					stomped.Add(fk.ReferencedTableName)
+				}
+				updated = updated || changed
+			}
+			continue
+		}
+		if !tableChanged && !parentChanged {
+			continue
+		}
+		if wfk, ok := workingFks.GetByNameCaseInsensitive(fk.Name, fk.TableName); ok && foreignKeyEqual(fk, wfk) {
+			next := fk
+			if tableChanged && len(fk.UnresolvedFKDetails.TableColumns) > 0 {
+				next.UnresolvedFKDetails.TableColumns = wfk.UnresolvedFKDetails.TableColumns
+			}
+			if parentChanged && len(fk.UnresolvedFKDetails.ReferencedTableColumns) > 0 {
+				next.UnresolvedFKDetails.ReferencedTableColumns = wfk.UnresolvedFKDetails.ReferencedTableColumns
+			}
+			if !slices.Equal(next.UnresolvedFKDetails.TableColumns, fk.UnresolvedFKDetails.TableColumns) ||
+				!slices.Equal(next.UnresolvedFKDetails.ReferencedTableColumns, fk.UnresolvedFKDetails.ReferencedTableColumns) {
+				moved.RemoveKeyByName(fk.Name, fk.TableName)
+				if err := moved.AddKeys(next); err != nil {
+					return nil, err
+				}
+				updated = true
+			}
+		}
+	}
+	if stomped.Size() > 0 {
+		return nil, errMergeWouldStomp(doltdb.FlattenTableNames(stomped.AsSortedSlice()))
+	}
+	if !updated {
+		return target, nil
+	}
+	return target.PutForeignKeyCollection(ctx, moved.Build())
+}
+
+func errMergeWouldStomp(tables []string) error {
+	slices.Sort(tables)
+	return fmt.Errorf("error: local changes would be stomped by merge:\n\t%s\n Please commit your changes before you merge.", strings.Join(tables, "\n\t"))
+}
+
+// fkChangedTables returns a map from case-folded table name to table name for every table whose declared foreign keys
+// differ between |a| and |b|, ignoring cached column names on resolved foreign keys.
+func fkChangedTables(a, b *doltdb.ForeignKeyCollection) map[doltdb.TableName]doltdb.TableName {
+	tables := make(map[doltdb.TableName]doltdb.TableName)
+	for _, fk := range a.AllKeys() {
+		tables[fk.TableName.FoldCase()] = fk.TableName
+	}
+	for _, fk := range b.AllKeys() {
+		if _, ok := tables[fk.TableName.FoldCase()]; !ok {
+			tables[fk.TableName.FoldCase()] = fk.TableName
+		}
+	}
+	changed := make(map[doltdb.TableName]doltdb.TableName)
+	for folded, name := range tables {
+		aKeys, _ := a.KeysForTable(name)
+		bKeys, _ := b.KeysForTable(name)
+		if !foreignKeySlicesEqual(aKeys, bKeys) {
+			changed[folded] = name
+		}
+	}
+	return changed
+}
+
+func foreignKeySlicesEqual(a, b []doltdb.ForeignKey) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !foreignKeyEqual(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func foreignKeyEqual(a, b doltdb.ForeignKey) bool {
+	if !a.DeepEquals(b) || a.IsNotValid != b.IsNotValid || a.MatchType != b.MatchType {
+		return false
+	}
+	if !a.IsResolved() {
+		return slices.Equal(a.UnresolvedFKDetails.TableColumns, b.UnresolvedFKDetails.TableColumns) &&
+			slices.Equal(a.UnresolvedFKDetails.ReferencedTableColumns, b.UnresolvedFKDetails.ReferencedTableColumns)
+	}
+	return true
+}
+
+func parentTableSchema(ctx context.Context, root doltdb.RootValue, name doltdb.TableName) (schema.Schema, string, error) {
+	tbl, resolvedName, ok, err := doltdb.GetTableInsensitive(ctx, root, name)
+	if err != nil || !ok {
+		return nil, "", err
+	}
+	sch, err := tbl.GetSchema(ctx)
+	return sch, resolvedName, err
+}
+
+// reconcileForeignKey validates |fk| (whose parent schema came from |oldRoot|) against |target|. If |oldRoot| does not
+// have the parent (e.g. a nonlocal table), |fk| is kept as is. If |target| can no longer support |fk|, it is removed
+// from |moved| and ok is false. Otherwise |moved| is updated only if the parent table's casing, supporting index, or
+// cached referenced column names changed, with changed reporting whether |moved| was modified.
+func reconcileForeignKey(ctx context.Context, oldRoot, target doltdb.RootValue, moved *doltdb.ForeignKeyCollectionBuilder, fk doltdb.ForeignKey) (ok bool, changed bool, err error) {
+	oldParent, _, err := parentTableSchema(ctx, oldRoot, fk.ReferencedTableName)
+	if err != nil {
+		return false, false, err
+	}
+	newParent, newParentName, err := parentTableSchema(ctx, target, fk.ReferencedTableName)
+	if err != nil {
+		return false, false, err
+	}
+	if oldParent == nil {
+		return true, false, nil // the root doesn't have the referenced table, e.g. because it is nonlocal
+	}
+	index, ok := supportingIndex(fk, oldParent, newParent)
+	if !ok {
+		moved.RemoveKeyByName(fk.Name, fk.TableName)
+		return false, true, nil
+	}
+	refColsChanged := false
+	if len(fk.UnresolvedFKDetails.ReferencedTableColumns) > 0 {
+		refColsChanged = len(fk.UnresolvedFKDetails.ReferencedTableColumns) != len(fk.ReferencedTableColumns)
+		for i, tag := range fk.ReferencedTableColumns {
+			if refColsChanged {
+				break
+			}
+			col, _ := newParent.GetAllCols().GetByTag(tag)
+			if col.Name != fk.UnresolvedFKDetails.ReferencedTableColumns[i] {
+				refColsChanged = true
+			}
+		}
+	}
+	if index == fk.ReferencedTableIndex && newParentName == fk.ReferencedTableName.Name && !refColsChanged {
+		return true, false, nil
+	}
+	moved.RemoveKeyByName(fk.Name, fk.TableName)
+	fk.ReferencedTableIndex = index
+	fk.ReferencedTableName.Name = newParentName
+	if refColsChanged {
+		refCols := make([]string, len(fk.ReferencedTableColumns))
+		for i, tag := range fk.ReferencedTableColumns {
+			col, _ := newParent.GetAllCols().GetByTag(tag)
+			refCols[i] = col.Name
+		}
+		fk.UnresolvedFKDetails.ReferencedTableColumns = refCols
+	}
+	return true, true, moved.AddKeys(fk)
+}
+
+// putMovedForeignKeys returns |target| with the foreign keys in |fkc|, some of which come from |source|. Moved keys
+// whose referenced table is in |source| but can no longer be referenced in |target| are left out.
+func putMovedForeignKeys(ctx context.Context, source, target doltdb.RootValue, fkc *doltdb.ForeignKeyCollection) (doltdb.RootValue, error) {
+	targetFks, err := target.GetForeignKeyCollection(ctx)
+	if err != nil {
+		return nil, err
+	}
+	moved := fkc.Builder()
+	for _, fk := range fkc.AllKeys() {
+		if existing, ok := targetFks.GetByNameCaseInsensitive(fk.Name, fk.TableName); !fk.IsResolved() || (ok && existing.DeepEquals(fk)) {
+			continue
+		}
+		if _, _, err = reconcileForeignKey(ctx, source, target, moved, fk); err != nil {
+			return nil, err
+		}
+	}
+	return target.PutForeignKeyCollection(ctx, moved.Build())
+}
+
+// supportingIndex returns the name of the index in |newParent| for |fk| to use, which is its current one if possible.
+// Like the engine, it accepts any index that leads with the referenced columns in order. It returns false if there is
+// none, or if the referenced columns don't have the same types as in |oldParent|.
+func supportingIndex(fk doltdb.ForeignKey, oldParent, newParent schema.Schema) (string, bool) {
+	if newParent == nil {
+		return "", false
+	}
+	for _, tag := range fk.ReferencedTableColumns {
+		oldCol, oldOk := oldParent.GetAllCols().GetByTag(tag)
+		newCol, newOk := newParent.GetAllCols().GetByTag(tag)
+		if !oldOk || !newOk || !oldCol.TypeInfo.Equals(newCol.TypeInfo) {
+			return "", false
+		}
+	}
+	supports := func(indexed []uint64) bool {
+		n := len(fk.ReferencedTableColumns)
+		return len(indexed) >= n && slices.Equal(indexed[:n], fk.ReferencedTableColumns)
+	}
+	// An empty index name means the primary key.
+	name, ok := "", supports(newParent.GetPKCols().Tags)
+	for _, idx := range newParent.Indexes().AllIndexes() {
+		if idx.IsFullText() || idx.IsSpatial() || idx.IsVector() || idx.Predicate() != "" || len(idx.PrefixLengths()) > 0 || !supports(idx.IndexedColumnTags()) {
+			continue
+		}
+		if !ok || strings.EqualFold(idx.Name(), fk.ReferencedTableIndex) {
+			name, ok = idx.Name(), true
+		}
+	}
+	return name, ok
 }
 
 // moveForeignKeys returns the foreign key collection that should be used for the new working set.
