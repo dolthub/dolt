@@ -15,7 +15,6 @@
 package commands
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -128,8 +127,6 @@ type diffArgs struct {
 	*diffDisplaySettings
 	*diffDatasets
 	tableSet *set.StrSet
-	// explicitTables is true when the user named the tables in |tableSet|.
-	explicitTables bool
 }
 
 type diffStatistics struct {
@@ -457,7 +454,6 @@ func parseDiffArgs(queryist cli.Queryist, sqlCtx *sql.Context, apr *argparser.Ar
 	}
 
 	dArgs.tableSet = tableSet
-	dArgs.explicitTables = len(tableNames) > 0
 
 	return dArgs, nil
 }
@@ -960,20 +956,6 @@ func diffUserTables(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs)
 		return printDiffSummary(sqlCtx, deltas, dArgs)
 	}
 
-	var statCache map[string][]diffStatistics
-	var failedStats *set.StrSet
-	if dArgs.diffParts&Stat != 0 && !dArgs.explicitTables {
-		allStats, failed, err := allTableDiffStats(queryist, sqlCtx, dArgs.fromRef, dArgs.toRef)
-		if err != nil {
-			return errhand.BuildDError("cannot retrieve diff stats between '%s' and '%s'", dArgs.fromRef, dArgs.toRef).AddCause(err).Build()
-		}
-		failedStats = failed
-		statCache = make(map[string][]diffStatistics, len(allStats))
-		for _, s := range allStats {
-			statCache[s.TableName] = append(statCache[s.TableName], s)
-		}
-	}
-
 	// Ignore patterns govern the staging of untracked tables and do not apply to committed history,
 	// so they are only loaded when the diff references the working set or staging area.
 	var ignoredTablePatterns doltdb.IgnorePatterns
@@ -1036,10 +1018,7 @@ func diffUserTables(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs)
 				hasdiffErrors = true
 			}
 		} else {
-			if failedStats.Contains(delta.ToTableName.Name) {
-				continue
-			}
-			verr := diffUserTable(queryist, sqlCtx, delta, dArgs, dw, statCache)
+			verr := diffUserTable(queryist, sqlCtx, delta, dArgs, dw)
 			if verr != nil {
 				cli.PrintErrln(verr.Verbose())
 				hasdiffErrors = true
@@ -1452,7 +1431,6 @@ func diffUserTable(
 	tableSummary diff.TableDeltaSummary,
 	dArgs *diffArgs,
 	dw diffWriter,
-	statCache map[string][]diffStatistics,
 ) errhand.VerboseError {
 	fromTable := tableSummary.FromTableName
 	toTable := tableSummary.ToTableName
@@ -1487,14 +1465,9 @@ func diffUserTable(
 	}
 
 	if dArgs.diffParts&Stat != 0 {
-		var diffStats []diffStatistics
-		if statCache != nil {
-			diffStats = statCache[cmp.Or(toTable.Name, fromTable.Name)]
-		} else {
-			diffStats, err = getTableDiffStats(queryist, sqlCtx, dArgs.fromRef, dArgs.toRef, tableName.Name)
-			if err != nil {
-				return errhand.BuildDError("cannot retrieve diff stats between '%s' and '%s'", dArgs.fromRef, dArgs.toRef).AddCause(err).Build()
-			}
+		diffStats, err := getTableDiffStats(queryist, sqlCtx, dArgs.fromRef, dArgs.toRef, tableName.Name)
+		if err != nil {
+			return errhand.BuildDError("cannot retrieve diff stats between '%s' and '%s'", dArgs.fromRef, dArgs.toRef).AddCause(err).Build()
 		}
 
 		err = dw.WriteTableDiffStats(sqlCtx, diffStats)

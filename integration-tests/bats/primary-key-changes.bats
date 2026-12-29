@@ -800,12 +800,15 @@ SQL
     ! [[ "$output" =~ "bad |" ]] || false
     [[ "$output" =~ "Warning (Code 1105): failed to compute diff stat for table bad: primary key set changed: column a is int on the from side and bigint on the to side, so rows cannot be paired across the change" ]] || false
 
-    dolt diff --stat HEAD~1 HEAD > out.txt 2> err.txt
-    run cat out.txt
-    [ "$status" -eq 0 ]
-    [[ "$output" =~ "good" ]] || false
-    ! [[ "$output" =~ "No data changes" ]] || false
-    [ "$(cat err.txt)" = "Warning (Code 1105): failed to compute diff stat for table bad: primary key set changed: column a is int on the from side and bigint on the to side, so rows cannot be paired across the change" ]
+    # diff --stat fails for the incompatible table but still prints the others
+    for tables in "" "bad good"; do
+        run dolt diff --stat HEAD~1 HEAD $tables
+        [ "$status" -eq 1 ]
+        [[ "$output" =~ "diff --dolt a/good b/good" ]] || false
+        [[ "$output" =~ "1 Row Added" ]] || false
+        ! [[ "$output" =~ "No data changes" ]] || false
+        [[ "$output" =~ "failed to compute diff stat for table bad: primary key set changed: column a is int on the from side and bigint on the to side, so rows cannot be paired across the change" ]] || false
+    done
 }
 
 @test "primary-key-changes: diff --schema -r sql emits view changes and diff -r sql preserves table order" {
