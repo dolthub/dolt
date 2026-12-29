@@ -4845,6 +4845,43 @@ var MergeScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "merging a foreign key while its parent has uncommitted rows does not block later merges",
+		SetUpScript: []string{
+			"create table parent (id int primary key);",
+			"create table child (pk int primary key, p int, key (p));",
+			"call dolt_commit('-Am', 'create tables');",
+			"call dolt_branch('add_row');",
+			"call dolt_checkout('-b', 'add_fk');",
+			"alter table child add constraint child_fk foreign key (p) references parent (id);",
+			"call dolt_commit('-am', 'add foreign key');",
+			"call dolt_checkout('add_row');",
+			"call dolt_merge('add_fk');",
+			"insert into child values (1, null);",
+			"call dolt_commit('-am', 'insert child row');",
+			"call dolt_checkout('main');",
+			"insert into parent values (1);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('add_fk');",
+				Expected: []sql.Row{{doltCommit, 1, 0, "merge successful"}},
+			},
+			{
+				Query:    "select table_name from dolt_status;",
+				Expected: []sql.Row{{"parent"}},
+			},
+			{
+				// Only parent has local changes, so this merge, which only changes child, must not be refused.
+				Query:    "call dolt_merge('add_row');",
+				Expected: []sql.Row{{doltCommit, 1, 0, "merge successful"}},
+			},
+			{
+				Query:    "select * from child;",
+				Expected: []sql.Row{{1, nil}},
+			},
+		},
+	},
+	{
 		Name: "no-ff merge commit uses author session variables for author identity",
 		SetUpScript: []string{
 			"CREATE TABLE t (pk INT PRIMARY KEY)",
