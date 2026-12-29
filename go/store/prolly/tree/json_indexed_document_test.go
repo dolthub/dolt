@@ -639,3 +639,85 @@ func TestIndexedJsonDocument_CreateLargeStringValues(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "\""+value+"\"", extractedValue)
 }
+
+func TestIndexedJsonDocument_LookupParity(t *testing.T) {
+	ctx := sql.NewEmptyContext()
+	ns := NewTestNodeStore()
+
+	docs := []string{
+		`{"a": [10, 20, 30, 40], "b": {"c": 1, "d": 2}, "": "empty", "k\"q": "quote", "k\\b": "slash", "key with spaces": 7}`,
+		`{"a": 5, "b": null, "c": {"x": {"c": 9}}, "d": []}`,
+		`[1, [2, 3], {"a": 4}]`,
+		`42`,
+		`null`,
+	}
+
+	paths := []string{
+		"$",
+		"$.a",
+		"$.a[0]",
+		"$.a[1]",
+		"$.a[last]",
+		"$.a[last-1]",
+		"$.a[last-10]",
+		"$.a[1 to 2]",
+		"$.a[last-1 to last]",
+		"$.a[*]",
+		"$.b.*",
+		"$.b[0]",
+		"$.b[1]",
+		"$.d[0]",
+		"$.d[*]",
+		"$[0]",
+		"$[1]",
+		"$[last]",
+		"$[0 to 0]",
+		"$[*]",
+		"$**.c",
+		"$**[0]",
+		`$.""`,
+		`$."k\"q"`,
+		`$."k\\b"`,
+		`$."key with spaces"`,
+		" $.a ",
+		"$.a[ 0 ]",
+		// Invalid MySQL paths must error consistently
+		"",
+		"a",
+		"$.",
+		"$.a[-1]",
+		"$.a[2 to 1]",
+		"$.key with spaces",
+		"$.key'with'squotes",
+		"$.123",
+		"$[",
+		"$**",
+	}
+
+	for _, docStr := range docs {
+		inMem := types.MustJSON(docStr)
+		indexed := newIndexedJsonDocumentFromValue(t, ctx, ns, docStr)
+		for _, p := range paths {
+			t.Run(fmt.Sprintf("%s__%s", docStr, p), func(t *testing.T) {
+				want, wantErr := inMem.Lookup(ctx, p)
+				got, gotErr := indexed.Lookup(ctx, p)
+				if wantErr != nil {
+					require.Error(t, gotErr)
+					require.Equal(t, wantErr.Error(), gotErr.Error())
+					return
+				}
+				require.NoError(t, gotErr)
+				if want == nil {
+					require.Nil(t, got)
+					return
+				}
+				require.NotNil(t, got)
+				wantVal, err := want.ToInterface(ctx)
+				require.NoError(t, err)
+				gotVal, err := got.ToInterface(ctx)
+				require.NoError(t, err)
+				require.Equal(t, wantVal, gotVal)
+			})
+		}
+	}
+}
