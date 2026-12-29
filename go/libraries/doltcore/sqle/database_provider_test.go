@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/dbfactory"
+	"github.com/dolthub/dolt/go/libraries/doltcore/dconfig"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/dtestutils"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
@@ -450,6 +451,22 @@ func TestCreateDatabaseFailureLeavesNothingBehind(t *testing.T) {
 	_, ok, err := root.GetTable(ctx, doltdb.TableName{Name: "t"})
 	require.NoError(t, err)
 	assert.True(t, ok, "the retried database's table must be on disk in its own directory")
+}
+
+func TestCreateDatabaseMissingHomeDir(t *testing.T) {
+	engine, sqlCtx, _, dEnv := newProviderEngine(t)
+
+	t.Setenv(dconfig.EnvDoltRootPath, "")
+	t.Setenv(dconfig.EnvHome, filepath.Join(t.TempDir(), "missing"))
+	err := ExecuteSqlOnEngine(sqlCtx, engine, "CREATE DATABASE mytest;")
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.ErrorContains(t, err, "failed to load dolt config")
+
+	exists, _ := dEnv.FS.Exists("mytest")
+	require.False(t, exists)
+
+	t.Setenv(dconfig.EnvHome, t.TempDir())
+	require.NoError(t, ExecuteSqlOnEngine(sqlCtx, engine, "CREATE DATABASE mytest;"))
 }
 
 func TestDuplicateDatabaseNameSkipped(t *testing.T) {

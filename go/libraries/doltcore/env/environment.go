@@ -663,6 +663,10 @@ func (dEnv *DoltEnv) createDirectories(dir string) (string, error) {
 }
 
 func (dEnv *DoltEnv) configureRepo(doltDir string) error {
+	if dEnv.CfgLoadErr != nil {
+		return fmt.Errorf("failed to load dolt config: %w", dEnv.CfgLoadErr)
+	}
+
 	configDir, err := dEnv.FS.Abs(".")
 	if err != nil {
 		return fmt.Errorf("unable to resolve current path to create repo local config file: %s", err.Error())
