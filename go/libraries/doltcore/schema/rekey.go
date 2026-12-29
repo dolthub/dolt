@@ -22,7 +22,8 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema/typecompatibility"
 )
 
-// ErrPrimaryKeySetChanged reports an incompatible type change on a common primary key column.
+// ErrPrimaryKeySetChanged reports a primary key change where a common key
+// column is virtual or changed to an incompatible type.
 var ErrPrimaryKeySetChanged = errors.New("primary key set changed")
 
 var typeCompatChecker = typecompatibility.NewTypeCompatabilityChecker()
@@ -128,7 +129,7 @@ func NewRekeyPlan(src, target Schema, opts RekeyOptions) (RekeyPlan, bool, error
 // that side untouched, and ok is false when the keys are disjoint.
 //
 // It prefers [NewRekeyPlan] onto |to|, then |from|, to rewrite only one side;
-// if neither full key fits, it falls back to [primaryKeySubsetSchema].
+// if neither full key fits, it falls back to [commonPrimaryKeySchema].
 func PlanCommonPrimaryKey(from, to Schema, opts RekeyOptions) (fromPlan, toPlan RekeyPlan, ok bool, err error) {
 	if plan, ok, err := NewRekeyPlan(from, to, opts); err != nil || ok {
 		return plan, RekeyPlan{}, ok, err
@@ -136,7 +137,7 @@ func PlanCommonPrimaryKey(from, to Schema, opts RekeyOptions) (fromPlan, toPlan 
 	if plan, ok, err := NewRekeyPlan(to, from, opts); err != nil || ok {
 		return RekeyPlan{}, plan, ok, err
 	}
-	keySch, err := primaryKeySubsetSchema(from, to, opts)
+	keySch, err := commonPrimaryKeySchema(from, to, opts)
 	if err != nil || keySch == nil {
 		return RekeyPlan{}, RekeyPlan{}, false, err
 	}
@@ -145,16 +146,13 @@ func PlanCommonPrimaryKey(from, to Schema, opts RekeyOptions) (fromPlan, toPlan 
 		return RekeyPlan{}, RekeyPlan{}, false, err
 	}
 	toPlan, ok, err = NewRekeyPlan(to, keySch, opts)
-	if err != nil || !ok {
-		return RekeyPlan{}, RekeyPlan{}, false, err
-	}
-	return fromPlan, toPlan, true, nil
+	return fromPlan, toPlan, ok, err
 }
 
-// primaryKeySubsetSchema returns a schema keyed by the common
+// commonPrimaryKeySchema returns a schema keyed by the common
 // [isBinaryCoercible] primary key columns of |toSch| present in |fromSch|, nil
 // when none exist, or [ErrPrimaryKeySetChanged] via [checkCoercibleKeyCol].
-func primaryKeySubsetSchema(fromSch, toSch Schema, opts RekeyOptions) (Schema, error) {
+func commonPrimaryKeySchema(fromSch, toSch Schema, opts RekeyOptions) (Schema, error) {
 	fromCols, toCols := fromSch.GetAllCols(), toSch.GetAllCols()
 	var ordinals []int
 	for _, tc := range toSch.GetPKCols().GetColumns() {
@@ -180,11 +178,8 @@ func primaryKeySubsetSchema(fromSch, toSch Schema, opts RekeyOptions) (Schema, e
 		return nil, nil
 	}
 	cols := toCols.GetColumns()
-	for _, idx := range toSch.GetPkOrdinals() {
-		cols[idx].IsPartOfPK = false
-	}
-	for _, idx := range ordinals {
-		cols[idx].IsPartOfPK = true
+	for i := range cols {
+		cols[i].IsPartOfPK = slices.Contains(ordinals, i)
 	}
 	return NewSchema(NewColCollection(cols...), ordinals, toSch.GetCollation(), nil, nil)
 }

@@ -42,7 +42,7 @@ func Stat(ctx context.Context, ch chan DiffStatProgress, from, to durable.Index,
 	if schema.IsKeyless(fromSch) != schema.IsKeyless(toSch) {
 		return fmt.Errorf("cannot perform a diff between keyless and keyed schema")
 	}
-	return statIndexes(ctx, ch, from, to, fromSch, toSch)
+	return diffProllyTrees(ctx, ch, from, to, fromSch, toSch)
 }
 
 // StatForTableDelta pushes diff stat progress messages for the table delta given to the channel given
@@ -66,34 +66,31 @@ func StatForTableDelta(ctx context.Context, ch chan DiffStatProgress, td TableDe
 		return err
 	}
 
-	if fromRows != nil && toRows != nil && schema.ComparePrimaryKeys(fromSch, toSch) == schema.PrimaryKeysDiffer {
+	if fromRows == nil {
+		return statUnmatched(ctx, ch, toRows, toSch, tree.AddedDiff)
+	}
+	if toRows == nil {
+		return statUnmatched(ctx, ch, fromRows, fromSch, tree.RemovedDiff)
+	}
+	if schema.ComparePrimaryKeys(fromSch, toSch) == schema.PrimaryKeysDiffer {
 		if err = statPrimaryKeyChange(ctx, ch, fromRows, toRows, fromSch, toSch); err != nil {
 			return fmt.Errorf("failed to compute diff stat for table %s: %w", td.CurName(), err)
 		}
 		return nil
 	}
-
-	if fromRows == nil {
-		return statUnmatched(ctx, ch, toRows, toSch, false)
-	}
-	if toRows == nil {
-		return statUnmatched(ctx, ch, fromRows, fromSch, true)
-	}
-	return statIndexes(ctx, ch, fromRows, toRows, fromSch, toSch)
+	return diffProllyTrees(ctx, ch, fromRows, toRows, fromSch, toSch)
 }
 
-// statUnmatched reports every row in |idx| as a removal (when |removed| is
-// true) or an addition. Keyed indexes use O(1) Count instead of scanning rows,
-// while keyless indexes fall back to [statIndexes] to sum row cardinalities.
-func statUnmatched(ctx context.Context, ch chan DiffStatProgress, idx durable.Index, sch schema.Schema, removed bool) error {
-	if idx == nil {
-		return nil
-	}
+// statUnmatched reports every row of |idx| as |diffType|, which is
+// [tree.AddedDiff] or [tree.RemovedDiff]. Only a keyless index is scanned, to
+// sum its row cardinalities.
+func statUnmatched(ctx context.Context, ch chan DiffStatProgress, idx durable.Index, sch schema.Schema, diffType tree.DiffType) error {
+	removed := diffType == tree.RemovedDiff
 	if schema.IsKeyless(sch) {
 		if removed {
-			return statIndexes(ctx, ch, idx, nil, sch, schema.EmptySchema)
+			return diffProllyTrees(ctx, ch, idx, nil, sch, schema.EmptySchema)
 		}
-		return statIndexes(ctx, ch, nil, idx, schema.EmptySchema, sch)
+		return diffProllyTrees(ctx, ch, nil, idx, schema.EmptySchema, sch)
 	}
 	n, err := idx.Count()
 	if err != nil {
@@ -109,12 +106,9 @@ func statUnmatched(ctx context.Context, ch chan DiffStatProgress, idx durable.In
 	return sendProgress(ctx, ch, stat)
 }
 
-// statIndexes streams diff stat progress for |from| and |to| on |ch|. Either
-// index may be nil to report one side as pure additions or removals.
-func statIndexes(ctx context.Context, ch chan DiffStatProgress, from, to durable.Index, fromSch, toSch schema.Schema) error {
-	if from == nil && to == nil {
-		return nil
-	}
+// diffProllyTrees sends the diff stats of |from| and |to| on |ch|. A keyless
+// index may be compared with nil to report all of its rows as added or removed.
+func diffProllyTrees(ctx context.Context, ch chan DiffStatProgress, from, to durable.Index, fromSch, toSch schema.Schema) error {
 	var err error
 	var f, t prolly.Map
 	if from != nil {
@@ -158,28 +152,22 @@ func statIndexes(ctx context.Context, ch chan DiffStatProgress, from, to durable
 	return nil
 }
 
-// sendSizes sends the initial row and cell size fields for keyed indexes
-// |from| and |to| on |ch|.
+// sendSizes sends the row and cell counts of keyed indexes |from| and |to| on
+// |ch|.
 func sendSizes(ctx context.Context, ch chan<- DiffStatProgress, from, to durable.Index, fromSch, toSch schema.Schema) error {
-	var fc, tc uint64
-	var err error
-	if from != nil {
-		fc, err = from.Count()
-		if err != nil {
-			return err
-		}
+	fc, err := from.Count()
+	if err != nil {
+		return err
 	}
-	if to != nil {
-		tc, err = to.Count()
-		if err != nil {
-			return err
-		}
+	tc, err := to.Count()
+	if err != nil {
+		return err
 	}
 	return sendProgress(ctx, ch, DiffStatProgress{
 		OldRowSize:  fc,
 		NewRowSize:  tc,
-		OldCellSize: uint64(len(fromSch.GetAllCols().GetColumns())) * fc,
-		NewCellSize: uint64(len(toSch.GetAllCols().GetColumns())) * tc,
+		OldCellSize: uint64(fromSch.GetAllCols().Size()) * fc,
+		NewCellSize: uint64(toSch.GetAllCols().Size()) * tc,
 	})
 }
 

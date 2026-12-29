@@ -41,8 +41,10 @@ import (
 type UnmatchedFlags uint8
 
 const (
-	// UnmatchedKeyConflict reports NULL or colliding common key values.
-	UnmatchedKeyConflict UnmatchedFlags = 1 << iota
+	// UnmatchedNullKey reports rows with a NULL in the common key.
+	UnmatchedNullKey UnmatchedFlags = 1 << iota
+	// UnmatchedDuplicateKey reports rows that share a common key.
+	UnmatchedDuplicateKey
 	// UnmatchedDisjointKeys reports schemas that share no primary key column.
 	UnmatchedDisjointKeys
 )
@@ -75,7 +77,7 @@ func statPrimaryKeyChange(ctx context.Context, ch chan DiffStatProgress, from, t
 		return err
 	}
 	if !ok {
-		return statDisjoint(ctx, ch, from, to, fromSch, toSch)
+		return statDisjointKeys(ctx, ch, from, to, fromSch, toSch)
 	}
 	if err = sendSizes(ctx, ch, from, to, fromSch, toSch); err != nil {
 		return err
@@ -91,7 +93,7 @@ func statPrimaryKeyChange(ctx context.Context, ch chan DiffStatProgress, from, t
 	// Only a side already in common key order has ranges that are contiguous in
 	// its tree, so it decides the ranges when there is one.
 	splitter := toSide
-	if toSide.project != nil && fromSide.project == nil {
+	if fromSide.keyProj == nil {
 		splitter = fromSide
 	}
 	splits, err := splitter.splitKeys(ctx)
@@ -105,9 +107,8 @@ func statPrimaryKeyChange(ctx context.Context, ch chan DiffStatProgress, from, t
 			return err
 		}
 	}
-	if nulls := (DiffStatProgress{Removes: fromSide.nulls.Load(), Adds: toSide.nulls.Load()}); nulls.Removes+nulls.Adds > 0 {
-		nulls.Unmatched = UnmatchedKeyConflict
-		if err = sendProgress(ctx, ch, nulls); err != nil {
+	if removes, adds := fromSide.nullKeys.Load(), toSide.nullKeys.Load(); removes+adds > 0 {
+		if err = sendProgress(ctx, ch, DiffStatProgress{Removes: removes, Adds: adds, Unmatched: UnmatchedNullKey}); err != nil {
 			return err
 		}
 	}
@@ -126,8 +127,8 @@ func statPrimaryKeyChange(ctx context.Context, ch chan DiffStatProgress, from, t
 	return eg.Wait()
 }
 
-// statDisjoint reports every row of |from| as removed and of |to| as added.
-func statDisjoint(ctx context.Context, ch chan DiffStatProgress, from, to durable.Index, fromSch, toSch schema.Schema) error {
+// statDisjointKeys reports every row of |from| as removed and of |to| as added.
+func statDisjointKeys(ctx context.Context, ch chan DiffStatProgress, from, to durable.Index, fromSch, toSch schema.Schema) error {
 	fromEmpty, err := from.Empty()
 	if err != nil {
 		return err
@@ -141,48 +142,46 @@ func statDisjoint(ctx context.Context, ch chan DiffStatProgress, from, to durabl
 			return err
 		}
 	}
-	if err = statUnmatched(ctx, ch, from, fromSch, true); err != nil {
+	if err = statUnmatched(ctx, ch, from, fromSch, tree.RemovedDiff); err != nil {
 		return err
 	}
-	return statUnmatched(ctx, ch, to, toSch, false)
+	return statUnmatched(ctx, ch, to, toSch, tree.AddedDiff)
 }
 
 // statRange compares the rows of both sides in key range |i|. Rows are paired
 // only when their common key is unique on both sides.
 func statRange(ctx context.Context, from, to *keyedSide, cmp rowComparer, i int) (stat DiffStatProgress, err error) {
-	fromRows, err := from.rows(ctx, i)
+	fromGroups, err := from.keyGroups(ctx, i)
 	if err != nil {
 		return stat, err
 	}
-	defer fromRows.close()
-	toRows, err := to.rows(ctx, i)
+	defer fromGroups.close()
+	toGroups, err := to.keyGroups(ctx, i)
 	if err != nil {
 		return stat, err
 	}
-	defer toRows.close()
+	defer toGroups.close()
 
-	for {
+	for fromGroups.count > 0 || toGroups.count > 0 {
 		if err = ctx.Err(); err != nil {
 			return stat, err
 		}
 		var order int
 		switch {
-		case fromRows.count == 0 && toRows.count == 0:
-			return stat, nil
-		case fromRows.count == 0:
+		case fromGroups.count == 0:
 			order = 1
-		case toRows.count == 0:
+		case toGroups.count == 0:
 			order = -1
 		default:
-			if order, err = to.keyDesc.Compare(ctx, fromRows.row.key, toRows.row.key); err != nil {
+			if order, err = to.keyDesc.Compare(ctx, fromGroups.row.key, toGroups.row.key); err != nil {
 				return stat, err
 			}
 		}
-		if fromRows.count > 1 || toRows.count > 1 {
-			stat.Unmatched |= UnmatchedKeyConflict
+		if fromGroups.count > 1 || toGroups.count > 1 {
+			stat.Unmatched |= UnmatchedDuplicateKey
 		}
-		if order == 0 && fromRows.count == 1 && toRows.count == 1 {
-			changed, cells, err := cmp.compare(ctx, fromRows.row, toRows.row)
+		if order == 0 && fromGroups.count == 1 && toGroups.count == 1 {
+			changed, cells, err := cmp.compare(ctx, fromGroups.row, toGroups.row)
 			if err != nil {
 				return stat, err
 			}
@@ -192,23 +191,24 @@ func statRange(ctx context.Context, from, to *keyedSide, cmp rowComparer, i int)
 			}
 		} else {
 			if order <= 0 {
-				stat.Removes += fromRows.count
+				stat.Removes += fromGroups.count
 			}
 			if order >= 0 {
-				stat.Adds += toRows.count
+				stat.Adds += toGroups.count
 			}
 		}
 		if order <= 0 {
-			if err = fromRows.advance(ctx); err != nil {
+			if err = fromGroups.advance(ctx); err != nil {
 				return stat, err
 			}
 		}
 		if order >= 0 {
-			if err = toRows.advance(ctx); err != nil {
+			if err = toGroups.advance(ctx); err != nil {
 				return stat, err
 			}
 		}
 	}
+	return stat, nil
 }
 
 // keyedRow is a stored row along with its value for the common key.
@@ -220,21 +220,25 @@ type keyedRow struct {
 // keyedSide is one side of a diff, read in order of the common key.
 type keyedSide struct {
 	m   prolly.Map
-	n   uint64
 	sch schema.Schema
+	// rowCount is the number of rows in |m|.
+	rowCount int
+	// numParts is how many equal parts the rows are read in, in stored order.
+	numParts int
 	// keyDesc describes the common key.
 	keyDesc *val.TupleDesc
-	// project locates the common key's fields in a stored row. It is nil when
+	// keyProj reads the common key's fields from a stored row. It is nil when
 	// the side is already stored in common key order.
-	project []fieldLoc
-
-	ranges []keyRange
-	// nulls counts the rows with a NULL in the common key.
-	nulls atomic.Uint64
+	keyProj []fieldProjection
+	// sorters holds a sorter for each key range. It is empty when keyProj is
+	// nil.
+	sorters []rangeSorter
+	// nullKeys counts the rows with a NULL in the common key.
+	nullKeys atomic.Uint64
 }
 
-// keyRange sorts the rows of one key range that are not stored in key order.
-type keyRange struct {
+// rangeSorter sorts the rows of one key range by common key.
+type rangeSorter struct {
 	mu     sync.Mutex
 	sorter *sort.TupleSorter
 }
@@ -244,28 +248,35 @@ func newKeyedSide(idx durable.Index, sch schema.Schema, plan schema.RekeyPlan) (
 	if err != nil {
 		return nil, err
 	}
-	n, err := m.Count()
+	rowCount, err := m.Count()
 	if err != nil {
 		return nil, err
 	}
-	s := &keyedSide{m: m, n: uint64(n), sch: sch, keyDesc: sch.GetKeyDescriptor(m.NodeStore())}
+	s := &keyedSide{
+		m:        m,
+		sch:      sch,
+		rowCount: rowCount,
+		numParts: min(max(rowCount/minRowsPerRange, 1), maxKeyRanges),
+		keyDesc:  sch.GetKeyDescriptor(m.NodeStore()),
+	}
 	if target := plan.Target(); target != nil {
 		s.keyDesc = target.GetKeyDescriptor(m.NodeStore())
 		for _, col := range target.GetPKCols().GetColumns() {
-			loc, _ := locateField(sch, m, col.Tag)
-			s.project = append(s.project, loc)
+			proj, _ := s.projection(col.Tag)
+			s.keyProj = append(s.keyProj, proj)
 		}
 	}
 	return s, nil
 }
 
 // commonKey returns the common key of a stored row, or nil when it has a NULL.
+// |fields| is scratch space for the key's fields.
 func (s *keyedSide) commonKey(fields [][]byte, key, value val.Tuple) val.Tuple {
-	if s.project == nil {
+	if s.keyProj == nil {
 		return key
 	}
-	for i, loc := range s.project {
-		if fields[i] = loc.get(key, value); fields[i] == nil {
+	for i, proj := range s.keyProj {
+		if fields[i] = proj.get(key, value); fields[i] == nil {
 			return nil
 		}
 	}
@@ -274,12 +285,10 @@ func (s *keyedSide) commonKey(fields [][]byte, key, value val.Tuple) val.Tuple {
 
 // splitKeys returns the keys that divide the side into evenly sized ranges.
 func (s *keyedSide) splitKeys(ctx context.Context) ([]val.Tuple, error) {
-	parts := s.parts()
-	fields := make([][]byte, len(s.project))
+	fields := make([][]byte, len(s.keyProj))
 	var splits []val.Tuple
-	for i := uint64(1); i < parts; i++ {
-		start, _ := s.partBounds(i, parts)
-		iter, err := s.m.IterOrdinalRange(ctx, start, start+1)
+	for i := 1; i < s.numParts; i++ {
+		iter, err := s.iterPart(ctx, i)
 		if err != nil {
 			return nil, err
 		}
@@ -300,46 +309,42 @@ func (s *keyedSide) splitKeys(ctx context.Context) ([]val.Tuple, error) {
 	return splits, cmpErr
 }
 
-// parts returns how many equal parts to divide the side's rows into.
-func (s *keyedSide) parts() uint64 {
-	return min(max(s.n/minRowsPerRange, 1), maxKeyRanges)
-}
-
-func (s *keyedSide) partBounds(i, parts uint64) (start, stop uint64) {
-	return s.n * i / parts, s.n * (i + 1) / parts
+// iterPart iterates part |i| of the side's rows in stored order.
+func (s *keyedSide) iterPart(ctx context.Context, i int) (prolly.MapIter, error) {
+	start, stop := s.rowCount*i/s.numParts, s.rowCount*(i+1)/s.numParts
+	return s.m.IterOrdinalRange(ctx, uint64(start), uint64(stop))
 }
 
 // partition distributes the side's rows into the ranges between |splits|. It
 // does nothing when the side is stored in key order.
 func (s *keyedSide) partition(ctx context.Context, splits []val.Tuple) error {
-	if s.project == nil {
+	if s.keyProj == nil {
 		return nil
 	}
-	s.ranges = make([]keyRange, len(splits)+1)
-	batchSize := int(memlimit.MemtableSize()) / 2 / len(s.ranges)
-	for i := range s.ranges {
-		s.ranges[i].sorter = sort.NewTupleSorter(batchSize, maxSpillFiles, func(l, r val.Tuple) (int, error) {
+	s.sorters = make([]rangeSorter, len(splits)+1)
+	batchSize := int(memlimit.MemtableSize()) / 2 / len(s.sorters)
+	for i := range s.sorters {
+		s.sorters[i].sorter = sort.NewTupleSorter(batchSize, maxSpillFiles, func(l, r val.Tuple) (int, error) {
 			return s.keyDesc.Compare(ctx, unpackKey(l), unpackKey(r))
 		}, tempfiles.MovableTempFileProvider)
 	}
 
-	parts := s.parts()
 	eg, ctx := errgroup.WithContext(ctx)
-	for part := range parts {
+	for part := range s.numParts {
 		eg.Go(func() error {
-			start, stop := s.partBounds(part, parts)
-			return s.partitionRows(ctx, splits, start, stop)
+			return s.partitionRows(ctx, splits, part)
 		})
 	}
 	return eg.Wait()
 }
 
-func (s *keyedSide) partitionRows(ctx context.Context, splits []val.Tuple, start, stop uint64) error {
-	iter, err := s.m.IterOrdinalRange(ctx, start, stop)
+// partitionRows inserts each row of |part| into the sorter of its key range.
+func (s *keyedSide) partitionRows(ctx context.Context, splits []val.Tuple, part int) error {
+	iter, err := s.iterPart(ctx, part)
 	if err != nil {
 		return err
 	}
-	fields := make([][]byte, len(s.project))
+	fields := make([][]byte, len(s.keyProj))
 	var packed val.Tuple
 	for {
 		if err = ctx.Err(); err != nil {
@@ -354,7 +359,7 @@ func (s *keyedSide) partitionRows(ctx context.Context, splits []val.Tuple, start
 		}
 		key := s.commonKey(fields, k, v)
 		if key == nil {
-			s.nulls.Add(1)
+			s.nullKeys.Add(1)
 			continue
 		}
 		var cmpErr error
@@ -367,7 +372,7 @@ func (s *keyedSide) partitionRows(ctx context.Context, splits []val.Tuple, start
 			return cmpErr
 		}
 		packed = packRow(packed[:0], key, k, v)
-		r := &s.ranges[i]
+		r := &s.sorters[i]
 		r.mu.Lock()
 		err = r.sorter.Insert(ctx, packed)
 		r.mu.Unlock()
@@ -378,17 +383,16 @@ func (s *keyedSide) partitionRows(ctx context.Context, splits []val.Tuple, start
 }
 
 func (s *keyedSide) close() {
-	for i := range s.ranges {
-		s.ranges[i].sorter.Close()
+	for i := range s.sorters {
+		s.sorters[i].sorter.Close()
 	}
 }
 
-// rows returns the rows of key range |i| in common key order.
-func (s *keyedSide) rows(ctx context.Context, i int) (*keyGroupIter, error) {
-	it := &keyGroupIter{desc: s.keyDesc}
-	if s.project == nil {
-		start, stop := s.partBounds(uint64(i), s.parts())
-		iter, err := s.m.IterOrdinalRange(ctx, start, stop)
+// keyGroups returns the rows of key range |i| grouped by common key.
+func (s *keyedSide) keyGroups(ctx context.Context, i int) (*keyGroupIter, error) {
+	it := &keyGroupIter{desc: s.keyDesc, close: func() {}}
+	if s.keyProj == nil {
+		iter, err := s.iterPart(ctx, i)
 		if err != nil {
 			return nil, err
 		}
@@ -396,32 +400,37 @@ func (s *keyedSide) rows(ctx context.Context, i int) (*keyGroupIter, error) {
 			k, v, err := iter.Next(ctx)
 			return keyedRow{key: k, srcKey: k, srcValue: v}, err
 		}
-		return it, it.start(ctx)
-	}
-	sorted, err := s.ranges[i].sorter.Flush(ctx)
-	if err != nil {
-		return nil, err
-	}
-	iter, err := sorted.IterAll(ctx)
-	if err != nil {
-		return nil, err
-	}
-	it.closer = iter.Close
-	it.next = func(ctx context.Context) (keyedRow, error) {
-		packed, err := iter.Next(ctx)
+	} else {
+		sorted, err := s.sorters[i].sorter.Flush(ctx)
 		if err != nil {
-			return keyedRow{}, err
+			return nil, err
 		}
-		return unpackRow(packed), nil
+		iter, err := sorted.IterAll(ctx)
+		if err != nil {
+			sorted.Close()
+			return nil, err
+		}
+		it.close = iter.Close
+		it.next = func(ctx context.Context) (keyedRow, error) {
+			packed, err := iter.Next(ctx)
+			if err != nil {
+				return keyedRow{}, err
+			}
+			return unpackRow(packed), nil
+		}
 	}
-	return it, it.start(ctx)
+	if err := it.start(ctx); err != nil {
+		it.close()
+		return nil, err
+	}
+	return it, nil
 }
 
 // keyGroupIter groups consecutive rows that share a common key.
 type keyGroupIter struct {
-	desc   *val.TupleDesc
-	next   func(context.Context) (keyedRow, error)
-	closer func()
+	desc  *val.TupleDesc
+	next  func(context.Context) (keyedRow, error)
+	close func()
 
 	// row is the first row of the current group and count its size. count is
 	// zero at the end.
@@ -432,6 +441,7 @@ type keyGroupIter struct {
 	ahead keyedRow
 }
 
+// start moves to the first group.
 func (it *keyGroupIter) start(ctx context.Context) error {
 	if err := it.read(ctx); err != nil {
 		return err
@@ -439,6 +449,7 @@ func (it *keyGroupIter) start(ctx context.Context) error {
 	return it.advance(ctx)
 }
 
+// read reads the next row into |ahead|.
 func (it *keyGroupIter) read(ctx context.Context) (err error) {
 	it.ahead, err = it.next(ctx)
 	if errors.Is(err, io.EOF) {
@@ -447,6 +458,7 @@ func (it *keyGroupIter) read(ctx context.Context) (err error) {
 	return err
 }
 
+// advance moves to the next group.
 func (it *keyGroupIter) advance(ctx context.Context) error {
 	it.count = 0
 	for it.ahead.key != nil {
@@ -463,13 +475,8 @@ func (it *keyGroupIter) advance(ctx context.Context) error {
 	return nil
 }
 
-func (it *keyGroupIter) close() {
-	if it.closer != nil {
-		it.closer()
-	}
-}
-
-// packRow appends a [keyedRow] to |buf| as one tuple for [sort.TupleSorter].
+// packRow appends a [keyedRow] to |buf| as one tuple for [sort.TupleSorter]:
+// |len(key)|len(srcKey)|key|srcKey|srcValue|.
 func packRow(buf, key, srcKey, srcValue val.Tuple) val.Tuple {
 	buf = binary.BigEndian.AppendUint32(buf, uint32(len(key)))
 	buf = binary.BigEndian.AppendUint32(buf, uint32(len(srcKey)))
@@ -489,37 +496,42 @@ func unpackRow(packed val.Tuple) keyedRow {
 	return keyedRow{key: key, srcKey: rest[:n], srcValue: rest[n:]}
 }
 
-// fieldLoc locates a column's field in a stored row.
-type fieldLoc struct {
+// fieldProjection reads a column's field from a stored row.
+type fieldProjection struct {
 	desc    *val.TupleDesc
 	idx     int
 	inValue bool
 }
 
-func (l fieldLoc) get(key, value val.Tuple) []byte {
-	if l.inValue {
-		return l.desc.GetField(l.idx, value)
+func (p fieldProjection) get(srcKey, srcValue val.Tuple) []byte {
+	if p.inValue {
+		return p.desc.GetField(p.idx, srcValue)
 	}
-	return l.desc.GetField(l.idx, key)
+	return p.desc.GetField(p.idx, srcKey)
 }
 
-// locateField returns where |m| stores the column with |tag|, or false when the
-// column is virtual or missing.
-func locateField(sch schema.Schema, m prolly.Map, tag uint64) (fieldLoc, bool) {
-	kd, vd := m.Descriptors()
-	if i, ok := sch.GetPKCols().TagToIdx[tag]; ok {
-		return fieldLoc{desc: kd, idx: i}, true
+// projection returns the [fieldProjection] of the column with |tag|, or false
+// when the column is virtual or missing.
+func (s *keyedSide) projection(tag uint64) (fieldProjection, bool) {
+	kd, vd := s.m.Descriptors()
+	if i, ok := s.sch.GetPKCols().TagToIdx[tag]; ok {
+		return fieldProjection{desc: kd, idx: i}, true
 	}
-	i, ok := sch.GetNonPKCols().StoredIndexByTag(tag)
-	return fieldLoc{desc: vd, idx: i, inValue: true}, ok
+	i, ok := s.sch.GetNonPKCols().StoredIndexByTag(tag)
+	return fieldProjection{desc: vd, idx: i, inValue: true}, ok
 }
 
 // rowComparer compares stored rows whose columns may be in different positions,
 // or in the key on one side and the value on the other.
 type rowComparer struct {
 	ns             tree.NodeStore
-	shared         [][2]fieldLoc
-	dropped, added []fieldLoc
+	shared         []sharedColumn
+	dropped, added []fieldProjection
+}
+
+// sharedColumn is a column that both sides store.
+type sharedColumn struct {
+	from, to fieldProjection
 }
 
 func newRowComparer(from, to *keyedSide) rowComparer {
@@ -527,58 +539,59 @@ func newRowComparer(from, to *keyedSide) rowComparer {
 	fromCols, toCols := from.sch.GetAllCols(), to.sch.GetAllCols()
 	matched := make(map[uint64]bool)
 	for _, col := range fromCols.GetColumns() {
-		fromLoc, ok := locateField(from.sch, from.m, col.Tag)
+		fromProj, ok := from.projection(col.Tag)
 		if !ok {
 			continue
 		}
 		if i, ok := diffRekeyOpts.MatchColumn(toCols, fromCols, col); ok {
 			toTag := toCols.GetByIndex(i).Tag
-			if toLoc, ok := locateField(to.sch, to.m, toTag); ok {
+			if toProj, ok := to.projection(toTag); ok {
 				matched[toTag] = true
-				c.shared = append(c.shared, [2]fieldLoc{fromLoc, toLoc})
+				c.shared = append(c.shared, sharedColumn{from: fromProj, to: toProj})
 				continue
 			}
 		}
-		c.dropped = append(c.dropped, fromLoc)
+		c.dropped = append(c.dropped, fromProj)
 	}
 	for _, col := range toCols.GetColumns() {
-		if loc, ok := locateField(to.sch, to.m, col.Tag); ok && !matched[col.Tag] {
-			c.added = append(c.added, loc)
+		if proj, ok := to.projection(col.Tag); ok && !matched[col.Tag] {
+			c.added = append(c.added, proj)
 		}
 	}
 	return c
 }
 
-// compare reports whether two rows differ and how many cells changed. Values are
-// compared as stored, without collations, so an edit that only changes case
-// counts. A dropped or added column is a change only when its value is not NULL.
+// compare reports whether two rows differ and how many cells changed. A dropped
+// or added column is a change only when its value is not NULL.
 func (c rowComparer) compare(ctx context.Context, from, to keyedRow) (changed bool, cells uint64, err error) {
-	for _, locs := range c.shared {
-		enc := locs[0].desc.Types[locs[0].idx].Enc
-		equal := enc == locs[1].desc.Types[locs[1].idx].Enc
-		if equal {
-			l, r := locs[0].get(from.srcKey, from.srcValue), locs[1].get(to.srcKey, to.srcValue)
-			equal = bytes.Equal(l, r)
-			if !equal && l != nil && r != nil && val.IsAdaptiveEncoding(enc) {
-				// The same value can be stored inline on one side and
-				// out-of-band on the other.
-				order, err := c.ns.CompareAdaptive(ctx, l, r, enc)
-				if err != nil {
-					return false, 0, err
-				}
-				equal = order == 0
+	for _, col := range c.shared {
+		equal := false
+		if enc := col.from.desc.Types[col.from.idx].Enc; enc == col.to.desc.Types[col.to.idx].Enc {
+			equal, err = c.equal(ctx, enc, col.from.get(from.srcKey, from.srcValue), col.to.get(to.srcKey, to.srcValue))
+			if err != nil {
+				return false, 0, err
 			}
 		}
 		if !equal {
 			cells++
 		}
 	}
-	changed = cells > 0
-	for _, loc := range c.dropped {
-		changed = changed || loc.get(from.srcKey, from.srcValue) != nil
-	}
-	for _, loc := range c.added {
-		changed = changed || loc.get(to.srcKey, to.srcValue) != nil
-	}
+	changed = cells > 0 ||
+		slices.ContainsFunc(c.dropped, func(p fieldProjection) bool { return p.get(from.srcKey, from.srcValue) != nil }) ||
+		slices.ContainsFunc(c.added, func(p fieldProjection) bool { return p.get(to.srcKey, to.srcValue) != nil })
 	return changed, cells + uint64(len(c.added)), nil
+}
+
+// equal reports whether two fields encoded as |enc| hold the same value. Values
+// are compared as stored, without collations, so a case-only edit counts.
+func (c rowComparer) equal(ctx context.Context, enc val.Encoding, l, r []byte) (bool, error) {
+	if bytes.Equal(l, r) {
+		return true, nil
+	}
+	if l == nil || r == nil || !val.IsAdaptiveEncoding(enc) {
+		return false, nil
+	}
+	// The same value can be inline on one side and out-of-band on the other.
+	order, err := c.ns.CompareAdaptive(ctx, l, r, enc)
+	return order == 0, err
 }

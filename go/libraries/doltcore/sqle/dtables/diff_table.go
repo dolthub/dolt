@@ -85,7 +85,7 @@ const PrimaryKeyChangeWarningCode = mysql.ERUnknownError
 // WarnUnmatchedRows warns for each reason in |unmatched| that rows of |table|
 // could not be paired between commits |from| and |to|.
 func WarnUnmatchedRows(ctx *sql.Context, unmatched diff.UnmatchedFlags, table, from, to string) {
-	if unmatched&diff.UnmatchedKeyConflict != 0 {
+	if unmatched&(diff.UnmatchedNullKey|diff.UnmatchedDuplicateKey) != 0 {
 		ctx.Warn(PrimaryKeyChangeWarningCode, "primary key of table %s changed between commits %s and %s: rows with NULL or duplicate key values are reported as removed and added", table, from, to)
 	}
 	if unmatched&diff.UnmatchedDisjointKeys != 0 {

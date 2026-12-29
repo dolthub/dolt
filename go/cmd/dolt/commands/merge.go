@@ -487,25 +487,46 @@ func calculateMergeStats(queryist cli.Queryist, sqlCtx *sql.Context, mergeStats 
 		return nil, false, err
 	}
 
+	diffStats := make(map[string]diffStatistics)
+
 	var allUnmodified = true
-	var hasModified bool
+	// get table operations
 	for _, summary := range diffSummaries {
-		if doltdb.IsFullTextTable(summary.TableName.Name) || strings.HasPrefix(summary.TableName.Name, diff.DBPrefix) {
+		// We want to ignore all statistics for Full-Text tables
+		if doltdb.IsFullTextTable(summary.TableName.Name) {
 			continue
 		}
-		switch summary.DiffType {
-		case diff.DiffTypeAdded:
+		// Ignore stats for database collation changes
+		if strings.HasPrefix(summary.TableName.Name, diff.DBPrefix) {
+			continue
+		}
+		if summary.DiffType == diff.DiffTypeAdded {
 			allUnmodified = false
-			mergeStats[summary.TableName.Name] = &merge.MergeStats{Operation: merge.TableAdded}
-		case diff.DiffTypeDropped:
+			mergeStats[summary.TableName.Name] = &merge.MergeStats{
+				Operation: merge.TableAdded,
+			}
+		} else if summary.DiffType == diff.DiffTypeDropped {
 			allUnmodified = false
-			mergeStats[summary.TableName.Name] = &merge.MergeStats{Operation: merge.TableRemoved}
-		case diff.DiffTypeModified, diff.DiffTypeRenamed:
+			mergeStats[summary.TableName.Name] = &merge.MergeStats{
+				Operation: merge.TableRemoved,
+			}
+		} else if summary.DiffType == diff.DiffTypeModified || summary.DiffType == diff.DiffTypeRenamed {
 			allUnmodified = false
-			hasModified = true
-			mergeStats[summary.TableName.Name] = &merge.MergeStats{Operation: merge.TableModified}
-		default:
-			mergeStats[summary.TableName.Name] = &merge.MergeStats{Operation: merge.TableUnmodified}
+			tableStats, err := getTableDiffStats(queryist, sqlCtx, summary.TableName.Name, fromRef, toRef)
+			if err != nil {
+				cli.PrintErrln("Warning:", err)
+				continue
+			}
+			mergeStats[summary.TableName.Name] = &merge.MergeStats{
+				Operation: merge.TableModified,
+			}
+			if tableStats != nil && len(tableStats) > 0 {
+				diffStats[tableStats[0].TableName] = tableStats[0]
+			}
+		} else {
+			mergeStats[summary.TableName.Name] = &merge.MergeStats{
+				Operation: merge.TableUnmodified,
+			}
 		}
 	}
 
@@ -513,27 +534,11 @@ func calculateMergeStats(queryist cli.Queryist, sqlCtx *sql.Context, mergeStats 
 		return nil, true, nil
 	}
 
-	if hasModified {
-		if c, ok := queryist.(cli.ShellServerQueryist); ok {
-			c.EnableGatherWarnings()
-		}
-		allStats, failedStats, err := allTableDiffStats(queryist, sqlCtx, fromRef, toRef)
-		if err != nil {
-			return nil, false, err
-		}
-		for _, stat := range allStats {
-			ms, ok := mergeStats[stat.TableName]
-			if !ok || ms.Operation != merge.TableModified {
-				continue
-			}
-			ms.Adds = int(stat.RowsAdded)
-			ms.Deletes = int(stat.RowsDeleted)
-			ms.Modifications = int(stat.RowsModified)
-		}
-		failedStats.Iterate(func(tbl string) bool {
-			delete(mergeStats, tbl)
-			return true
-		})
+	// get row stats
+	for tableName, diffStat := range diffStats {
+		mergeStats[tableName].Adds = int(diffStat.RowsAdded)
+		mergeStats[tableName].Deletes = int(diffStat.RowsDeleted)
+		mergeStats[tableName].Modifications = int(diffStat.RowsModified)
 	}
 
 	return mergeStats, false, nil

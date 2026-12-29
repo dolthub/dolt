@@ -40,7 +40,6 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema/typecompatibility"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema/typeinfo"
-	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dtables"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/overrides"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/sqlfmt"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/sqlutil"
@@ -937,9 +936,6 @@ func getDiffSummariesBetweenRefs(queryist cli.Queryist, sqlCtx *sql.Context, fro
 }
 
 func diffUserTables(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs) errhand.VerboseError {
-	if c, ok := queryist.(cli.ShellServerQueryist); ok {
-		c.EnableGatherWarnings()
-	}
 	deltas, err := getDeltasBetweenRefs(queryist, sqlCtx, dArgs.fromRef, dArgs.toRef)
 	if err != nil {
 		return errhand.BuildDError("error: unable to get diff summary").AddCause(err).Build()
@@ -1044,37 +1040,6 @@ func diffUserTables(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs)
 	}
 
 	return nil
-}
-
-// allTableDiffStats fetches diff stats for all tables between |fromRef| and
-// |toRef|, and returns tables skipped due to an incompatible primary key change.
-func allTableDiffStats(queryist cli.Queryist, sqlCtx *sql.Context, fromRef, toRef string) ([]diffStatistics, *set.StrSet, error) {
-	stats, err := getTableDiffStats(queryist, sqlCtx, fromRef, toRef, "")
-	if err != nil {
-		return nil, nil, err
-	}
-	return stats, failedDiffStatTables(sqlCtx.Session.Warnings()), nil
-}
-
-// failedDiffStatTables returns the names of tables skipped due to an
-// incompatible primary key change in |warnings|.
-func failedDiffStatTables(warnings []*sql.Warning) *set.StrSet {
-	const prefix = "failed to compute diff stat for table "
-	suffix := ": " + schema.ErrPrimaryKeySetChanged.Error()
-	failed := set.NewEmptyStrSet()
-	for _, w := range warnings {
-		if w.Code != dtables.PrimaryKeyChangeWarningCode {
-			continue
-		}
-		rest, ok := strings.CutPrefix(w.Message, prefix)
-		if !ok {
-			continue
-		}
-		if tbl, _, ok := strings.Cut(rest, suffix); ok && tbl != "" {
-			failed.Add(tbl)
-		}
-	}
-	return failed
 }
 
 func shouldPrintTableDelta(tablesToPrint *set.StrSet, toTableName, fromTableName string) bool {
@@ -1333,12 +1298,13 @@ func schemaFromCreateTableStmt(createTableStmt string) (schema.Schema, error) {
 	return sch, err
 }
 
-func getTableDiffStats(queryist cli.Queryist, sqlCtx *sql.Context, fromRef, toRef, tableName string) ([]diffStatistics, error) {
-	query, args := "select * from dolt_diff_stat(?, ?)", []interface{}{fromRef, toRef}
-	if tableName != "" {
-		query, args = "select * from dolt_diff_stat(?, ?, ?)", append(args, tableName)
+// getTableDiffStats returns the diff stats of |tableName| and prints any
+// warnings to stderr.
+func getTableDiffStats(queryist cli.Queryist, sqlCtx *sql.Context, tableName, fromRef, toRef string) ([]diffStatistics, error) {
+	if c, ok := queryist.(cli.ShellServerQueryist); ok {
+		c.EnableGatherWarnings()
 	}
-	q, err := dbr.InterpolateForDialect(query, args, dialect.MySQL)
+	q, err := dbr.InterpolateForDialect("select * from dolt_diff_stat(?, ?, ?)", []interface{}{fromRef, toRef, tableName}, dialect.MySQL)
 	if err != nil {
 		return nil, fmt.Errorf("error interpolating query: %w", err)
 	}
@@ -1465,7 +1431,7 @@ func diffUserTable(
 	}
 
 	if dArgs.diffParts&Stat != 0 {
-		diffStats, err := getTableDiffStats(queryist, sqlCtx, dArgs.fromRef, dArgs.toRef, tableName.Name)
+		diffStats, err := getTableDiffStats(queryist, sqlCtx, tableName.Name, dArgs.fromRef, dArgs.toRef)
 		if err != nil {
 			return errhand.BuildDError("cannot retrieve diff stats between '%s' and '%s'", dArgs.fromRef, dArgs.toRef).AddCause(err).Build()
 		}
