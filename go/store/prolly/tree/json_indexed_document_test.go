@@ -721,3 +721,35 @@ func TestIndexedJsonDocument_LookupParity(t *testing.T) {
 		}
 	}
 }
+
+// Address-encoded JSON columns, the default before adaptive encoding, are read as IndexedJsonDocument,
+// so these results are what UPDATE stores in those columns. Expected values match MySQL 8.4.
+func TestIndexedJsonDocument_MutateEscapedKey(t *testing.T) {
+	ctx := sql.NewEmptyContext()
+	ns := NewTestNodeStore()
+	const path = `$."k\\b"`
+	doc := newIndexedJsonDocumentFromValue(t, ctx, ns, `{"k\\b": "old"}`)
+	newValue := types.MustJSON(`"new"`)
+
+	tests := []struct {
+		name     string
+		mutate   func() (types.MutableJSON, bool, error)
+		expected string
+	}{
+		{"set", func() (types.MutableJSON, bool, error) { return doc.Set(ctx, path, newValue) }, `{"k\\b": "new"}`},
+		{"insert", func() (types.MutableJSON, bool, error) { return doc.Insert(ctx, path, newValue) }, `{"k\\b": "old"}`},
+		{"replace", func() (types.MutableJSON, bool, error) { return doc.Replace(ctx, path, newValue) }, `{"k\\b": "new"}`},
+		{"remove", func() (types.MutableJSON, bool, error) { return doc.Remove(ctx, path) }, `{}`},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			result, _, err := test.mutate()
+			require.NoError(t, err)
+			actual, err := result.ToInterface(ctx)
+			require.NoError(t, err)
+			expected, err := types.MustJSON(test.expected).ToInterface(ctx)
+			require.NoError(t, err)
+			require.Equal(t, expected, actual)
+		})
+	}
+}
