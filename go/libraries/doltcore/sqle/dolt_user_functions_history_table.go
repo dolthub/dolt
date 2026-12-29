@@ -148,7 +148,7 @@ func (it *doltUserFunctionsHistoryRowIter) loadRows(ctx *sql.Context) error {
 
 	commitHashStr := commitHash.String()
 	committerStr := commitMeta.Committer.Name + " <" + commitMeta.Committer.Email + ">"
-	commitDate := commitMeta.Committer.Date.Time()
+	commitDate := commitMeta.Committer.Date.Time().UTC()
 
 	sch, err := tbl.GetSchema(it.ctx)
 	if err != nil {

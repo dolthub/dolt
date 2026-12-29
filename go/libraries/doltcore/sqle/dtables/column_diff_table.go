@@ -375,12 +375,12 @@ func (itr *doltColDiffCommitHistoryRowItr) Next(ctx *sql.Context) (sql.Row, erro
 		col,
 		meta.Committer.Name,
 		meta.Committer.Email,
-		meta.Committer.Date.Time(),
+		meta.Committer.Date.Time().UTC(),
 		meta.Description,
 		diffType,
 		meta.Author.Name,
 		meta.Author.Email,
-		meta.Author.Date.Time(),
+		meta.Author.Date.Time().UTC(),
 	), nil
 }
 

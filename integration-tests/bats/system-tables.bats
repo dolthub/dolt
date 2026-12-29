@@ -67,6 +67,34 @@ teardown() {
     [[ ! "$output" =~ "Added test table" ]] || false
 }
 
+@test "system-tables: commit dates read as UTC text in any local time zone" {
+    dolt sql -q "create table t (pk int primary key); insert into t values (1)"
+    dolt add t
+    TZ=America/New_York dolt commit -m "one" --date 2026-01-15T12:00:00Z
+    dolt tag v1
+
+    run env TZ=America/New_York dolt sql -r csv -q "select cast(date as char), hour(date), cast(author_date as char) from dolt_log where message = 'one'"
+    [ $status -eq 0 ]
+    [[ "$output" =~ "2026-01-15 12:00:00.000,12,2026-01-15 12:00:00.000" ]] || false
+
+    run env TZ=America/New_York dolt sql -r csv -q "select cast(date as char) from dolt_commits where message = 'one'"
+    [ $status -eq 0 ]
+    [[ "$output" =~ "2026-01-15 12:00:00.000" ]] || false
+
+    run env TZ=America/New_York dolt sql -r csv -q "select cast(latest_commit_date as char) from dolt_branches where name = 'main'"
+    [ $status -eq 0 ]
+    [[ "$output" =~ "2026-01-15 12:00:00.000" ]] || false
+
+    run env TZ=America/New_York dolt sql -r csv -q "select cast(commit_date as char) from dolt_history_t"
+    [ $status -eq 0 ]
+    [[ "$output" =~ "2026-01-15 12:00:00.000" ]] || false
+
+    # the tag's date is when it was made, so compare its text with the value
+    run env TZ=America/New_York dolt sql -r csv -q "select left(cast(date as char), 19) = date_format(date, '%Y-%m-%d %H:%i:%s') as same from dolt_tags where tag_name = 'v1'"
+    [ $status -eq 0 ]
+    [ "${lines[1]}" = "1" ]
+}
+
 @test "system-tables: dolt_log system table includes commit_order column" {
     dolt sql -q "create table test (pk int, c1 int, primary key(pk))"
     dolt add test

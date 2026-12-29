@@ -178,6 +178,6 @@ func (i *indexedTagsIter) Next(ctx *sql.Context) (sql.Row, error) {
 	if err != nil {
 		return nil, err
 	}
-	return sql.NewRow(tag.Name, h.String(), tag.Meta.Name, tag.Meta.Email, tag.Meta.Time(), tag.Meta.Description), nil
+	return sql.NewRow(tag.Name, h.String(), tag.Meta.Name, tag.Meta.Email, tag.Meta.Time().UTC(), tag.Meta.Description), nil
 }
 func (i *indexedTagsIter) Close(*sql.Context) error { return nil }

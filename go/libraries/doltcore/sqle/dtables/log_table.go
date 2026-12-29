@@ -278,7 +278,7 @@ func BuildLogTableRow(ctx *sql.Context, commit *doltdb.Commit, meta *datas.Commi
 		commitHash.String(),
 		meta.Committer.Name,
 		meta.Committer.Email,
-		meta.Committer.Date.Time(),
+		meta.Committer.Date.Time().UTC(),
 		meta.Description,
 		height,
 		parentsCol,
@@ -286,7 +286,7 @@ func BuildLogTableRow(ctx *sql.Context, commit *doltdb.Commit, meta *datas.Commi
 		signatureCol,
 		meta.Author.Name,
 		meta.Author.Email,
-		meta.Author.Date.Time(),
+		meta.Author.Date.Time().UTC(),
 	), nil
 }
 

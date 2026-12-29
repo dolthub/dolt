@@ -171,7 +171,7 @@ func (dphri *doltProceduresHistoryRowIter) loadRows(ctx *sql.Context) error {
 	// Convert commit metadata to SQL values
 	commitHashStr := commitHash.String()
 	committerStr := commitMeta.Committer.Name + " <" + commitMeta.Committer.Email + ">"
-	commitDate := commitMeta.Committer.Date.Time()
+	commitDate := commitMeta.Committer.Date.Time().UTC()
 
 	// Get the schema
 	sch, err := tbl.GetSchema(dphri.ctx)

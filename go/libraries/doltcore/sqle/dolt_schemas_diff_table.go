@@ -195,7 +195,7 @@ func (dsdp *DoltSchemasDiffPartitionItr) Next(ctx *sql.Context) (sql.Partition, 
 				if err != nil {
 					return nil, err
 				}
-				cmCommitDate := types.Timestamp(cmMeta.Committer.Date.Time())
+				cmCommitDate := types.Timestamp(cmMeta.Committer.Date.Time().UTC())
 
 				return &DoltSchemasDiffPartition{
 					toTable:   cmSchemasTable,
@@ -253,13 +253,13 @@ func (dsdp *DoltSchemasDiffPartitionItr) Next(ctx *sql.Context) (sql.Partition, 
 			if err != nil {
 				return nil, err
 			}
-			cmCommitDate := types.Timestamp(cmMeta.Committer.Date.Time())
+			cmCommitDate := types.Timestamp(cmMeta.Committer.Date.Time().UTC())
 
 			parentMeta, err := parentCm.GetCommitMeta(ctx)
 			if err != nil {
 				return nil, err
 			}
-			parentCommitDate := types.Timestamp(parentMeta.Committer.Date.Time())
+			parentCommitDate := types.Timestamp(parentMeta.Committer.Date.Time().UTC())
 
 			parentHash, err := parentCm.HashOf()
 			if err != nil {
@@ -297,7 +297,7 @@ func (dsdp *DoltSchemasDiffPartitionItr) createWorkingPartition(ctx *sql.Context
 	if err != nil {
 		return nil, err
 	}
-	headCommitDate := types.Timestamp(headMeta.Committer.Date.Time())
+	headCommitDate := types.Timestamp(headMeta.Committer.Date.Time().UTC())
 
 	headSchemasTable, _, err := headRoot.GetTable(ctx, doltdb.TableName{Name: doltdb.SchemasTableName})
 	if err != nil {

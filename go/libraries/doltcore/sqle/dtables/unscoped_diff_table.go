@@ -403,13 +403,13 @@ func (itr *doltDiffCommitHistoryRowItr) Next(ctx *sql.Context) (sql.Row, error) 
 		tableChange.TableName.String(),
 		meta.Committer.Name,
 		meta.Committer.Email,
-		meta.Committer.Date.Time(),
+		meta.Committer.Date.Time().UTC(),
 		meta.Description,
 		tableChange.DataChange,
 		tableChange.SchemaChange,
 		meta.Author.Name,
 		meta.Author.Email,
-		meta.Author.Date.Time(),
+		meta.Author.Date.Time().UTC(),
 	), nil
 }
 

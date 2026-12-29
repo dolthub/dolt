@@ -511,7 +511,7 @@ func (ht *HistoryTable) rowConverter(ctx *sql.Context, srcSchema, targetSchema s
 			case schema.HistoryCommitterTag:
 				r[i] = meta.Committer.Name
 			case schema.HistoryCommitDateTag:
-				r[i] = meta.Committer.Date.Time()
+				r[i] = meta.Committer.Date.Time().UTC()
 			case schema.HistoryCommitHashTag:
 				r[i] = h.String()
 			default:

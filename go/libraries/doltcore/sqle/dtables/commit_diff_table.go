@@ -309,7 +309,7 @@ func (dt *CommitDiffTable) rootValForHash(ctx *sql.Context, hashStr string) (dol
 			return nil, "", nil, err
 		}
 
-		t := meta.Committer.Date.Time()
+		t := meta.Committer.Date.Time().UTC()
 		commitTime = (*types.Timestamp)(&t)
 	}
 

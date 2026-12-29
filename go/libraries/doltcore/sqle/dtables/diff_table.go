@@ -1010,7 +1010,7 @@ func tableInfoForCommit(ctx *sql.Context, tableName doltdb.TableName, cm *doltdb
 		return TblInfoAtCommit{}, err
 	}
 
-	ts := types.Timestamp(meta.Committer.Date.Time())
+	ts := types.Timestamp(meta.Committer.Date.Time().UTC())
 	return NewTblInfoAtCommit(hs.String(), &ts, tbl, tblHash), nil
 }
 
