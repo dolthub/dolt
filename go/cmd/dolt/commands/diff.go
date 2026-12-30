@@ -1400,19 +1400,15 @@ func tableDiffStats(queryist cli.Queryist, sqlCtx *sql.Context, tableName, fromR
 		&stats.CellsAdded, &stats.CellsDeleted, &stats.CellsModified,
 		&stats.OldRowCount, &stats.NewRowCount, &stats.OldCellCount, &stats.NewCellCount,
 	} {
-		*count, err = coallesceNilToUint64(row[i+1])
+		if row[i+1] == nil {
+			continue
+		}
+		*count, err = getUint64ColAsUint64(row[i+1])
 		if err != nil {
 			return nil, err
 		}
 	}
 	return stats, nil
-}
-
-func coallesceNilToUint64(val interface{}) (uint64, error) {
-	if val == nil {
-		return 0, nil
-	}
-	return getUint64ColAsUint64(val)
 }
 
 func diffDoltSchemasTable(
