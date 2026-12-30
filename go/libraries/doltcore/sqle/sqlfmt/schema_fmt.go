@@ -16,9 +16,11 @@ package sqlfmt
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/go-mysql-server/sql/types"
 
 	"github.com/dolthub/dolt/go/cmd/dolt/errhand"
 	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
@@ -209,6 +211,10 @@ func generateNonCreateNonDropTableSqlSchemaDiff(ctx *sql.Context, formatter sql.
 	return ddlStatements, nil
 }
 
+// currentTimestampDefault matches a stored column default that calls CURRENT_TIMESTAMP. Dolt stores this call without
+// parentheses for every column type. A string literal with the same text is stored with its quotes, so it doesn't match.
+var currentTimestampDefault = regexp.MustCompile(`(?i)^CURRENT_TIMESTAMP(\(\d*\))?$`)
+
 // GenerateCreateTableColumnDefinition returns column definition for CREATE TABLE statement with no indentation
 func GenerateCreateTableColumnDefinition(ctx *sql.Context, formatter sql.SchemaFormatter, col schema.Column, tableCollation sql.CollationID) string {
 	colStr := GenerateCreateTableIndentedColumnDefinition(ctx, formatter, col, tableCollation)
@@ -219,8 +225,15 @@ func GenerateCreateTableColumnDefinition(ctx *sql.Context, formatter sql.SchemaF
 func GenerateCreateTableIndentedColumnDefinition(ctx *sql.Context, formatter sql.SchemaFormatter, col schema.Column, tableCollation sql.CollationID) string {
 	var defaultVal, genVal, onUpdateVal *sql.ColumnDefaultValue
 	if col.Default != "" {
-		// hacky way to determine if column default is an expression
-		if _, isExtended := col.TypeInfo.ToSqlType().(sql.ExtendedType); !isExtended && col.Default[0] != '(' && col.Default[len(col.Default)-1] != ')' && col.Default[0] != '\'' && col.Default[len(col.Default)-1] != '\'' && col.Default != "NULL" {
+		sqlType := col.TypeInfo.ToSqlType()
+		_, isExtended := sqlType.(sql.ExtendedType)
+		if !isExtended && currentTimestampDefault.MatchString(col.Default) {
+			// Only DATETIME and TIMESTAMP columns accept CURRENT_TIMESTAMP without parentheses.
+			if !types.IsDatetimeType(sqlType) && !types.IsTimestampType(sqlType) {
+				col.Default = fmt.Sprintf("(%s)", col.Default)
+			}
+		} else if !isExtended && col.Default[0] != '(' && col.Default[len(col.Default)-1] != ')' && col.Default[0] != '\'' && col.Default[len(col.Default)-1] != '\'' && col.Default != "NULL" {
+			// hacky way to determine if column default is an expression
 			col.Default = fmt.Sprintf("'%s'", col.Default)
 		}
 		defaultVal = sql.NewUnresolvedColumnDefaultValue(col.Default)
@@ -314,17 +327,17 @@ func GenerateCreateTableForeignKeyDefinition(formatter sql.SchemaFormatter, fk d
 		parentCols = append(parentCols, fk.UnresolvedFKDetails.ReferencedTableColumns...)
 	}
 
-	onDelete := ""
-	if fk.OnDelete != doltdb.ForeignKeyReferentialAction_DefaultAction {
-		onDelete = fk.OnDelete.String()
-	}
-	onUpdate := ""
-	if fk.OnUpdate != doltdb.ForeignKeyReferentialAction_DefaultAction {
-		onUpdate = fk.OnUpdate.String()
-	}
-
 	// TODO: schema name
-	return formatter.GenerateCreateTableForiegnKeyDefinition(fk.Name, fkCols, fk.ReferencedTableName.Name, parentCols, onDelete, onUpdate)
+	return formatter.GenerateCreateTableForiegnKeyDefinition(fk.Name, fkCols, fk.ReferencedTableName.Name, parentCols,
+		referentialActionClause(fk.OnDelete), referentialActionClause(fk.OnUpdate))
+}
+
+// referentialActionClause returns the SQL for |action|, or an empty string if the foreign key didn't specify one.
+func referentialActionClause(action doltdb.ForeignKeyReferentialAction) string {
+	if action == doltdb.ForeignKeyReferentialAction_DefaultAction {
+		return ""
+	}
+	return action.String()
 }
 
 // GenerateCreateTableCheckConstraintClause returns check constraint clause definition for CREATE TABLE statement with indentation of 2 spaces
@@ -548,7 +561,14 @@ func AlterTableAddForeignKeyStmt(formatter sql.SchemaFormatter, fk doltdb.Foreig
 		parentCols = append(parentCols, formatter.QuoteIdentifier(c.Name))
 	}
 	b.WriteString(QuoteTableName(fk.ReferencedTableName))
-	b.WriteString(" (" + strings.Join(parentCols, ",") + ");")
+	b.WriteString(" (" + strings.Join(parentCols, ",") + ")")
+	if onDelete := referentialActionClause(fk.OnDelete); onDelete != "" {
+		b.WriteString(" ON DELETE " + onDelete)
+	}
+	if onUpdate := referentialActionClause(fk.OnUpdate); onUpdate != "" {
+		b.WriteString(" ON UPDATE " + onUpdate)
+	}
+	b.WriteRune(';')
 	return b.String()
 }
 

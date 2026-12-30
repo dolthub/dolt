@@ -4741,6 +4741,61 @@ var PatchTableFunctionScriptTests = []queries.ScriptTest{
 		},
 	},
 	{
+		// https://github.com/dolthub/dolt/issues/13162
+		Name: "foreign key referential actions",
+		SetUpScript: []string{
+			"create table p (id int primary key);",
+			"create table c (id int primary key, a int, b int, d int, key a (a), key b (b), key d (d));",
+			"alter table c add constraint fk_b foreign key (b) references p (id) on delete cascade;",
+			"call dolt_commit('-Am', 'new tables');",
+			"alter table c add constraint fk_a foreign key (a) references p (id) on delete cascade on update set null;",
+			"alter table c drop foreign key fk_b;",
+			"alter table c add constraint fk_b foreign key (b) references p (id) on update restrict;",
+			"alter table c add constraint fk_d foreign key (d) references p (id) on delete no action;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: "select statement from dolt_patch('HEAD', 'WORKING') order by statement;",
+				Expected: []sql.Row{
+					{"ALTER TABLE `c` ADD CONSTRAINT `fk_a` FOREIGN KEY (`a`) REFERENCES `p` (`id`) ON DELETE CASCADE ON UPDATE SET NULL;"},
+					{"ALTER TABLE `c` ADD CONSTRAINT `fk_b` FOREIGN KEY (`b`) REFERENCES `p` (`id`) ON UPDATE RESTRICT;"},
+					{"ALTER TABLE `c` ADD CONSTRAINT `fk_d` FOREIGN KEY (`d`) REFERENCES `p` (`id`) ON DELETE NO ACTION;"},
+					{"ALTER TABLE `c` DROP FOREIGN KEY `fk_b`;"},
+				},
+			},
+		},
+	},
+	{
+		// https://github.com/dolthub/dolt/issues/13162
+		Name: "CURRENT_TIMESTAMP column defaults",
+		SetUpScript: []string{
+			"create table t (id int primary key);",
+			"call dolt_commit('-Am', 'new table');",
+			"alter table t add column ts timestamp default current_timestamp on update current_timestamp;",
+			"create table k (id int primary key, dt datetime default now(), dt3 datetime(3) default now(3), " +
+				"d date default (now()), v varchar(40) default (now()), v6 varchar(40) default (now(6)), " +
+				"lit varchar(40) default 'CURRENT_TIMESTAMP');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: "select statement from dolt_patch('HEAD', 'WORKING') order by statement_order;",
+				Expected: []sql.Row{
+					{"CREATE TABLE `k` (\n" +
+						"  `id` int NOT NULL,\n" +
+						"  `dt` datetime DEFAULT CURRENT_TIMESTAMP,\n" +
+						"  `dt3` datetime(3) DEFAULT CURRENT_TIMESTAMP(3),\n" +
+						"  `d` date DEFAULT (CURRENT_TIMESTAMP),\n" +
+						"  `v` varchar(40) DEFAULT (CURRENT_TIMESTAMP),\n" +
+						"  `v6` varchar(40) DEFAULT (CURRENT_TIMESTAMP(6)),\n" +
+						"  `lit` varchar(40) DEFAULT 'CURRENT_TIMESTAMP',\n" +
+						"  PRIMARY KEY (`id`)\n" +
+						") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;"},
+					{"ALTER TABLE `t` ADD `ts` timestamp DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP;"},
+				},
+			},
+		},
+	},
+	{
 		Name: "CHECK CONSTRAINTS",
 		SetUpScript: []string{
 			"create table foo (pk int, c1 int, CHECK (c1 > 3), PRIMARY KEY (pk));",
