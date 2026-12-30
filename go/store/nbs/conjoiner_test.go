@@ -25,10 +25,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -566,4 +569,190 @@ func (u updatePreemptManifest) Update(ctx context.Context, behavior dherrors.Fat
 		u.preUpdate()
 	}
 	return u.manifest.Update(ctx, behavior, lastLock, newContents, stats, writeHook)
+}
+
+type failingConjoinPersister struct {
+	tablePersister
+	fail  atomic.Bool
+	calls atomic.Int32
+}
+
+func (p *failingConjoinPersister) ConjoinAll(ctx context.Context, behavior dherrors.FatalBehavior, sources chunkSources, stats *Stats) (chunkSource, cleanupFunc, error) {
+	p.calls.Add(1)
+	if p.fail.Load() {
+		return nil, nil, errors.New("injected conjoin failure")
+	}
+	return p.tablePersister.ConjoinAll(ctx, behavior, sources, stats)
+}
+
+type failingConjoinManifest struct {
+	manifest
+	failConjoin atomic.Bool
+}
+
+func (m *failingConjoinManifest) Update(ctx context.Context, behavior dherrors.FatalBehavior, lastLock hash.Hash, newContents manifestContents, stats *Stats, writeHook func() error) (manifestContents, error) {
+	if m.failConjoin.Load() {
+		_, cur, err := m.manifest.ParseIfExists(ctx, stats, nil)
+		if err == nil && newContents.root == cur.root && len(newContents.specs) < len(cur.specs) {
+			return manifestContents{}, errors.New("injected conjoin manifest update failure")
+		}
+	}
+	return m.manifest.Update(ctx, behavior, lastLock, newContents, stats, writeHook)
+}
+
+type testClock struct {
+	mu  sync.Mutex
+	cur time.Time
+}
+
+func (c *testClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cur
+}
+
+func (c *testClock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cur = c.cur.Add(d)
+}
+
+func waitForBackgroundConjoin(nbs *NomsBlockStore) {
+	nbs.mu.Lock()
+	defer nbs.mu.Unlock()
+	for nbs.conjoinOp != nil {
+		nbs.conjoinOpCond.Wait()
+	}
+}
+
+func commitSingleChunk(t *testing.T, store *NomsBlockStore, data string) {
+	t.Helper()
+	ctx := context.Background()
+	c := chunks.NewChunk([]byte(data))
+	require.NoError(t, store.Put(ctx, c, noopGetAddrs))
+	cur, err := store.Root(ctx)
+	require.NoError(t, err)
+	ok, err := store.Commit(ctx, c.Hash(), cur)
+	require.NoError(t, err)
+	require.True(t, ok)
+}
+
+func TestBackgroundConjoinBackoff(t *testing.T) {
+	t.Parallel()
+
+	t.Run("PersisterFailureBacksOffAndResetsOnSuccess", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		q := NewUnlimitedMemQuotaProvider()
+		fm := &fakeManifest{}
+		p := &failingConjoinPersister{tablePersister: newFakeTablePersister(q)}
+		p.fail.Store(true)
+
+		clock := &testClock{cur: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+		store, err := newNomsBlockStore(ctx, constants.FormatDoltString, fm, p, q, inlineConjoiner{maxTables: 2}, 1<<20)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, store.Close()) }()
+		store.conjoinNow = clock.now
+
+		// Create 3 table files (> maxTables=2) to trigger the first background conjoin.
+		commitSingleChunk(t, store, "c1")
+		commitSingleChunk(t, store, "c2")
+		commitSingleChunk(t, store, "c3")
+		waitForBackgroundConjoin(store)
+		require.Equal(t, int32(1), p.calls.Load())
+
+		// Commits during the initial 5s cooldown must not retry conjoin.
+		commitSingleChunk(t, store, "c4")
+		waitForBackgroundConjoin(store)
+		require.Equal(t, int32(1), p.calls.Load())
+
+		clock.advance(conjoinRetryInitialBackoff - time.Millisecond)
+		commitSingleChunk(t, store, "c5")
+		waitForBackgroundConjoin(store)
+		require.Equal(t, int32(1), p.calls.Load())
+
+		// Reaching the deadline retries conjoin; a second failure doubles backoff to 10s.
+		clock.advance(time.Millisecond)
+		commitSingleChunk(t, store, "c6")
+		waitForBackgroundConjoin(store)
+		require.Equal(t, int32(2), p.calls.Load())
+
+		clock.advance(2*conjoinRetryInitialBackoff - time.Millisecond)
+		commitSingleChunk(t, store, "c7")
+		waitForBackgroundConjoin(store)
+		require.Equal(t, int32(2), p.calls.Load())
+
+		// Allow the next retry to succeed and verify backoff state resets.
+		p.fail.Store(false)
+		clock.advance(time.Millisecond)
+		commitSingleChunk(t, store, "c8")
+		waitForBackgroundConjoin(store)
+		require.Equal(t, int32(3), p.calls.Load())
+
+		store.mu.RLock()
+		require.Equal(t, 0, store.conjoinFailures)
+		require.True(t, store.nextConjoinAttempt.IsZero())
+		store.mu.RUnlock()
+	})
+
+	t.Run("ManifestUpdateFailureBacksOff", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		q := NewUnlimitedMemQuotaProvider()
+		fm := &failingConjoinManifest{manifest: &fakeManifest{}}
+		fm.failConjoin.Store(true)
+		p := &failingConjoinPersister{tablePersister: newFakeTablePersister(q)}
+
+		clock := &testClock{cur: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+		store, err := newNomsBlockStore(ctx, constants.FormatDoltString, fm, p, q, inlineConjoiner{maxTables: 2}, 1<<20)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, store.Close()) }()
+		store.conjoinNow = clock.now
+
+		commitSingleChunk(t, store, "m1")
+		commitSingleChunk(t, store, "m2")
+		commitSingleChunk(t, store, "m3")
+		waitForBackgroundConjoin(store)
+		require.Equal(t, int32(1), p.calls.Load())
+
+		// Immediate follow-up commit must stay in cooldown after manifest update failure.
+		commitSingleChunk(t, store, "m4")
+		waitForBackgroundConjoin(store)
+		require.Equal(t, int32(1), p.calls.Load())
+
+		// After cooldown expires and manifest updates succeed, conjoin completes.
+		fm.failConjoin.Store(false)
+		clock.advance(conjoinRetryInitialBackoff)
+		commitSingleChunk(t, store, "m5")
+		waitForBackgroundConjoin(store)
+		require.Equal(t, int32(2), p.calls.Load())
+
+		store.mu.RLock()
+		require.Equal(t, 0, store.conjoinFailures)
+		require.True(t, store.nextConjoinAttempt.IsZero())
+		store.mu.RUnlock()
+	})
+
+	t.Run("BackoffCapsAtMax", func(t *testing.T) {
+		t.Parallel()
+		clock := &testClock{cur: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+		store := &NomsBlockStore{conjoinNow: clock.now}
+
+		want := []time.Duration{
+			5 * time.Second,
+			10 * time.Second,
+			20 * time.Second,
+			40 * time.Second,
+			80 * time.Second,
+			160 * time.Second,
+			conjoinRetryMaxBackoff,
+			conjoinRetryMaxBackoff,
+			conjoinRetryMaxBackoff,
+		}
+		for i, expected := range want {
+			got := store.recordConjoinFailure()
+			require.Equal(t, expected, got, "failure %d", i+1)
+			require.Equal(t, clock.now().Add(expected), store.nextConjoinAttempt)
+		}
+	})
 }
