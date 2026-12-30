@@ -36,17 +36,16 @@ import (
 )
 
 const (
-	// maxKeyRanges is the most key ranges a table is split into. Each range has
-	// its own goroutine and spill files, so this also bounds both.
+	// maxKeyRanges also limits goroutines and spill files, which each range has.
 	maxKeyRanges = 32
 	// minRowsPerRange keeps small tables in one range.
 	minRowsPerRange = 4096
-	// maxSpillFiles is how many spill files one range keeps before merging them.
+	// maxSpillFiles is the most files a range keeps before merging them.
 	maxSpillFiles = 8
 )
 
 var diffRekeyOpts = schema.RekeyOptions{
-	MatchColumnNames:       true,
+	MatchRetaggedColumns:   true,
 	IgnoreSecondaryIndexes: true,
 }
 
@@ -59,25 +58,20 @@ type commonKeyRow struct {
 // commonKeySorter reads the rows of one side of a diff in common key order,
 // sorting them first when they are stored in another order.
 type commonKeySorter struct {
-	m   prolly.Map
-	sch schema.Schema
-	// rowCount is the number of rows in |m|.
+	m        prolly.Map
+	sch      schema.Schema
 	rowCount int
-	// numParts is how many equal parts the rows are read in, in stored order.
+	// numParts is how many equal parts the stored rows are read in.
 	numParts int
-	// keyDesc describes the common key.
-	keyDesc *val.TupleDesc
-	// keyProj reads the common key's fields from a stored row. It is nil when
-	// the side is already stored in common key order.
+	keyDesc  *val.TupleDesc
+	// keyProj is nil when rows are already stored in common key order.
 	keyProj []durable.FieldProjection
-	// rangeSorters holds a sorter for each key range. It is empty when keyProj
-	// is nil.
+	// rangeSorters is empty when keyProj is nil.
 	rangeSorters []rangeSorter
-	// nullKeys counts the rows with a NULL in the common key.
-	nullKeys atomic.Uint64
+	nullKeys     atomic.Uint64
 }
 
-// rangeSorter sorts the rows of one key range by common key.
+// rangeSorter has a lock because parts are read in parallel.
 type rangeSorter struct {
 	mu     sync.Mutex
 	sorter *sort.TupleSorter
@@ -109,8 +103,8 @@ func newCommonKeySorter(idx durable.Index, sch schema.Schema, plan schema.RekeyP
 	return s, nil
 }
 
-// partitionByCommonKey divides the rows of |from| and |to| into the same ranges
-// of the common key and returns the number of ranges.
+// partitionByCommonKey splits both sides into the same key ranges, so that each
+// range can be compared in parallel.
 func partitionByCommonKey(ctx context.Context, from, to *commonKeySorter) (numRanges int, err error) {
 	// Only a side already in common key order has ranges that are contiguous in
 	// its tree, so it decides the ranges when there is one.
@@ -130,7 +124,7 @@ func partitionByCommonKey(ctx context.Context, from, to *commonKeySorter) (numRa
 	return len(splits) + 1, nil
 }
 
-// rangeBoundaries returns the keys that divide the side into evenly sized ranges.
+// rangeBoundaries returns sampled keys that split the rows into similar ranges.
 func (s *commonKeySorter) rangeBoundaries(ctx context.Context) ([]val.Tuple, error) {
 	fields := make([][]byte, len(s.keyProj))
 	var splits []val.Tuple
@@ -156,14 +150,13 @@ func (s *commonKeySorter) rangeBoundaries(ctx context.Context) ([]val.Tuple, err
 	return splits, cmpErr
 }
 
-// iterPart iterates part |i| of the side's rows in stored order.
 func (s *commonKeySorter) iterPart(ctx context.Context, i int) (prolly.MapIter, error) {
 	start, stop := s.rowCount*i/s.numParts, s.rowCount*(i+1)/s.numParts
 	return s.m.IterOrdinalRange(ctx, uint64(start), uint64(stop))
 }
 
-// commonKey returns the common key of a stored row, or nil when it has a NULL.
-// |fields| is scratch space for the key's fields.
+// commonKey returns nil when the key has a NULL. |fields| is reused by callers
+// to avoid an allocation for each row.
 func (s *commonKeySorter) commonKey(fields [][]byte, key, value val.Tuple) val.Tuple {
 	if s.keyProj == nil {
 		return key
@@ -176,8 +169,7 @@ func (s *commonKeySorter) commonKey(fields [][]byte, key, value val.Tuple) val.T
 	return val.NewTuple(s.m.Pool(), fields...)
 }
 
-// sortIntoRanges sorts the side's rows into the ranges between |splits|. It
-// does nothing when the side is stored in common key order.
+// sortIntoRanges does nothing when rows are already in common key order.
 func (s *commonKeySorter) sortIntoRanges(ctx context.Context, splits []val.Tuple) error {
 	if s.keyProj == nil {
 		return nil
@@ -199,7 +191,6 @@ func (s *commonKeySorter) sortIntoRanges(ctx context.Context, splits []val.Tuple
 	return eg.Wait()
 }
 
-// sortPart inserts each row of |part| into the sorter of its key range.
 func (s *commonKeySorter) sortPart(ctx context.Context, splits []val.Tuple, part int) error {
 	iter, err := s.iterPart(ctx, part)
 	if err != nil {
@@ -249,7 +240,6 @@ func (s *commonKeySorter) close() {
 	}
 }
 
-// keyGroups returns the rows of key range |i| grouped by common key.
 func (s *commonKeySorter) keyGroups(ctx context.Context, i int) (*keyGroupIter, error) {
 	it := &keyGroupIter{desc: s.keyDesc, close: func() {}}
 	if s.keyProj == nil {
@@ -287,14 +277,13 @@ func (s *commonKeySorter) keyGroups(ctx context.Context, i int) (*keyGroupIter, 
 	return it, nil
 }
 
-// keyGroupIter groups consecutive rows with the same common key.
+// keyGroupIter groups rows by common key to find duplicate keys.
 type keyGroupIter struct {
 	desc  *val.TupleDesc
 	next  func(context.Context) (commonKeyRow, error)
 	close func()
 
-	// row is the first row of the current group and count its size. count is
-	// zero at the end.
+	// row is the first of |count| rows in the group. |count| is zero at the end.
 	row   commonKeyRow
 	count uint64
 
@@ -302,7 +291,6 @@ type keyGroupIter struct {
 	ahead commonKeyRow
 }
 
-// start moves to the first group.
 func (it *keyGroupIter) start(ctx context.Context) error {
 	if err := it.read(ctx); err != nil {
 		return err
@@ -310,7 +298,6 @@ func (it *keyGroupIter) start(ctx context.Context) error {
 	return it.advance(ctx)
 }
 
-// read reads the next row into |ahead|.
 func (it *keyGroupIter) read(ctx context.Context) (err error) {
 	it.ahead, err = it.next(ctx)
 	if errors.Is(err, io.EOF) {
@@ -319,7 +306,6 @@ func (it *keyGroupIter) read(ctx context.Context) (err error) {
 	return err
 }
 
-// advance moves to the next group.
 func (it *keyGroupIter) advance(ctx context.Context) error {
 	it.count = 0
 	for it.ahead.key != nil {
@@ -336,7 +322,7 @@ func (it *keyGroupIter) advance(ctx context.Context) error {
 	return nil
 }
 
-// packRow appends a [commonKeyRow] to |buf| as one tuple for [sort.TupleSorter]:
+// packRow joins a row into one tuple, since [sort.TupleSorter] sorts tuples:
 // |len(key)|len(srcKey)|key|srcKey|srcValue|.
 func packRow(buf, key, srcKey, srcValue val.Tuple) val.Tuple {
 	buf = binary.BigEndian.AppendUint32(buf, uint32(len(key)))
@@ -357,8 +343,6 @@ func unpackRow(packed val.Tuple) commonKeyRow {
 	return commonKeyRow{key: key, srcKey: rest[:n], srcValue: rest[n:]}
 }
 
-// projection returns the [durable.FieldProjection] of the column with |tag|, or
-// false when the column is virtual or missing.
 func (s *commonKeySorter) projection(tag uint64) (durable.FieldProjection, bool) {
 	kd, vd := s.m.Descriptors()
 	return durable.NewFieldProjection(s.sch, kd, vd, tag)

@@ -587,13 +587,8 @@ func getRowFromDiffStat(tblName doltdb.TableName, dsp diff.DiffStatProgress, new
 	}
 }
 
-// cellDelta computes the total cells added and deleted from
-// [diff.DiffStatProgress] using the old and new column counts.
-//
-// Added rows contribute |newColLen| cells each and deleted rows contribute
-// |oldColLen| cells each, so row changes match their schema. Any residual
-// difference between |acc.OldCellSize| and |acc.NewCellSize| reflects columns
-// added or dropped across surviving rows.
+// cellDelta returns the cells added and deleted, including those of columns
+// added to or dropped from rows that still exist.
 func cellDelta(acc diff.DiffStatProgress, oldColLen, newColLen int) (added, deleted uint64) {
 	inserts := int64(acc.Adds) * int64(newColLen)
 	deletes := int64(acc.Removes) * int64(oldColLen)

@@ -121,9 +121,8 @@ func projectFields(b *val.TupleBuilder, projs []FieldProjection, srcKeyTuple, sr
 	}
 }
 
-// fieldProjections builds a FieldProjection for each stored column in
-// |targetCols| from |src|, returning false on a missing tag or mismatched
-// storage encoding.
+// fieldProjections returns projections that read |targetCols| from |src| rows,
+// or false if a column is missing or encoded differently.
 func fieldProjections(src schema.Schema, srcKD, srcVD *val.TupleDesc, targetCols *schema.ColCollection, targetDesc *val.TupleDesc) ([]FieldProjection, bool) {
 	projs := make([]FieldProjection, targetDesc.Count())
 	for i := range projs {
@@ -136,18 +135,16 @@ func fieldProjections(src schema.Schema, srcKD, srcVD *val.TupleDesc, targetCols
 	return projs, true
 }
 
-// FieldProjection reads one column's raw field from a stored row.
-//
-// Precomputing projections once per table avoids per-row schema lookups.
+// FieldProjection reads one column from stored rows without a schema lookup for
+// each row.
 type FieldProjection struct {
 	desc    *val.TupleDesc
 	idx     int
 	inValue bool
 }
 
-// NewFieldProjection returns the FieldProjection of the column of |sch| with
-// |tag|, or false when the column is virtual or missing. |kd| and |vd| describe
-// the stored rows.
+// NewFieldProjection returns a projection of the column with |tag|, or false if
+// it is virtual or missing.
 func NewFieldProjection(sch schema.Schema, kd, vd *val.TupleDesc, tag uint64) (FieldProjection, bool) {
 	if i, ok := sch.GetPKCols().TagToIdx[tag]; ok {
 		return FieldProjection{desc: kd, idx: i}, true
@@ -156,7 +153,7 @@ func NewFieldProjection(sch schema.Schema, kd, vd *val.TupleDesc, tag uint64) (F
 	return FieldProjection{desc: vd, idx: i, inValue: true}, ok
 }
 
-// Field returns the projected field of the row stored as |key| and |value|.
+// Field returns the column's stored bytes, or nil when it is NULL.
 func (p FieldProjection) Field(key, value val.Tuple) []byte {
 	if p.inValue {
 		return p.desc.GetField(p.idx, value)
@@ -164,7 +161,7 @@ func (p FieldProjection) Field(key, value val.Tuple) []byte {
 	return p.desc.GetField(p.idx, key)
 }
 
-// Encoding returns the storage encoding of the projected field.
+// Encoding returns how the column is stored.
 func (p FieldProjection) Encoding() val.Encoding {
 	return p.desc.Types[p.idx].Enc
 }

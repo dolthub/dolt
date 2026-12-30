@@ -24,15 +24,14 @@ import (
 	"github.com/dolthub/dolt/go/store/val"
 )
 
-// rowComparer compares stored rows whose columns may be in different positions,
-// or in the key on one side and the value on the other.
+// rowComparer compares rows whose columns are stored in different places, since
+// a primary key change moves columns between the key and the value.
 type rowComparer struct {
 	ns             tree.NodeStore
 	common         []commonColumn
 	dropped, added []durable.FieldProjection
 }
 
-// commonColumn is a column that both sides store.
 type commonColumn struct {
 	from, to durable.FieldProjection
 }
@@ -64,8 +63,8 @@ func newRowComparer(from, to *commonKeySorter) rowComparer {
 	return c
 }
 
-// compare reports whether two rows differ and how many cells changed. A dropped
-// or added column is a change only when its value is not NULL.
+// compare counts a row as changed by a dropped or added column only when that
+// column is not NULL.
 func (c rowComparer) compare(ctx context.Context, from, to commonKeyRow) (changed bool, cells uint64, err error) {
 	for _, col := range c.common {
 		equal := false
@@ -85,8 +84,7 @@ func (c rowComparer) compare(ctx context.Context, from, to commonKeyRow) (change
 	return changed, cells + uint64(len(c.added)), nil
 }
 
-// equal reports whether two fields encoded as |enc| hold the same value. Values
-// are compared as stored, without collations, so a case-only edit counts.
+// equal ignores collations, so that a case-only edit counts as a change.
 func (c rowComparer) equal(ctx context.Context, enc val.Encoding, l, r []byte) (bool, error) {
 	if bytes.Equal(l, r) {
 		return true, nil

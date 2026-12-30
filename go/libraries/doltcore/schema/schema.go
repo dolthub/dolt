@@ -336,9 +336,8 @@ func ComparePrimaryKeys(fromSchema, toSchema Schema) PrimaryKeyComparisonType {
 		if strings.ToLower(fromCol.Name) != strings.ToLower(toCol.Name) {
 			return PrimaryKeysDiffer
 		}
-		// When a column holding fromCol's or toCol's tag exists under a different
-		// name in the other schema, the primary key moved to a different column
-		// and the indexes must be rekeyed.
+		// A tag under another name in the other schema means that the primary key
+		// moved to a different column.
 		if tagCol, ok := toSchema.GetAllCols().GetByTag(fromCol.Tag); ok &&
 			strings.ToLower(tagCol.Name) != strings.ToLower(fromCol.Name) {
 			return PrimaryKeysDiffer

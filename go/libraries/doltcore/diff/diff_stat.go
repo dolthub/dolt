@@ -95,13 +95,9 @@ func StatForTableDelta(ctx context.Context, ch chan DiffStatProgress, td TableDe
 	return diffProllyTrees(ctx, ch, fromRows, toRows, fromSch, toSch)
 }
 
-// statPrimaryKeyChange sends the diff stats of |from| and |to|, whose primary
-// keys differ, on |ch|.
-//
-// A primary key change reorders every row, so the prolly trees share no
-// subtrees to skip. Instead, rows are split into ranges of the key columns both
-// sides have in common, and each range is sorted and compared on its own. No
-// tree is built, so nothing is written to the database's NodeStore.
+// statPrimaryKeyChange sorts rows by their common key to compare them, since the
+// two trees are in different orders. It builds no new tree, so that reading a
+// diff does not write to the database.
 func statPrimaryKeyChange(ctx context.Context, ch chan DiffStatProgress, from, to durable.Index, fromSch, toSch schema.Schema) error {
 	fromPlan, toPlan, ok, err := schema.PlanCommonPrimaryKey(fromSch, toSch, diffRekeyOpts)
 	if err != nil {
@@ -231,9 +227,8 @@ func statRange(ctx context.Context, from, to *commonKeySorter, cmp rowComparer, 
 	return stat, nil
 }
 
-// statUnmatched reports every row of |idx| as |diffType|, which is
-// [tree.AddedDiff] or [tree.RemovedDiff]. Only a keyless index is scanned, to
-// sum its row cardinalities.
+// statUnmatched reports every row of |idx| as |diffType|. It scans only keyless
+// indexes, which store duplicate rows once with a count.
 func statUnmatched(ctx context.Context, ch chan DiffStatProgress, idx durable.Index, sch schema.Schema, diffType tree.DiffType) error {
 	removed := diffType == tree.RemovedDiff
 	if schema.IsKeyless(sch) {
@@ -256,8 +251,8 @@ func statUnmatched(ctx context.Context, ch chan DiffStatProgress, idx durable.In
 	return sendProgress(ctx, ch, stat)
 }
 
-// diffProllyTrees sends the diff stats of |from| and |to| on |ch|. A keyless
-// index may be compared with nil to report all of its rows as added or removed.
+// diffProllyTrees compares two indexes with the same key. Either can be nil when
+// they are keyless.
 func diffProllyTrees(ctx context.Context, ch chan DiffStatProgress, from, to durable.Index, fromSch, toSch schema.Schema) error {
 	var err error
 	var f, t prolly.Map
@@ -302,8 +297,7 @@ func diffProllyTrees(ctx context.Context, ch chan DiffStatProgress, from, to dur
 	return nil
 }
 
-// sendSizes sends the row and cell counts of keyed indexes |from| and |to| on
-// |ch|.
+// sendSizes sends the row and cell counts of two keyed indexes.
 func sendSizes(ctx context.Context, ch chan<- DiffStatProgress, from, to durable.Index, fromSch, toSch schema.Schema) error {
 	fc, err := from.Count()
 	if err != nil {
