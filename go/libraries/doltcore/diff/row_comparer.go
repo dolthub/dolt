@@ -28,12 +28,12 @@ import (
 // or in the key on one side and the value on the other.
 type rowComparer struct {
 	ns             tree.NodeStore
-	shared         []sharedColumn
+	common         []commonColumn
 	dropped, added []durable.FieldProjection
 }
 
-// sharedColumn is a column that both sides store.
-type sharedColumn struct {
+// commonColumn is a column that both sides store.
+type commonColumn struct {
 	from, to durable.FieldProjection
 }
 
@@ -50,7 +50,7 @@ func newRowComparer(from, to *keyedSide) rowComparer {
 			toTag := toCols.GetByIndex(i).Tag
 			if toProj, ok := to.projection(toTag); ok {
 				matched[toTag] = true
-				c.shared = append(c.shared, sharedColumn{from: fromProj, to: toProj})
+				c.common = append(c.common, commonColumn{from: fromProj, to: toProj})
 				continue
 			}
 		}
@@ -67,7 +67,7 @@ func newRowComparer(from, to *keyedSide) rowComparer {
 // compare reports whether two rows differ and how many cells changed. A dropped
 // or added column is a change only when its value is not NULL.
 func (c rowComparer) compare(ctx context.Context, from, to keyedRow) (changed bool, cells uint64, err error) {
-	for _, col := range c.shared {
+	for _, col := range c.common {
 		equal := false
 		if enc := col.from.Encoding(); enc == col.to.Encoding() {
 			equal, err = c.equal(ctx, enc, col.from.Field(from.srcKey, from.srcValue), col.to.Field(to.srcKey, to.srcValue))

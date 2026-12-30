@@ -194,11 +194,11 @@ func checkCoercibleKeyCol(fromCol, toCol Column) error {
 		} else if fromCol.Virtual {
 			side = "from"
 		}
-		return fmt.Errorf("%w: column %s is a virtual generated column on the %s side, so its value is not stored and rows cannot be paired across the change",
+		return fmt.Errorf("%w: column %s is a virtual generated column on the %s side, so its value is not stored and rows cannot be matched across the change",
 			ErrPrimaryKeySetChanged, toCol.Name, side)
 	}
 	if !isBinaryCoercible(fromCol, toCol) {
-		return fmt.Errorf("%w: column %s is %s on the from side and %s on the to side, so rows cannot be paired across the change",
+		return fmt.Errorf("%w: column %s is %s on the from side and %s on the to side, so rows cannot be matched across the change",
 			ErrPrimaryKeySetChanged, toCol.Name, fromCol.TypeInfo.ToSqlType().String(), toCol.TypeInfo.ToSqlType().String())
 	}
 	return nil

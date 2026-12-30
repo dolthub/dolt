@@ -369,7 +369,7 @@ teardown() {
     [ "$status" -eq 0 ]
     [[ "$output" =~ "Primary key sets differ between revisions for table 't', skipping data diff" ]] || false
 
-    # The stat pairs rows by the new primary key, and no row changed.
+    # The stat matches rows by the new primary key, and no row changed.
     run dolt diff --stat
     [ "$status" -eq 0 ]
     [[ "$output" =~ "No data changes" ]] || false
@@ -790,7 +790,7 @@ SQL
     run dolt merge feat
     [ "$status" -eq 0 ]
     [[ "$output" =~ "good" ]] || false
-    [[ "$output" =~ "Warning: could not count row changes: error running diff stats query: failed to compute diff stat for table bad: primary key set changed: column a is int on the from side and bigint on the to side, so rows cannot be paired across the change" ]] || false
+    [[ "$output" =~ "Warning (Code 1105): error running diff stats query: failed to compute diff stat for table bad: primary key set changed: column a is int on the from side and bigint on the to side, so rows cannot be matched across the change" ]] || false
 
     run dolt log --stat
     [ "$status" -eq 0 ]
@@ -798,7 +798,7 @@ SQL
     [[ "$output" =~ "init" ]] || false
     [[ "$output" =~ "good" ]] || false
     ! [[ "$output" =~ "bad |" ]] || false
-    [[ "$output" =~ "Warning: could not count row changes: error running diff stats query: failed to compute diff stat for table bad: primary key set changed: column a is int on the from side and bigint on the to side, so rows cannot be paired across the change" ]] || false
+    [[ "$output" =~ "Warning (Code 1105): error running diff stats query: failed to compute diff stat for table bad: primary key set changed: column a is int on the from side and bigint on the to side, so rows cannot be matched across the change" ]] || false
 
     # diff --stat fails for the incompatible table but still prints the others
     for tables in "" "bad good"; do
@@ -807,7 +807,7 @@ SQL
         [[ "$output" =~ "diff --dolt a/good b/good" ]] || false
         [[ "$output" =~ "1 Row Added" ]] || false
         ! [[ "$output" =~ "No data changes" ]] || false
-        [[ "$output" =~ "failed to compute diff stat for table bad: primary key set changed: column a is int on the from side and bigint on the to side, so rows cannot be paired across the change" ]] || false
+        [[ "$output" =~ "failed to compute diff stat for table bad: primary key set changed: column a is int on the from side and bigint on the to side, so rows cannot be matched across the change" ]] || false
     done
 }
 

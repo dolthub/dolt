@@ -3295,7 +3295,7 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 		},
 	},
 	{
-		Name: "adding a primary key column pairs rows by the old key for 3 argument dolt_diff_stat",
+		Name: "adding a primary key column matches rows by the old key for 3 argument dolt_diff_stat",
 		SetUpScript: []string{
 			"CREATE table t (pk int primary key);",
 			"INSERT INTO t values (1);",
@@ -3313,7 +3313,7 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 		},
 	},
 	{
-		Name: "adding a primary key column pairs rows by the old key for 2 argument dolt_diff_stat",
+		Name: "adding a primary key column matches rows by the old key for 2 argument dolt_diff_stat",
 		SetUpScript: []string{
 			"CREATE table t (pk int primary key);",
 			"INSERT INTO t values (1);",
@@ -3334,7 +3334,7 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 		},
 	},
 	{
-		Name: "prepending an existing column to the primary key counts paired rows by the new key",
+		Name: "prepending an existing column to the primary key counts matched rows by the new key",
 		// b = 10 - a so the leading key column b differs from a in every row except (5, 5).
 		SetUpScript: []string{
 			"CREATE TABLE t (a INT NOT NULL, b INT NOT NULL, v INT, PRIMARY KEY (a));",
@@ -3372,7 +3372,7 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 		},
 	},
 	{
-		Name: "pk set change on a table with a virtual column before a stored column pairs rows",
+		Name: "pk set change on a table with a virtual column before a stored column matches rows",
 		SetUpScript: []string{
 			"CREATE TABLE t (a INT PRIMARY KEY, b INT NOT NULL, g INT GENERATED ALWAYS AS (a + 1) VIRTUAL, v INT, w INT);",
 			"INSERT INTO t (a, b, v, w) VALUES (1, 9, 10, 100), (2, 8, 20, 200);",
@@ -3455,7 +3455,7 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 			"CALL DOLT_COMMIT('-am', 'key (b)');",
 		},
 		Assertions: []queries.ScriptTestAssertion{
-			// a = 5, 9999 and 10000 cannot be paired, so each is removed and added.
+			// a = 5, 9999 and 10000 cannot be matched, so each is removed and added.
 			{
 				Query:                           "SELECT rows_unmodified, rows_added, rows_deleted, rows_modified, old_row_count, new_row_count FROM dolt_diff_stat('HEAD~1', 'HEAD', 't');",
 				Expected:                        []sql.Row{{19991, 4, 5, 4, 20000, 19999}},
@@ -3464,7 +3464,7 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 				ExpectedWarningMessageSubstring: warnNullKey,
 			},
 			{
-				// Rows pair by the to side's key (a), which every row has.
+				// Rows match by the to side's key (a), which every row has.
 				Query:    "SELECT rows_unmodified, rows_added, rows_deleted, rows_modified, old_row_count, new_row_count FROM dolt_diff_stat('HEAD', 'HEAD~1', 't');",
 				Expected: []sql.Row{{19992, 2, 1, 6, 19999, 20000}},
 			},
@@ -3538,7 +3538,7 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 			},
 			{
 				Query:          "SELECT * FROM dolt_diff_stat('HEAD', 'WORKING', 'bad');",
-				ExpectedErrStr: "failed to compute diff stat for table bad: primary key set changed: column a is int on the from side and bigint on the to side, so rows cannot be paired across the change",
+				ExpectedErrStr: "failed to compute diff stat for table bad: primary key set changed: column a is int on the from side and bigint on the to side, so rows cannot be matched across the change",
 			},
 		},
 	},
@@ -3557,7 +3557,7 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 		Assertions: []queries.ScriptTestAssertion{
 			{
 				Query:          "SELECT * FROM dolt_diff_stat('HEAD', 'WORKING', 't');",
-				ExpectedErrStr: "failed to compute diff stat for table t: primary key set changed: column g is a virtual generated column on the from side, so its value is not stored and rows cannot be paired across the change",
+				ExpectedErrStr: "failed to compute diff stat for table t: primary key set changed: column g is a virtual generated column on the from side, so its value is not stored and rows cannot be matched across the change",
 			},
 			{
 				Query:    "SELECT * FROM dolt_diff_summary('HEAD', 'WORKING', 't');",
@@ -3566,7 +3566,7 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 		},
 	},
 	{
-		Name: "changing the primary key on a FULLTEXT table pairs rows cleanly in diff stat and summary",
+		Name: "changing the primary key on a FULLTEXT table matches rows cleanly in diff stat and summary",
 		SetUpScript: []string{
 			"CREATE TABLE t (a INT PRIMARY KEY, b INT NOT NULL, txt VARCHAR(100), FULLTEXT idx(txt));",
 			"INSERT INTO t VALUES (1, 10, 'one'), (2, 20, 'two');",
@@ -4379,7 +4379,7 @@ var DiffSummaryTableFunctionScriptTests = []queries.ScriptTest{
 		},
 	},
 	{
-		Name: "changing the primary key to a column with a NULL leaves that row unpaired",
+		Name: "changing the primary key to a column with a NULL leaves that row unmatched",
 		SetUpScript: []string{
 			"CREATE TABLE t (a INT PRIMARY KEY, b INT);",
 			"INSERT INTO t VALUES (1, NULL), (2, 20);",
@@ -4417,7 +4417,7 @@ var DiffSummaryTableFunctionScriptTests = []queries.ScriptTest{
 		},
 	},
 	{
-		Name: "demoting a large VARCHAR key beside an adaptive TEXT column stays read-only and pairs rows",
+		Name: "demoting a large VARCHAR key beside an adaptive TEXT column stays read-only and matches rows",
 		SetUpScript: []string{
 			"CREATE TABLE t (a VARCHAR(1000) PRIMARY KEY, b INT NOT NULL, txt TEXT);",
 			"INSERT INTO t VALUES (REPEAT('x', 1000), 1, REPEAT('y', 1500));",

@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	"github.com/dolthub/go-mysql-server/sql"
+	vitessmysql "github.com/dolthub/vitess/go/mysql"
 	"github.com/fatih/color"
 	"github.com/gocraft/dbr/v2"
 	"github.com/gocraft/dbr/v2/dialect"
@@ -512,7 +513,7 @@ func calculateMergeStats(queryist cli.Queryist, sqlCtx *sql.Context, mergeStats 
 			allUnmodified = false
 			diffStats, err := tableDiffStats(queryist, sqlCtx, summary.TableName.Name, fromRef, toRef)
 			if err != nil {
-				cli.PrintErrln("Warning: could not count row changes:", err)
+				cli.PrintErrf("Warning (Code %d): %s\n", vitessmysql.ERUnknownError, err)
 				continue
 			}
 			tableStats := &merge.MergeStats{Operation: merge.TableModified}

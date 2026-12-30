@@ -36,9 +36,9 @@ type UnmatchedFlags uint8
 const (
 	// UnmatchedNullKey reports rows with a NULL in the common key.
 	UnmatchedNullKey UnmatchedFlags = 1 << iota
-	// UnmatchedDuplicateKey reports rows that share a common key.
+	// UnmatchedDuplicateKey reports rows with the same common key.
 	UnmatchedDuplicateKey
-	// UnmatchedDisjointKeys reports schemas that share no primary key column.
+	// UnmatchedDisjointKeys reports schemas with no common key column.
 	UnmatchedDisjointKeys
 )
 
@@ -168,7 +168,7 @@ func statDisjointKeys(ctx context.Context, ch chan DiffStatProgress, from, to du
 	return statUnmatched(ctx, ch, to, toSch, tree.AddedDiff)
 }
 
-// statRange compares the rows of both sides in key range |i|. Rows are paired
+// statRange compares the rows of both sides in key range |i|. Rows are matched
 // only when their common key is unique on both sides.
 func statRange(ctx context.Context, from, to *keyedSide, cmp rowComparer, i int) (stat DiffStatProgress, err error) {
 	fromGroups, err := from.keyGroups(ctx, i)

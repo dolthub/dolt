@@ -286,7 +286,7 @@ func (s *keyedSide) keyGroups(ctx context.Context, i int) (*keyGroupIter, error)
 	return it, nil
 }
 
-// keyGroupIter groups consecutive rows that share a common key.
+// keyGroupIter groups consecutive rows with the same common key.
 type keyGroupIter struct {
 	desc  *val.TupleDesc
 	next  func(context.Context) (keyedRow, error)
