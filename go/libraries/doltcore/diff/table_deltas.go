@@ -972,9 +972,37 @@ func GetUniqueSchemaNamesFromTableDeltas(deltas []TableDelta) []string {
 }
 
 // WorkingSetContainsOnlyIgnoredTables returns true if all changes in working set are ignored tables.
-// Otherwise, if there are any non-ignored changes, returns false.
+// Otherwise, if there are any non-ignored changes (including database schema, collation, or root
+// object changes), returns false.
 // Note that only unstaged tables are subject to dolt_ignore (this is consistent with what git does.)
 func WorkingSetContainsOnlyIgnoredTables(ctx context.Context, roots doltdb.Roots) (bool, error) {
+	stagedSchemas, unstagedSchemas, err := GetStagedUnstagedDatabaseSchemaDeltas(ctx, roots)
+	if err != nil {
+		return false, err
+	}
+	if len(stagedSchemas) > 0 || len(unstagedSchemas) > 0 {
+		return false, nil
+	}
+
+	headColl, err := roots.Head.GetCollation(ctx)
+	if err != nil {
+		return false, err
+	}
+	stagedColl, err := roots.Staged.GetCollation(ctx)
+	if err != nil {
+		return false, err
+	}
+	if headColl != stagedColl {
+		return false, nil
+	}
+	workingColl, err := roots.Working.GetCollation(ctx)
+	if err != nil {
+		return false, err
+	}
+	if stagedColl != workingColl {
+		return false, nil
+	}
+
 	staged, unstaged, err := GetStagedUnstagedTableDeltas(ctx, roots)
 	if err != nil {
 		return false, err
@@ -991,7 +1019,7 @@ func WorkingSetContainsOnlyIgnoredTables(ctx context.Context, roots doltdb.Roots
 	}
 
 	for _, tableDelta := range unstaged {
-		if !(tableDelta.IsAdd()) {
+		if !tableDelta.IsAdd() || tableDelta.ToRootObject != nil {
 			return false, nil
 		}
 
