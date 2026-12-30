@@ -80,7 +80,6 @@ type DiffTable struct {
 
 var PrimaryKeyChangeWarning = "cannot render full diff between commits %s and %s due to primary key set change"
 
-// Formats for [WarnUnmatchedRows], given a table and its from and to commits.
 const (
 	NullKeyWarning      = "primary key of table %s changed between commits %s and %s: rows with NULL key values are reported as removed and added"
 	DuplicateKeyWarning = "primary key of table %s changed between commits %s and %s: rows with duplicate key values are reported as removed and added"
