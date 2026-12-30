@@ -1194,9 +1194,15 @@ func (gbs *GitBlobstore) remoteManagedWrite(ctx context.Context, key, msg string
 			return backoff.Permanent(err)
 		}
 
-		// Push local ref to remote with lease.
+		// Push local ref to remote with lease. Only retry CAS/lease rejections
+		// (concurrent remote updates); other push failures (transport, size limits,
+		// hooks, auth) should fail immediately rather than re-uploading under
+		// casRetryPolicy.
 		if err := gbs.api.PushRefWithLease(ctx, gbs.remoteName, gbs.localRef, gbs.remoteRef, remoteHead); err != nil {
-			return err
+			if git.IsPushLeaseError(err) {
+				return err
+			}
+			return backoff.Permanent(err)
 		}
 
 		// Best-effort: update the visible info branch with current remote metadata.

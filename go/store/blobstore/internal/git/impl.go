@@ -428,6 +428,9 @@ func (a *GitAPIImpl) PushRefWithLease(ctx context.Context, remote string, srcRef
 	refspec := srcRef + ":" + dstRef
 	lease := "--force-with-lease=" + dstRef + ":" + expectedDstOID.String()
 	_, err := a.r.Run(ctx, RunOptions{}, "push", "--porcelain", lease, remote, refspec)
+	if err != nil && isPushLeaseRejectionErr(err) {
+		return &PushLeaseError{Remote: remote, Ref: dstRef, Cause: err}
+	}
 	return err
 }
 
@@ -473,6 +476,38 @@ func isUnknownOptionErr(err error, option string) bool {
 		return false
 	}
 	return strings.Contains(string(ce.Output), "unknown option `"+option+"'")
+}
+
+func isPushLeaseRejectionErr(err error) bool {
+	var ce *CmdError
+	if !errors.As(err, &ce) {
+		return false
+	}
+	for _, rawLine := range strings.Split(string(ce.Output), "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		if !strings.HasPrefix(line, "!\t") {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		if isLeaseRejectionSummary(strings.ToLower(parts[2])) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLeaseRejectionSummary(summary string) bool {
+	return strings.Contains(summary, "(stale info)") ||
+		strings.Contains(summary, "(incorrect old value provided)") ||
+		strings.Contains(summary, "(failed to lock)") ||
+		strings.Contains(summary, "cannot lock ref") ||
+		strings.Contains(summary, "(fetch first)") ||
+		strings.Contains(summary, "(non-fast-forward)") ||
+		strings.Contains(summary, "(already exists)") ||
+		strings.Contains(summary, "(reference already exists)")
 }
 
 func isRemoteRefNotFoundErr(err error) bool {
