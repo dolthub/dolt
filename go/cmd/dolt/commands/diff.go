@@ -1696,8 +1696,15 @@ func diffRows(
 	}
 
 	pksDiffer := schema.ComparePrimaryKeys(fromSch, toSch) == schema.PrimaryKeysDiffer
-	if dArgs.diffOutput == SQLDiffOutput && dArgs.diffParts&DataOnlyDiff != 0 {
-		pksDiffer = pksDiffer || primaryKeyMoved(sqlCtx, tableSummary, fromSch, toSch)
+	if dArgs.diffOutput == SQLDiffOutput && dArgs.diffParts&DataOnlyDiff != 0 && fromSch != nil && toSch != nil {
+		// These schemas have no column tags, so [schema.ComparePrimaryKeys]
+		// misses a key that moved to another column of the same type.
+		formatter := overrides.SchemaFormatterFromContext(sqlCtx)
+		sameColumns := slices.EqualFunc(fromSch.GetPKCols().GetColumnNames(), toSch.GetPKCols().GetColumnNames(), func(from, to string) bool {
+			renameStmt := sqlfmt.AlterTableRenameColStmt(formatter, tableSummary.ToTableName.Name, from, to)
+			return strings.EqualFold(from, to) || slices.Contains(tableSummary.AlterStmts, renameStmt)
+		})
+		pksDiffer = pksDiffer || !sameColumns
 	}
 	if pksDiffer {
 		err := rowWriter.Close(sqlCtx)
@@ -1825,20 +1832,6 @@ func diffRows(
 	}
 
 	return nil
-}
-
-// primaryKeyMoved reports whether the primary key uses different columns in
-// |fromSch| and |toSch|, ignoring renames. [schema.ComparePrimaryKeys] cannot
-// tell when both were parsed from CREATE TABLE statements, which have no tags.
-func primaryKeyMoved(ctx *sql.Context, tds diff.TableDeltaSummary, fromSch, toSch schema.Schema) bool {
-	if fromSch == nil || toSch == nil {
-		return false
-	}
-	formatter := overrides.SchemaFormatterFromContext(ctx)
-	return !slices.EqualFunc(fromSch.GetPKCols().GetColumnNames(), toSch.GetPKCols().GetColumnNames(), func(from, to string) bool {
-		return strings.EqualFold(from, to) ||
-			slices.Contains(tds.AlterStmts, sqlfmt.AlterTableRenameColStmt(formatter, tds.ToTableName.Name, from, to))
-	})
 }
 
 func unionSchemas(s1 sql.Schema, s2 sql.Schema) sql.Schema {
