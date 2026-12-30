@@ -82,7 +82,7 @@ func NewRekeyPlan(src, target Schema, opts RekeyOptions) (RekeyPlan, bool, error
 	targetPKColl := target.GetPKCols()
 	targetPKOrdinals := make([]int, targetPKColl.Size())
 	for i, tc := range targetPKColl.cols {
-		srcIdx, ok := opts.MatchColumn(srcCols, targetCols, tc)
+		srcIdx, ok := opts.SourceColumnIndex(srcCols, targetCols, tc)
 		if !ok {
 			return RekeyPlan{}, false, nil
 		}
@@ -156,7 +156,7 @@ func commonPrimaryKeySchema(fromSch, toSch Schema, opts RekeyOptions) (Schema, e
 	fromCols, toCols := fromSch.GetAllCols(), toSch.GetAllCols()
 	var ordinals []int
 	for _, tc := range toSch.GetPKCols().GetColumns() {
-		idx, ok := opts.MatchColumn(fromCols, toCols, tc)
+		idx, ok := opts.SourceColumnIndex(fromCols, toCols, tc)
 		if !ok {
 			continue
 		}
@@ -167,7 +167,7 @@ func commonPrimaryKeySchema(fromSch, toSch Schema, opts RekeyOptions) (Schema, e
 	}
 	if len(ordinals) == 0 {
 		for _, sc := range fromSch.GetPKCols().GetColumns() {
-			idx, ok := opts.MatchColumn(toCols, fromCols, sc)
+			idx, ok := opts.SourceColumnIndex(toCols, fromCols, sc)
 			if !ok {
 				continue
 			}
@@ -218,9 +218,9 @@ func isBinaryCoercible(src, target Column) bool {
 	return compat.Compatible && !compat.RewriteRows && !compat.InvalidateSecondaryIndexes
 }
 
-// MatchColumn returns the ordinal in |src| of the column that |targetCol| of
-// |target| corresponds to.
-func (opts RekeyOptions) MatchColumn(src, target *ColCollection, targetCol Column) (int, bool) {
+// SourceColumnIndex returns the index in |src| of the column that corresponds to
+// |targetCol| of |target|, or false when there is none.
+func (opts RekeyOptions) SourceColumnIndex(src, target *ColCollection, targetCol Column) (int, bool) {
 	if idx, ok := src.TagToIdx[targetCol.Tag]; ok {
 		return idx, true
 	}

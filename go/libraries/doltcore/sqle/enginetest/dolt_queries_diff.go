@@ -3456,7 +3456,13 @@ inner join t as of @Commit3 on rows_unmodified = t.pk;`,
 		},
 		Assertions: []queries.ScriptTestAssertion{
 			// a = 5, 9999 and 10000 cannot be paired, so each is removed and added.
-			pkChangeWarnAssertion("SELECT rows_unmodified, rows_added, rows_deleted, rows_modified, old_row_count, new_row_count FROM dolt_diff_stat('HEAD~1', 'HEAD', 't');", warnKeyConflict, []sql.Row{{19991, 4, 5, 4, 20000, 19999}}),
+			{
+				Query:                           "SELECT rows_unmodified, rows_added, rows_deleted, rows_modified, old_row_count, new_row_count FROM dolt_diff_stat('HEAD~1', 'HEAD', 't');",
+				Expected:                        []sql.Row{{19991, 4, 5, 4, 20000, 19999}},
+				ExpectedWarning:                 dtables.PrimaryKeyChangeWarningCode,
+				ExpectedWarningsCount:           2,
+				ExpectedWarningMessageSubstring: warnNullKey,
+			},
 			{
 				// Rows pair by the to side's key (a), which every row has.
 				Query:    "SELECT rows_unmodified, rows_added, rows_deleted, rows_modified, old_row_count, new_row_count FROM dolt_diff_stat('HEAD', 'HEAD~1', 't');",
@@ -4387,7 +4393,7 @@ var DiffSummaryTableFunctionScriptTests = []queries.ScriptTest{
 				Query:    "SELECT * FROM dolt_diff_summary('HEAD~1', 'HEAD', 't');",
 				Expected: []sql.Row{{"t", "t", "modified", true, true}},
 			},
-			pkChangeWarnAssertion("SELECT table_name, rows_added, rows_deleted FROM dolt_diff_stat('HEAD~1', 'HEAD', 't');", warnKeyConflict, []sql.Row{{"t", 1, 1}}),
+			pkChangeWarnAssertion("SELECT table_name, rows_added, rows_deleted FROM dolt_diff_stat('HEAD~1', 'HEAD', 't');", warnNullKey, []sql.Row{{"t", 1, 1}}),
 		},
 	},
 	{
@@ -4407,7 +4413,7 @@ var DiffSummaryTableFunctionScriptTests = []queries.ScriptTest{
 				Query:    "SELECT * FROM dolt_diff_summary('HEAD~1', 'HEAD', 't');",
 				Expected: []sql.Row{{"t", "t", "modified", true, true}},
 			},
-			pkChangeWarnAssertion("SELECT table_name, rows_unmodified, rows_added, rows_deleted, rows_modified FROM dolt_diff_stat('HEAD~1', 'HEAD', 't');", warnKeyConflict, []sql.Row{{"t", 0, 4, 3, 1}}),
+			pkChangeWarnAssertion("SELECT table_name, rows_unmodified, rows_added, rows_deleted, rows_modified FROM dolt_diff_stat('HEAD~1', 'HEAD', 't');", warnDuplicateKey, []sql.Row{{"t", 0, 4, 3, 1}}),
 		},
 	},
 	{
@@ -4505,7 +4511,7 @@ var DiffSummaryTableFunctionScriptTests = []queries.ScriptTest{
 			"CALL DOLT_COMMIT('-am', 'key (s)');",
 		},
 		Assertions: []queries.ScriptTestAssertion{
-			pkChangeWarnAssertion("SELECT table_name, rows_unmodified, rows_added, rows_deleted, rows_modified FROM dolt_diff_stat('HEAD~1', 'HEAD', 't');", warnKeyConflict, []sql.Row{{"t", 1, 3, 3, 0}}),
+			pkChangeWarnAssertion("SELECT table_name, rows_unmodified, rows_added, rows_deleted, rows_modified FROM dolt_diff_stat('HEAD~1', 'HEAD', 't');", warnDuplicateKey, []sql.Row{{"t", 1, 3, 3, 0}}),
 			{
 				Query:    "SELECT * FROM dolt_diff_summary('HEAD~1', 'HEAD', 't');",
 				Expected: []sql.Row{{"t", "t", "modified", true, true}},
@@ -8495,7 +8501,8 @@ var QueryDiffTableScriptTests = []queries.ScriptTest{
 
 const (
 	warnDisjointKeys = "no common key column exists, so all rows are reported as removed and added"
-	warnKeyConflict  = "rows with NULL or duplicate key values are reported as removed and added"
+	warnNullKey      = "rows with NULL key values are reported as removed and added"
+	warnDuplicateKey = "rows with duplicate key values are reported as removed and added"
 )
 
 func pkChangeWarnAssertion(query, substr string, expected []sql.Row) queries.ScriptTestAssertion {

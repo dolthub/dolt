@@ -46,7 +46,7 @@ func newRowComparer(from, to *keyedSide) rowComparer {
 		if !ok {
 			continue
 		}
-		if i, ok := diffRekeyOpts.MatchColumn(toCols, fromCols, col); ok {
+		if i, ok := diffRekeyOpts.SourceColumnIndex(toCols, fromCols, col); ok {
 			toTag := toCols.GetByIndex(i).Tag
 			if toProj, ok := to.projection(toTag); ok {
 				matched[toTag] = true
