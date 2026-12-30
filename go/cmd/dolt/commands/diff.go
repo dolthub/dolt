@@ -1695,7 +1695,7 @@ func diffRows(
 		rowWriter = realWriter
 	}
 
-	pksDiffer := schema.ComparePrimaryKeys(fromSch, toSch) == schema.PrimaryKeysDiffer
+	primaryKeysDiffer := schema.ComparePrimaryKeys(fromSch, toSch) == schema.PrimaryKeysDiffer
 	// A SQL patch can fail partway if the primary key moved to another column.
 	if dArgs.diffOutput == SQLDiffOutput && dArgs.diffParts&DataOnlyDiff != 0 && fromSch != nil && toSch != nil {
 		formatter := overrides.SchemaFormatterFromContext(sqlCtx)
@@ -1703,9 +1703,9 @@ func diffRows(
 			renameStmt := sqlfmt.AlterTableRenameColStmt(formatter, tableSummary.ToTableName.Name, from, to)
 			return strings.EqualFold(from, to) || slices.Contains(tableSummary.AlterStmts, renameStmt)
 		})
-		pksDiffer = pksDiffer || !sameColumns
+		primaryKeysDiffer = primaryKeysDiffer || !sameColumns
 	}
-	if pksDiffer {
+	if primaryKeysDiffer {
 		err := rowWriter.Close(sqlCtx)
 		if err != nil {
 			return errhand.VerboseErrorFromError(err)
