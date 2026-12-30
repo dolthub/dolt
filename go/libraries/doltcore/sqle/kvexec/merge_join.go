@@ -30,27 +30,23 @@ import (
 func newMergeKvIter(
 	leftState, rightState mergeState,
 	joiner *prollyToSqlJoiner,
-	lrComparer, llComparer func(val.Tuple, val.Tuple, val.Tuple, val.Tuple) (int, error),
-	leftField, rightField mergeField,
+	comparison mergeComparison,
 	joinFilters []sql.Expression,
 	isLeftJoin bool,
 	excludeNulls bool,
 ) (*mergeJoinKvIter, error) {
 	return &mergeJoinKvIter{
-		leftIter:     leftState.iter,
-		rightIter:    rightState.iter,
-		joiner:       joiner,
-		lrCmp:        lrComparer,
-		llCmp:        llComparer,
-		leftField:    leftField,
-		rightField:   rightField,
-		leftNorm:     leftState.norm,
-		rightNorm:    rightState.norm,
-		joinFilters:  joinFilters,
-		leftFilter:   leftState.filter,
-		rightFilter:  rightState.filter,
-		isLeftJoin:   isLeftJoin,
-		excludeNulls: excludeNulls,
+		leftIter:        leftState.iter,
+		rightIter:       rightState.iter,
+		joiner:          joiner,
+		mergeComparison: comparison,
+		leftNorm:        leftState.norm,
+		rightNorm:       rightState.norm,
+		joinFilters:     joinFilters,
+		leftFilter:      leftState.filter,
+		rightFilter:     rightState.filter,
+		isLeftJoin:      isLeftJoin,
+		excludeNulls:    excludeNulls,
 	}, nil
 }
 
@@ -71,12 +67,7 @@ type mergeJoinKvIter struct {
 	leftNorm  coveringNormalizer
 	rightNorm coveringNormalizer
 
-	lrCmp func(val.Tuple, val.Tuple, val.Tuple, val.Tuple) (int, error)
-	llCmp func(val.Tuple, val.Tuple, val.Tuple, val.Tuple) (int, error)
-
-	// leftField and rightField locate the fields compared by |lrCmp|
-	leftField  mergeField
-	rightField mergeField
+	mergeComparison
 
 	lookaheadBuf [][]byte
 	// TODO: we want to build KV-side static expression implementations
@@ -466,37 +457,71 @@ type mergeField struct {
 	inVal bool
 }
 
-// isNull returns whether the field is NULL in the given index entry.
-func (f mergeField) isNull(key, value val.Tuple) bool {
-	if f.inVal {
-		return value.FieldIsNull(f.idx)
+// newMergeField locates the column with the given tag in |state|'s index, and returns the descriptor of the tuple that
+// holds it. Returns false if the index does not store the column.
+func newMergeField(state mergeState, tag uint64) (mergeField, *val.TupleDesc, bool) {
+	if idx, ok := state.idxSch.GetPKCols().StoredIndexByTag(tag); ok {
+		return mergeField{idx: idx}, state.idxMap.KeyDesc(), true
 	}
-	return key.FieldIsNull(f.idx)
+	idx, ok := state.idxSch.GetNonPKCols().StoredIndexByTag(tag)
+	if !ok {
+		return mergeField{}, nil, false
+	}
+	if schema.IsKeyless(state.idxSch) {
+		// first field in keyless value is cardinality
+		idx++
+	}
+	return mergeField{idx: idx, inVal: true}, state.idxMap.ValDesc(), true
 }
 
-// mergeComparer returns functions that compare a left row to a right row, and a left row to another left row, along with
-// the locations of the compared fields. Returns false if the filter or its columns are not supported.
+// get returns the field's bytes from the given index entry, or nil if the field is NULL.
+func (f mergeField) get(key, value val.Tuple) []byte {
+	if f.inVal {
+		return value.GetField(f.idx)
+	}
+	return key.GetField(f.idx)
+}
+
+// isNull returns whether the field is NULL in the given index entry.
+func (f mergeField) isNull(key, value val.Tuple) bool {
+	return f.get(key, value) == nil
+}
+
+// mergeComparison describes how a merge join compares index entries.
+type mergeComparison struct {
+	// lrCmp compares a left row to a right row
+	lrCmp func(leftKey, leftVal, rightKey, rightVal val.Tuple) (int, error)
+	// llCmp compares a left row to another left row
+	llCmp func(leftKey, leftVal, otherKey, otherVal val.Tuple) (int, error)
+
+	// leftField and rightField locate the fields compared by |lrCmp|
+	leftField  mergeField
+	rightField mergeField
+}
+
+// mergeComparer returns the comparison for a merge join on |filter|. Returns false if the filter or its columns are not
+// supported.
 func mergeComparer(
 	ctx context.Context,
 	filter sql.Expression,
 	lState, rState mergeState,
 	projections []uint64,
-) (lrCmp, llCmp func(leftKey, leftVal, rightKey, rightVal val.Tuple) (int, error), leftField, rightField mergeField, ok bool) {
+) (mergeComparison, bool) {
 	// first filter expression needs to be evaluated
 	// can accept a subset of types -- (cmp GF GF)
 	// need to map expression id to key or value position
 
 	cmp, ok := filter.(expression.Comparer)
 	if !ok {
-		if equality, ok := filter.(expression.Equality); ok && equality.RepresentsEquality() {
-			sqlCtx, _ := ctx.(*sql.Context) // Only Doltgres needs this, and this will always work when called from Doltgres
-			var err error
-			cmp, err = equality.ToComparer(sqlCtx)
-			if err != nil {
-				return nil, nil, mergeField{}, mergeField{}, false
-			}
-		} else {
-			return nil, nil, mergeField{}, mergeField{}, false
+		equality, ok := filter.(expression.Equality)
+		if !ok || !equality.RepresentsEquality() {
+			return mergeComparison{}, false
+		}
+		sqlCtx, _ := ctx.(*sql.Context) // Only Doltgres needs this, and this will always work when called from Doltgres
+		var err error
+		cmp, err = equality.ToComparer(sqlCtx)
+		if err != nil {
+			return mergeComparison{}, false
 		}
 	}
 
@@ -510,87 +535,42 @@ func mergeComparer(
 	}
 
 	if lIdx == rIdx {
-		return nil, nil, mergeField{}, mergeField{}, false
+		return mergeComparison{}, false
 	}
 
 	// |projections| and idx are in terms of output projections,
 	// but we need tuple and position in terms of secondary index.
 	// Use tags for the mapping.
-	lKeyIdx, lKeyOk := lState.idxSch.GetPKCols().StoredIndexByTag(projections[lIdx])
-	lValIdx, lValOk := lState.idxSch.GetNonPKCols().StoredIndexByTag(projections[lIdx])
-	rKeyIdx, rKeyOk := rState.idxSch.GetPKCols().StoredIndexByTag(projections[rIdx])
-	rValIdx, rValOk := rState.idxSch.GetNonPKCols().StoredIndexByTag(projections[rIdx])
-
-	// first field in keyless value is cardinality
-	if schema.IsKeyless(lState.idxSch) {
-		lValIdx++
+	leftField, lDesc, ok := newMergeField(lState, projections[lIdx])
+	if !ok {
+		return mergeComparison{}, false
+	}
+	rightField, rDesc, ok := newMergeField(rState, projections[rIdx])
+	if !ok {
+		return mergeComparison{}, false
 	}
 
-	if schema.IsKeyless(rState.idxSch) {
-		rValIdx++
+	lTyp := lDesc.Types[leftField.idx]
+	if lTyp.Enc != rDesc.Types[rightField.idx].Enc {
+		return mergeComparison{}, false
 	}
 
 	// Comparators may hold per-field state (extended type handlers, sort orders), so CompareValues must be given the
 	// position of the field within the left descriptor's tuple.
-	var lTyp val.Type
-	var rTyp val.Type
-	if lKeyOk {
-		lKeyDesc := lState.idxMap.KeyDesc()
-		lTyp = lKeyDesc.Types[lKeyIdx]
-		llCmp = func(leftKey, _, rightKey, _ val.Tuple) (int, error) {
-			return lKeyDesc.Comparator().CompareValues(ctx, lKeyIdx, leftKey.GetField(lKeyIdx), rightKey.GetField(lKeyIdx), lTyp)
-		}
-		if rKeyOk {
-			rTyp = rState.idxMap.KeyDesc().Types[rKeyIdx]
-
-			lrCmp = func(leftKey, _, rightKey, _ val.Tuple) (int, error) {
-				return lKeyDesc.Comparator().CompareValues(ctx, lKeyIdx, leftKey.GetField(lKeyIdx), rightKey.GetField(rKeyIdx), lTyp)
-			}
-		} else if rValOk {
-			rTyp = rState.idxMap.ValDesc().Types[rValIdx]
-			lrCmp = func(leftKey, _, _, rightVal val.Tuple) (int, error) {
-				return lKeyDesc.Comparator().CompareValues(ctx, lKeyIdx, leftKey.GetField(lKeyIdx), rightVal.GetField(rValIdx), lTyp)
-			}
-		} else {
-			return nil, nil, mergeField{}, mergeField{}, false
-		}
-	} else if lValOk {
-		lValDesc := lState.idxMap.ValDesc()
-		lTyp = lValDesc.Types[lValIdx]
-		llCmp = func(_, leftVal, _, rightVal val.Tuple) (int, error) {
-			return lValDesc.Comparator().CompareValues(ctx, lValIdx, leftVal.GetField(lValIdx), rightVal.GetField(lValIdx), lTyp)
-		}
-		if rKeyOk {
-			rTyp = rState.idxMap.KeyDesc().Types[rKeyIdx]
-			lrCmp = func(_, leftVal, rightKey, _ val.Tuple) (int, error) {
-				return lValDesc.Comparator().CompareValues(ctx, lValIdx, leftVal.GetField(lValIdx), rightKey.GetField(rKeyIdx), lTyp)
-			}
-		} else if rValOk {
-			rTyp = rState.idxMap.ValDesc().Types[rValIdx]
-			lrCmp = func(_, leftVal, _, rightVal val.Tuple) (int, error) {
-				return lValDesc.Comparator().CompareValues(ctx, lValIdx, leftVal.GetField(lValIdx), rightVal.GetField(rValIdx), lTyp)
-			}
-		} else {
-			return nil, nil, mergeField{}, mergeField{}, false
-		}
-	} else {
-		return nil, nil, mergeField{}, mergeField{}, false
+	compareValues := func(left, right []byte) (int, error) {
+		return lDesc.Comparator().CompareValues(ctx, leftField.idx, left, right, lTyp)
 	}
 
-	if lTyp.Enc != rTyp.Enc {
-		return nil, nil, mergeField{}, mergeField{}, false
-	}
-
-	leftField = mergeField{idx: lKeyIdx}
-	if !lKeyOk {
-		leftField = mergeField{idx: lValIdx, inVal: true}
-	}
-	rightField = mergeField{idx: rKeyIdx}
-	if !rKeyOk {
-		rightField = mergeField{idx: rValIdx, inVal: true}
-	}
-
-	return lrCmp, llCmp, leftField, rightField, true
+	return mergeComparison{
+		lrCmp: func(leftKey, leftVal, rightKey, rightVal val.Tuple) (int, error) {
+			return compareValues(leftField.get(leftKey, leftVal), rightField.get(rightKey, rightVal))
+		},
+		llCmp: func(leftKey, leftVal, otherKey, otherVal val.Tuple) (int, error) {
+			return compareValues(leftField.get(leftKey, leftVal), leftField.get(otherKey, otherVal))
+		},
+		leftField:  leftField,
+		rightField: rightField,
+	}, true
 }
 
 // schemaIsCovering returns true if all projection tags are found in the
