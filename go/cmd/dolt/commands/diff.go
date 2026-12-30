@@ -1324,7 +1324,6 @@ func tableDiffStats(queryist cli.Queryist, sqlCtx *sql.Context, tableName, fromR
 	// rows_unmodified is NULL when a table is keyless.
 	rowsUnmodified := row[1]
 	stats := &diffStatistics{Keyless: rowsUnmodified == nil}
-	// in dolt_diff_stat column order, after table_name
 	for i, count := range []*uint64{
 		&stats.RowsUnmodified, &stats.RowsAdded, &stats.RowsDeleted, &stats.RowsModified,
 		&stats.CellsAdded, &stats.CellsDeleted, &stats.CellsModified,
