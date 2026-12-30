@@ -512,7 +512,7 @@ func calculateMergeStats(queryist cli.Queryist, sqlCtx *sql.Context, mergeStats 
 			allUnmodified = false
 			diffStats, err := tableDiffStats(queryist, sqlCtx, summary.TableName.Name, fromRef, toRef)
 			if err != nil {
-				cli.PrintErrln("Warning:", err)
+				cli.PrintErrln("Warning: could not count row changes:", err)
 				continue
 			}
 			tableStats := &merge.MergeStats{Operation: merge.TableModified}

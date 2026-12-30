@@ -790,7 +790,7 @@ SQL
     run dolt merge feat
     [ "$status" -eq 0 ]
     [[ "$output" =~ "good" ]] || false
-    [[ "$output" =~ "Warning: error running diff stats query: failed to compute diff stat for table bad: primary key set changed: column a is int on the from side and bigint on the to side, so rows cannot be paired across the change" ]] || false
+    [[ "$output" =~ "Warning: could not count row changes: error running diff stats query: failed to compute diff stat for table bad: primary key set changed: column a is int on the from side and bigint on the to side, so rows cannot be paired across the change" ]] || false
 
     run dolt log --stat
     [ "$status" -eq 0 ]
@@ -798,7 +798,7 @@ SQL
     [[ "$output" =~ "init" ]] || false
     [[ "$output" =~ "good" ]] || false
     ! [[ "$output" =~ "bad |" ]] || false
-    [[ "$output" =~ "Warning: error running diff stats query: failed to compute diff stat for table bad: primary key set changed: column a is int on the from side and bigint on the to side, so rows cannot be paired across the change" ]] || false
+    [[ "$output" =~ "Warning: could not count row changes: error running diff stats query: failed to compute diff stat for table bad: primary key set changed: column a is int on the from side and bigint on the to side, so rows cannot be paired across the change" ]] || false
 
     # diff --stat fails for the incompatible table but still prints the others
     for tables in "" "bad good"; do
