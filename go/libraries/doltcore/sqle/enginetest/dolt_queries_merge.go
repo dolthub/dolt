@@ -7026,6 +7026,134 @@ var MergeArtifactsScripts = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		Name: "cannot commit a constraint violation that was staged before it was resolved",
+		SetUpScript: []string{
+			"SET @@dolt_force_transaction_commit = 1",
+			"CREATE TABLE parent (pk int PRIMARY KEY)",
+			"CREATE TABLE child (pk int PRIMARY KEY, parent_fk int, FOREIGN KEY (parent_fk) REFERENCES parent (pk))",
+			"INSERT INTO parent VALUES (1), (2)",
+			"INSERT INTO child VALUES (1, 1)",
+			"CALL DOLT_COMMIT('-Am', 'create tables')",
+			"CALL DOLT_CHECKOUT('-b', 'other')",
+			"INSERT INTO child VALUES (2, 2)",
+			"CALL DOLT_COMMIT('-am', 'reference parent 2')",
+			"CALL DOLT_CHECKOUT('main')",
+			"DELETE FROM parent WHERE pk = 2",
+			"CALL DOLT_COMMIT('-am', 'delete parent 2')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:            "CALL DOLT_MERGE('other')",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "CALL DOLT_ADD('child')",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:            "DELETE FROM child WHERE pk = 2",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "DELETE FROM dolt_constraint_violations_child",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:          "CALL DOLT_COMMIT('-m', 'merge other')",
+				ExpectedErrStr: "error: the table(s) child have constraint violations in the staged changes. Resolve them and stage the table(s) again.",
+			},
+			{
+				Query:    "CALL DOLT_ADD('child')",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "CALL DOLT_COMMIT('-m', 'merge other')",
+				Expected: []sql.Row{{doltCommit}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_status",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "SELECT dirty FROM dolt_branches WHERE name = 'main'",
+				Expected: []sql.Row{{false}},
+			},
+			{
+				Query:            "CALL DOLT_RESET('--hard')",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "SELECT * FROM dolt_constraint_violations",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "SELECT * FROM child ORDER BY pk",
+				Expected: []sql.Row{{1, 1}},
+			},
+		},
+	},
+	{
+		Name: "cannot commit a conflict that was staged before it was resolved",
+		SetUpScript: []string{
+			"SET @@dolt_force_transaction_commit = 1",
+			"CREATE TABLE t (pk int PRIMARY KEY, c int)",
+			"INSERT INTO t VALUES (1, 1)",
+			"CALL DOLT_COMMIT('-Am', 'create table')",
+			"CALL DOLT_CHECKOUT('-b', 'other')",
+			"UPDATE t SET c = 2",
+			"CALL DOLT_COMMIT('-am', 'set c to 2')",
+			"CALL DOLT_CHECKOUT('main')",
+			"UPDATE t SET c = 3",
+			"CALL DOLT_COMMIT('-am', 'set c to 3')",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:            "CALL DOLT_MERGE('other')",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "CALL DOLT_ADD('t')",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:            "CALL DOLT_CONFLICTS_RESOLVE('--theirs', 't')",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:          "CALL DOLT_COMMIT('-m', 'merge other')",
+				ExpectedErrStr: "error: the table(s) t have conflicts in the staged changes. Resolve them and stage the table(s) again.",
+			},
+			{
+				Query:    "CALL DOLT_ADD('t')",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "CALL DOLT_COMMIT('-m', 'merge other')",
+				Expected: []sql.Row{{doltCommit}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_status",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "SELECT dirty FROM dolt_branches WHERE name = 'main'",
+				Expected: []sql.Row{{false}},
+			},
+			{
+				Query:            "CALL DOLT_RESET('--hard')",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "SELECT * FROM dolt_conflicts",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "SELECT * FROM t ORDER BY pk",
+				Expected: []sql.Row{{1, 2}},
+			},
+		},
+	},
 }
 
 var SchemaConflictScripts = []queries.ScriptTest{

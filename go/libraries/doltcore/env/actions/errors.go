@@ -32,6 +32,8 @@ const (
 	tblErrTypeInConflict  tblErrorType = "are in conflict"
 	tblErrTypeSchConflict tblErrorType = "have schema conflicts"
 	tblErrTypeConstViols  tblErrorType = "have constraint violations"
+	tblErrStagedConflicts tblErrorType = "have conflicts in the staged changes. Resolve them and stage the table(s) again."
+	tblErrStagedViols     tblErrorType = "have constraint violations in the staged changes. Resolve them and stage the table(s) again."
 	tblErrStagedChanges   tblErrorType = "have changes saved in the index. Use --cached or commit."
 	tblErrUnstagedChanges tblErrorType = "have unstaged changes."
 )
@@ -63,6 +65,14 @@ func NewTblSchemaConflictError(tbls []doltdb.TableName) TblError {
 
 func NewTblHasConstraintViolations(tbls []doltdb.TableName) TblError {
 	return TblError{tbls, tblErrTypeConstViols}
+}
+
+func NewTblStagedConflictsError(tbls []doltdb.TableName) TblError {
+	return TblError{tables: tbls, tblErrType: tblErrStagedConflicts}
+}
+
+func NewTblStagedConstraintViolationsError(tbls []doltdb.TableName) TblError {
+	return TblError{tables: tbls, tblErrType: tblErrStagedViols}
 }
 
 func (te TblError) Error() string {
