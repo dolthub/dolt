@@ -253,6 +253,8 @@ func (iter *hexLiteralRowIter) Next(ctx *sql.Context) (sql.Row, error) {
 		return nil, err
 	}
 
+	// Keyless scans can return the same row for duplicates. Format a copy.
+	rowData = rowData.Copy()
 	for _, idx := range iter.colIdxs {
 		if idx >= len(rowData) || rowData[idx] == nil {
 			continue

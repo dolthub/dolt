@@ -21,10 +21,31 @@ import (
 
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/types"
+	"github.com/dolthub/vitess/go/sqltypes"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
+	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/sqlutil"
 )
+
+// Like a keyless table scan, repeatedRowIter returns the same row for duplicates.
+type repeatedRowIter struct{ row sql.Row }
+
+func (it repeatedRowIter) Next(*sql.Context) (sql.Row, error) { return it.row, nil }
+func (it repeatedRowIter) Close(*sql.Context) error           { return nil }
+
+func TestHexLiteralRowIterRepeatedRow(t *testing.T) {
+	ctx := sql.NewEmptyContext()
+	sch := sql.Schema{{Name: "id", Type: types.MustCreateBinary(sqltypes.Binary, 2)}}
+	row := sql.Row{[]byte{0xab, 0xcd}}
+	iter := newHexLiteralRowIter(repeatedRowIter{row}, sch)
+	for range 2 {
+		got, err := iter.Next(ctx)
+		require.NoError(t, err)
+		require.Equal(t, sql.Row{sqlutil.HexLiteral("0xABCD")}, got)
+	}
+	require.Equal(t, sql.Row{[]byte{0xab, 0xcd}}, row)
+}
 
 func TestSecondsSince(t *testing.T) {
 	t.Run("1 second passes", func(t *testing.T) {
