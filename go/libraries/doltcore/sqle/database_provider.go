@@ -43,7 +43,6 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/resolve"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqlserver"
 	"github.com/dolthub/dolt/go/libraries/doltcore/table/editor"
-	"github.com/dolthub/dolt/go/libraries/utils/concurrentmap"
 	"github.com/dolthub/dolt/go/libraries/utils/filesys"
 	"github.com/dolthub/dolt/go/libraries/utils/keymutex"
 	"github.com/dolthub/dolt/go/libraries/utils/lockutil"
@@ -1210,6 +1209,7 @@ func (p *DoltDatabaseProvider) DropDatabase(ctx *sql.Context, name string) error
 			return err
 		}
 		delete(p.databases, dbKey)
+		delete(p.dbLocations, dbKey)
 		p.deletingDatabases[dbKey] = struct{}{}
 		for _, ddb := range db.DoltDatabases() {
 			delete(p.createdDBs, ddb)
@@ -1244,6 +1244,12 @@ func (p *DoltDatabaseProvider) DropDatabase(ctx *sql.Context, name string) error
 		// For symmetry with InitDatabaseHook and the names we see in
 		// MultiEnv initialization, we use `name` here, not `dbKey`.
 		dropHook(ctx, name)
+	}
+
+	// Close the database's repo state before releasing the storage lock, so no in-flight
+	// caller can write repo_state.json after noms/LOCK is dropped or into a recreated directory.
+	if closer, ok := db.DbData().Rsw.(interface{ CloseRepoState() }); ok {
+		closer.CloseRepoState()
 	}
 
 	// Dropping closes the DoltDB whoever opened it, so that its files are released before they move.
@@ -1297,6 +1303,11 @@ func (p *DoltDatabaseProvider) UndropDatabase(ctx *sql.Context, name string) (er
 	// Use LoadWithoutDB so we can apply db-load params before any DB is opened.
 	newEnv := env.LoadWithoutDB(ctx, env.GetCurrentUserHomeDir, newFs, p.dbFactoryUrl, "TODO")
 	p.applyDBLoadParamsToEnv(newEnv)
+	if ro, err := newEnv.IsAccessModeReadOnly(ctx); err != nil {
+		return err
+	} else if ro {
+		return env.ErrDatabaseIsLocked
+	}
 	return p.registerNewDatabase(ctx, exactCaseName, newEnv)
 }
 
@@ -2082,6 +2093,19 @@ func initialStateForTagDb(ctx context.Context, srcDb ReadOnlyDatabase) (dsess.In
 		return dsess.InitialDbState{}, err
 	}
 
+	remotes, err := srcDb.DbData().Rsr.GetRemotes()
+	if err != nil {
+		return dsess.InitialDbState{}, err
+	}
+	branches, err := srcDb.DbData().Rsr.GetBranches()
+	if err != nil {
+		return dsess.InitialDbState{}, err
+	}
+	backups, err := srcDb.DbData().Rsr.GetBackups()
+	if err != nil {
+		return dsess.InitialDbState{}, err
+	}
+
 	init := dsess.InitialDbState{
 		Db:         srcDb,
 		HeadCommit: cm,
@@ -2091,12 +2115,9 @@ func initialStateForTagDb(ctx context.Context, srcDb ReadOnlyDatabase) (dsess.In
 			Rsw: srcDb.DbData().Rsw,
 			Rsr: srcDb.DbData().Rsr,
 		},
-		Remotes: concurrentmap.New[string, env.Remote](),
-		// todo: should we initialize
-		//  - Remotes
-		//  - Branches
-		//  - Backups
-		//  - ReadReplicas
+		Remotes:  remotes,
+		Branches: branches,
+		Backups:  backups,
 	}
 
 	return init, nil
@@ -2135,6 +2156,19 @@ func initialStateForCommit(ctx *sql.Context, srcDb ReadOnlyDatabase) (dsess.Init
 		return dsess.InitialDbState{}, doltdb.ErrGhostCommitEncountered
 	}
 
+	remotes, err := srcDb.DbData().Rsr.GetRemotes()
+	if err != nil {
+		return dsess.InitialDbState{}, err
+	}
+	branches, err := srcDb.DbData().Rsr.GetBranches()
+	if err != nil {
+		return dsess.InitialDbState{}, err
+	}
+	backups, err := srcDb.DbData().Rsr.GetBackups()
+	if err != nil {
+		return dsess.InitialDbState{}, err
+	}
+
 	init := dsess.InitialDbState{
 		Db:         srcDb,
 		HeadCommit: cm,
@@ -2144,12 +2178,9 @@ func initialStateForCommit(ctx *sql.Context, srcDb ReadOnlyDatabase) (dsess.Init
 			Rsw: srcDb.DbData().Rsw,
 			Rsr: srcDb.DbData().Rsr,
 		},
-		Remotes: concurrentmap.New[string, env.Remote](),
-		// todo: should we initialize
-		//  - Remotes
-		//  - Branches
-		//  - Backups
-		//  - ReadReplicas
+		Remotes:  remotes,
+		Branches: branches,
+		Backups:  backups,
 	}
 
 	return init, nil

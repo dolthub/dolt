@@ -101,10 +101,20 @@ func doltBackup(ctx *sql.Context, args ...string) (sql.RowIter, error) {
 		if apr.NArg() != 3 {
 			return nil, errDoltBackupUsage(funcParam, []string{"name", "url"}, awsParamsUsage)
 		}
+		if readOnly, err := isReadOnlyDatabase(ctx, dbName); err != nil {
+			return nil, err
+		} else if readOnly {
+			return nil, fmt.Errorf("unable to modify backups in a read-only database")
+		}
 		err = doltBackupAdd(ctx, dbData, doltSess, apr)
 	case DoltBackupParamRemove, DoltBackupParamRm:
 		if apr.NArg() != 2 {
 			return nil, errDoltBackupUsage(funcParam, []string{"name"}, nil)
+		}
+		if readOnly, err := isReadOnlyDatabase(ctx, dbName); err != nil {
+			return nil, err
+		} else if readOnly {
+			return nil, fmt.Errorf("unable to modify backups in a read-only database")
 		}
 		name := apr.Arg(1)
 		err = dbData.Rsw.RemoveBackup(ctx, name)

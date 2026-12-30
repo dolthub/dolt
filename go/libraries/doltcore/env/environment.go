@@ -127,7 +127,15 @@ func (dEnv *DoltEnv) DoltDB(ctx context.Context) *doltdb.DoltDB {
 // After calling this, DoltDB(ctx) will return `nil`. Close does not reset the sync.Once which
 // loading the database is gated behind.
 func (dEnv *DoltEnv) Close() error {
-	if dEnv != nil && dEnv.doltDB != nil {
+	if dEnv == nil {
+		return nil
+	}
+	// Close repo state before releasing the storage lock so no concurrent caller
+	// can mutate repo_state.json after noms/LOCK is dropped.
+	if dEnv.RepoState != nil {
+		dEnv.RepoState.Close()
+	}
+	if dEnv.doltDB != nil {
 		err := dEnv.doltDB.Close()
 		dEnv.doltDB = nil
 		return err
@@ -915,16 +923,38 @@ type repoStateWriter struct {
 	*DoltEnv
 }
 
+// checkRepoStateWritable verifies that this process holds write access to the database
+// (i.e. owns .dolt/noms/LOCK, not opened in read-only fallback mode) before mutating repo_state.json.
+func (dEnv *DoltEnv) checkRepoStateWritable(ctx context.Context) error {
+	if dEnv.RSLoadErr != nil {
+		return dEnv.RSLoadErr
+	}
+	if dEnv.RepoState == nil {
+		return ErrStateUpdate
+	}
+	if !dEnv.HasDoltDataDir() || (dEnv.doltDB == nil && dEnv.urlStr == "") {
+		return nil
+	}
+	ddb := dEnv.DoltDB(ctx)
+	if ddb == nil {
+		if dEnv.DBLoadError != nil {
+			return dEnv.DBLoadError
+		}
+		return ErrDoltRepositoryNotFound
+	}
+	if ddb.AccessMode() == chunks.ExclusiveAccessMode_ReadOnly {
+		return ErrDatabaseIsLocked
+	}
+	return nil
+}
+
 func (r *repoStateWriter) SetCWBHeadRef(ctx context.Context, marshalableRef ref.MarshalableRef) error {
-	if r.RepoState == nil && r.RSLoadErr != nil {
-		return r.RSLoadErr
+	if err := r.DoltEnv.checkRepoStateWritable(ctx); err != nil {
+		return err
 	}
 
-	r.RepoState.Head = marshalableRef
-	err := r.RepoState.Save(r.FS)
-
-	if err != nil {
-		return ErrStateUpdate
+	if err := r.RepoState.SetHeadAndSave(r.FS, marshalableRef); err != nil {
+		return fmt.Errorf("%w: %w", ErrStateUpdate, err)
 	}
 
 	return nil
@@ -939,11 +969,27 @@ func (r *repoStateWriter) AddBackup(remote Remote) error {
 }
 
 func (r *repoStateWriter) RemoveRemote(ctx context.Context, name string) error {
-	return r.DoltEnv.RemoveRemote(ctx, name)
+	_, err := r.DoltEnv.RemoveRemoteFromState(ctx, name)
+	return err
 }
 
 func (r *repoStateWriter) RemoveBackup(ctx context.Context, name string) error {
 	return r.DoltEnv.RemoveBackup(ctx, name)
+}
+
+func (r *repoStateWriter) RenameBranch(ctx context.Context, oldName, newName string, force bool) error {
+	return r.DoltEnv.RenameBranchState(ctx, oldName, newName, force)
+}
+
+func (r *repoStateWriter) DeleteBranch(ctx context.Context, branchName string) error {
+	return r.DoltEnv.DeleteBranchState(ctx, branchName)
+}
+
+// CloseRepoState marks the underlying RepoState closed so in-flight writers fail before noms/LOCK is released.
+func (r *repoStateWriter) CloseRepoState() {
+	if r.RepoState != nil {
+		r.RepoState.Close()
+	}
 }
 
 func (dEnv *DoltEnv) RepoStateWriter() RepoStateWriter {
@@ -1105,27 +1151,25 @@ func CheckRemoteAddressConflict(absUrl string, remotes *concurrentmap.Map[string
 }
 
 func (dEnv *DoltEnv) AddRemote(r Remote) error {
-	if _, ok := dEnv.RepoState.Remotes.Get(r.Name); ok {
-		return ErrRemoteAlreadyExists
+	if err := dEnv.checkRepoStateWritable(context.Background()); err != nil {
+		return err
 	}
 
 	if strings.IndexAny(r.Name, InvalidRemoteNameCharacters) != -1 {
 		return ErrInvalidRemoteName
 	}
 
-	_, absRemoteUrl, err := GetAbsRemoteUrl(dEnv.FS, dEnv.Config, r.Url)
+	cfg := config.ReadableConfig(dEnv.Config)
+	if dEnv.Config == nil {
+		cfg = &config.MapConfig{}
+	}
+	_, absRemoteUrl, err := GetAbsRemoteUrl(dEnv.FS, cfg, r.Url)
 	if err != nil {
 		return fmt.Errorf("%w; %s", ErrInvalidRemoteURL, err.Error())
 	}
 
-	// can have multiple remotes with the same address, but no conflicting backups
-	if rem, found := CheckRemoteAddressConflict(absRemoteUrl, nil, dEnv.RepoState.Backups); found {
-		return ErrRemoteAddressConflict.New(rem.Name, rem.Url)
-	}
-
 	r.Url = absRemoteUrl
-	dEnv.RepoState.AddRemote(r)
-	return dEnv.RepoState.Save(dEnv.FS)
+	return dEnv.RepoState.AddRemoteAndSave(dEnv.FS, r)
 }
 
 func (dEnv *DoltEnv) GetBackups() (*concurrentmap.Map[string, Remote], error) {
@@ -1137,33 +1181,47 @@ func (dEnv *DoltEnv) GetBackups() (*concurrentmap.Map[string, Remote], error) {
 }
 
 func (dEnv *DoltEnv) AddBackup(r Remote) error {
-	if _, ok := dEnv.RepoState.Backups.Get(r.Name); ok {
-		return ErrBackupAlreadyExists.New(r.Name)
+	if err := dEnv.checkRepoStateWritable(context.Background()); err != nil {
+		return err
 	}
 
-	if strings.IndexAny(r.Name, InvalidRemoteNameCharacters) != -1 {
+	if r.Name == "" || strings.IndexAny(r.Name, InvalidRemoteNameCharacters) != -1 {
 		return ErrBackupInvalidName.New(r.Name)
 	}
 
-	_, absRemoteUrl, err := GetAbsRemoteUrl(dEnv.FS, dEnv.Config, r.Url)
+	cfg := config.ReadableConfig(dEnv.Config)
+	if dEnv.Config == nil {
+		cfg = &config.MapConfig{}
+	}
+	_, absRemoteUrl, err := GetAbsRemoteUrl(dEnv.FS, cfg, r.Url)
 	if err != nil {
 		return ErrBackupInvalidUrl.New(r.Url, err.Error())
 	}
 
-	// no conflicting remote or backup addresses
-	if conflict, found := CheckRemoteAddressConflict(absRemoteUrl, dEnv.RepoState.Remotes, dEnv.RepoState.Backups); found {
-		return ErrRemoteAddressConflict.New(conflict.Name, conflict.Url)
-	}
-
 	r.Url = absRemoteUrl
-	dEnv.RepoState.AddBackup(r)
-	return dEnv.RepoState.Save(dEnv.FS)
+	return dEnv.RepoState.AddBackupAndSave(dEnv.FS, r)
+}
+
+// RemoveRemoteFromState removes the named remote and its branch upstreams from repo_state.json without deleting
+// remote tracking refs from DoltDB.
+func (dEnv *DoltEnv) RemoveRemoteFromState(ctx context.Context, name string) (Remote, error) {
+	if err := dEnv.checkRepoStateWritable(ctx); err != nil {
+		return NoRemote, err
+	}
+	remote, err := dEnv.RepoState.RemoveRemoteAndSave(dEnv.FS, name)
+	if err != nil {
+		if errors.Is(err, ErrRemoteNotFound) || errors.Is(err, ErrRepoStateClosed) {
+			return NoRemote, err
+		}
+		return NoRemote, fmt.Errorf("%w: %w", ErrFailedToWriteRepoState, err)
+	}
+	return remote, nil
 }
 
 func (dEnv *DoltEnv) RemoveRemote(ctx context.Context, name string) error {
-	remote, ok := dEnv.RepoState.Remotes.Get(name)
-	if !ok {
-		return ErrRemoteNotFound
+	remote, err := dEnv.RemoveRemoteFromState(ctx, name)
+	if err != nil {
+		return err
 	}
 
 	ddb := dEnv.DoltDB(ctx)
@@ -1184,26 +1242,19 @@ func (dEnv *DoltEnv) RemoveRemote(ctx context.Context, name string) error {
 		}
 	}
 
-	dEnv.RepoState.RemoveRemote(remote)
-	err = dEnv.RepoState.Save(dEnv.FS)
-	if err != nil {
-		return ErrFailedToWriteRepoState
-	}
-
 	return nil
 }
 
 func (dEnv *DoltEnv) RemoveBackup(ctx context.Context, name string) error {
-	backup, ok := dEnv.RepoState.Backups.Get(name)
-	if !ok {
-		return ErrBackupNotFound.New(name)
+	if err := dEnv.checkRepoStateWritable(ctx); err != nil {
+		return err
 	}
 
-	dEnv.RepoState.RemoveBackup(backup)
-
-	err := dEnv.RepoState.Save(dEnv.FS)
-	if err != nil {
-		return ErrFailedToWriteRepoState
+	if err := dEnv.RepoState.RemoveBackupAndSave(dEnv.FS, name); err != nil {
+		if ErrBackupNotFound.Is(err) || errors.Is(err, ErrRepoStateClosed) {
+			return err
+		}
+		return fmt.Errorf("%w: %w", ErrFailedToWriteRepoState, err)
 	}
 
 	return nil
@@ -1218,15 +1269,34 @@ func (dEnv *DoltEnv) GetBranches() (*concurrentmap.Map[string, BranchConfig], er
 }
 
 func (dEnv *DoltEnv) UpdateBranch(name string, new BranchConfig) error {
-	if dEnv.RSLoadErr != nil {
-		return dEnv.RSLoadErr
+	if err := dEnv.checkRepoStateWritable(context.Background()); err != nil {
+		return err
 	}
 
-	dEnv.RepoState.Branches.Set(name, new)
+	if err := dEnv.RepoState.UpdateBranchAndSave(dEnv.FS, name, new); err != nil {
+		return fmt.Errorf("%w: %w", ErrFailedToWriteRepoState, err)
+	}
+	return nil
+}
 
-	err := dEnv.RepoState.Save(dEnv.FS)
-	if err != nil {
-		return ErrFailedToWriteRepoState
+func (dEnv *DoltEnv) RenameBranchState(ctx context.Context, oldName, newName string, force bool) error {
+	if err := dEnv.checkRepoStateWritable(ctx); err != nil {
+		return err
+	}
+
+	if err := dEnv.RepoState.RenameBranchAndSave(dEnv.FS, oldName, newName, force); err != nil {
+		return fmt.Errorf("%w: %w", ErrFailedToWriteRepoState, err)
+	}
+	return nil
+}
+
+func (dEnv *DoltEnv) DeleteBranchState(ctx context.Context, branchName string) error {
+	if err := dEnv.checkRepoStateWritable(ctx); err != nil {
+		return err
+	}
+
+	if err := dEnv.RepoState.DeleteBranchAndSave(dEnv.FS, branchName); err != nil {
+		return fmt.Errorf("%w: %w", ErrFailedToWriteRepoState, err)
 	}
 	return nil
 }

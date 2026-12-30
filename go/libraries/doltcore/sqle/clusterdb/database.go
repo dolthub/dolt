@@ -267,6 +267,14 @@ func (n noopRepoStateWriter) UpdateBranch(name string, new env.BranchConfig) err
 	return nil
 }
 
+func (n noopRepoStateWriter) RenameBranch(ctx context.Context, oldName, newName string, force bool) error {
+	return nil
+}
+
+func (n noopRepoStateWriter) DeleteBranch(ctx context.Context, branchName string) error {
+	return nil
+}
+
 func (db database) GetSchema(ctx *sql.Context, schemaName string) (sql.DatabaseSchema, bool, error) {
 	panic(fmt.Sprintf("GetSchema is not implemented for database %T", db))
 }
