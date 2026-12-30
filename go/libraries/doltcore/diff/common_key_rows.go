@@ -129,20 +129,6 @@ func partitionByCommonKey(ctx context.Context, from, to *keyedSide) (numRanges i
 	return len(splits) + 1, nil
 }
 
-// commonKey returns the common key of a stored row, or nil when it has a NULL.
-// |fields| is scratch space for the key's fields.
-func (s *keyedSide) commonKey(fields [][]byte, key, value val.Tuple) val.Tuple {
-	if s.keyProj == nil {
-		return key
-	}
-	for i, proj := range s.keyProj {
-		if fields[i] = proj.get(key, value); fields[i] == nil {
-			return nil
-		}
-	}
-	return val.NewTuple(s.m.Pool(), fields...)
-}
-
 // splitKeys returns the keys that divide the side into evenly sized ranges.
 func (s *keyedSide) splitKeys(ctx context.Context) ([]val.Tuple, error) {
 	fields := make([][]byte, len(s.keyProj))
@@ -173,6 +159,20 @@ func (s *keyedSide) splitKeys(ctx context.Context) ([]val.Tuple, error) {
 func (s *keyedSide) iterPart(ctx context.Context, i int) (prolly.MapIter, error) {
 	start, stop := s.rowCount*i/s.numParts, s.rowCount*(i+1)/s.numParts
 	return s.m.IterOrdinalRange(ctx, uint64(start), uint64(stop))
+}
+
+// commonKey returns the common key of a stored row, or nil when it has a NULL.
+// |fields| is scratch space for the key's fields.
+func (s *keyedSide) commonKey(fields [][]byte, key, value val.Tuple) val.Tuple {
+	if s.keyProj == nil {
+		return key
+	}
+	for i, proj := range s.keyProj {
+		if fields[i] = proj.get(key, value); fields[i] == nil {
+			return nil
+		}
+	}
+	return val.NewTuple(s.m.Pool(), fields...)
 }
 
 // partition distributes the side's rows into the ranges between |splits|. It

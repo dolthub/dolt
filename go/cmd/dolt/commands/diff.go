@@ -1298,52 +1298,6 @@ func schemaFromCreateTableStmt(createTableStmt string) (schema.Schema, error) {
 	return sch, err
 }
 
-// tableDiffStats returns the diff stats of |tableName|, or nil if its data
-// did not change, and prints any warnings to stderr.
-func tableDiffStats(queryist cli.Queryist, sqlCtx *sql.Context, tableName, fromRef, toRef string) (*diffStatistics, error) {
-	if c, ok := queryist.(cli.ShellServerQueryist); ok {
-		c.EnableGatherWarnings()
-	}
-	q, err := dbr.InterpolateForDialect("select * from dolt_diff_stat(?, ?, ?)", []interface{}{fromRef, toRef, tableName}, dialect.MySQL)
-	if err != nil {
-		return nil, fmt.Errorf("error interpolating query: %w", err)
-	}
-	rows, err := cli.GetRowsForSql(queryist, sqlCtx, q)
-	if err != nil {
-		return nil, fmt.Errorf("error running diff stats query: %w", err)
-	}
-	for _, w := range sqlCtx.Session.Warnings() {
-		cli.PrintErrf("Warning (Code %d): %s\n", w.Code, w.Message)
-	}
-
-	if len(rows) == 0 {
-		return nil, nil
-	}
-
-	row := rows[0]
-	// rows_unmodified is NULL when a table is keyless.
-	rowsUnmodified := row[1]
-	stats := &diffStatistics{Keyless: rowsUnmodified == nil}
-	for i, count := range []*uint64{
-		&stats.RowsUnmodified, &stats.RowsAdded, &stats.RowsDeleted, &stats.RowsModified,
-		&stats.CellsAdded, &stats.CellsDeleted, &stats.CellsModified,
-		&stats.OldRowCount, &stats.NewRowCount, &stats.OldCellCount, &stats.NewCellCount,
-	} {
-		*count, err = coallesceNilToUint64(row[i+1])
-		if err != nil {
-			return nil, err
-		}
-	}
-	return stats, nil
-}
-
-func coallesceNilToUint64(val interface{}) (uint64, error) {
-	if val == nil {
-		return 0, nil
-	}
-	return getUint64ColAsUint64(val)
-}
-
 func diffUserTable(
 	queryist cli.Queryist,
 	sqlCtx *sql.Context,
@@ -1413,6 +1367,52 @@ func diffUserTable(
 	}
 
 	return nil
+}
+
+// tableDiffStats returns the diff stats of |tableName|, or nil if its data
+// did not change, and prints any warnings to stderr.
+func tableDiffStats(queryist cli.Queryist, sqlCtx *sql.Context, tableName, fromRef, toRef string) (*diffStatistics, error) {
+	if c, ok := queryist.(cli.ShellServerQueryist); ok {
+		c.EnableGatherWarnings()
+	}
+	q, err := dbr.InterpolateForDialect("select * from dolt_diff_stat(?, ?, ?)", []interface{}{fromRef, toRef, tableName}, dialect.MySQL)
+	if err != nil {
+		return nil, fmt.Errorf("error interpolating query: %w", err)
+	}
+	rows, err := cli.GetRowsForSql(queryist, sqlCtx, q)
+	if err != nil {
+		return nil, fmt.Errorf("error running diff stats query: %w", err)
+	}
+	for _, w := range sqlCtx.Session.Warnings() {
+		cli.PrintErrf("Warning (Code %d): %s\n", w.Code, w.Message)
+	}
+
+	if len(rows) == 0 {
+		return nil, nil
+	}
+
+	row := rows[0]
+	// rows_unmodified is NULL when a table is keyless.
+	rowsUnmodified := row[1]
+	stats := &diffStatistics{Keyless: rowsUnmodified == nil}
+	for i, count := range []*uint64{
+		&stats.RowsUnmodified, &stats.RowsAdded, &stats.RowsDeleted, &stats.RowsModified,
+		&stats.CellsAdded, &stats.CellsDeleted, &stats.CellsModified,
+		&stats.OldRowCount, &stats.NewRowCount, &stats.OldCellCount, &stats.NewCellCount,
+	} {
+		*count, err = coallesceNilToUint64(row[i+1])
+		if err != nil {
+			return nil, err
+		}
+	}
+	return stats, nil
+}
+
+func coallesceNilToUint64(val interface{}) (uint64, error) {
+	if val == nil {
+		return 0, nil
+	}
+	return getUint64ColAsUint64(val)
 }
 
 func diffDoltSchemasTable(
@@ -1632,20 +1632,6 @@ func areValueSetsDiffable(fromSch, toSch schema.Schema) bool {
 	return true
 }
 
-// primaryKeyMoved reports whether the primary key uses different columns in
-// |fromSch| and |toSch|, ignoring renames. [schema.ComparePrimaryKeys] cannot
-// tell when both were parsed from CREATE TABLE statements, which have no tags.
-func primaryKeyMoved(ctx *sql.Context, tds diff.TableDeltaSummary, fromSch, toSch schema.Schema) bool {
-	if fromSch == nil || toSch == nil {
-		return false
-	}
-	formatter := overrides.SchemaFormatterFromContext(ctx)
-	return !slices.EqualFunc(fromSch.GetPKCols().GetColumnNames(), toSch.GetPKCols().GetColumnNames(), func(from, to string) bool {
-		return strings.EqualFold(from, to) ||
-			slices.Contains(tds.AlterStmts, sqlfmt.AlterTableRenameColStmt(formatter, tds.ToTableName.Name, from, to))
-	})
-}
-
 func diffRows(
 	queryist cli.Queryist,
 	sqlCtx *sql.Context,
@@ -1843,6 +1829,20 @@ func diffRows(
 	}
 
 	return nil
+}
+
+// primaryKeyMoved reports whether the primary key uses different columns in
+// |fromSch| and |toSch|, ignoring renames. [schema.ComparePrimaryKeys] cannot
+// tell when both were parsed from CREATE TABLE statements, which have no tags.
+func primaryKeyMoved(ctx *sql.Context, tds diff.TableDeltaSummary, fromSch, toSch schema.Schema) bool {
+	if fromSch == nil || toSch == nil {
+		return false
+	}
+	formatter := overrides.SchemaFormatterFromContext(ctx)
+	return !slices.EqualFunc(fromSch.GetPKCols().GetColumnNames(), toSch.GetPKCols().GetColumnNames(), func(from, to string) bool {
+		return strings.EqualFold(from, to) ||
+			slices.Contains(tds.AlterStmts, sqlfmt.AlterTableRenameColStmt(formatter, tds.ToTableName.Name, from, to))
+	})
 }
 
 func unionSchemas(s1 sql.Schema, s2 sql.Schema) sql.Schema {
