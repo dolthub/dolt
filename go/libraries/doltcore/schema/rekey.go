@@ -126,7 +126,7 @@ func NewRekeyPlan(src, target Schema, opts RekeyOptions) (RekeyPlan, bool, error
 
 // PlanCommonPrimaryKey chooses the minimal pair of [RekeyPlan] values that put
 // |from| and |to| on a common primary key under |opts|. A zero plan leaves
-// that side untouched, and ok is false when the keys are disjoint.
+// that side untouched, and ok is false when there is no common key.
 //
 // It prefers [NewRekeyPlan] onto |to|, then |from|, to rewrite only one side;
 // if neither full key fits, it falls back to [commonPrimaryKeySchema].

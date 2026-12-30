@@ -38,8 +38,8 @@ const (
 	UnmatchedNullKey UnmatchedFlags = 1 << iota
 	// UnmatchedDuplicateKey reports rows with the same common key.
 	UnmatchedDuplicateKey
-	// UnmatchedDisjointKeys reports schemas with no common key column.
-	UnmatchedDisjointKeys
+	// UnmatchedNoCommonKey reports schemas with no common key column.
+	UnmatchedNoCommonKey
 )
 
 type DiffStatProgress struct {
@@ -108,7 +108,7 @@ func statPrimaryKeyChange(ctx context.Context, ch chan DiffStatProgress, from, t
 		return err
 	}
 	if !ok {
-		return statDisjointKeys(ctx, ch, from, to, fromSch, toSch)
+		return statNoCommonKey(ctx, ch, from, to, fromSch, toSch)
 	}
 	if err = sendSizes(ctx, ch, from, to, fromSch, toSch); err != nil {
 		return err
@@ -147,8 +147,8 @@ func statPrimaryKeyChange(ctx context.Context, ch chan DiffStatProgress, from, t
 	return eg.Wait()
 }
 
-// statDisjointKeys reports every row of |from| as removed and of |to| as added.
-func statDisjointKeys(ctx context.Context, ch chan DiffStatProgress, from, to durable.Index, fromSch, toSch schema.Schema) error {
+// statNoCommonKey reports every row of |from| as removed and of |to| as added.
+func statNoCommonKey(ctx context.Context, ch chan DiffStatProgress, from, to durable.Index, fromSch, toSch schema.Schema) error {
 	fromEmpty, err := from.Empty()
 	if err != nil {
 		return err
@@ -158,7 +158,7 @@ func statDisjointKeys(ctx context.Context, ch chan DiffStatProgress, from, to du
 		return err
 	}
 	if !fromEmpty && !toEmpty {
-		if err = sendProgress(ctx, ch, DiffStatProgress{Unmatched: UnmatchedDisjointKeys}); err != nil {
+		if err = sendProgress(ctx, ch, DiffStatProgress{Unmatched: UnmatchedNoCommonKey}); err != nil {
 			return err
 		}
 	}
