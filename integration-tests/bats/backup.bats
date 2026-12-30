@@ -640,9 +640,6 @@ EOF
 }
 
 @test "backup: restore, clone and fetch only need read access to a file remote" {
-    if [ "$IS_WINDOWS" == true ]; then
-        skip "chmod does not make a directory unwritable on Windows"
-    fi
     if [ "$(id -u)" -eq 0 ]; then
         skip "root ignores directory permissions"
     fi
@@ -656,7 +653,7 @@ EOF
     dolt backup sync-url file://../bac1
     dolt commit --allow-empty -m "never backed up"
     cd ..
-    chmod -R a-w bac1
+    deny_write_access bac1
 
     dolt backup restore file://./bac1 restored
     cd restored
@@ -676,8 +673,8 @@ EOF
 
     run dolt backup sync-url file://../bac1
     [ "$status" -ne 0 ]
-    [[ "$output" =~ "permission denied" ]] || false
+    [[ "$output" =~ $permission_denied ]] || false
 
-    chmod -R u+w ../bac1
+    allow_write_access ../bac1
     dolt backup sync-url file://../bac1
 }

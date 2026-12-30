@@ -156,6 +156,27 @@ deny_all_access() {
     fi
 }
 
+# Makes a directory and everything in it read-only. allow_write_access undoes it.
+# On Windows this names each write right: the generic W right also covers rights that reading needs.
+deny_write_access() {
+    if [ "$IS_WINDOWS" == true ]; then
+        MSYS2_ARG_CONV_EXCL='*' icacls "$(cygpath -w "$1")" /deny "$USERNAME:(OI)(CI)(WD,AD,WEA,WA,DE,DC)" >/dev/null
+    else
+        chmod -R a-w "$1"
+    fi
+}
+
+allow_write_access() {
+    if [ "$IS_WINDOWS" == true ]; then
+        MSYS2_ARG_CONV_EXCL='*' icacls "$(cygpath -w "$1")" /remove:d "$USERNAME" >/dev/null
+    else
+        chmod -R u+w "$1"
+    fi
+}
+
+# Windows reports "Access is denied." where other platforms say "permission denied".
+permission_denied='permission denied|Access is denied'
+
 parquet() {
   if [ -z "$PARQUET_RUNTIME_JAR" ]; then
     echo "must supply PARQUET_RUNTIME_JAR to use parquet cli"
