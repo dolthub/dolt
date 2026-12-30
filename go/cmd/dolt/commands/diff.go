@@ -1696,9 +1696,8 @@ func diffRows(
 	}
 
 	pksDiffer := schema.ComparePrimaryKeys(fromSch, toSch) == schema.PrimaryKeysDiffer
+	// A SQL patch can fail partway if the primary key moved to another column.
 	if dArgs.diffOutput == SQLDiffOutput && dArgs.diffParts&DataOnlyDiff != 0 && fromSch != nil && toSch != nil {
-		// These schemas have no column tags, so [schema.ComparePrimaryKeys]
-		// misses a key that moved to another column of the same type.
 		formatter := overrides.SchemaFormatterFromContext(sqlCtx)
 		sameColumns := slices.EqualFunc(fromSch.GetPKCols().GetColumnNames(), toSch.GetPKCols().GetColumnNames(), func(from, to string) bool {
 			renameStmt := sqlfmt.AlterTableRenameColStmt(formatter, tableSummary.ToTableName.Name, from, to)
