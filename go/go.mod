@@ -30,7 +30,7 @@ require (
 	github.com/dolthub/eventsapi_schema v0.0.0-20261119125135-6b30707d614f
 	github.com/dolthub/file-locks v0.1.2
 	github.com/dolthub/flatbuffers/v23 v23.3.3-dh.2
-	github.com/dolthub/go-mysql-server v0.22.1-0.20261229013645-d28f48b7f107
+	github.com/dolthub/go-mysql-server v0.22.1-0.20261229025506-ac1ea9e552a4
 	github.com/dolthub/gozstd v0.0.0-20240423170813-23a2903bca63
 	github.com/dolthub/ishell v0.0.0-20261223212053-d759702cd4da
 	github.com/dolthub/readline v0.0.0-20261202004059-b917598eddea
@@ -137,7 +137,7 @@ require (
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/cncf/xds/go v0.0.0-20260202195803-dba9d589def2 // indirect
 	github.com/dolthub/go-icu-regex v0.0.0-20261215145740-ba906af35fe7 // indirect
-	github.com/dolthub/jsonpath v0.0.2-0.20261106005357-131d88a5ca62 // indirect
+	github.com/dolthub/jsonpath v0.0.2-0.20261228215716-106a77ca9c53 // indirect
 	github.com/ebitengine/purego v0.10.0 // indirect
 	github.com/envoyproxy/go-control-plane/envoy v1.37.0 // indirect
 	github.com/envoyproxy/protoc-gen-validate v1.3.3 // indirect

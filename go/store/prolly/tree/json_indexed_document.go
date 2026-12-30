@@ -245,6 +245,11 @@ func (i IndexedJsonDocument) lookupByLocation(ctx context.Context, path jsonLoca
 	}
 
 	if !found {
+		if path.hasZeroArrayIndex() {
+			// MySQL auto-wraps non-arrays as single-element arrays, so index 0
+			// may match a scalar, object, or JSON null. Fall back to JSONDocument.Lookup.
+			return nil, unsupportedPathError
+		}
 		// The key doesn't exist in the document.
 		return nil, nil
 	}

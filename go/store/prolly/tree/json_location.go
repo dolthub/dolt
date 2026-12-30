@@ -18,8 +18,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"slices"
-	"strconv"
+	"unicode/utf8"
 
 	"github.com/dolthub/go-mysql-server/sql/types"
 
@@ -248,42 +249,12 @@ func varIntLength(firstByte byte) int {
 	return int(firstByte - 246)
 }
 
-func isUnsupportedJsonPathKey(key []byte) bool {
-	if bytes.Equal(key, []byte("*")) {
-		return true
-	}
-	if bytes.Equal(key, []byte("**")) {
-		return true
-	}
-	return false
-}
-
-func isUnsupportedJsonArrayIndex(index []byte) bool {
-	if bytes.Equal(index, []byte("*")) {
-		return true
-	}
-	if bytes.Equal(index, []byte("last")) {
-		return true
-	}
-	return false
-}
-
 func errorIfNotSupportedLocation(key []byte) error {
 	if jsonPathType(key[0]) > jsonPathTypeNumElements {
 		return unknownLocationKeyError
 	}
 	return nil
 }
-
-type lexState int
-
-const (
-	lexStatePath             lexState = 1
-	lexStateIdx              lexState = 2
-	lexStateKey              lexState = 3
-	lexStateQuotedKey        lexState = 4
-	lexStateEscapedQuotedKey lexState = 5
-)
 
 func escapeKey(key []byte) []byte {
 	return bytes.Replace(key, []byte(`"`), []byte(`\"`), -1)
@@ -310,101 +281,111 @@ func JsonKeysModifySameArray(leftKey, rightKey []byte) bool {
 	return false
 }
 
+func isUnquotedIdentStart(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' || r == '$' || r >= 0x80
+}
+
+func isUnquotedIdentPart(r rune) bool {
+	return isUnquotedIdentStart(r) || (r >= '0' && r <= '9')
+}
+
+// jsonPathElementsFromMySQLJsonPath parses a simple canonical MySQL JSON path
+// (consisting solely of `$`, valid unquoted member names, simple unescaped
+// non-empty double-quoted member names, and non-negative uint32 array indices)
+// into a jsonLocation for indexed B-tree access.
+//
+// Any path using features not handled directly by the B-tree index (wildcards
+// `.*` / `[*]`, ellipsis `**`, `last` / `last-N`, array ranges `[M to N]`,
+// whitespace, JSON escape sequences, empty quoted keys `$.""`, or invalid
+// syntax) returns unsupportedPathError so the caller falls back to
+// types.JSONDocument.
 func jsonPathElementsFromMySQLJsonPath(pathBytes []byte) (jsonLocation, error) {
-	location := newRootLocation()
-	state := lexStatePath
-	// Start of the token.
-	tok := 0
-	// Current index into |pathBytes|.
 	if len(pathBytes) == 0 || pathBytes[0] != '$' {
-		return jsonLocation{}, fmt.Errorf("Invalid JSON path expression. Path must start with '$', but received: '%s'", pathBytes)
+		return jsonLocation{}, unsupportedPathError
 	}
+
+	location := newRootLocation()
 	i := 1
 	for i < len(pathBytes) {
-		switch state {
-		case lexStatePath:
-			if pathBytes[i] == '[' {
-				i += 1
-				tok = i
-				state = lexStateIdx
-			} else if pathBytes[i] == '.' {
-				i += 1
-				tok = i
-				state = lexStateKey
-			} else {
-				return jsonLocation{}, fmt.Errorf("Invalid JSON path expression. Expected field name after '.' at character %v of %s", i, string(pathBytes))
-			}
-		case lexStateIdx:
-			if pathBytes[i] != byte(']') {
-				i += 1
-			} else {
-				indexBytes := pathBytes[tok:i]
-				if isUnsupportedJsonArrayIndex(indexBytes) {
+		switch pathBytes[i] {
+		case '[':
+			i++
+			start := i
+			var idx uint64
+			for i < len(pathBytes) && pathBytes[i] >= '0' && pathBytes[i] <= '9' {
+				idx = idx*10 + uint64(pathBytes[i]-'0')
+				if idx > math.MaxUint32 {
 					return jsonLocation{}, unsupportedPathError
-				}
-				conv, err := strconv.Atoi(string(pathBytes[tok:i]))
-				if err != nil {
-					return jsonLocation{}, fmt.Errorf("Invalid JSON path expression. Expected array index name after '[' at character %v of %s", i, string(pathBytes))
 				}
 				i++
-				location.appendArrayIndex(uint64(conv))
-				state = lexStatePath
 			}
-		case lexStateKey:
+			if i == start || i >= len(pathBytes) || pathBytes[i] != ']' {
+				return jsonLocation{}, unsupportedPathError
+			}
+			i++ // consume ']'
+			location.appendArrayIndex(idx)
+
+		case '.':
+			i++
+			if i >= len(pathBytes) {
+				return jsonLocation{}, unsupportedPathError
+			}
 			if pathBytes[i] == '"' {
-				tok = i // Point tok to the opening quote
-				state = lexStateQuotedKey
-				i += 1
-			} else if pathBytes[i] == '.' || pathBytes[i] == '[' {
-				if tok == i {
-					// This could be a .[*] expression. Let the original implementation take a stab at it.
+				i++ // consume opening '"'
+				start := i
+				for i < len(pathBytes) && pathBytes[i] != '"' {
+					if pathBytes[i] == '\\' || pathBytes[i] < 0x20 {
+						return jsonLocation{}, unsupportedPathError
+					}
+					if pathBytes[i] < utf8.RuneSelf {
+						i++
+						continue
+					}
+					r, size := utf8.DecodeRune(pathBytes[i:])
+					if r == utf8.RuneError && size == 1 {
+						return jsonLocation{}, unsupportedPathError
+					}
+					i += size
+				}
+				if i >= len(pathBytes) || i == start {
 					return jsonLocation{}, unsupportedPathError
 				}
-				if isUnsupportedJsonPathKey(pathBytes[tok:i]) {
-					return jsonLocation{}, unsupportedPathError
-				}
-				location.appendObjectKey(pathBytes[tok:i])
-				state = lexStatePath
+				location.appendObjectKey(pathBytes[start:i])
+				i++ // consume closing '"'
 			} else {
-				i += 1
-			}
-		case lexStateQuotedKey:
-			if pathBytes[i] == '"' {
-				if tok+1 == i {
-					return jsonLocation{}, fmt.Errorf("Invalid JSON path expression. Expected field name after '.' at character %v of %s", i, string(pathBytes))
-				}
-				pathKey := unescapeKey(pathBytes[tok+1 : i])
-				if isUnsupportedJsonPathKey(pathKey) {
+				start := i
+				r, size := utf8.DecodeRune(pathBytes[i:])
+				if (r == utf8.RuneError && size == 1) || !isUnquotedIdentStart(r) {
 					return jsonLocation{}, unsupportedPathError
 				}
-				location.appendObjectKey(pathKey)
-				state = lexStatePath
-				i += 1
-			} else if pathBytes[i] == '\\' {
-				state = lexStateEscapedQuotedKey
-				i += 1
-			} else {
-				i += 1
+				i += size
+				for i < len(pathBytes) && pathBytes[i] != '.' && pathBytes[i] != '[' {
+					r, size = utf8.DecodeRune(pathBytes[i:])
+					if (r == utf8.RuneError && size == 1) || !isUnquotedIdentPart(r) {
+						return jsonLocation{}, unsupportedPathError
+					}
+					i += size
+				}
+				location.appendObjectKey(pathBytes[start:i])
 			}
-		case lexStateEscapedQuotedKey:
-			state = lexStateQuotedKey
-			i += 1
-		}
-	}
-	if state == lexStateKey {
-		if tok == i {
-			return jsonLocation{}, fmt.Errorf("Invalid JSON path expression. Expected field name after '.' at character %v of %s", i, string(pathBytes))
-		}
-		if isUnsupportedJsonPathKey(pathBytes[tok:i]) {
+
+		default:
 			return jsonLocation{}, unsupportedPathError
 		}
-		location.appendObjectKey(pathBytes[tok:i])
-		state = lexStatePath
 	}
-	if state != lexStatePath {
-		return jsonLocation{}, fmt.Errorf("invalid JSON path expression %s", string(pathBytes))
-	}
+
 	return location, nil
+}
+
+// hasZeroArrayIndex reports whether any leg in the location is array index 0.
+func (p jsonLocation) hasZeroArrayIndex() bool {
+	for i := 0; i < len(p.offsets)-1; i++ {
+		elem := p.getPathElement(i)
+		if elem.isArrayIndex && elem.getArrayIndex() == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *jsonLocation) appendObjectKey(key []byte) {
