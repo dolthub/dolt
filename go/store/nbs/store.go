@@ -68,10 +68,10 @@ const (
 	// StorageVersion is the version of the on-disk Noms Chunks Store data format.
 	StorageVersion = "5"
 
-	defaultMemTableSize uint64 = (1 << 20) * 128 // 128MB
-	defaultMaxTables           = 256
-	conjoinRetryInitialBackoff = 5 * time.Second
-	conjoinRetryMaxBackoff     = 5 * time.Minute
+	defaultMemTableSize        uint64 = (1 << 20) * 128 // 128MB
+	defaultMaxTables                  = 256
+	conjoinRetryInitialBackoff        = 5 * time.Second
+	conjoinRetryMaxBackoff            = 5 * time.Minute
 
 	// defaultGitBlobstoreMaxPartSize is the default maximum size (in bytes) for a single part blob written to a
 	// git-backed blobstore. Large values may be rejected by some Git remotes.
