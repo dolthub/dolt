@@ -170,9 +170,8 @@ COPY --from=mariadb_clients /usr/local/mariadb-11.8/ /usr/local/mariadb-11.8/
 RUN ln -vsfn /usr/local/mariadb-10.11 /usr/local/mariadb
 
 RUN docker-php-ext-install mysqli pdo_mysql && \
-    R -e "install.packages('DBI', repos='https://cloud.r-project.org/')" && \
-    R -e "install.packages('RMySQL', repos='https://cloud.r-project.org/')" && \
-    R -e "install.packages('RMariaDB', repos='https://cloud.r-project.org/')"
+    R -e "install.packages(c('DBI', 'RMySQL', 'RMariaDB'), repos='https://cran.r-project.org/')" && \
+    Rscript -e "library(DBI); library(RMySQL); library(RMariaDB)"
 
 ENV PATH="/opt/jre/bin:${PATH}" GEM_HOME="/usr/local/bundle"
 RUN ldconfig
