@@ -19,6 +19,7 @@ import (
 	"context"
 	"slices"
 
+	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/durable"
 	"github.com/dolthub/dolt/go/store/prolly/tree"
 	"github.com/dolthub/dolt/go/store/val"
 )
@@ -28,12 +29,12 @@ import (
 type rowComparer struct {
 	ns             tree.NodeStore
 	shared         []sharedColumn
-	dropped, added []fieldProjection
+	dropped, added []durable.FieldProjection
 }
 
 // sharedColumn is a column that both sides store.
 type sharedColumn struct {
-	from, to fieldProjection
+	from, to durable.FieldProjection
 }
 
 func newRowComparer(from, to *keyedSide) rowComparer {
@@ -68,8 +69,8 @@ func newRowComparer(from, to *keyedSide) rowComparer {
 func (c rowComparer) compare(ctx context.Context, from, to keyedRow) (changed bool, cells uint64, err error) {
 	for _, col := range c.shared {
 		equal := false
-		if enc := col.from.desc.Types[col.from.idx].Enc; enc == col.to.desc.Types[col.to.idx].Enc {
-			equal, err = c.equal(ctx, enc, col.from.get(from.srcKey, from.srcValue), col.to.get(to.srcKey, to.srcValue))
+		if enc := col.from.Encoding(); enc == col.to.Encoding() {
+			equal, err = c.equal(ctx, enc, col.from.Field(from.srcKey, from.srcValue), col.to.Field(to.srcKey, to.srcValue))
 			if err != nil {
 				return false, 0, err
 			}
@@ -79,8 +80,8 @@ func (c rowComparer) compare(ctx context.Context, from, to keyedRow) (changed bo
 		}
 	}
 	changed = cells > 0 ||
-		slices.ContainsFunc(c.dropped, func(p fieldProjection) bool { return p.get(from.srcKey, from.srcValue) != nil }) ||
-		slices.ContainsFunc(c.added, func(p fieldProjection) bool { return p.get(to.srcKey, to.srcValue) != nil })
+		slices.ContainsFunc(c.dropped, func(p durable.FieldProjection) bool { return p.Field(from.srcKey, from.srcValue) != nil }) ||
+		slices.ContainsFunc(c.added, func(p durable.FieldProjection) bool { return p.Field(to.srcKey, to.srcValue) != nil })
 	return changed, cells + uint64(len(c.added)), nil
 }
 

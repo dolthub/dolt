@@ -68,7 +68,7 @@ type keyedSide struct {
 	keyDesc *val.TupleDesc
 	// keyProj reads the common key's fields from a stored row. It is nil when
 	// the side is already stored in common key order.
-	keyProj []fieldProjection
+	keyProj []durable.FieldProjection
 	// sorters holds a sorter for each key range. It is empty when keyProj is
 	// nil.
 	sorters []rangeSorter
@@ -168,7 +168,7 @@ func (s *keyedSide) commonKey(fields [][]byte, key, value val.Tuple) val.Tuple {
 		return key
 	}
 	for i, proj := range s.keyProj {
-		if fields[i] = proj.get(key, value); fields[i] == nil {
+		if fields[i] = proj.Field(key, value); fields[i] == nil {
 			return nil
 		}
 	}
@@ -356,27 +356,9 @@ func unpackRow(packed val.Tuple) keyedRow {
 	return keyedRow{key: key, srcKey: rest[:n], srcValue: rest[n:]}
 }
 
-// fieldProjection reads a column's field from a stored row.
-type fieldProjection struct {
-	desc    *val.TupleDesc
-	idx     int
-	inValue bool
-}
-
-func (p fieldProjection) get(srcKey, srcValue val.Tuple) []byte {
-	if p.inValue {
-		return p.desc.GetField(p.idx, srcValue)
-	}
-	return p.desc.GetField(p.idx, srcKey)
-}
-
-// projection returns the [fieldProjection] of the column with |tag|, or false
-// when the column is virtual or missing.
-func (s *keyedSide) projection(tag uint64) (fieldProjection, bool) {
+// projection returns the [durable.FieldProjection] of the column with |tag|, or
+// false when the column is virtual or missing.
+func (s *keyedSide) projection(tag uint64) (durable.FieldProjection, bool) {
 	kd, vd := s.m.Descriptors()
-	if i, ok := s.sch.GetPKCols().TagToIdx[tag]; ok {
-		return fieldProjection{desc: kd, idx: i}, true
-	}
-	i, ok := s.sch.GetNonPKCols().StoredIndexByTag(tag)
-	return fieldProjection{desc: vd, idx: i, inValue: true}, ok
+	return durable.NewFieldProjection(s.sch, kd, vd, tag)
 }
