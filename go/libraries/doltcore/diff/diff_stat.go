@@ -113,31 +113,31 @@ func statPrimaryKeyChange(ctx context.Context, ch chan DiffStatProgress, from, t
 	if err = sendSizes(ctx, ch, from, to, fromSch, toSch); err != nil {
 		return err
 	}
-	fromSide, err := newKeyedSide(from, fromSch, fromPlan)
+	fromSorter, err := newCommonKeySorter(from, fromSch, fromPlan)
 	if err != nil {
 		return err
 	}
-	toSide, err := newKeyedSide(to, toSch, toPlan)
+	toSorter, err := newCommonKeySorter(to, toSch, toPlan)
 	if err != nil {
 		return err
 	}
-	defer fromSide.close()
-	defer toSide.close()
-	numRanges, err := partitionByCommonKey(ctx, fromSide, toSide)
+	defer fromSorter.close()
+	defer toSorter.close()
+	numRanges, err := partitionByCommonKey(ctx, fromSorter, toSorter)
 	if err != nil {
 		return err
 	}
-	if removes, adds := fromSide.nullKeys.Load(), toSide.nullKeys.Load(); removes+adds > 0 {
+	if removes, adds := fromSorter.nullKeys.Load(), toSorter.nullKeys.Load(); removes+adds > 0 {
 		if err = sendProgress(ctx, ch, DiffStatProgress{Removes: removes, Adds: adds, Unmatched: UnmatchedNullKey}); err != nil {
 			return err
 		}
 	}
 
-	cmp := newRowComparer(fromSide, toSide)
+	cmp := newRowComparer(fromSorter, toSorter)
 	eg, ctx := errgroup.WithContext(ctx)
 	for i := range numRanges {
 		eg.Go(func() error {
-			stat, err := statRange(ctx, fromSide, toSide, cmp, i)
+			stat, err := statRange(ctx, fromSorter, toSorter, cmp, i)
 			if err != nil {
 				return err
 			}
@@ -170,7 +170,7 @@ func statNoCommonKey(ctx context.Context, ch chan DiffStatProgress, from, to dur
 
 // statRange compares the rows of both sides in key range |i|. Rows are matched
 // only when their common key is unique on both sides.
-func statRange(ctx context.Context, from, to *keyedSide, cmp rowComparer, i int) (stat DiffStatProgress, err error) {
+func statRange(ctx context.Context, from, to *commonKeySorter, cmp rowComparer, i int) (stat DiffStatProgress, err error) {
 	fromGroups, err := from.keyGroups(ctx, i)
 	if err != nil {
 		return stat, err

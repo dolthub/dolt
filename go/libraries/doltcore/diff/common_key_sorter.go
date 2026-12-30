@@ -50,14 +50,15 @@ var diffRekeyOpts = schema.RekeyOptions{
 	IgnoreSecondaryIndexes: true,
 }
 
-// keyedRow is a stored row along with its value for the common key.
-type keyedRow struct {
+// commonKeyRow is a stored row along with its value for the common key.
+type commonKeyRow struct {
 	key              val.Tuple
 	srcKey, srcValue val.Tuple
 }
 
-// keyedSide is one side of a diff, read in order of the common key.
-type keyedSide struct {
+// commonKeySorter reads the rows of one side of a diff in common key order,
+// sorting them first when they are stored in another order.
+type commonKeySorter struct {
 	m   prolly.Map
 	sch schema.Schema
 	// rowCount is the number of rows in |m|.
@@ -69,9 +70,9 @@ type keyedSide struct {
 	// keyProj reads the common key's fields from a stored row. It is nil when
 	// the side is already stored in common key order.
 	keyProj []durable.FieldProjection
-	// sorters holds a sorter for each key range. It is empty when keyProj is
-	// nil.
-	sorters []rangeSorter
+	// rangeSorters holds a sorter for each key range. It is empty when keyProj
+	// is nil.
+	rangeSorters []rangeSorter
 	// nullKeys counts the rows with a NULL in the common key.
 	nullKeys atomic.Uint64
 }
@@ -82,7 +83,7 @@ type rangeSorter struct {
 	sorter *sort.TupleSorter
 }
 
-func newKeyedSide(idx durable.Index, sch schema.Schema, plan schema.RekeyPlan) (*keyedSide, error) {
+func newCommonKeySorter(idx durable.Index, sch schema.Schema, plan schema.RekeyPlan) (*commonKeySorter, error) {
 	m, err := durable.ProllyMapFromIndex(idx)
 	if err != nil {
 		return nil, err
@@ -91,7 +92,7 @@ func newKeyedSide(idx durable.Index, sch schema.Schema, plan schema.RekeyPlan) (
 	if err != nil {
 		return nil, err
 	}
-	s := &keyedSide{
+	s := &commonKeySorter{
 		m:        m,
 		sch:      sch,
 		rowCount: rowCount,
@@ -110,27 +111,27 @@ func newKeyedSide(idx durable.Index, sch schema.Schema, plan schema.RekeyPlan) (
 
 // partitionByCommonKey divides the rows of |from| and |to| into the same ranges
 // of the common key and returns the number of ranges.
-func partitionByCommonKey(ctx context.Context, from, to *keyedSide) (numRanges int, err error) {
+func partitionByCommonKey(ctx context.Context, from, to *commonKeySorter) (numRanges int, err error) {
 	// Only a side already in common key order has ranges that are contiguous in
 	// its tree, so it decides the ranges when there is one.
 	splitter := to
 	if from.keyProj == nil {
 		splitter = from
 	}
-	splits, err := splitter.splitKeys(ctx)
+	splits, err := splitter.rangeBoundaries(ctx)
 	if err != nil {
 		return 0, err
 	}
-	for _, side := range []*keyedSide{from, to} {
-		if err = side.partition(ctx, splits); err != nil {
+	for _, sorter := range []*commonKeySorter{from, to} {
+		if err = sorter.sortIntoRanges(ctx, splits); err != nil {
 			return 0, err
 		}
 	}
 	return len(splits) + 1, nil
 }
 
-// splitKeys returns the keys that divide the side into evenly sized ranges.
-func (s *keyedSide) splitKeys(ctx context.Context) ([]val.Tuple, error) {
+// rangeBoundaries returns the keys that divide the side into evenly sized ranges.
+func (s *commonKeySorter) rangeBoundaries(ctx context.Context) ([]val.Tuple, error) {
 	fields := make([][]byte, len(s.keyProj))
 	var splits []val.Tuple
 	for i := 1; i < s.numParts; i++ {
@@ -156,14 +157,14 @@ func (s *keyedSide) splitKeys(ctx context.Context) ([]val.Tuple, error) {
 }
 
 // iterPart iterates part |i| of the side's rows in stored order.
-func (s *keyedSide) iterPart(ctx context.Context, i int) (prolly.MapIter, error) {
+func (s *commonKeySorter) iterPart(ctx context.Context, i int) (prolly.MapIter, error) {
 	start, stop := s.rowCount*i/s.numParts, s.rowCount*(i+1)/s.numParts
 	return s.m.IterOrdinalRange(ctx, uint64(start), uint64(stop))
 }
 
 // commonKey returns the common key of a stored row, or nil when it has a NULL.
 // |fields| is scratch space for the key's fields.
-func (s *keyedSide) commonKey(fields [][]byte, key, value val.Tuple) val.Tuple {
+func (s *commonKeySorter) commonKey(fields [][]byte, key, value val.Tuple) val.Tuple {
 	if s.keyProj == nil {
 		return key
 	}
@@ -175,16 +176,16 @@ func (s *keyedSide) commonKey(fields [][]byte, key, value val.Tuple) val.Tuple {
 	return val.NewTuple(s.m.Pool(), fields...)
 }
 
-// partition distributes the side's rows into the ranges between |splits|. It
-// does nothing when the side is stored in key order.
-func (s *keyedSide) partition(ctx context.Context, splits []val.Tuple) error {
+// sortIntoRanges sorts the side's rows into the ranges between |splits|. It
+// does nothing when the side is stored in common key order.
+func (s *commonKeySorter) sortIntoRanges(ctx context.Context, splits []val.Tuple) error {
 	if s.keyProj == nil {
 		return nil
 	}
-	s.sorters = make([]rangeSorter, len(splits)+1)
-	batchSize := int(memlimit.MemtableSize()) / 2 / len(s.sorters)
-	for i := range s.sorters {
-		s.sorters[i].sorter = sort.NewTupleSorter(batchSize, maxSpillFiles, func(l, r val.Tuple) (int, error) {
+	s.rangeSorters = make([]rangeSorter, len(splits)+1)
+	batchSize := int(memlimit.MemtableSize()) / 2 / len(s.rangeSorters)
+	for i := range s.rangeSorters {
+		s.rangeSorters[i].sorter = sort.NewTupleSorter(batchSize, maxSpillFiles, func(l, r val.Tuple) (int, error) {
 			return s.keyDesc.Compare(ctx, unpackKey(l), unpackKey(r))
 		}, tempfiles.MovableTempFileProvider)
 	}
@@ -192,14 +193,14 @@ func (s *keyedSide) partition(ctx context.Context, splits []val.Tuple) error {
 	eg, ctx := errgroup.WithContext(ctx)
 	for part := range s.numParts {
 		eg.Go(func() error {
-			return s.partitionRows(ctx, splits, part)
+			return s.sortPart(ctx, splits, part)
 		})
 	}
 	return eg.Wait()
 }
 
-// partitionRows inserts each row of |part| into the sorter of its key range.
-func (s *keyedSide) partitionRows(ctx context.Context, splits []val.Tuple, part int) error {
+// sortPart inserts each row of |part| into the sorter of its key range.
+func (s *commonKeySorter) sortPart(ctx context.Context, splits []val.Tuple, part int) error {
 	iter, err := s.iterPart(ctx, part)
 	if err != nil {
 		return err
@@ -232,7 +233,7 @@ func (s *keyedSide) partitionRows(ctx context.Context, splits []val.Tuple, part 
 			return cmpErr
 		}
 		packed = packRow(packed[:0], key, k, v)
-		r := &s.sorters[i]
+		r := &s.rangeSorters[i]
 		r.mu.Lock()
 		err = r.sorter.Insert(ctx, packed)
 		r.mu.Unlock()
@@ -242,26 +243,26 @@ func (s *keyedSide) partitionRows(ctx context.Context, splits []val.Tuple, part 
 	}
 }
 
-func (s *keyedSide) close() {
-	for i := range s.sorters {
-		s.sorters[i].sorter.Close()
+func (s *commonKeySorter) close() {
+	for i := range s.rangeSorters {
+		s.rangeSorters[i].sorter.Close()
 	}
 }
 
 // keyGroups returns the rows of key range |i| grouped by common key.
-func (s *keyedSide) keyGroups(ctx context.Context, i int) (*keyGroupIter, error) {
+func (s *commonKeySorter) keyGroups(ctx context.Context, i int) (*keyGroupIter, error) {
 	it := &keyGroupIter{desc: s.keyDesc, close: func() {}}
 	if s.keyProj == nil {
 		iter, err := s.iterPart(ctx, i)
 		if err != nil {
 			return nil, err
 		}
-		it.next = func(ctx context.Context) (keyedRow, error) {
+		it.next = func(ctx context.Context) (commonKeyRow, error) {
 			k, v, err := iter.Next(ctx)
-			return keyedRow{key: k, srcKey: k, srcValue: v}, err
+			return commonKeyRow{key: k, srcKey: k, srcValue: v}, err
 		}
 	} else {
-		sorted, err := s.sorters[i].sorter.Flush(ctx)
+		sorted, err := s.rangeSorters[i].sorter.Flush(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -271,10 +272,10 @@ func (s *keyedSide) keyGroups(ctx context.Context, i int) (*keyGroupIter, error)
 			return nil, err
 		}
 		it.close = iter.Close
-		it.next = func(ctx context.Context) (keyedRow, error) {
+		it.next = func(ctx context.Context) (commonKeyRow, error) {
 			packed, err := iter.Next(ctx)
 			if err != nil {
-				return keyedRow{}, err
+				return commonKeyRow{}, err
 			}
 			return unpackRow(packed), nil
 		}
@@ -289,16 +290,16 @@ func (s *keyedSide) keyGroups(ctx context.Context, i int) (*keyGroupIter, error)
 // keyGroupIter groups consecutive rows with the same common key.
 type keyGroupIter struct {
 	desc  *val.TupleDesc
-	next  func(context.Context) (keyedRow, error)
+	next  func(context.Context) (commonKeyRow, error)
 	close func()
 
 	// row is the first row of the current group and count its size. count is
 	// zero at the end.
-	row   keyedRow
+	row   commonKeyRow
 	count uint64
 
 	// ahead is the row after the group. Its key is nil at the end.
-	ahead keyedRow
+	ahead commonKeyRow
 }
 
 // start moves to the first group.
@@ -313,7 +314,7 @@ func (it *keyGroupIter) start(ctx context.Context) error {
 func (it *keyGroupIter) read(ctx context.Context) (err error) {
 	it.ahead, err = it.next(ctx)
 	if errors.Is(err, io.EOF) {
-		it.ahead, err = keyedRow{}, nil
+		it.ahead, err = commonKeyRow{}, nil
 	}
 	return err
 }
@@ -335,7 +336,7 @@ func (it *keyGroupIter) advance(ctx context.Context) error {
 	return nil
 }
 
-// packRow appends a [keyedRow] to |buf| as one tuple for [sort.TupleSorter]:
+// packRow appends a [commonKeyRow] to |buf| as one tuple for [sort.TupleSorter]:
 // |len(key)|len(srcKey)|key|srcKey|srcValue|.
 func packRow(buf, key, srcKey, srcValue val.Tuple) val.Tuple {
 	buf = binary.BigEndian.AppendUint32(buf, uint32(len(key)))
@@ -349,16 +350,16 @@ func unpackKey(packed val.Tuple) val.Tuple {
 	return packed[8 : 8+binary.BigEndian.Uint32(packed)]
 }
 
-func unpackRow(packed val.Tuple) keyedRow {
+func unpackRow(packed val.Tuple) commonKeyRow {
 	key := unpackKey(packed)
 	rest := packed[8+len(key):]
 	n := binary.BigEndian.Uint32(packed[4:])
-	return keyedRow{key: key, srcKey: rest[:n], srcValue: rest[n:]}
+	return commonKeyRow{key: key, srcKey: rest[:n], srcValue: rest[n:]}
 }
 
 // projection returns the [durable.FieldProjection] of the column with |tag|, or
 // false when the column is virtual or missing.
-func (s *keyedSide) projection(tag uint64) (durable.FieldProjection, bool) {
+func (s *commonKeySorter) projection(tag uint64) (durable.FieldProjection, bool) {
 	kd, vd := s.m.Descriptors()
 	return durable.NewFieldProjection(s.sch, kd, vd, tag)
 }

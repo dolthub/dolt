@@ -37,7 +37,7 @@ type commonColumn struct {
 	from, to durable.FieldProjection
 }
 
-func newRowComparer(from, to *keyedSide) rowComparer {
+func newRowComparer(from, to *commonKeySorter) rowComparer {
 	c := rowComparer{ns: from.m.NodeStore()}
 	fromCols, toCols := from.sch.GetAllCols(), to.sch.GetAllCols()
 	matched := make(map[uint64]bool)
@@ -66,7 +66,7 @@ func newRowComparer(from, to *keyedSide) rowComparer {
 
 // compare reports whether two rows differ and how many cells changed. A dropped
 // or added column is a change only when its value is not NULL.
-func (c rowComparer) compare(ctx context.Context, from, to keyedRow) (changed bool, cells uint64, err error) {
+func (c rowComparer) compare(ctx context.Context, from, to commonKeyRow) (changed bool, cells uint64, err error) {
 	for _, col := range c.common {
 		equal := false
 		if enc := col.from.Encoding(); enc == col.to.Encoding() {
