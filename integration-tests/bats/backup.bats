@@ -678,3 +678,23 @@ EOF
     allow_write_access ../bac1
     dolt backup sync-url file://../bac1
 }
+
+@test "backup: sync-url leaves nothing behind when only the LOCK files are unwritable" {
+    if [ "$(id -u)" -eq 0 ]; then
+        skip "root ignores file permissions"
+    fi
+
+    cd repo1
+    dolt backup sync-url file://../bac1
+    dolt commit --allow-empty -m "second commit"
+    chmod a-w ../bac1/LOCK ../bac1/oldgen/LOCK
+    files_before=$(ls -R ../bac1)
+
+    run dolt backup sync-url file://../bac1
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ $permission_denied ]] || false
+    [ "$(ls -R ../bac1)" = "$files_before" ]
+
+    chmod u+w ../bac1/LOCK ../bac1/oldgen/LOCK
+    dolt backup sync-url file://../bac1
+}

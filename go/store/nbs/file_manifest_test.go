@@ -35,6 +35,7 @@ import (
 
 	dherrors "github.com/dolthub/dolt/go/libraries/utils/errors"
 	"github.com/dolthub/dolt/go/libraries/utils/file"
+	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/constants"
 	"github.com/dolthub/dolt/go/store/hash"
 )
@@ -442,4 +443,40 @@ func TestFileManifestUnwritableDir(t *testing.T) {
 			require.NoError(t, fm.Close())
 		})
 	}
+}
+
+func TestLocalStoreUnwritableLockFile(t *testing.T) {
+	if runtime.GOOS != "windows" && os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+
+	ctx := context.Background()
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, lockFileName)
+	require.NoError(t, os.WriteFile(lockPath, nil, 0644))
+	require.NoError(t, os.Chmod(lockPath, 0444))
+	t.Cleanup(func() { _ = os.Chmod(lockPath, 0644) })
+
+	store, err := NewLocalStore(ctx, constants.FormatDoltString, dir, testMemTableSize, NewUnlimitedMemQuotaProvider(), false)
+	require.NoError(t, err)
+	defer store.Close()
+
+	chunk := chunks.NewChunk([]byte("only lands if the manifest can be updated"))
+	require.NoError(t, store.Put(ctx, chunk, noopGetAddrs))
+	_, err = store.Commit(ctx, chunk.Hash(), hash.Hash{})
+	require.ErrorIs(t, err, os.ErrPermission)
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "a write that cannot succeed must not leave files behind")
+
+	require.NoError(t, os.Chmod(lockPath, 0644))
+	committed, err := store.Commit(ctx, chunk.Hash(), hash.Hash{})
+	require.NoError(t, err)
+	require.True(t, committed)
+}
+
+func TestIsWriteDeniedOnWriteProtectedVolume(t *testing.T) {
+	err := &os.PathError{Op: "open", Path: lockFileName, Err: windowsErrorWriteProtect}
+	require.Equal(t, runtime.GOOS == "windows", isWriteDenied(err))
 }

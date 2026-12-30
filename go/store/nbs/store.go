@@ -826,6 +826,9 @@ func newLocalStore(ctx context.Context, nbfVerStr string, dir string, memTableSi
 		return nil, err
 	}
 	p := newFSTablePersister(dir, q, mmapArchiveIndexes)
+	if fm, ok := m.(fileManifest); ok {
+		p.(*fsTablePersister).checkWritable = fm.checkLockFile
+	}
 	c := conjoinStrategy(inlineConjoiner{maxTables})
 
 	return newNomsBlockStore(ctx, nbfVerStr, m, p, q, c, memTableSize, storeOpts...)

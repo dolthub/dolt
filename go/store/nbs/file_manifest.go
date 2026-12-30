@@ -29,6 +29,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -182,9 +183,29 @@ func (fm fileManifest) acquireLock() (release func() error, err error) {
 	return lock.Close, nil
 }
 
+// checkLockFile returns an error if dir/LOCK cannot be opened for writing, in
+// which case no manifest update can succeed.
+func (fm fileManifest) checkLockFile() error {
+	if fm.lock != nil {
+		return nil
+	}
+	lock, err := filelocks.New(filepath.Join(fm.dir, lockFileName))
+	if err != nil {
+		return err
+	}
+	return lock.Close()
+}
+
+// windowsErrorWriteProtect is ERROR_WRITE_PROTECT, which Windows returns for a
+// read-only volume. The same number is an unrelated error on other platforms.
+const windowsErrorWriteProtect = syscall.Errno(19)
+
 // isWriteDenied returns true if |err| is from opening a file for writing
 // without write permission, or on a read-only file system.
 func isWriteDenied(err error) bool {
+	if runtime.GOOS == "windows" && errors.Is(err, windowsErrorWriteProtect) {
+		return true
+	}
 	return errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EROFS)
 }
 
