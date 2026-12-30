@@ -490,7 +490,11 @@ type patchNode struct {
 	dataPatchStmts   []string
 }
 
+// getPatchNodes returns the patch statements for |tableDeltas|, in the order they must be replayed. Foreign keys added to
+// existing tables come after the changes for every table, so that replaying the data changes doesn't trigger their
+// referential actions.
 func getPatchNodes(ctx *sql.Context, dbData env.DbData[*sql.Context], tableDeltas []diff.TableDelta, fromRefDetails, toRefDetails *refDetails, includeSchemaDiff, includeDataDiff bool) (patches []*patchNode, err error) {
+	var addFkPatches []*patchNode
 	for _, td := range tableDeltas {
 		if td.FromTable == nil && td.ToTable == nil {
 			// no diff
@@ -534,9 +538,9 @@ func getPatchNodes(ctx *sql.Context, dbData env.DbData[*sql.Context], tableDelta
 		}
 
 		// Get SCHEMA DIFF
-		var schemaStmts []string
+		var schemaStmts, addFkStmts []string
 		if includeSchemaDiff {
-			schemaStmts, err = sqlfmt.GenerateSqlPatchSchemaStatements(ctx, toRefDetails.root, td)
+			schemaStmts, addFkStmts, err = sqlfmt.GenerateSqlPatchSchemaStatements(ctx, toRefDetails.root, td)
 			if err != nil {
 				return nil, err
 			}
@@ -552,9 +556,12 @@ func getPatchNodes(ctx *sql.Context, dbData env.DbData[*sql.Context], tableDelta
 		}
 
 		patches = append(patches, &patchNode{tblName: tblName, schemaPatchStmts: schemaStmts, dataPatchStmts: dataStmts})
+		if len(addFkStmts) > 0 {
+			addFkPatches = append(addFkPatches, &patchNode{tblName: tblName, schemaPatchStmts: addFkStmts})
+		}
 	}
 
-	return patches, nil
+	return append(patches, addFkPatches...), nil
 }
 
 func getUserFunctionsSqlPatch(ctx *sql.Context, dbData env.DbData[*sql.Context], td diff.TableDelta, fromRefDetails, toRefDetails *refDetails) ([]string, error) {

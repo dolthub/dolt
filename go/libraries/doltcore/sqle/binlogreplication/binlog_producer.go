@@ -334,10 +334,11 @@ func (b *binlogProducer) createSchemaChangeQueryEvents(
 			continue
 		}
 
-		schemaPatchStatements, err := sqlfmt.GenerateSqlPatchSchemaStatements(ctx, newRoot, tableDelta)
+		schemaPatchStatements, addFkStatements, err := sqlfmt.GenerateSqlPatchSchemaStatements(ctx, newRoot, tableDelta)
 		if err != nil {
 			return nil, false, err
 		}
+		schemaPatchStatements = append(schemaPatchStatements, addFkStatements...)
 
 		for _, schemaPatchStatement := range schemaPatchStatements {
 			// Schema changes in MySQL are always in an implicit transaction, so before each one, we

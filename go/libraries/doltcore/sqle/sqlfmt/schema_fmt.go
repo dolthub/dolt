@@ -64,54 +64,53 @@ func GenerateDataDiffStatement(ctx *sql.Context, tableName string, sch schema.Sc
 // a slice of SQL path statements that represent the equivalent SQL DDL statements for those schema changes. The
 // specified RootValue, |toRoot|, must be the RootValue that was used as the "To" root when computing the specified
 // TableDelta.
-func GenerateSqlPatchSchemaStatements(ctx *sql.Context, toRoot doltdb.RootValue, td diff.TableDelta) ([]string, error) {
+//
+// The ALTER TABLE statements that add foreign keys to an existing table are returned separately, in |addFkStmts|. A
+// patch that also changes data must run them after the data changes for every table. Otherwise, replaying a change to a
+// parent row triggers the new foreign key's referential actions, which can delete or modify child rows.
+func GenerateSqlPatchSchemaStatements(ctx *sql.Context, toRoot doltdb.RootValue, td diff.TableDelta) (ddlStatements, addFkStmts []string, err error) {
 	formatter := overrides.SchemaFormatterFromContext(ctx)
 	toSchemas, err := doltdb.GetAllSchemas(ctx, toRoot)
 	if err != nil {
-		return nil, fmt.Errorf("could not read schemas from toRoot, cause: %s", err.Error())
+		return nil, nil, fmt.Errorf("could not read schemas from toRoot, cause: %s", err.Error())
 	}
 
 	fromSch, toSch, err := td.GetSchemas(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("cannot retrieve schema for table %s, cause: %s", td.ToName, err.Error())
+		return nil, nil, fmt.Errorf("cannot retrieve schema for table %s, cause: %s", td.ToName, err.Error())
 	}
 
-	var ddlStatements []string
 	if td.IsDrop() {
 		ddlStatements = append(ddlStatements, DropTableStmt(formatter, td.FromName.Name))
 	} else if td.IsAdd() {
 		stmt, err := GenerateCreateTableStatement(ctx, td.ToName.Name, td.ToSch, td.ToFks, td.ToFksParentSch, false)
 		if err != nil {
-			return nil, errhand.VerboseErrorFromError(err)
+			return nil, nil, errhand.VerboseErrorFromError(err)
 		}
 		ddlStatements = append(ddlStatements, stmt)
 	} else {
-		stmts, err := generateNonCreateNonDropTableSqlSchemaDiff(ctx, formatter, td, toSchemas, fromSch, toSch)
-		if err != nil {
-			return nil, err
-		}
-		ddlStatements = append(ddlStatements, stmts...)
+		return generateNonCreateNonDropTableSqlSchemaDiff(ctx, formatter, td, toSchemas, fromSch, toSch)
 	}
 
-	return ddlStatements, nil
+	return ddlStatements, nil, nil
 }
 
 // generateNonCreateNonDropTableSqlSchemaDiff returns any schema diff in SQL statements that is NEITHER 'CREATE TABLE' NOR 'DROP TABLE' statements.
+// Statements that add foreign keys are returned separately, in |addFkStmts|.
 // TODO: schema names
-func generateNonCreateNonDropTableSqlSchemaDiff(ctx *sql.Context, formatter sql.SchemaFormatter, td diff.TableDelta, toSchemas map[doltdb.TableName]schema.Schema, fromSch, toSch schema.Schema) ([]string, error) {
+func generateNonCreateNonDropTableSqlSchemaDiff(ctx *sql.Context, formatter sql.SchemaFormatter, td diff.TableDelta, toSchemas map[doltdb.TableName]schema.Schema, fromSch, toSch schema.Schema) (ddlStatements, addFkStmts []string, err error) {
 	if td.IsAdd() || td.IsDrop() {
 		// use add and drop specific methods
-		return nil, nil
+		return nil, nil, nil
 	}
 
-	var ddlStatements []string
 	if td.FromName != td.ToName {
 		ddlStatements = append(ddlStatements, RenameTableStmt(formatter, td.FromName.Name, td.ToName.Name))
 	}
 
 	eq := schema.SchemasAreEqual(fromSch, toSch)
 	if eq && !td.HasFKChanges() {
-		return ddlStatements, nil
+		return ddlStatements, nil, nil
 	}
 
 	colDiffs, unionTags := diff.DiffSchColumns(fromSch, toSch)
@@ -173,7 +172,7 @@ func generateNonCreateNonDropTableSqlSchemaDiff(ctx *sql.Context, formatter sql.
 		case diff.SchDiffNone:
 		case diff.SchDiffAdded:
 			parentSch := toSchemas[fkDiff.To.ReferencedTableName]
-			ddlStatements = append(ddlStatements, AlterTableAddForeignKeyStmt(formatter, fkDiff.To, toSch, parentSch))
+			addFkStmts = append(addFkStmts, AlterTableAddForeignKeyStmt(formatter, fkDiff.To, toSch, parentSch))
 		case diff.SchDiffRemoved:
 			from := fkDiff.From
 			ddlStatements = append(ddlStatements, AlterTableDropForeignKeyStmt(formatter, from.TableName, from.Name))
@@ -181,7 +180,7 @@ func generateNonCreateNonDropTableSqlSchemaDiff(ctx *sql.Context, formatter sql.
 			from := fkDiff.From
 			ddlStatements = append(ddlStatements, AlterTableDropForeignKeyStmt(formatter, from.TableName, from.Name))
 			parentSch := toSchemas[fkDiff.To.ReferencedTableName]
-			ddlStatements = append(ddlStatements, AlterTableAddForeignKeyStmt(formatter, fkDiff.To, toSch, parentSch))
+			addFkStmts = append(addFkStmts, AlterTableAddForeignKeyStmt(formatter, fkDiff.To, toSch, parentSch))
 		}
 	}
 
@@ -208,7 +207,7 @@ func generateNonCreateNonDropTableSqlSchemaDiff(ctx *sql.Context, formatter sql.
 		ddlStatements = append(ddlStatements, fmt.Sprintf("ALTER TABLE %s TARGET_ROW_SIZE=%d;", formatter.QuoteIdentifier(td.ToName.Name), toTargetRowSize))
 	}
 
-	return ddlStatements, nil
+	return ddlStatements, addFkStmts, nil
 }
 
 // currentTimestampDefault matches a stored column default that calls CURRENT_TIMESTAMP. Dolt stores this call without
