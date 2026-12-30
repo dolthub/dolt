@@ -169,10 +169,11 @@ COPY --from=mariadb_clients /usr/local/mariadb-10.11/ /usr/local/mariadb-10.11/
 COPY --from=mariadb_clients /usr/local/mariadb-11.8/ /usr/local/mariadb-11.8/
 RUN ln -vsfn /usr/local/mariadb-10.11 /usr/local/mariadb
 
+# install.packages only warns when an install fails, so load each package to fail the build if it is missing.
 RUN docker-php-ext-install mysqli pdo_mysql && \
-    R -e "install.packages('DBI', repos='https://cloud.r-project.org/')" && \
-    R -e "install.packages('RMySQL', repos='https://cloud.r-project.org/')" && \
-    R -e "install.packages('RMariaDB', repos='https://cloud.r-project.org/')"
+    R -e "install.packages('DBI', repos='https://cran.r-project.org/'); library(DBI)" && \
+    R -e "install.packages('RMySQL', repos='https://cran.r-project.org/'); library(RMySQL)" && \
+    R -e "install.packages('RMariaDB', repos='https://cran.r-project.org/'); library(RMariaDB)"
 
 ENV PATH="/opt/jre/bin:${PATH}" GEM_HOME="/usr/local/bundle"
 RUN ldconfig
