@@ -4989,6 +4989,31 @@ var PatchTableFunctionScriptTests = []queries.ScriptTest{
 			},
 		},
 	},
+	{
+		Name: "schema patch keeps foreign key referential actions",
+		SetUpScript: []string{
+			"create table p(id int primary key);",
+			"create table c(id int primary key, pid int, key(pid));",
+			"call dolt_commit('-Am','A');",
+			"call dolt_tag('A');",
+			"alter table c add constraint f foreign key(pid) references p(id) on delete cascade on update set null;",
+			"create table k(id int primary key, created_at datetime default current_timestamp);",
+			"call dolt_commit('-Am','B');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query: "select statement from dolt_patch('A','HEAD');",
+				Expected: []sql.Row{
+					{"ALTER TABLE `c` ADD CONSTRAINT `f` FOREIGN KEY (`pid`) REFERENCES `p` (`id`) ON DELETE CASCADE ON UPDATE SET NULL;"},
+					{"CREATE TABLE `k` (\n" +
+						"  `id` int NOT NULL,\n" +
+						"  `created_at` datetime DEFAULT 'CURRENT_TIMESTAMP',\n" +
+						"  PRIMARY KEY (`id`)\n" +
+						") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin;"},
+				},
+			},
+		},
+	},
 }
 
 var UnscopedDiffSystemTableScriptTests = []queries.ScriptTest{
