@@ -208,7 +208,7 @@ func computeProllyTreePatches(
 
 	keyless := schema.IsKeyless(tm.leftSch)
 
-	defaults, err := resolveDefaults(ctx, tm.name.Name, finalSch, tm.leftSch)
+	defaults, err := resolveDefaults(ctx, tm.name.Name, finalSch)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -869,11 +869,11 @@ func newCheckValidator(ctx *sql.Context, tm *TableMerger, vm *valueMerger, sch s
 
 	// Precompute the default/generated column expressions used to remap a left- or right-side
 	// value tuple into the final schema when validating a diff.
-	leftDefaults, err := resolveDefaults(ctx, tm.name.Name, sch, tm.leftSch)
+	leftDefaults, err := resolveDefaults(ctx, tm.name.Name, sch)
 	if err != nil {
 		return checkValidator{}, err
 	}
-	rightDefaults, err := resolveDefaults(ctx, tm.name.Name, sch, tm.rightSch)
+	rightDefaults, err := resolveDefaults(ctx, tm.name.Name, sch)
 	if err != nil {
 		return checkValidator{}, err
 	}
@@ -1777,7 +1777,7 @@ func (m *primaryMerger) rightValue(ctx *sql.Context, key, value val.Tuple, sourc
 	}
 
 	if m.rightDefaults == nil {
-		defaults, err := resolveDefaults(ctx, m.tableMerger.name.Name, m.finalSch, m.tableMerger.rightSch)
+		defaults, err := resolveDefaults(ctx, m.tableMerger.name.Name, m.finalSch)
 		if err != nil {
 			return nil, err
 		}
@@ -1833,24 +1833,19 @@ func (m *primaryMerger) withGeneratedColumns(ctx *sql.Context, key, merged val.T
 	return m.generated.withStoredColumns(ctx, key, merged, m.valueMerger.ns, m.valueMerger.syncPool)
 }
 
-func resolveDefaults(ctx *sql.Context, tableName string, mergedSchema schema.Schema, sourceSchema schema.Schema) ([]sql.Expression, error) {
+func resolveDefaults(ctx *sql.Context, tableName string, mergedSchema schema.Schema) ([]sql.Expression, error) {
 	var exprs []sql.Expression
 	i := 0
 
-	// We want a slice of expressions in the order of the merged schema, but with column indexes from the source schema,
-	// against which they will be evaluated
+	// Expressions and their field indexes use the merged schema, including virtual columns.
 	err := mergedSchema.GetNonPKCols().Iter(func(tag uint64, col schema.Column) (stop bool, err error) {
-		if col.Virtual {
-			return false, nil
-		}
-
 		if col.Default != "" || col.Generated != "" || col.OnUpdate != "" {
 			expr, err := expranalysis.ResolveDefaultExpression(ctx, tableName, mergedSchema, col)
 			if err != nil {
 				return true, err
 			}
 			if len(exprs) == 0 {
-				exprs = make([]sql.Expression, mergedSchema.GetNonPKCols().StoredSize())
+				exprs = make([]sql.Expression, mergedSchema.GetNonPKCols().Size())
 			}
 			exprs[i] = expr
 		}
@@ -1862,35 +1857,7 @@ func resolveDefaults(ctx *sql.Context, tableName string, mergedSchema schema.Sch
 		return nil, err
 	}
 
-	// The default expressions always come in the order of the merged schema, but the fields we need to apply them to
-	// might have different column indexes in the case of a schema change
-	if len(exprs) > 0 {
-		for i := range exprs {
-			if exprs[i] == nil {
-				continue
-			}
-			exprs[i], _, _ = transform.Expr(ctx, exprs[i], func(ctx *sql.Context, e sql.Expression) (sql.Expression, transform.TreeIdentity, error) {
-				if gf, ok := e.(*expression.GetField); ok {
-					newIdx := indexOf(gf.Name(), sourceSchema.GetAllCols().GetColumnNames())
-					if newIdx >= 0 {
-						return gf.WithIndex(newIdx), transform.NewTree, nil
-					}
-				}
-				return e, transform.SameTree, nil
-			})
-		}
-	}
-
 	return exprs, nil
-}
-
-func indexOf(col string, cols []string) int {
-	for i, column := range cols {
-		if column == col {
-			return i
-		}
-	}
-	return -1
 }
 
 func hasStoredGeneratedColumns(sch schema.Schema) bool {
@@ -1970,7 +1937,7 @@ func (m *secondaryMerger) merge(ctx *sql.Context, diff tree.ThreeWayDiff) error 
 						return fmt.Errorf("cannot merge keyless tables with reordered columns")
 					}
 				} else {
-					defaults, err := resolveDefaults(ctx, m.tableMerger.name.Name, m.mergedSchema, m.tableMerger.rightSch)
+					defaults, err := resolveDefaults(ctx, m.tableMerger.name.Name, m.mergedSchema)
 					if err != nil {
 						return err
 					}
@@ -2057,7 +2024,7 @@ func remapTuple(tuple val.Tuple, desc *val.TupleDesc, mapping val.OrdinalMapping
 // rows when a new column is added as part of a merge.
 // |pool| is used to allocate memory for the new tuple.
 // |defaultExprs| is a slice of expressions that represent the default or generated values for all columns, with
-// indexes in the same order as the tuple provided.
+// indexes in the order of the merged non-primary-key columns, including virtual columns.
 // |rightSide| indicates if the tuple came from the right side of the merge; this is needed to determine if the tuple
 // data needs to be converted from the old schema type to a changed schema type.
 func remapTupleWithColumnDefaults(
@@ -2115,7 +2082,7 @@ func remapTupleWithColumnDefaultsToBuilder(
 ) (*val.TupleBuilder, error) {
 	tb := val.NewTupleBuilder(mergedSch.GetValueDescriptor(tm.ns), tm.ns)
 
-	var secondPass []int
+	secondPass := make(map[uint64]bool)
 	for to, from := range mapping {
 		col := mergedSch.GetNonPKCols().GetByStoredIndex(to)
 		if from == -1 {
@@ -2123,14 +2090,14 @@ func remapTupleWithColumnDefaultsToBuilder(
 			// non-default and non-generated fields have been established. Virtual columns have been excluded, so any
 			// generated column is stored.
 			if col.Default != "" || col.Generated != "" || col.OnUpdate != "" {
-				secondPass = append(secondPass, to)
+				secondPass[col.Tag] = true
 			}
 		} else {
 			var value any
 			var err error
 			// Generated column values need to be regenerated after the merge
 			if col.Generated != "" {
-				secondPass = append(secondPass, to)
+				secondPass[col.Tag] = true
 			}
 
 			value, err = tree.GetField(ctx, valDesc, from, valueTuple, tm.ns)
@@ -2152,18 +2119,32 @@ func remapTupleWithColumnDefaultsToBuilder(
 	}
 
 	if len(secondPass) > 0 {
-		row, err := index.BuildRow(ctx, keyTuple, valueTuple, rowSch, tm.ns)
+		// Decode the converted, remapped fields in the same layout as the expressions.
+		// New NOT NULL columns may still be empty until their expressions are evaluated.
+		value, err := tb.BuildPermissive(ctx, tm.ns.Pool())
 		if err != nil {
 			return nil, err
 		}
-		for _, to := range secondPass {
-			col := mergedSch.GetNonPKCols().GetByStoredIndex(to)
-			value, err := evalColumnExpression(ctx, defaultExprs[to], col, row, rowSch, tm.name.Name)
+		for i := 0; i < tb.Desc.Count(); i++ {
+			tb.PutRaw(i, value.GetField(i))
+		}
+		row, err := index.BuildRow(ctx, keyTuple, value, mergedSch, tm.ns)
+		if err != nil {
+			return nil, err
+		}
+		for i, col := range mergedSch.GetNonPKCols().GetColumns() {
+			if !col.Virtual && !secondPass[col.Tag] {
+				continue
+			}
+			value, err := evalColumnExpression(ctx, defaultExprs[i], col, row, mergedSch, tm.name.Name)
 			if err != nil {
 				return nil, err
 			}
-			if err = tree.PutField(ctx, tm.ns, tb, to, value); err != nil {
-				return nil, err
+			if !col.Virtual {
+				to, _ := mergedSch.GetNonPKCols().StoredIndexByTag(col.Tag)
+				if err = tree.PutField(ctx, tm.ns, tb, to, value); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -2177,21 +2158,16 @@ func ComputeStoredGeneratedColumns(ctx *sql.Context, tableName string, sch schem
 	if !hasStoredGeneratedColumns(sch) {
 		return nil
 	}
-	exprs, err := resolveDefaults(ctx, tableName, sch, sch)
+	exprs, err := resolveDefaults(ctx, tableName, sch)
 	if err != nil {
 		return err
 	}
-	i := 0
-	for _, col := range sch.GetNonPKCols().GetColumns() {
-		if col.Virtual {
-			continue
-		}
+	for i, col := range sch.GetNonPKCols().GetColumns() {
 		if col.Generated != "" {
 			if _, err = evalColumnExpression(ctx, exprs[i], col, row, sch, tableName); err != nil {
 				return err
 			}
 		}
-		i++
 	}
 	return nil
 }

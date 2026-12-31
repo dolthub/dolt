@@ -636,7 +636,7 @@ func newVirtualRowMerger(ctx *sql.Context, name doltdb.TableName, sch schema.Sch
 	rm.vm.alwaysMergeJSON = true
 	if hasStoredGeneratedColumns(sch) {
 		var err error
-		if rm.generated, err = resolveDefaults(ctx, name.Name, sch, sch); err != nil {
+		if rm.generated, err = resolveDefaults(ctx, name.Name, sch); err != nil {
 			return nil, err
 		}
 	}
@@ -786,7 +786,7 @@ func (rm *virtualRowMerger) build(ctx *sql.Context, key val.Tuple) (val.Tuple, e
 		if col.Generated == "" {
 			continue
 		}
-		if rm.cells[i], err = evalColumnExpression(ctx, rm.generated[i], col, row, rm.sch, rm.tableName); err != nil {
+		if rm.cells[i], err = evalColumnExpression(ctx, rm.generated[rm.sch.GetNonPKCols().IndexOf(col.Name)], col, row, rm.sch, rm.tableName); err != nil {
 			return nil, err
 		}
 	}
