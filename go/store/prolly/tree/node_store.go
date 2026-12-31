@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/dolthub/go-mysql-server/sql"
@@ -74,6 +75,7 @@ type nodeStore struct {
 	cache nodeCache
 	bp    pool.BuffPool
 	bbp   *sync.Pool
+	nbf   atomic.Pointer[types.NomsBinFormat]
 }
 
 var _ NodeStore = &nodeStore{}
@@ -132,30 +134,51 @@ func (ns *nodeStore) Read(ctx context.Context, ref hash.Hash) (*Node, error) {
 
 // ReadMany implements NodeStore.
 func (ns *nodeStore) ReadMany(ctx context.Context, addrs hash.HashSlice) ([]*Node, error) {
-	found := make(map[hash.Hash]*Node)
-	gets := hash.HashSet{}
-	keys := make(map[hash.Hash]cacheKey)
+	nodes := make([]*Node, len(addrs))
+	if len(addrs) == 0 {
+		return nodes, nil
+	}
 
-	for _, r := range addrs {
+	var gets hash.HashSet
+	var keys map[hash.Hash]cacheKey
+	firstMiss := len(addrs)
+
+	for i, r := range addrs {
 		n, key, ok := ns.cache.get(r)
 		if ok {
-			found[r] = n
-		} else {
+			nodes[i] = n
+			continue
+		}
+		if gets == nil {
+			rem := len(addrs) - i
+			gets = make(hash.HashSet, rem)
+			keys = make(map[hash.Hash]cacheKey, rem)
+			firstMiss = i
+		}
+		if !gets.Has(r) {
 			gets.Insert(r)
 			keys[r] = key
 		}
 	}
 
+	if len(gets) == 0 {
+		return nodes, nil
+	}
+
+	fetched := make(map[hash.Hash]*Node, len(gets))
 	var nerr error
-	mu := new(sync.Mutex)
+	var mu sync.Mutex
 	err := ns.store.GetMany(ctx, gets, func(ctx context.Context, chunk *chunks.Chunk) {
 		n, _, err := NodeFromChunk(chunk)
 		mu.Lock()
-		defer mu.Unlock()
 		if err != nil {
-			nerr = err
+			if nerr == nil {
+				nerr = err
+			}
+		} else {
+			fetched[chunk.Hash()] = n
 		}
-		found[chunk.Hash()] = n
+		mu.Unlock()
 	})
 	if err == nil {
 		err = nerr
@@ -164,16 +187,19 @@ func (ns *nodeStore) ReadMany(ctx context.Context, addrs hash.HashSlice) ([]*Nod
 		return nil, err
 	}
 
-	var ok bool
-	nodes := make([]*Node, len(addrs))
-	for i, addr := range addrs {
-		nodes[i], ok = found[addr]
-		if !ok {
-			return nil, fmt.Errorf("NodeStore.ReadMany: chunk %s not found in ChunkStore", addr.String())
+	for addr, n := range fetched {
+		if key, ok := keys[addr]; ok {
+			ns.cache.insert(key, n)
 		}
-		// Anything not in |keys| came out of the cache already.
-		if key, fetched := keys[addr]; fetched {
-			ns.cache.insert(key, nodes[i])
+	}
+
+	for i := firstMiss; i < len(addrs); i++ {
+		if nodes[i] == nil {
+			n, ok := fetched[addrs[i]]
+			if !ok {
+				return nil, fmt.Errorf("NodeStore.ReadMany: chunk %s not found in ChunkStore", addrs[i].String())
+			}
+			nodes[i] = n
 		}
 	}
 	return nodes, nil
@@ -238,10 +264,14 @@ func (ns *nodeStore) PutBlobBuilder(bb *BlobBuilder) {
 }
 
 func (ns *nodeStore) Format() *types.NomsBinFormat {
+	if nbf := ns.nbf.Load(); nbf != nil {
+		return nbf
+	}
 	nbf, err := types.GetFormatForVersionString(ns.store.Version())
 	if err != nil {
 		panic(err)
 	}
+	ns.nbf.Store(nbf)
 	return nbf
 }
 

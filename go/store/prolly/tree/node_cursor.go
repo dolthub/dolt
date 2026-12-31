@@ -298,6 +298,7 @@ func recursiveFetchLeafNodeSpan(ctx context.Context, ns NodeStore, nodes []*Node
 	acc := uint64(0)
 
 	var err error
+outer:
 	for _, nd := range nodes {
 		if nd, err = nd.LoadSubtrees(); err != nil {
 			return nil, 0, err
@@ -306,7 +307,7 @@ func recursiveFetchLeafNodeSpan(ctx context.Context, ns NodeStore, nodes []*Node
 		for i := 0; i < nd.Count(); i++ {
 			card := nd.GetSubtreeCount(i)
 
-			if acc == 0 && card < start {
+			if acc == 0 && card <= start {
 				start -= card
 				stop -= card
 				continue
@@ -315,7 +316,7 @@ func recursiveFetchLeafNodeSpan(ctx context.Context, ns NodeStore, nodes []*Node
 			gets = append(gets, hash.New(nd.GetValue(i)))
 			acc += card
 			if acc >= stop {
-				break
+				break outer
 			}
 		}
 	}

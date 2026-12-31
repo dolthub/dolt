@@ -652,6 +652,7 @@ func (s *orderedLeafSpanIter[K, V]) Next(ctx context.Context) (key K, value V, e
 		s.curr = 0
 		s.stop = s.nd.Count()
 
+		s.leaves[0] = nil
 		s.leaves = s.leaves[1:]
 		if len(s.leaves) == 0 {
 			// |s.nd| is the last leaf
