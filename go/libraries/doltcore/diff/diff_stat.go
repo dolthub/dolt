@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"io"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/dolthub/dolt/go/cmd/dolt/errhand"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/durable"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
@@ -28,10 +30,22 @@ import (
 	"github.com/dolthub/dolt/go/store/val"
 )
 
-var ErrPrimaryKeySetChanged = errors.New("primary key set changed")
+// UnmatchedFlags reports why rows could not be matched on a primary key change.
+type UnmatchedFlags uint8
+
+const (
+	// UnmatchedNullKey reports rows with a NULL in the common key.
+	UnmatchedNullKey UnmatchedFlags = 1 << iota
+	// UnmatchedDuplicateKey reports rows with the same common key.
+	UnmatchedDuplicateKey
+	// UnmatchedNoCommonKey reports schemas with no common key column.
+	UnmatchedNoCommonKey
+)
 
 type DiffStatProgress struct {
 	Adds, Removes, Changes, CellChanges, NewRowSize, OldRowSize, NewCellSize, OldCellSize uint64
+	// Unmatched reports why a primary key change left rows unmatched.
+	Unmatched UnmatchedFlags
 }
 
 type prollyReporter func(ctx context.Context, vMapping val.OrdinalMapping, fromD, toD *val.TupleDesc, change tree.Diff, ch chan<- DiffStatProgress) error
@@ -39,39 +53,21 @@ type prollyReporter func(ctx context.Context, vMapping val.OrdinalMapping, fromD
 // Stat reports a stat of diff changes between two values
 // todo: make package private once dolthub is migrated
 func Stat(ctx context.Context, ch chan DiffStatProgress, from, to durable.Index, fromSch, toSch schema.Schema) (err error) {
-	fc, err := from.Count()
-	if err != nil {
-		return err
-	}
-	tc, err := to.Count()
-	if err != nil {
-		return err
-	}
-	ch <- DiffStatProgress{OldRowSize: fc, NewRowSize: tc}
-
-	fk, tk := schema.IsKeyless(fromSch), schema.IsKeyless(toSch)
-	var keyless bool
-	if fk && tk {
-		keyless = true
-	} else if fk != tk {
+	if schema.IsKeyless(fromSch) != schema.IsKeyless(toSch) {
 		return fmt.Errorf("cannot perform a diff between keyless and keyed schema")
 	}
-
-	return diffProllyTrees(ctx, ch, keyless, from, to, fromSch, toSch)
+	return diffProllyTrees(ctx, ch, from, to, fromSch, toSch)
 }
 
 // StatForTableDelta pushes diff stat progress messages for the table delta given to the channel given
 func StatForTableDelta(ctx context.Context, ch chan DiffStatProgress, td TableDelta) error {
 	// Check for root objects first, as they're handled differently
 	if td.FromRootObject != nil && td.ToRootObject != nil {
-		ch <- DiffStatProgress{Changes: 1}
-		return nil
+		return sendProgress(ctx, ch, DiffStatProgress{Changes: 1})
 	} else if td.FromRootObject == nil && td.ToRootObject != nil {
-		ch <- DiffStatProgress{Adds: 1}
-		return nil
+		return sendProgress(ctx, ch, DiffStatProgress{Adds: 1})
 	} else if td.FromRootObject != nil && td.ToRootObject == nil {
-		ch <- DiffStatProgress{Removes: 1}
-		return nil
+		return sendProgress(ctx, ch, DiffStatProgress{Removes: 1})
 	}
 
 	fromSch, toSch, err := td.GetSchemas(ctx)
@@ -79,24 +75,185 @@ func StatForTableDelta(ctx context.Context, ch chan DiffStatProgress, td TableDe
 		return errhand.BuildDError("cannot retrieve schema for table %s", td.ToName).AddCause(err).Build()
 	}
 
-	if schema.ComparePrimaryKeys(fromSch, toSch) == schema.PrimaryKeysDiffer {
-		return fmt.Errorf("failed to compute diff stat for table %s: %w", td.CurName(), ErrPrimaryKeySetChanged)
-	}
-
-	keyless, err := td.IsKeyless(ctx)
-	if err != nil {
-		return err
-	}
-
 	fromRows, toRows, err := td.GetRowData(ctx)
 	if err != nil {
 		return err
 	}
 
-	return diffProllyTrees(ctx, ch, keyless, fromRows, toRows, fromSch, toSch)
+	if fromRows == nil {
+		return statUnmatched(ctx, ch, toRows, toSch, tree.AddedDiff)
+	}
+	if toRows == nil {
+		return statUnmatched(ctx, ch, fromRows, fromSch, tree.RemovedDiff)
+	}
+	if schema.ComparePrimaryKeys(fromSch, toSch) == schema.PrimaryKeysDiffer {
+		if err = statPrimaryKeyChange(ctx, ch, fromRows, toRows, fromSch, toSch); err != nil {
+			return fmt.Errorf("failed to compute diff stat for table %s: %w", td.CurName(), err)
+		}
+		return nil
+	}
+	return diffProllyTrees(ctx, ch, fromRows, toRows, fromSch, toSch)
 }
 
-func diffProllyTrees(ctx context.Context, ch chan DiffStatProgress, keyless bool, from, to durable.Index, fromSch, toSch schema.Schema) error {
+// statPrimaryKeyChange sorts rows by their common key to compare them, since the
+// two trees are in different orders. It builds no new tree, so that reading a
+// diff does not write to the database.
+func statPrimaryKeyChange(ctx context.Context, ch chan DiffStatProgress, from, to durable.Index, fromSch, toSch schema.Schema) error {
+	fromPlan, toPlan, ok, err := schema.PlanCommonPrimaryKey(fromSch, toSch, diffRekeyOpts)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return statNoCommonKey(ctx, ch, from, to, fromSch, toSch)
+	}
+	if err = sendSizes(ctx, ch, from, to, fromSch, toSch); err != nil {
+		return err
+	}
+	fromSorter, err := newCommonKeySorter(from, fromSch, fromPlan)
+	if err != nil {
+		return err
+	}
+	toSorter, err := newCommonKeySorter(to, toSch, toPlan)
+	if err != nil {
+		return err
+	}
+	defer fromSorter.close()
+	defer toSorter.close()
+	numRanges, err := partitionByCommonKey(ctx, fromSorter, toSorter)
+	if err != nil {
+		return err
+	}
+	if removes, adds := fromSorter.nullKeys.Load(), toSorter.nullKeys.Load(); removes+adds > 0 {
+		if err = sendProgress(ctx, ch, DiffStatProgress{Removes: removes, Adds: adds, Unmatched: UnmatchedNullKey}); err != nil {
+			return err
+		}
+	}
+
+	cmp := newRowComparer(fromSorter, toSorter)
+	eg, ctx := errgroup.WithContext(ctx)
+	for i := range numRanges {
+		eg.Go(func() error {
+			stat, err := statRange(ctx, fromSorter, toSorter, cmp, i)
+			if err != nil {
+				return err
+			}
+			return sendProgress(ctx, ch, stat)
+		})
+	}
+	return eg.Wait()
+}
+
+// statNoCommonKey reports every row of |from| as removed and of |to| as added.
+func statNoCommonKey(ctx context.Context, ch chan DiffStatProgress, from, to durable.Index, fromSch, toSch schema.Schema) error {
+	fromEmpty, err := from.Empty()
+	if err != nil {
+		return err
+	}
+	toEmpty, err := to.Empty()
+	if err != nil {
+		return err
+	}
+	if !fromEmpty && !toEmpty {
+		if err = sendProgress(ctx, ch, DiffStatProgress{Unmatched: UnmatchedNoCommonKey}); err != nil {
+			return err
+		}
+	}
+	if err = statUnmatched(ctx, ch, from, fromSch, tree.RemovedDiff); err != nil {
+		return err
+	}
+	return statUnmatched(ctx, ch, to, toSch, tree.AddedDiff)
+}
+
+// statRange compares the rows of both sides in key range |i|. Rows are matched
+// only when their common key is unique on both sides.
+func statRange(ctx context.Context, from, to *commonKeySorter, cmp rowComparer, i int) (stat DiffStatProgress, err error) {
+	fromGroups, err := from.keyGroups(ctx, i)
+	if err != nil {
+		return stat, err
+	}
+	defer fromGroups.close()
+	toGroups, err := to.keyGroups(ctx, i)
+	if err != nil {
+		return stat, err
+	}
+	defer toGroups.close()
+
+	for fromGroups.count > 0 || toGroups.count > 0 {
+		if err = ctx.Err(); err != nil {
+			return stat, err
+		}
+		var order int
+		switch {
+		case fromGroups.count == 0:
+			order = 1
+		case toGroups.count == 0:
+			order = -1
+		default:
+			if order, err = to.keyDesc.Compare(ctx, fromGroups.row.key, toGroups.row.key); err != nil {
+				return stat, err
+			}
+		}
+		if fromGroups.count > 1 || toGroups.count > 1 {
+			stat.Unmatched |= UnmatchedDuplicateKey
+		}
+		if order == 0 && fromGroups.count == 1 && toGroups.count == 1 {
+			changed, cells, err := cmp.compare(ctx, fromGroups.row, toGroups.row)
+			if err != nil {
+				return stat, err
+			}
+			if changed {
+				stat.Changes++
+				stat.CellChanges += cells
+			}
+		} else {
+			if order <= 0 {
+				stat.Removes += fromGroups.count
+			}
+			if order >= 0 {
+				stat.Adds += toGroups.count
+			}
+		}
+		if order <= 0 {
+			if err = fromGroups.advance(ctx); err != nil {
+				return stat, err
+			}
+		}
+		if order >= 0 {
+			if err = toGroups.advance(ctx); err != nil {
+				return stat, err
+			}
+		}
+	}
+	return stat, nil
+}
+
+// statUnmatched reports every row of |idx| as |diffType|. It scans only keyless
+// indexes, which store duplicate rows once with a count.
+func statUnmatched(ctx context.Context, ch chan DiffStatProgress, idx durable.Index, sch schema.Schema, diffType tree.DiffType) error {
+	removed := diffType == tree.RemovedDiff
+	if schema.IsKeyless(sch) {
+		if removed {
+			return diffProllyTrees(ctx, ch, idx, nil, sch, schema.EmptySchema)
+		}
+		return diffProllyTrees(ctx, ch, nil, idx, schema.EmptySchema, sch)
+	}
+	n, err := idx.Count()
+	if err != nil {
+		return err
+	}
+	cells := uint64(sch.GetAllCols().Size()) * n
+	var stat DiffStatProgress
+	if removed {
+		stat = DiffStatProgress{Removes: n, OldRowSize: n, OldCellSize: cells}
+	} else {
+		stat = DiffStatProgress{Adds: n, NewRowSize: n, NewCellSize: cells}
+	}
+	return sendProgress(ctx, ch, stat)
+}
+
+// diffProllyTrees compares two indexes with the same key. Either can be nil when
+// they are keyless.
+func diffProllyTrees(ctx context.Context, ch chan DiffStatProgress, from, to durable.Index, fromSch, toSch schema.Schema) error {
 	var err error
 	var f, t prolly.Map
 	if from != nil {
@@ -115,40 +272,16 @@ func diffProllyTrees(ctx context.Context, ch chan DiffStatProgress, keyless bool
 	_, fVD := f.Descriptors()
 	_, tVD := t.Descriptors()
 
-	var rpr prollyReporter
+	rpr := reportPkChanges
 	var vMapping val.OrdinalMapping
-	if keyless {
+	if schema.IsKeyless(fromSch) || schema.IsKeyless(toSch) {
 		rpr = reportKeylessChanges
 	} else {
-		vMapping, err = storedValueMapping(fromSch, toSch)
-		if err != nil {
+		if vMapping, err = storedValueMapping(fromSch, toSch); err != nil {
 			return err
 		}
-
-		var fc uint64
-		if from != nil {
-			fc, err = from.Count()
-			if err != nil {
-				return err
-			}
-		}
-
-		cfc := uint64(len(fromSch.GetAllCols().GetColumns())) * fc
-		var tc uint64
-		if to != nil {
-			tc, err = to.Count()
-			if err != nil {
-				return err
-			}
-		}
-
-		ctc := uint64(len(toSch.GetAllCols().GetColumns())) * tc
-		rpr = reportPkChanges
-		ch <- DiffStatProgress{
-			OldRowSize:  fc,
-			NewRowSize:  tc,
-			OldCellSize: cfc,
-			NewCellSize: ctc,
+		if err = sendSizes(ctx, ch, from, to, fromSch, toSch); err != nil {
+			return err
 		}
 	}
 
@@ -162,6 +295,24 @@ func diffProllyTrees(ctx context.Context, ch chan DiffStatProgress, keyless bool
 		return err
 	}
 	return nil
+}
+
+// sendSizes sends the row and cell counts of two keyed indexes.
+func sendSizes(ctx context.Context, ch chan<- DiffStatProgress, from, to durable.Index, fromSch, toSch schema.Schema) error {
+	fc, err := from.Count()
+	if err != nil {
+		return err
+	}
+	tc, err := to.Count()
+	if err != nil {
+		return err
+	}
+	return sendProgress(ctx, ch, DiffStatProgress{
+		OldRowSize:  fc,
+		NewRowSize:  tc,
+		OldCellSize: uint64(fromSch.GetAllCols().Size()) * fc,
+		NewCellSize: uint64(toSch.GetAllCols().Size()) * tc,
+	})
 }
 
 // storedValueMapping maps the fields of |fromSch| value tuples to the fields of
@@ -214,12 +365,7 @@ func reportPkChanges(ctx context.Context, vMapping val.OrdinalMapping, fromD, to
 	default:
 		return errors.New("unknown change type")
 	}
-	select {
-	case ch <- stat:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return sendProgress(ctx, ch, stat)
 }
 
 func reportKeylessChanges(ctx context.Context, vMapping val.OrdinalMapping, fromD, toD *val.TupleDesc, change tree.Diff, ch chan<- DiffStatProgress) error {
@@ -243,6 +389,11 @@ func reportKeylessChanges(ctx context.Context, vMapping val.OrdinalMapping, from
 	default:
 		return errors.New("unknown change type")
 	}
+	return sendProgress(ctx, ch, stat)
+}
+
+// sendProgress writes |stat| to |ch| unless |ctx| is canceled first.
+func sendProgress(ctx context.Context, ch chan<- DiffStatProgress, stat DiffStatProgress) error {
 	select {
 	case ch <- stat:
 		return nil

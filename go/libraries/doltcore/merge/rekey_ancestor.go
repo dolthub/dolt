@@ -373,7 +373,7 @@ func rekeyPlan(src, target schema.Schema) (schema.RekeyPlan, bool, error) {
 	if src.GetAllCols().StoredSize() != src.GetAllCols().Size() {
 		return schema.RekeyPlan{}, false, nil
 	}
-	return schema.NewRekeyPlan(src, target)
+	return schema.NewRekeyPlan(src, target, schema.RekeyOptions{})
 }
 
 // rekeyMap rebuilds |srcMap| under |targetSch|'s primary key using |rrk|.

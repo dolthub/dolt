@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	"github.com/dolthub/go-mysql-server/sql"
+	vitessmysql "github.com/dolthub/vitess/go/mysql"
 	"github.com/fatih/color"
 	"github.com/gocraft/dbr/v2"
 	"github.com/gocraft/dbr/v2/dialect"
@@ -487,8 +488,6 @@ func calculateMergeStats(queryist cli.Queryist, sqlCtx *sql.Context, mergeStats 
 		return nil, false, err
 	}
 
-	diffStats := make(map[string]diffStatistics)
-
 	var allUnmodified = true
 	// get table operations
 	for _, summary := range diffSummaries {
@@ -512,16 +511,18 @@ func calculateMergeStats(queryist cli.Queryist, sqlCtx *sql.Context, mergeStats 
 			}
 		} else if summary.DiffType == diff.DiffTypeModified || summary.DiffType == diff.DiffTypeRenamed {
 			allUnmodified = false
-			mergeStats[summary.TableName.Name] = &merge.MergeStats{
-				Operation: merge.TableModified,
-			}
-			tableStats, err := getTableDiffStats(queryist, sqlCtx, summary.TableName.Name, fromRef, toRef)
+			diffStats, err := tableDiffStats(queryist, sqlCtx, summary.TableName.Name, fromRef, toRef)
 			if err != nil {
-				return nil, false, err
+				cli.PrintErrf("Warning (Code %d): %s\n", vitessmysql.ERUnknownError, err)
+				continue
 			}
-			if tableStats != nil && len(tableStats) > 0 {
-				diffStats[tableStats[0].TableName] = tableStats[0]
+			tableStats := &merge.MergeStats{Operation: merge.TableModified}
+			if diffStats != nil {
+				tableStats.Adds = int(diffStats.RowsAdded)
+				tableStats.Deletes = int(diffStats.RowsDeleted)
+				tableStats.Modifications = int(diffStats.RowsModified)
 			}
+			mergeStats[summary.TableName.Name] = tableStats
 		} else {
 			mergeStats[summary.TableName.Name] = &merge.MergeStats{
 				Operation: merge.TableUnmodified,
@@ -531,13 +532,6 @@ func calculateMergeStats(queryist cli.Queryist, sqlCtx *sql.Context, mergeStats 
 
 	if allUnmodified {
 		return nil, true, nil
-	}
-
-	// get row stats
-	for tableName, diffStat := range diffStats {
-		mergeStats[tableName].Adds = int(diffStat.RowsAdded)
-		mergeStats[tableName].Deletes = int(diffStat.RowsDeleted)
-		mergeStats[tableName].Modifications = int(diffStat.RowsModified)
 	}
 
 	return mergeStats, false, nil

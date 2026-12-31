@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -127,8 +128,8 @@ type diffArgs struct {
 	tableSet *set.StrSet
 }
 
+// diffStatistics holds one table's row from dolt_diff_stat.
 type diffStatistics struct {
-	TableName      string
 	RowsUnmodified uint64
 	RowsAdded      uint64
 	RowsDeleted    uint64
@@ -140,6 +141,7 @@ type diffStatistics struct {
 	NewRowCount    uint64
 	OldCellCount   uint64
 	NewCellCount   uint64
+	Keyless        bool
 }
 
 // diffTypeFilter manages which diff types should be included in the output.
@@ -934,8 +936,6 @@ func getDiffSummariesBetweenRefs(queryist cli.Queryist, sqlCtx *sql.Context, fro
 }
 
 func diffUserTables(queryist cli.Queryist, sqlCtx *sql.Context, dArgs *diffArgs) errhand.VerboseError {
-	var err error
-
 	deltas, err := getDeltasBetweenRefs(queryist, sqlCtx, dArgs.fromRef, dArgs.toRef)
 	if err != nil {
 		return errhand.BuildDError("error: unable to get diff summary").AddCause(err).Build()
@@ -1298,89 +1298,6 @@ func schemaFromCreateTableStmt(createTableStmt string) (schema.Schema, error) {
 	return sch, err
 }
 
-func getTableDiffStats(queryist cli.Queryist, sqlCtx *sql.Context, tableName, fromRef, toRef string) ([]diffStatistics, error) {
-	q, err := dbr.InterpolateForDialect("select * from dolt_diff_stat(?, ?, ?)", []interface{}{fromRef, toRef, tableName}, dialect.MySQL)
-	if err != nil {
-		return nil, fmt.Errorf("error interpolating query: %w", err)
-	}
-	rows, err := cli.GetRowsForSql(queryist, sqlCtx, q)
-	if err != nil {
-		return nil, fmt.Errorf("error running diff stats query: %w", err)
-	}
-
-	allStats := []diffStatistics{}
-	for _, row := range rows {
-		rowsUnmodified, err := coallesceNilToUint64(row[1])
-		if err != nil {
-			return nil, err
-		}
-		rowsAdded, err := coallesceNilToUint64(row[2])
-		if err != nil {
-			return nil, err
-		}
-		rowsDeleted, err := coallesceNilToUint64(row[3])
-		if err != nil {
-			return nil, err
-		}
-		rowsModified, err := coallesceNilToUint64(row[4])
-		if err != nil {
-			return nil, err
-		}
-		cellsAdded, err := coallesceNilToUint64(row[5])
-		if err != nil {
-			return nil, err
-		}
-		cellsDeleted, err := coallesceNilToUint64(row[6])
-		if err != nil {
-			return nil, err
-		}
-		cellsModified, err := coallesceNilToUint64(row[7])
-		if err != nil {
-			return nil, err
-		}
-		oldRowCount, err := coallesceNilToUint64(row[8])
-		if err != nil {
-			return nil, err
-		}
-		newRowCount, err := coallesceNilToUint64(row[9])
-		if err != nil {
-			return nil, err
-		}
-		oldCellCount, err := coallesceNilToUint64(row[10])
-		if err != nil {
-			return nil, err
-		}
-		newCellCount, err := coallesceNilToUint64(row[11])
-		if err != nil {
-			return nil, err
-		}
-
-		stats := diffStatistics{
-			TableName:      row[0].(string),
-			RowsUnmodified: rowsUnmodified,
-			RowsAdded:      rowsAdded,
-			RowsDeleted:    rowsDeleted,
-			RowsModified:   rowsModified,
-			CellsAdded:     cellsAdded,
-			CellsDeleted:   cellsDeleted,
-			CellsModified:  cellsModified,
-			OldRowCount:    oldRowCount,
-			NewRowCount:    newRowCount,
-			OldCellCount:   oldCellCount,
-			NewCellCount:   newCellCount,
-		}
-		allStats = append(allStats, stats)
-	}
-	return allStats, nil
-}
-
-func coallesceNilToUint64(val interface{}) (uint64, error) {
-	if val == nil {
-		return 0, nil
-	}
-	return getUint64ColAsUint64(val)
-}
-
 func diffUserTable(
 	queryist cli.Queryist,
 	sqlCtx *sql.Context,
@@ -1421,43 +1338,12 @@ func diffUserTable(
 	}
 
 	if dArgs.diffParts&Stat != 0 {
-		var areTablesKeyless = false
-
-		var fromColLen = 0
-		var fromKeyless = false
-		if fromTableInfo != nil {
-			fromKeyless = schema.IsKeyless(fromTableInfo.Sch)
-			fromColLen = fromTableInfo.Sch.GetAllCols().Size()
-		}
-		var toColLen = 0
-		var toKeyless = false
-		if toTableInfo != nil {
-			toKeyless = schema.IsKeyless(toTableInfo.Sch)
-			toColLen = toTableInfo.Sch.GetAllCols().Size()
-		}
-
-		// nil table is neither keyless nor keyed
-		if fromTableInfo == nil {
-			areTablesKeyless = toKeyless
-		} else if toTableInfo == nil {
-			areTablesKeyless = fromKeyless
-		} else {
-			if fromKeyless && toKeyless {
-				areTablesKeyless = true
-			} else if !fromKeyless && !toKeyless {
-				areTablesKeyless = false
-			} else {
-				return errhand.BuildDError("mismatched keyless and keyed schemas for table %s", tableName).Build()
-			}
-		}
-
-		var diffStats []diffStatistics
-		diffStats, err = getTableDiffStats(queryist, sqlCtx, tableName.Name, dArgs.fromRef, dArgs.toRef)
+		stats, err := tableDiffStats(queryist, sqlCtx, tableName.Name, dArgs.fromRef, dArgs.toRef)
 		if err != nil {
 			return errhand.BuildDError("cannot retrieve diff stats between '%s' and '%s'", dArgs.fromRef, dArgs.toRef).AddCause(err).Build()
 		}
 
-		err = dw.WriteTableDiffStats(sqlCtx, diffStats, fromColLen, toColLen, areTablesKeyless)
+		err = dw.WriteTableDiffStats(sqlCtx, stats)
 		if err != nil {
 			return errhand.VerboseErrorFromError(err)
 		}
@@ -1481,6 +1367,48 @@ func diffUserTable(
 	}
 
 	return nil
+}
+
+// tableDiffStats returns the diff stats of |tableName|, or nil if its data
+// did not change, and prints any warnings to stderr.
+func tableDiffStats(queryist cli.Queryist, sqlCtx *sql.Context, tableName, fromRef, toRef string) (*diffStatistics, error) {
+	if c, ok := queryist.(cli.ShellServerQueryist); ok {
+		c.EnableGatherWarnings()
+	}
+	q, err := dbr.InterpolateForDialect("select * from dolt_diff_stat(?, ?, ?)", []interface{}{fromRef, toRef, tableName}, dialect.MySQL)
+	if err != nil {
+		return nil, fmt.Errorf("error interpolating query: %w", err)
+	}
+	rows, err := cli.GetRowsForSql(queryist, sqlCtx, q)
+	if err != nil {
+		return nil, fmt.Errorf("error running diff stats query: %w", err)
+	}
+	for _, w := range sqlCtx.Session.Warnings() {
+		cli.PrintErrf("Warning (Code %d): %s\n", w.Code, w.Message)
+	}
+
+	if len(rows) == 0 {
+		return nil, nil
+	}
+
+	row := rows[0]
+	// rows_unmodified is NULL when a table is keyless.
+	rowsUnmodified := row[1]
+	stats := &diffStatistics{Keyless: rowsUnmodified == nil}
+	for i, count := range []*uint64{
+		&stats.RowsUnmodified, &stats.RowsAdded, &stats.RowsDeleted, &stats.RowsModified,
+		&stats.CellsAdded, &stats.CellsDeleted, &stats.CellsModified,
+		&stats.OldRowCount, &stats.NewRowCount, &stats.OldCellCount, &stats.NewCellCount,
+	} {
+		if row[i+1] == nil {
+			continue
+		}
+		*count, err = getUint64ColAsUint64(row[i+1])
+		if err != nil {
+			return nil, err
+		}
+	}
+	return stats, nil
 }
 
 func diffDoltSchemasTable(
@@ -1767,7 +1695,17 @@ func diffRows(
 		rowWriter = realWriter
 	}
 
-	if schema.ComparePrimaryKeys(fromSch, toSch) == schema.PrimaryKeysDiffer {
+	primaryKeyChanged := schema.ComparePrimaryKeys(fromSch, toSch) == schema.PrimaryKeysDiffer
+	// A SQL patch can fail partway if the primary key moved to another column.
+	if dArgs.diffOutput == SQLDiffOutput && dArgs.diffParts&DataOnlyDiff != 0 && fromSch != nil && toSch != nil {
+		formatter := overrides.SchemaFormatterFromContext(sqlCtx)
+		sameColumns := slices.EqualFunc(fromSch.GetPKCols().GetColumnNames(), toSch.GetPKCols().GetColumnNames(), func(from, to string) bool {
+			renameStmt := sqlfmt.AlterTableRenameColStmt(formatter, tableSummary.ToTableName.Name, from, to)
+			return strings.EqualFold(from, to) || slices.Contains(tableSummary.AlterStmts, renameStmt)
+		})
+		primaryKeyChanged = primaryKeyChanged || !sameColumns
+	}
+	if primaryKeyChanged {
 		err := rowWriter.Close(sqlCtx)
 		if err != nil {
 			return errhand.VerboseErrorFromError(err)

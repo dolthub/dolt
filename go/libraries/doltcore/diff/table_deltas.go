@@ -738,6 +738,9 @@ func (td TableDelta) HasChangesIgnoringColumnTags(ctx context.Context) (bool, er
 	return !schema.SchemasAreEqual(fromSchema, toSchema), nil
 }
 
+// HasDataChanged reports whether the table's stored rows changed. This includes
+// a primary key change that edits no values, since rows are stored by key. Use
+// [StatForTableDelta] to find edited rows.
 func (td TableDelta) HasDataChanged(ctx context.Context) (bool, error) {
 	// Database collation change is not a data change
 	if td.FromTable == nil && td.ToTable == nil && td.FromRootObject == nil && td.ToRootObject == nil {

@@ -214,6 +214,11 @@ SQL
     [ $status -eq 0 ]
     [[ "$output" =~ "3 Rows Added" ]] || false
     [[ "$output" =~ "3 Rows Deleted" ]] || false
+    [[ "$output" =~ "NULL Rows Unmodified" ]] || false
+    [[ "$output" =~ "NULL Rows Modified" ]] || false
+    [[ "$output" =~ "NULL Cells Added" ]] || false
+    [[ "$output" =~ "NULL Cells Deleted" ]] || false
+    [[ "$output" =~ "NULL Cells Modified" ]] || false
 }
 
 @test "keyless: dolt_diff_ table" {

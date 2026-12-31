@@ -336,10 +336,14 @@ func ComparePrimaryKeys(fromSchema, toSchema Schema) PrimaryKeyComparisonType {
 		if strings.ToLower(fromCol.Name) != strings.ToLower(toCol.Name) {
 			return PrimaryKeysDiffer
 		}
-		// MapSchemaBasedOnTagAndName matches target columns by tag first. A target
-		// column holding fromCol's tag under another name would get its values.
-		if tagCol, ok := toPrimaryKeyCols.GetByTag(fromCol.Tag); ok &&
+		// A tag under another name in the other schema means that the primary key
+		// moved to a different column.
+		if tagCol, ok := toSchema.GetAllCols().GetByTag(fromCol.Tag); ok &&
 			strings.ToLower(tagCol.Name) != strings.ToLower(fromCol.Name) {
+			return PrimaryKeysDiffer
+		}
+		if tagCol, ok := fromSchema.GetAllCols().GetByTag(toCol.Tag); ok &&
+			strings.ToLower(tagCol.Name) != strings.ToLower(toCol.Name) {
 			return PrimaryKeysDiffer
 		}
 		comparison = primaryKeysRetagged

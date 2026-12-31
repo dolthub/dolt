@@ -46,8 +46,8 @@ const (
 // for concurrent use.
 type RowRekeyer struct {
 	ns       tree.NodeStore
-	keyProj  []fieldProjection
-	valProj  []fieldProjection
+	keyProj  []FieldProjection
+	valProj  []FieldProjection
 	kb       *val.TupleBuilder
 	vb       *val.TupleBuilder
 	targetKD *val.TupleDesc
@@ -64,7 +64,6 @@ func NewRowRekeyer(ns tree.NodeStore, plan schema.RekeyPlan) (*RowRekeyer, bool)
 	}
 	srcKD, srcVD := src.GetMapDescriptors(ns)
 	targetKD, targetVD := target.GetMapDescriptors(ns)
-	srcPK, srcVals := src.GetPKCols(), src.GetNonPKCols()
 	r := &RowRekeyer{
 		ns:       ns,
 		kb:       val.NewTupleBuilder(targetKD, ns),
@@ -72,10 +71,10 @@ func NewRowRekeyer(ns tree.NodeStore, plan schema.RekeyPlan) (*RowRekeyer, bool)
 		targetKD: targetKD,
 	}
 	var ok bool
-	if r.keyProj, ok = fieldProjections(srcPK, srcVals, srcKD, srcVD, target.GetPKCols(), targetKD); !ok {
+	if r.keyProj, ok = fieldProjections(src, srcKD, srcVD, target.GetPKCols(), targetKD); !ok {
 		return nil, false
 	}
-	if r.valProj, ok = fieldProjections(srcPK, srcVals, srcKD, srcVD, target.GetNonPKCols(), targetVD); !ok {
+	if r.valProj, ok = fieldProjections(src, srcKD, srcVD, target.GetNonPKCols(), targetVD); !ok {
 		return nil, false
 	}
 	return r, true
@@ -114,51 +113,55 @@ func (r *RowRekeyer) TargetKeyStatus(ctx context.Context, mutMap *prolly.Mutable
 	return RekeyStatusOK, nil
 }
 
-type tuplePart uint8
-
-const (
-	srcKeyPart tuplePart = iota
-	srcValPart
-)
-
 // projectFields copies each raw field in |projs| from |srcKeyTuple| or
 // |srcValTuple| into |b| (see RowRekeyer).
-func projectFields(b *val.TupleBuilder, projs []fieldProjection, srcKeyTuple, srcValTuple val.Tuple) {
-	row := [2]val.Tuple{srcKeyTuple, srcValTuple}
+func projectFields(b *val.TupleBuilder, projs []FieldProjection, srcKeyTuple, srcValTuple val.Tuple) {
 	for i, fp := range projs {
-		b.PutRaw(i, fp.desc.GetField(fp.idx, row[fp.part]))
+		b.PutRaw(i, fp.Field(srcKeyTuple, srcValTuple))
 	}
 }
 
-// fieldProjection identifies the source tuple part, descriptor, and field
-// ordinal for one target tuple field.
-//
-// Precomputing projections once per table avoids per-row schema lookups.
-type fieldProjection struct {
-	desc *val.TupleDesc
-	idx  int
-	part tuplePart
-}
-
-// fieldProjections builds a fieldProjection for each stored column in
-// |targetCols| from |srcPK| or |srcVals|, returning false on a missing tag or
-// mismatched storage encoding.
-func fieldProjections(srcPK, srcVals *schema.ColCollection, srcKD, srcVD *val.TupleDesc, targetCols *schema.ColCollection, targetDesc *val.TupleDesc) ([]fieldProjection, bool) {
-	projs := make([]fieldProjection, targetDesc.Count())
+// fieldProjections returns projections that read |targetCols| from |src| rows,
+// or false if a column is missing or encoded differently.
+func fieldProjections(src schema.Schema, srcKD, srcVD *val.TupleDesc, targetCols *schema.ColCollection, targetDesc *val.TupleDesc) ([]FieldProjection, bool) {
+	projs := make([]FieldProjection, targetDesc.Count())
 	for i := range projs {
-		col := targetCols.GetByStoredIndex(i)
-		var fp fieldProjection
-		if j, ok := srcPK.TagToIdx[col.Tag]; ok {
-			fp = fieldProjection{desc: srcKD, idx: j, part: srcKeyPart}
-		} else if j, ok := srcVals.StoredIndexByTag(col.Tag); ok {
-			fp = fieldProjection{desc: srcVD, idx: j, part: srcValPart}
-		} else {
-			return nil, false
-		}
-		if fp.desc.Types[fp.idx].Enc != targetDesc.Types[i].Enc {
+		fp, ok := NewFieldProjection(src, srcKD, srcVD, targetCols.GetByStoredIndex(i).Tag)
+		if !ok || fp.Encoding() != targetDesc.Types[i].Enc {
 			return nil, false
 		}
 		projs[i] = fp
 	}
 	return projs, true
+}
+
+// FieldProjection reads one column from stored rows without a schema lookup for
+// each row.
+type FieldProjection struct {
+	desc    *val.TupleDesc
+	idx     int
+	inValue bool
+}
+
+// NewFieldProjection returns a projection of the column with |tag|, or false if
+// it is virtual or missing.
+func NewFieldProjection(sch schema.Schema, kd, vd *val.TupleDesc, tag uint64) (FieldProjection, bool) {
+	if i, ok := sch.GetPKCols().TagToIdx[tag]; ok {
+		return FieldProjection{desc: kd, idx: i}, true
+	}
+	i, ok := sch.GetNonPKCols().StoredIndexByTag(tag)
+	return FieldProjection{desc: vd, idx: i, inValue: true}, ok
+}
+
+// Field returns the column's stored bytes, or nil when it is NULL.
+func (p FieldProjection) Field(key, value val.Tuple) []byte {
+	if p.inValue {
+		return p.desc.GetField(p.idx, value)
+	}
+	return p.desc.GetField(p.idx, key)
+}
+
+// Encoding returns how the column is stored.
+func (p FieldProjection) Encoding() val.Encoding {
+	return p.desc.Types[p.idx].Enc
 }

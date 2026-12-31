@@ -62,17 +62,8 @@ func BuildProllyIndexExternal(ctx *sql.Context, vrw types.ValueReadWriter, ns tr
 		return BuildProximityIndex(ctx, ns, idx, keyDesc, prefixDesc, iter, secondaryBld)
 	}
 
-	var sortErr error
-	sorter := sort.NewTupleSorter(batchSize, fileMax, func(t1, t2 val.Tuple) bool {
-		if sortErr != nil {
-			return false
-		}
-		cmp, err := keyDesc.Compare(ctx, t1, t2)
-		if err != nil {
-			sortErr = err
-			return false
-		}
-		return cmp < 0
+	sorter := sort.NewTupleSorter(batchSize, fileMax, func(t1, t2 val.Tuple) (int, error) {
+		return keyDesc.Compare(ctx, t1, t2)
 	}, tempfiles.MovableTempFileProvider)
 	defer sorter.Close()
 
@@ -105,17 +96,11 @@ func BuildProllyIndexExternal(ctx *sql.Context, vrw types.ValueReadWriter, ns tr
 		if err := sorter.Insert(ctx, idxKey); err != nil {
 			return nil, err
 		}
-		if sortErr != nil {
-			return nil, sortErr
-		}
 	}
 
 	sortedKeys, err := sorter.Flush(ctx)
 	if err != nil {
 		return nil, err
-	}
-	if sortErr != nil {
-		return nil, sortErr
 	}
 	defer sortedKeys.Close()
 

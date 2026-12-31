@@ -29,7 +29,6 @@ import (
 	"github.com/dolthub/dolt/go/cmd/dolt/cli"
 	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
-	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dtablefunctions"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/overrides"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/sqlfmt"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/sqlutil"
@@ -51,8 +50,8 @@ type diffWriter interface {
 	WriteTriggerDiff(ctx context.Context, triggerName, oldDefn, newDefn string) error
 	// WriteViewDiff is called to write a view diff
 	WriteViewDiff(ctx context.Context, viewName, oldDefn, newDefn string) error
-	// WriteTableDiffStats is called to write the diff stats for the table given
-	WriteTableDiffStats(ctx context.Context, diffStats []diffStatistics, oldColLen, newColLen int, areTablesKeyless bool) error
+	// WriteTableDiffStats is called to write a table's diff stats, or nil if its data did not change
+	WriteTableDiffStats(ctx context.Context, stats *diffStatistics) error
 	// RowWriter returns a row writer for the table delta provided, which will have Close() called on it when rows are
 	// done being written.
 	RowWriter(ctx context.Context, fromTableInfo, toTableInfo *diff.TableInfo, tds diff.TableDeltaSummary, unionSch sql.Schema) (diff.SqlRowDiffWriter, error)
@@ -142,59 +141,32 @@ func (t tabularDiffWriter) WriteViewDiff(ctx context.Context, viewName, oldDefn,
 	return nil
 }
 
-func (t tabularDiffWriter) WriteTableDiffStats(ctx context.Context, diffStats []diffStatistics, oldColLen, newColLen int, areTablesKeyless bool) error {
-	acc := diff.DiffStatProgress{}
-	eP := cli.NewEphemeralPrinter()
-	var pos int
-	for i, diffStat := range diffStats {
-		acc.Adds += diffStat.RowsAdded
-		acc.Removes += diffStat.RowsDeleted
-		acc.Changes += diffStat.RowsModified
-		acc.CellChanges += diffStat.CellsModified
-		acc.NewRowSize += diffStat.NewRowCount
-		acc.OldRowSize += diffStat.OldRowCount
-		acc.NewCellSize += diffStat.NewCellCount
-		acc.OldCellSize += diffStat.OldCellCount
-
-		if i != 0 && i%10000 == 0 {
-			msg := fmt.Sprintf("prev size: %d, new size: %d, adds: %d, deletes: %d, modifications: %d\n", acc.OldRowSize, acc.NewRowSize, acc.Adds, acc.Removes, acc.Changes)
-			eP.Printf("%s", msg)
-			eP.Display()
-			pos += len(msg)
-		}
-	}
-
-	cli.DeleteAndPrint(pos, "")
-
-	if (acc.Adds+acc.Removes+acc.Changes) == 0 && (acc.OldCellSize-acc.NewCellSize) == 0 {
+func (t tabularDiffWriter) WriteTableDiffStats(ctx context.Context, stats *diffStatistics) error {
+	if stats == nil {
 		cli.Println("No data changes. See schema changes by using -s or --schema.")
 		return nil
 	}
-
-	if areTablesKeyless {
-		t.printKeylessStat(acc)
+	if stats.Keyless {
+		t.printKeylessStat(*stats)
 	} else {
-		t.printStat(acc, oldColLen, newColLen)
+		t.printStat(*stats)
 	}
-
 	return nil
 }
 
-func (t tabularDiffWriter) printStat(acc diff.DiffStatProgress, oldColLen, newColLen int) {
-	numCellInserts, numCellDeletes := dtablefunctions.GetCellsAddedAndDeleted(acc, newColLen)
-	rowsUnmodified := uint64(acc.OldRowSize - acc.Changes - acc.Removes)
-	unmodified := pluralize("Row Unmodified", "Rows Unmodified", rowsUnmodified)
-	insertions := pluralize("Row Added", "Rows Added", acc.Adds)
-	deletions := pluralize("Row Deleted", "Rows Deleted", acc.Removes)
-	changes := pluralize("Row Modified", "Rows Modified", acc.Changes)
-	cellInsertions := pluralize("Cell Added", "Cells Added", numCellInserts)
-	cellDeletions := pluralize("Cell Deleted", "Cells Deleted", numCellDeletes)
-	cellChanges := pluralize("Cell Modified", "Cells Modified", acc.CellChanges)
+func (t tabularDiffWriter) printStat(s diffStatistics) {
+	unmodified := pluralize("Row Unmodified", "Rows Unmodified", s.RowsUnmodified)
+	insertions := pluralize("Row Added", "Rows Added", s.RowsAdded)
+	deletions := pluralize("Row Deleted", "Rows Deleted", s.RowsDeleted)
+	changes := pluralize("Row Modified", "Rows Modified", s.RowsModified)
+	cellInsertions := pluralize("Cell Added", "Cells Added", s.CellsAdded)
+	cellDeletions := pluralize("Cell Deleted", "Cells Deleted", s.CellsDeleted)
+	cellChanges := pluralize("Cell Modified", "Cells Modified", s.CellsModified)
 
-	oldValues := pluralize("Row Entry", "Row Entries", acc.OldRowSize)
-	newValues := pluralize("Row Entry", "Row Entries", acc.NewRowSize)
+	oldValues := pluralize("Row Entry", "Row Entries", s.OldRowCount)
+	newValues := pluralize("Row Entry", "Row Entries", s.NewRowCount)
 
-	percentCellsChanged := float64(100*acc.CellChanges) / (float64(acc.OldRowSize) * float64(oldColLen))
+	percentCellsChanged := float64(100*s.CellsModified) / float64(s.OldCellCount)
 
 	safePercent := func(num, dom uint64) float64 {
 		// returns +Inf for x/0 where x > 0
@@ -204,22 +176,28 @@ func (t tabularDiffWriter) printStat(acc diff.DiffStatProgress, oldColLen, newCo
 		return float64(100*num) / (float64(dom))
 	}
 
-	cli.Printf("%s (%.2f%%)\n", unmodified, safePercent(rowsUnmodified, acc.OldRowSize))
-	cli.Printf("%s (%.2f%%)\n", insertions, safePercent(acc.Adds, acc.OldRowSize))
-	cli.Printf("%s (%.2f%%)\n", deletions, safePercent(acc.Removes, acc.OldRowSize))
-	cli.Printf("%s (%.2f%%)\n", changes, safePercent(acc.Changes, acc.OldRowSize))
-	cli.Printf("%s (%.2f%%)\n", cellInsertions, safePercent(numCellInserts, acc.OldCellSize))
-	cli.Printf("%s (%.2f%%)\n", cellDeletions, safePercent(numCellDeletes, acc.OldCellSize))
+	cli.Printf("%s (%.2f%%)\n", unmodified, safePercent(s.RowsUnmodified, s.OldRowCount))
+	cli.Printf("%s (%.2f%%)\n", insertions, safePercent(s.RowsAdded, s.OldRowCount))
+	cli.Printf("%s (%.2f%%)\n", deletions, safePercent(s.RowsDeleted, s.OldRowCount))
+	cli.Printf("%s (%.2f%%)\n", changes, safePercent(s.RowsModified, s.OldRowCount))
+	cli.Printf("%s (%.2f%%)\n", cellInsertions, safePercent(s.CellsAdded, s.OldCellCount))
+	cli.Printf("%s (%.2f%%)\n", cellDeletions, safePercent(s.CellsDeleted, s.OldCellCount))
 	cli.Printf("%s (%.2f%%)\n", cellChanges, percentCellsChanged)
 	cli.Printf("(%s vs %s)\n\n", oldValues, newValues)
 }
 
-func (t tabularDiffWriter) printKeylessStat(acc diff.DiffStatProgress) {
-	insertions := pluralize("Row Added", "Rows Added", acc.Adds)
-	deletions := pluralize("Row Deleted", "Rows Deleted", acc.Removes)
+func (t tabularDiffWriter) printKeylessStat(s diffStatistics) {
+	insertions := pluralize("Row Added", "Rows Added", s.RowsAdded)
+	deletions := pluralize("Row Deleted", "Rows Deleted", s.RowsDeleted)
 
+	// Rows without a primary key cannot be matched, so these stats are unknown.
+	cli.Println("NULL Rows Unmodified")
 	cli.Printf("%s\n", insertions)
 	cli.Printf("%s\n", deletions)
+	cli.Println("NULL Rows Modified")
+	cli.Println("NULL Cells Added")
+	cli.Println("NULL Cells Deleted")
+	cli.Println("NULL Cells Modified")
 }
 
 func (t tabularDiffWriter) RowWriter(ctx context.Context, fromTableInfo, toTableInfo *diff.TableInfo, tds diff.TableDeltaSummary, unionSch sql.Schema) (diff.SqlRowDiffWriter, error) {
@@ -301,7 +279,7 @@ func (s sqlDiffWriter) WriteViewDiff(ctx context.Context, viewName, oldDefn, new
 	return nil
 }
 
-func (s sqlDiffWriter) WriteTableDiffStats(ctx context.Context, diffStats []diffStatistics, oldColLen, newColLen int, areTablesKeyless bool) error {
+func (s sqlDiffWriter) WriteTableDiffStats(ctx context.Context, stats *diffStatistics) error {
 	return errors.New("invalid output format: sql. SQL format diffs only rendered for schema or data changes")
 }
 
@@ -596,34 +574,24 @@ func (j *jsonDiffWriter) WriteViewDiff(ctx context.Context, viewName, oldDefn, n
 const jsonDiffStatsHeader = `"stats":{`
 const jsonDiffStatsFooter = `}`
 
-func (j *jsonDiffWriter) WriteTableDiffStats(ctx context.Context, diffStats []diffStatistics, oldColLen, newColLen int, areTablesKeyless bool) error {
-	acc := diff.DiffStatProgress{}
-	for _, diffStat := range diffStats {
-		acc.Adds += diffStat.RowsAdded
-		acc.Removes += diffStat.RowsDeleted
-		acc.Changes += diffStat.RowsModified
-		acc.CellChanges += diffStat.CellsModified
-		acc.NewRowSize += diffStat.NewRowCount
-		acc.OldRowSize += diffStat.OldRowCount
-		acc.NewCellSize += diffStat.NewCellCount
-		acc.OldCellSize += diffStat.OldCellCount
-	}
+func (j *jsonDiffWriter) WriteTableDiffStats(ctx context.Context, stats *diffStatistics) error {
 	j.wr.Write([]byte(jsonDiffStatsHeader))
-	if (acc.Adds+acc.Removes+acc.Changes) == 0 && (acc.OldCellSize-acc.NewCellSize) == 0 {
+	if stats == nil {
 		j.wr.Write([]byte(jsonDiffStatsFooter))
 		return nil
 	}
 
-	j.wr.Write([]byte(fmt.Sprintf(`"rows_added":%d,`, acc.Adds)))
-	j.wr.Write([]byte(fmt.Sprintf(`"rows_deleted":%d,`, acc.Removes)))
-	j.wr.Write([]byte(fmt.Sprintf(`"rows_modified":%d,`, acc.Changes)))
-	rowsUnmodified := acc.OldRowSize - acc.Changes - acc.Removes
-	j.wr.Write([]byte(fmt.Sprintf(`"rows_unmodified":%d,`, rowsUnmodified)))
-
-	cellAdds, cellDeletes := dtablefunctions.GetCellsAddedAndDeleted(acc, newColLen)
-	j.wr.Write([]byte(fmt.Sprintf(`"cells_added":%d,`, cellAdds)))
-	j.wr.Write([]byte(fmt.Sprintf(`"cells_deleted":%d,`, cellDeletes)))
-	j.wr.Write([]byte(fmt.Sprintf(`"cells_modified":%d`, acc.CellChanges)))
+	j.wr.Write([]byte(fmt.Sprintf(`"rows_added":%d,`, stats.RowsAdded)))
+	j.wr.Write([]byte(fmt.Sprintf(`"rows_deleted":%d,`, stats.RowsDeleted)))
+	if stats.Keyless {
+		j.wr.Write([]byte(`"rows_modified":null,"rows_unmodified":null,"cells_added":null,"cells_deleted":null,"cells_modified":null`))
+	} else {
+		j.wr.Write([]byte(fmt.Sprintf(`"rows_modified":%d,`, stats.RowsModified)))
+		j.wr.Write([]byte(fmt.Sprintf(`"rows_unmodified":%d,`, stats.RowsUnmodified)))
+		j.wr.Write([]byte(fmt.Sprintf(`"cells_added":%d,`, stats.CellsAdded)))
+		j.wr.Write([]byte(fmt.Sprintf(`"cells_deleted":%d,`, stats.CellsDeleted)))
+		j.wr.Write([]byte(fmt.Sprintf(`"cells_modified":%d`, stats.CellsModified)))
+	}
 
 	j.wr.Write([]byte(jsonDiffStatsFooter))
 	return nil

@@ -369,9 +369,10 @@ teardown() {
     [ "$status" -eq 0 ]
     [[ "$output" =~ "Primary key sets differ between revisions for table 't', skipping data diff" ]] || false
 
+    # The stat matches rows by the new primary key, and no row changed.
     run dolt diff --stat
-    [ "$status" -eq 1 ]
-    [[ "$output" =~ "failed to compute diff stat for table t: primary key set changed" ]] || false
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "No data changes" ]] || false
 
     dolt add .
 
@@ -743,4 +744,148 @@ SQL
     run grep 'NOT NULL' output.txt
     [ "$status" -eq 0 ]
     [ "${#lines[@]}" -eq 3 ]
+}
+
+@test "primary-key-changes: diff --stat json and stderr warnings on keyed to keyless change" {
+    dolt sql -q "CREATE TABLE t (a INT PRIMARY KEY, b INT); INSERT INTO t VALUES (1, 10), (2, 20);"
+    dolt commit -Am "init"
+
+    dolt sql -q "ALTER TABLE t DROP PRIMARY KEY"
+    dolt commit -Am "drop pk"
+
+    dolt diff --stat --result-format=json HEAD~1 HEAD > out.json 2> err.txt
+    run cat out.json
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ '"stats":{"rows_added":2,"rows_deleted":2,"rows_modified":null,"rows_unmodified":null,"cells_added":null,"cells_deleted":null,"cells_modified":null}' ]] || false
+    ! [[ "$output" =~ "Warning (Code 1105):" ]] || false
+
+    [ "$(cat err.txt)" = "Warning (Code 1105): primary key of table t changed between commits HEAD~1 and HEAD: no common key column exists, so all rows are reported as removed and added" ]
+
+    dolt diff --summary HEAD~1 HEAD > out.txt 2> err.txt
+    run cat out.txt
+    [[ "$output" =~ "| t          | modified  | 1           | 1             |" ]] || false
+    [ ! -s err.txt ]
+
+    # each affected table is warned about exactly once
+    dolt sql -q "CREATE TABLE t2 (a INT PRIMARY KEY); INSERT INTO t2 VALUES (1); ALTER TABLE t ADD PRIMARY KEY (a)"
+    dolt commit -Am "add t2"
+    dolt sql -q "ALTER TABLE t DROP PRIMARY KEY; ALTER TABLE t2 DROP PRIMARY KEY"
+    for tables in "" "t t2"; do
+        dolt diff --stat $tables >/dev/null 2> err.txt
+        [ "$(wc -l < err.txt)" -eq 2 ]
+        [ "$(grep -c "primary key of table t changed" err.txt)" -eq 1 ]
+        [ "$(grep -c "primary key of table t2 changed" err.txt)" -eq 1 ]
+    done
+}
+
+@test "primary-key-changes: fast-forward merge and log --stat succeed with warning on incompatible pk type change" {
+    dolt sql -q "CREATE TABLE bad (a INT PRIMARY KEY, v INT); INSERT INTO bad VALUES (1, 10); CREATE TABLE good (a INT PRIMARY KEY, v INT); INSERT INTO good VALUES (1, 10);"
+    dolt commit -Am "init"
+
+    dolt checkout -b feat
+    dolt sql -q "ALTER TABLE bad MODIFY COLUMN a BIGINT; INSERT INTO good VALUES (2, 20);"
+    dolt commit -am "change pk type and update good"
+
+    dolt checkout main
+    run dolt merge feat
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "good" ]] || false
+    [[ "$output" =~ "Warning (Code 1105): error running diff stats query: failed to compute diff stat for table bad: primary key set changed: column a is int on the from side and bigint on the to side, so rows cannot be matched across the change" ]] || false
+
+    run dolt log --stat
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "change pk type and update good" ]] || false
+    [[ "$output" =~ "init" ]] || false
+    [[ "$output" =~ "good" ]] || false
+    ! [[ "$output" =~ "bad |" ]] || false
+    [[ "$output" =~ "Warning (Code 1105): error running diff stats query: failed to compute diff stat for table bad: primary key set changed: column a is int on the from side and bigint on the to side, so rows cannot be matched across the change" ]] || false
+
+    # diff --stat fails for the incompatible table but still prints the others
+    for tables in "" "bad good"; do
+        run dolt diff --stat HEAD~1 HEAD $tables
+        [ "$status" -eq 1 ]
+        [[ "$output" =~ "diff --dolt a/good b/good" ]] || false
+        [[ "$output" =~ "1 Row Added" ]] || false
+        ! [[ "$output" =~ "No data changes" ]] || false
+        [[ "$output" =~ "failed to compute diff stat for table bad: primary key set changed: column a is int on the from side and bigint on the to side, so rows cannot be matched across the change" ]] || false
+    done
+}
+
+@test "primary-key-changes: diff --schema -r sql emits view changes and diff -r sql preserves table order" {
+    dolt sql <<SQL
+CREATE TABLE a (id INT PRIMARY KEY);
+CREATE TABLE b (id INT PRIMARY KEY, FOREIGN KEY (id) REFERENCES a(id));
+CREATE VIEW v AS SELECT 1;
+SQL
+    dolt commit -Am "base"
+
+    dolt sql <<SQL
+ALTER TABLE a ADD COLUMN v INT;
+INSERT INTO a VALUES (1, 2);
+INSERT INTO b VALUES (1);
+CREATE OR REPLACE VIEW v AS SELECT 2;
+SQL
+
+    run dolt diff --schema -r sql
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "DROP VIEW \`v\`;" ]] || false
+    [[ "$output" =~ "CREATE OR REPLACE VIEW v AS SELECT 2;" ]] || false
+
+    for tables in "" "b a"; do
+        run dolt diff -r sql $tables
+        [ "$status" -eq 0 ]
+        a_line=$(echo "$output" | grep -n "INSERT INTO \`a\`" | cut -d: -f1)
+        b_line=$(echo "$output" | grep -n "INSERT INTO \`b\`" | cut -d: -f1)
+        [ "$a_line" -lt "$b_line" ]
+    done
+}
+
+@test "primary-key-changes: diff -r sql fails instead of writing a data patch across a primary key change" {
+    dolt sql <<SQL
+CREATE TABLE t (a INT PRIMARY KEY, b INT NOT NULL);
+INSERT INTO t VALUES (1, 2), (2, 2);
+CREATE TABLE renamed (a INT PRIMARY KEY, b INT NOT NULL);
+SQL
+    dolt commit -Am "base"
+    dolt sql <<SQL
+UPDATE t SET b = 4 WHERE a = 2;
+ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (b);
+ALTER TABLE renamed RENAME COLUMN a TO c;
+INSERT INTO renamed VALUES (1, 1);
+SQL
+
+    # b was not unique before the update, so the patch would add the key too early
+    run dolt diff -r sql t
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ "Primary key sets differ between revisions for table 't', skipping data diff" ]] || false
+    ! [[ "$output" =~ "INSERT INTO" ]] || false
+
+    run dolt diff --schema -r sql t
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "ADD PRIMARY KEY (b);" ]] || false
+
+    # renaming a key column does not change the key
+    run dolt diff -r sql renamed
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "INSERT INTO" ]] || false
+}
+
+@test "primary-key-changes: diff stats across a primary key change write nothing to storage" {
+    dolt sql <<SQL
+CREATE TABLE t (a INT PRIMARY KEY, b INT NOT NULL, v INT);
+CREATE TABLE other (id INT PRIMARY KEY);
+INSERT INTO t WITH RECURSIVE s(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM s WHERE n < 99) SELECT x.n * 100 + y.n, 10000 - x.n * 100 - y.n, 0 FROM s x, s y;
+SQL
+    dolt commit -Am "base"
+    # edit first, so storage never holds the old rows under the new key
+    dolt sql -q "UPDATE t SET v = 1; ALTER TABLE t DROP PRIMARY KEY, ADD PRIMARY KEY (b, a)"
+
+    # the insert persists any chunks the diffs leave behind in the same process
+    insert="INSERT INTO other VALUES (1)"
+    cp -r .dolt without_diffs
+    dolt sql -q "$insert"
+    want=$(wc -c < .dolt/noms/vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv)
+    rm -rf .dolt && mv without_diffs .dolt
+    dolt sql -q "SELECT * FROM dolt_diff_summary('HEAD', 'WORKING'); SELECT * FROM dolt_diff_stat('HEAD', 'WORKING'); $insert"
+    [ "$(wc -c < .dolt/noms/vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv)" -eq "$want" ]
 }

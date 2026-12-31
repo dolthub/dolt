@@ -23,20 +23,21 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"sort"
+	"slices"
 
 	"github.com/dolthub/dolt/go/store/util/tempfiles"
 	"github.com/dolthub/dolt/go/store/val"
 )
 
-// tupleSorter inputs a series of unsorted tuples and outputs a sorted list
+// TupleSorter inputs a series of unsorted tuples and outputs a sorted list
 // of tuples. Batches of tuples sorted in memory are written to disk, and
 // then k-way merge sorted to produce a final sorted list. The |fileMax|
 // parameter limits the number of files spilled to disk at any given time.
 // The maximum memory used will be |fileMax| * |batchSize|.
-type tupleSorter struct {
+type TupleSorter struct {
 	tmpProv   tempfiles.TempFileProvider
-	keyCmp    func(val.Tuple, val.Tuple) bool
+	keyCmp    func(l, r val.Tuple) int
+	cmpErr    error
 	inProg    *keyMem
 	files     [][]keyIterable
 	fileMax   int
@@ -44,29 +45,37 @@ type tupleSorter struct {
 	batchSize int
 }
 
-func NewTupleSorter(batchSize, fileMax int, keyCmp func(val.Tuple, val.Tuple) bool, tmpProv tempfiles.TempFileProvider) *tupleSorter {
+// NewTupleSorter returns a [TupleSorter] that orders tuples by |keyCmp|. Errors
+// from |keyCmp| are returned by the next Insert or Flush.
+func NewTupleSorter(batchSize, fileMax int, keyCmp func(l, r val.Tuple) (int, error), tmpProv tempfiles.TempFileProvider) *TupleSorter {
 	if fileMax%2 == 1 {
 		// round down to even
 		// fileMax/2 will be compact parallelism
 		fileMax -= 1
 	}
-	ret := &tupleSorter{
+	ret := &TupleSorter{
 		fileMax:   fileMax,
 		batchSize: batchSize,
-		keyCmp:    keyCmp,
 		tmpProv:   tmpProv,
+	}
+	ret.keyCmp = func(l, r val.Tuple) int {
+		c, err := keyCmp(l, r)
+		if err != nil {
+			ret.cmpErr = err
+		}
+		return c
 	}
 	ret.inProg = newKeyMem(batchSize)
 	return ret
 }
 
-func (a *tupleSorter) Flush(ctx context.Context) (iter keyIterable, err error) {
+func (a *TupleSorter) Flush(ctx context.Context) (iter keyIterable, err error) {
 	// don't flush in-progress, just sort in memory
 	a.inProg.sort(a.keyCmp)
 
 	if len(a.files) == 0 {
 		// don't go to disk if we didn't reach a mem flush
-		return a.inProg, nil
+		return a.inProg, a.cmpErr
 	}
 
 	var iterables []keyIterable
@@ -93,22 +102,22 @@ func (a *tupleSorter) Flush(ctx context.Context) (iter keyIterable, err error) {
 		return nil, err
 	}
 	defer m.Close()
-	if err := m.run(ctx); err != nil {
+	if err = errors.Join(m.run(ctx), a.cmpErr); err != nil {
 		return nil, err
 	}
 	return allKeys, nil
 }
 
-func (a *tupleSorter) Insert(ctx context.Context, k val.Tuple) (err error) {
+func (a *TupleSorter) Insert(ctx context.Context, k val.Tuple) (err error) {
 	if !a.inProg.insert(k) {
 		if err := a.flushMem(ctx); err != nil {
 			return err
 		}
 		a.inProg.insert(k)
 	}
-	return
+	return a.cmpErr
 }
-func (a *tupleSorter) Close() {
+func (a *TupleSorter) Close() {
 	for _, level := range a.files {
 		for _, f := range level {
 			f.Close()
@@ -116,7 +125,7 @@ func (a *tupleSorter) Close() {
 	}
 }
 
-func (a *tupleSorter) flushMem(ctx context.Context) error {
+func (a *TupleSorter) flushMem(ctx context.Context) error {
 	// flush and replace |inProg|
 	if a.inProg.Len() > 0 {
 		newF, err := a.newFile()
@@ -143,7 +152,7 @@ func (a *tupleSorter) flushMem(ctx context.Context) error {
 	return nil
 }
 
-func (a *tupleSorter) newFile() (*os.File, error) {
+func (a *TupleSorter) newFile() (*os.File, error) {
 	f, err := a.tmpProv.NewFile("", "key_file_")
 	if err != nil {
 		return nil, err
@@ -151,7 +160,7 @@ func (a *tupleSorter) newFile() (*os.File, error) {
 	return f, nil
 }
 
-func (a *tupleSorter) shouldCompact() (int, bool) {
+func (a *TupleSorter) shouldCompact() (int, bool) {
 	for i, level := range a.files {
 		if len(level) >= a.fileMax {
 			return i, true
@@ -161,13 +170,13 @@ func (a *tupleSorter) shouldCompact() (int, bool) {
 }
 
 // compact merges the first `a.fileMax` files in `a.files[level]` into a single sorted file which is added to `a.files[level+1]`
-func (a *tupleSorter) compact(ctx context.Context, level int) error {
+func (a *TupleSorter) compact(ctx context.Context, level int) (err error) {
 	newF, err := a.newFile()
 	if err != nil {
 		return err
 	}
 	outF := newKeyFile(newF, a.batchSize)
-	func() {
+	defer func() {
 		if err != nil {
 			outF.Close()
 		}
@@ -199,23 +208,35 @@ func newKeyMem(size int) *keyMem {
 	return &keyMem{byteLim: size}
 }
 
+// keyBlockSize is the size of the blocks that [keyMem] copies tuples into.
+const keyBlockSize = 64 * 1024
+
 type keyMem struct {
-	keys    []val.Tuple
+	keys []val.Tuple
+	// block holds the latest keys. Keeping keys next to each other makes sorting
+	// them much faster than when each is its own allocation.
+	block   []byte
 	byteCnt int
 	byteLim int
 }
 
+// insert adds |key|, or returns false when it does not fit. An empty [keyMem]
+// takes a key of any size.
 func (k *keyMem) insert(key val.Tuple) bool {
-	if len(key)+int(keyLenSz)+k.byteCnt > k.byteLim {
+	if k.Len() > 0 && len(key)+int(keyLenSz)+k.byteCnt > k.byteLim {
 		return false
 	}
 
-	k.keys = append(k.keys, key)
+	if len(key) > cap(k.block)-len(k.block) {
+		k.block = make([]byte, 0, max(len(key), keyBlockSize))
+	}
+	k.block = append(k.block, key...)
+	k.keys = append(k.keys, k.block[len(k.block)-len(key):])
 	k.byteCnt += len(key) + int(keyLenSz)
 	return true
 }
 
-func (k *keyMem) flush(f *os.File, cmp func(val.Tuple, val.Tuple) bool) (*keyFile, error) {
+func (k *keyMem) flush(f *os.File, cmp func(l, r val.Tuple) int) (*keyFile, error) {
 	k.sort(cmp)
 	kf := newKeyFile(f, k.byteLim)
 	for _, k := range k.keys {
@@ -223,7 +244,7 @@ func (k *keyMem) flush(f *os.File, cmp func(val.Tuple, val.Tuple) bool) (*keyFil
 			return nil, err
 		}
 	}
-	if err := kf.buf.Flush(); err != nil {
+	if err := kf.finish(); err != nil {
 		return nil, err
 	}
 	return kf, nil
@@ -260,20 +281,29 @@ func (k *keyMem) Len() int {
 }
 
 // sort sorts the tuples in memory without flushing to disk
-func (k *keyMem) sort(cmp func(val.Tuple, val.Tuple) bool) {
-	sort.Slice(k.keys, func(i, j int) bool {
-		return cmp(k.keys[i], k.keys[j])
-	})
+func (k *keyMem) sort(cmp func(l, r val.Tuple) int) {
+	slices.SortFunc(k.keys, cmp)
 }
 
+// keyFileWriteBufSize is the most a [keyFile] buffers before writing to disk.
+const keyFileWriteBufSize = 64 * 1024
+
 func newKeyFile(f *os.File, batchSize int) *keyFile {
-	return &keyFile{f: f, buf: bufio.NewWriterSize(f, batchSize), batchSize: batchSize}
+	return &keyFile{f: f, buf: bufio.NewWriterSize(f, min(batchSize, keyFileWriteBufSize)), batchSize: batchSize}
 }
 
 type keyFile struct {
 	f         *os.File
 	buf       *bufio.Writer
 	batchSize int
+}
+
+// finish flushes buffered writes and releases the write buffer so spilled
+// files retained until k-way merge do not pin memory.
+func (f *keyFile) finish() error {
+	err := f.buf.Flush()
+	f.buf = nil
+	return err
 }
 
 func (f *keyFile) IterAll(ctx context.Context) (KeyIter, error) {
@@ -390,7 +420,7 @@ func newMergeFileReader(ctx context.Context, iter KeyIter) (*mergeFileReader, er
 }
 
 type mergeQueue struct {
-	keyCmp func(val.Tuple, val.Tuple) bool
+	keyCmp func(l, r val.Tuple) int
 	files  []*mergeFileReader
 }
 
@@ -398,7 +428,7 @@ func (mq mergeQueue) Len() int { return len(mq.files) }
 
 func (mq mergeQueue) Less(i, j int) bool {
 	// We want Pop to give us the lowest, not highest, priority so we use less than here.
-	return mq.keyCmp(mq.files[i].head, mq.files[j].head)
+	return mq.keyCmp(mq.files[i].head, mq.files[j].head) < 0
 }
 
 func (mq mergeQueue) Swap(i, j int) {
@@ -424,7 +454,7 @@ type fileMerger struct {
 	out *keyFile
 }
 
-func newFileMerger(ctx context.Context, keyCmp func(val.Tuple, val.Tuple) bool, target *keyFile, files ...keyIterable) (m *fileMerger, err error) {
+func newFileMerger(ctx context.Context, keyCmp func(l, r val.Tuple) int, target *keyFile, files ...keyIterable) (m *fileMerger, err error) {
 	var fileHeads []*mergeFileReader
 	defer func() {
 		if err != nil {
@@ -463,10 +493,12 @@ func newFileMerger(ctx context.Context, keyCmp func(val.Tuple, val.Tuple) bool, 
 func (m *fileMerger) run(ctx context.Context) error {
 	for {
 		if m.mq.Len() == 0 {
-			return m.out.buf.Flush()
+			return m.out.finish()
 		}
 		reader := heap.Pop(m.mq).(*mergeFileReader)
-		m.out.append(reader.head)
+		if err := m.out.append(reader.head); err != nil {
+			return err
+		}
 		if ok, err := reader.next(ctx); ok {
 			heap.Push(m.mq, reader)
 		} else {
