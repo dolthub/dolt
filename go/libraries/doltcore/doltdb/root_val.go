@@ -324,11 +324,15 @@ func (root *rootValue) HasTable(ctx context.Context, tName TableName) (bool, err
 	if err != nil {
 		return false, err
 	}
-	a, err := tableMap.Get(ctx, tName.Name)
-	if err != nil {
-		return false, err
-	}
-	return !a.IsEmpty(), nil
+	var foundAddr hash.Hash
+	tableMap.Iter(ctx, func(name string, addr hash.Hash) (stop bool, err error) {
+		if strings.EqualFold(tName.Name, name) {
+			foundAddr = addr
+			return true, nil
+		}
+		return false, nil
+	})
+	return !foundAddr.IsEmpty(), nil
 }
 
 // GenerateTagsForNewColColl creates a new ColCollection for the specified |tableName|. Note that this function is only
