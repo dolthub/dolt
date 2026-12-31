@@ -2594,3 +2594,35 @@ EOF
     [ "$status" -ne 0 ]
     [[ "$output" =~ "multiple merge bases found" ]] || false
 }
+
+@test "diff: replaying a SQL patch does not trigger a new foreign key's referential actions" {
+    dolt sql <<SQL
+create table p (id int primary key, u int, unique key u (u));
+create table c (id int primary key, a int, key a (a));
+insert into p values (1, 1);
+insert into c values (10, 1);
+call dolt_commit('-Am', 'base');
+delete from p where id = 1;
+insert into p values (5, 1);
+alter table c add constraint fk foreign key (a) references p (u) on delete cascade;
+SQL
+    dolt diff -r sql > diff.sql
+    # The csv output quotes statements that contain commas
+    dolt sql -r csv -q "select statement from dolt_patch('HEAD', 'WORKING') order by statement_order" \
+        | tail -n +2 | sed 's/^"//; s/"$//' > patch.sql
+    dolt commit -Am "target"
+    dolt branch target
+
+    for patch in diff.sql patch.sql; do
+        dolt reset --hard target~1
+        dolt sql < $patch
+
+        run dolt sql -r csv -q "select * from c"
+        [ "$status" -eq 0 ]
+        [ "${lines[1]}" = "10,1" ]
+
+        run dolt diff target
+        [ "$status" -eq 0 ]
+        [ "$output" = "" ]
+    done
+}

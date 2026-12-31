@@ -23,6 +23,7 @@ import (
 
 	textdiff "github.com/andreyvit/diff"
 	"github.com/dolthub/go-mysql-server/sql"
+	ast "github.com/dolthub/vitess/go/vt/sqlparser"
 	"github.com/dustin/go-humanize"
 	"github.com/fatih/color"
 
@@ -66,7 +67,7 @@ func newDiffWriter(diffOutput diffOutput) (diffWriter, error) {
 	case TabularDiffOutput:
 		return tabularDiffWriter{}, nil
 	case SQLDiffOutput:
-		return sqlDiffWriter{}, nil
+		return &sqlDiffWriter{}, nil
 	case JsonDiffOutput:
 		return newJsonDiffWriter(iohelp.NopWrCloser(cli.CliOut))
 	default:
@@ -226,19 +227,26 @@ func (t tabularDiffWriter) RowWriter(ctx context.Context, fromTableInfo, toTable
 	return tabular.NewFixedWidthDiffTableWriter(unionSch, iohelp.NopWrCloser(cli.CliOut), 100), nil
 }
 
-type sqlDiffWriter struct{}
+type sqlDiffWriter struct {
+	// addFkStmts are the statements that add foreign keys to existing tables. They are written on Close, after the data
+	// changes for every table, so that replaying the diff doesn't trigger the new keys' referential actions.
+	addFkStmts []string
+}
 
-var _ diffWriter = (*tabularDiffWriter)(nil)
+var _ diffWriter = (*sqlDiffWriter)(nil)
 
-func (s sqlDiffWriter) Close(ctx context.Context) error {
+func (s *sqlDiffWriter) Close(ctx context.Context) error {
+	for _, stmt := range s.addFkStmts {
+		cli.Println(stmt)
+	}
 	return nil
 }
 
-func (s sqlDiffWriter) BeginTable(ctx context.Context, fromTableName, toTableName string, isAdd, isDrop bool) error {
+func (s *sqlDiffWriter) BeginTable(ctx context.Context, fromTableName, toTableName string, isAdd, isDrop bool) error {
 	return nil
 }
 
-func (s sqlDiffWriter) WriteTableSchemaDiff(ctx context.Context, fromTableInfo, toTableInfo *diff.TableInfo, tds diff.TableDeltaSummary) error {
+func (s *sqlDiffWriter) WriteTableSchemaDiff(ctx context.Context, fromTableInfo, toTableInfo *diff.TableInfo, tds diff.TableDeltaSummary) error {
 	stmts := tds.AlterStmts
 	if tds.IsAdd() {
 		stmts = []string{toTableInfo.CreateStmt}
@@ -250,13 +258,40 @@ func (s sqlDiffWriter) WriteTableSchemaDiff(ctx context.Context, fromTableInfo, 
 		if len(stmt) == 0 {
 			continue
 		}
+		if isAddForeignKeyStmt(stmt) {
+			s.addFkStmts = append(s.addFkStmts, stmt)
+			continue
+		}
 		cli.Println(stmt)
 	}
 
 	return nil
 }
 
-func (s sqlDiffWriter) WriteEventDiff(ctx context.Context, eventName, oldDefn, newDefn string) error {
+// isAddForeignKeyStmt returns whether |stmt| is an ALTER TABLE statement that adds a foreign key.
+func isAddForeignKeyStmt(stmt string) bool {
+	parsed, err := ast.Parse(stmt)
+	if err != nil {
+		return false
+	}
+	alter, ok := parsed.(*ast.AlterTable)
+	if !ok {
+		return false
+	}
+	for _, ddl := range alter.Statements {
+		if ddl.ConstraintAction != ast.AddStr || ddl.TableSpec == nil {
+			continue
+		}
+		for _, constraint := range ddl.TableSpec.Constraints {
+			if _, ok := constraint.Details.(*ast.ForeignKeyDefinition); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *sqlDiffWriter) WriteEventDiff(ctx context.Context, eventName, oldDefn, newDefn string) error {
 	// definitions will already be semicolon terminated, no need to add additional ones
 	formatter := overrides.SchemaFormatterFromContext(ctx)
 	if oldDefn == "" {
@@ -271,7 +306,7 @@ func (s sqlDiffWriter) WriteEventDiff(ctx context.Context, eventName, oldDefn, n
 	return nil
 }
 
-func (s sqlDiffWriter) WriteTriggerDiff(ctx context.Context, triggerName, oldDefn, newDefn string) error {
+func (s *sqlDiffWriter) WriteTriggerDiff(ctx context.Context, triggerName, oldDefn, newDefn string) error {
 	// definitions will already be semicolon terminated, no need to add additional ones
 	formatter := overrides.SchemaFormatterFromContext(ctx)
 	if oldDefn == "" {
@@ -286,7 +321,7 @@ func (s sqlDiffWriter) WriteTriggerDiff(ctx context.Context, triggerName, oldDef
 	return nil
 }
 
-func (s sqlDiffWriter) WriteViewDiff(ctx context.Context, viewName, oldDefn, newDefn string) error {
+func (s *sqlDiffWriter) WriteViewDiff(ctx context.Context, viewName, oldDefn, newDefn string) error {
 	// definitions will already be semicolon terminated, no need to add additional ones
 	formatter := overrides.SchemaFormatterFromContext(ctx)
 	if oldDefn == "" {
@@ -301,11 +336,11 @@ func (s sqlDiffWriter) WriteViewDiff(ctx context.Context, viewName, oldDefn, new
 	return nil
 }
 
-func (s sqlDiffWriter) WriteTableDiffStats(ctx context.Context, diffStats []diffStatistics, oldColLen, newColLen int, areTablesKeyless bool) error {
+func (s *sqlDiffWriter) WriteTableDiffStats(ctx context.Context, diffStats []diffStatistics, oldColLen, newColLen int, areTablesKeyless bool) error {
 	return errors.New("invalid output format: sql. SQL format diffs only rendered for schema or data changes")
 }
 
-func (s sqlDiffWriter) RowWriter(ctx context.Context, fromTableInfo, toTableInfo *diff.TableInfo, tds diff.TableDeltaSummary, unionSch sql.Schema) (diff.SqlRowDiffWriter, error) {
+func (s *sqlDiffWriter) RowWriter(ctx context.Context, fromTableInfo, toTableInfo *diff.TableInfo, tds diff.TableDeltaSummary, unionSch sql.Schema) (diff.SqlRowDiffWriter, error) {
 	var targetSch schema.Schema
 	if toTableInfo != nil {
 		targetSch = toTableInfo.Sch

@@ -16,9 +16,11 @@ package sqlfmt
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/go-mysql-server/sql/types"
 
 	"github.com/dolthub/dolt/go/cmd/dolt/errhand"
 	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
@@ -62,54 +64,53 @@ func GenerateDataDiffStatement(ctx *sql.Context, tableName string, sch schema.Sc
 // a slice of SQL path statements that represent the equivalent SQL DDL statements for those schema changes. The
 // specified RootValue, |toRoot|, must be the RootValue that was used as the "To" root when computing the specified
 // TableDelta.
-func GenerateSqlPatchSchemaStatements(ctx *sql.Context, toRoot doltdb.RootValue, td diff.TableDelta) ([]string, error) {
+//
+// The ALTER TABLE statements that add foreign keys to an existing table are returned separately, in |addFkStmts|. A
+// patch that also changes data must run them after the data changes for every table. Otherwise, replaying a change to a
+// parent row triggers the new foreign key's referential actions, which can delete or modify child rows.
+func GenerateSqlPatchSchemaStatements(ctx *sql.Context, toRoot doltdb.RootValue, td diff.TableDelta) (ddlStatements, addFkStmts []string, err error) {
 	formatter := overrides.SchemaFormatterFromContext(ctx)
 	toSchemas, err := doltdb.GetAllSchemas(ctx, toRoot)
 	if err != nil {
-		return nil, fmt.Errorf("could not read schemas from toRoot, cause: %s", err.Error())
+		return nil, nil, fmt.Errorf("could not read schemas from toRoot, cause: %s", err.Error())
 	}
 
 	fromSch, toSch, err := td.GetSchemas(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("cannot retrieve schema for table %s, cause: %s", td.ToName, err.Error())
+		return nil, nil, fmt.Errorf("cannot retrieve schema for table %s, cause: %s", td.ToName, err.Error())
 	}
 
-	var ddlStatements []string
 	if td.IsDrop() {
 		ddlStatements = append(ddlStatements, DropTableStmt(formatter, td.FromName.Name))
 	} else if td.IsAdd() {
 		stmt, err := GenerateCreateTableStatement(ctx, td.ToName.Name, td.ToSch, td.ToFks, td.ToFksParentSch, false)
 		if err != nil {
-			return nil, errhand.VerboseErrorFromError(err)
+			return nil, nil, errhand.VerboseErrorFromError(err)
 		}
 		ddlStatements = append(ddlStatements, stmt)
 	} else {
-		stmts, err := generateNonCreateNonDropTableSqlSchemaDiff(ctx, formatter, td, toSchemas, fromSch, toSch)
-		if err != nil {
-			return nil, err
-		}
-		ddlStatements = append(ddlStatements, stmts...)
+		return generateNonCreateNonDropTableSqlSchemaDiff(ctx, formatter, td, toSchemas, fromSch, toSch)
 	}
 
-	return ddlStatements, nil
+	return ddlStatements, nil, nil
 }
 
 // generateNonCreateNonDropTableSqlSchemaDiff returns any schema diff in SQL statements that is NEITHER 'CREATE TABLE' NOR 'DROP TABLE' statements.
+// Statements that add foreign keys are returned separately, in |addFkStmts|.
 // TODO: schema names
-func generateNonCreateNonDropTableSqlSchemaDiff(ctx *sql.Context, formatter sql.SchemaFormatter, td diff.TableDelta, toSchemas map[doltdb.TableName]schema.Schema, fromSch, toSch schema.Schema) ([]string, error) {
+func generateNonCreateNonDropTableSqlSchemaDiff(ctx *sql.Context, formatter sql.SchemaFormatter, td diff.TableDelta, toSchemas map[doltdb.TableName]schema.Schema, fromSch, toSch schema.Schema) (ddlStatements, addFkStmts []string, err error) {
 	if td.IsAdd() || td.IsDrop() {
 		// use add and drop specific methods
-		return nil, nil
+		return nil, nil, nil
 	}
 
-	var ddlStatements []string
 	if td.FromName != td.ToName {
 		ddlStatements = append(ddlStatements, RenameTableStmt(formatter, td.FromName.Name, td.ToName.Name))
 	}
 
 	eq := schema.SchemasAreEqual(fromSch, toSch)
 	if eq && !td.HasFKChanges() {
-		return ddlStatements, nil
+		return ddlStatements, nil, nil
 	}
 
 	colDiffs, unionTags := diff.DiffSchColumns(fromSch, toSch)
@@ -171,7 +172,7 @@ func generateNonCreateNonDropTableSqlSchemaDiff(ctx *sql.Context, formatter sql.
 		case diff.SchDiffNone:
 		case diff.SchDiffAdded:
 			parentSch := toSchemas[fkDiff.To.ReferencedTableName]
-			ddlStatements = append(ddlStatements, AlterTableAddForeignKeyStmt(formatter, fkDiff.To, toSch, parentSch))
+			addFkStmts = append(addFkStmts, AlterTableAddForeignKeyStmt(formatter, fkDiff.To, toSch, parentSch))
 		case diff.SchDiffRemoved:
 			from := fkDiff.From
 			ddlStatements = append(ddlStatements, AlterTableDropForeignKeyStmt(formatter, from.TableName, from.Name))
@@ -179,7 +180,7 @@ func generateNonCreateNonDropTableSqlSchemaDiff(ctx *sql.Context, formatter sql.
 			from := fkDiff.From
 			ddlStatements = append(ddlStatements, AlterTableDropForeignKeyStmt(formatter, from.TableName, from.Name))
 			parentSch := toSchemas[fkDiff.To.ReferencedTableName]
-			ddlStatements = append(ddlStatements, AlterTableAddForeignKeyStmt(formatter, fkDiff.To, toSch, parentSch))
+			addFkStmts = append(addFkStmts, AlterTableAddForeignKeyStmt(formatter, fkDiff.To, toSch, parentSch))
 		}
 	}
 
@@ -206,8 +207,12 @@ func generateNonCreateNonDropTableSqlSchemaDiff(ctx *sql.Context, formatter sql.
 		ddlStatements = append(ddlStatements, fmt.Sprintf("ALTER TABLE %s TARGET_ROW_SIZE=%d;", formatter.QuoteIdentifier(td.ToName.Name), toTargetRowSize))
 	}
 
-	return ddlStatements, nil
+	return ddlStatements, addFkStmts, nil
 }
+
+// currentTimestampDefault matches a stored column default that calls CURRENT_TIMESTAMP. Dolt stores this call without
+// parentheses for every column type. A string literal with the same text is stored with its quotes, so it doesn't match.
+var currentTimestampDefault = regexp.MustCompile(`(?i)^CURRENT_TIMESTAMP(\(\d*\))?$`)
 
 // GenerateCreateTableColumnDefinition returns column definition for CREATE TABLE statement with no indentation
 func GenerateCreateTableColumnDefinition(ctx *sql.Context, formatter sql.SchemaFormatter, col schema.Column, tableCollation sql.CollationID) string {
@@ -219,8 +224,15 @@ func GenerateCreateTableColumnDefinition(ctx *sql.Context, formatter sql.SchemaF
 func GenerateCreateTableIndentedColumnDefinition(ctx *sql.Context, formatter sql.SchemaFormatter, col schema.Column, tableCollation sql.CollationID) string {
 	var defaultVal, genVal, onUpdateVal *sql.ColumnDefaultValue
 	if col.Default != "" {
-		// hacky way to determine if column default is an expression
-		if _, isExtended := col.TypeInfo.ToSqlType().(sql.ExtendedType); !isExtended && col.Default[0] != '(' && col.Default[len(col.Default)-1] != ')' && col.Default[0] != '\'' && col.Default[len(col.Default)-1] != '\'' && col.Default != "NULL" {
+		sqlType := col.TypeInfo.ToSqlType()
+		_, isExtended := sqlType.(sql.ExtendedType)
+		if !isExtended && currentTimestampDefault.MatchString(col.Default) {
+			// Only DATETIME and TIMESTAMP columns accept CURRENT_TIMESTAMP without parentheses.
+			if !types.IsDatetimeType(sqlType) && !types.IsTimestampType(sqlType) {
+				col.Default = fmt.Sprintf("(%s)", col.Default)
+			}
+		} else if !isExtended && col.Default[0] != '(' && col.Default[len(col.Default)-1] != ')' && col.Default[0] != '\'' && col.Default[len(col.Default)-1] != '\'' && col.Default != "NULL" {
+			// hacky way to determine if column default is an expression
 			col.Default = fmt.Sprintf("'%s'", col.Default)
 		}
 		defaultVal = sql.NewUnresolvedColumnDefaultValue(col.Default)
@@ -314,17 +326,17 @@ func GenerateCreateTableForeignKeyDefinition(formatter sql.SchemaFormatter, fk d
 		parentCols = append(parentCols, fk.UnresolvedFKDetails.ReferencedTableColumns...)
 	}
 
-	onDelete := ""
-	if fk.OnDelete != doltdb.ForeignKeyReferentialAction_DefaultAction {
-		onDelete = fk.OnDelete.String()
-	}
-	onUpdate := ""
-	if fk.OnUpdate != doltdb.ForeignKeyReferentialAction_DefaultAction {
-		onUpdate = fk.OnUpdate.String()
-	}
-
 	// TODO: schema name
-	return formatter.GenerateCreateTableForiegnKeyDefinition(fk.Name, fkCols, fk.ReferencedTableName.Name, parentCols, onDelete, onUpdate)
+	return formatter.GenerateCreateTableForiegnKeyDefinition(fk.Name, fkCols, fk.ReferencedTableName.Name, parentCols,
+		referentialActionClause(fk.OnDelete), referentialActionClause(fk.OnUpdate))
+}
+
+// referentialActionClause returns the SQL for |action|, or an empty string if the foreign key didn't specify one.
+func referentialActionClause(action doltdb.ForeignKeyReferentialAction) string {
+	if action == doltdb.ForeignKeyReferentialAction_DefaultAction {
+		return ""
+	}
+	return action.String()
 }
 
 // GenerateCreateTableCheckConstraintClause returns check constraint clause definition for CREATE TABLE statement with indentation of 2 spaces
@@ -548,7 +560,14 @@ func AlterTableAddForeignKeyStmt(formatter sql.SchemaFormatter, fk doltdb.Foreig
 		parentCols = append(parentCols, formatter.QuoteIdentifier(c.Name))
 	}
 	b.WriteString(QuoteTableName(fk.ReferencedTableName))
-	b.WriteString(" (" + strings.Join(parentCols, ",") + ");")
+	b.WriteString(" (" + strings.Join(parentCols, ",") + ")")
+	if onDelete := referentialActionClause(fk.OnDelete); onDelete != "" {
+		b.WriteString(" ON DELETE " + onDelete)
+	}
+	if onUpdate := referentialActionClause(fk.OnUpdate); onUpdate != "" {
+		b.WriteString(" ON UPDATE " + onUpdate)
+	}
+	b.WriteRune(';')
 	return b.String()
 }
 
