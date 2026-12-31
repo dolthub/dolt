@@ -548,7 +548,14 @@ func AlterTableAddForeignKeyStmt(formatter sql.SchemaFormatter, fk doltdb.Foreig
 		parentCols = append(parentCols, formatter.QuoteIdentifier(c.Name))
 	}
 	b.WriteString(QuoteTableName(fk.ReferencedTableName))
-	b.WriteString(" (" + strings.Join(parentCols, ",") + ");")
+	b.WriteString(" (" + strings.Join(parentCols, ",") + ")")
+	if fk.OnDelete != doltdb.ForeignKeyReferentialAction_DefaultAction {
+		b.WriteString(" ON DELETE " + fk.OnDelete.String())
+	}
+	if fk.OnUpdate != doltdb.ForeignKeyReferentialAction_DefaultAction {
+		b.WriteString(" ON UPDATE " + fk.OnUpdate.String())
+	}
+	b.WriteRune(';')
 	return b.String()
 }
 
