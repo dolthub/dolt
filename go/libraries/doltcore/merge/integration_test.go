@@ -416,3 +416,88 @@ func generateTestData() string {
 	sb.WriteString(");")
 	return sb.String()
 }
+
+// TestMergeColumnExpressions checks expressions against remapped rows, including
+// defaults and virtual columns evaluated earlier in the merged schema.
+func TestMergeColumnExpressions(t *testing.T) {
+	t.Setenv("DOLT_ROOT_PATH", t.TempDir())
+	tests := []struct {
+		name     string
+		alter    string
+		expected interface{}
+	}{
+		{"dropped and renamed source", "ALTER TABLE sales DROP COLUMN shop; ALTER TABLE sales RENAME COLUMN price TO net; ALTER TABLE sales ADD COLUMN gross INT AS (net + 100) STORED;", int32(120)},
+		{"expression default", "ALTER TABLE sales DROP COLUMN shop; ALTER TABLE sales RENAME COLUMN price TO net; ALTER TABLE sales ADD COLUMN gross INT DEFAULT (net + 100);", int32(120)},
+		{"reused source name", "ALTER TABLE sales DROP COLUMN shop; ALTER TABLE sales RENAME COLUMN price TO shop; ALTER TABLE sales ADD COLUMN gross INT AS (shop + 100) STORED;", int32(120)},
+		{"swapped source names", "ALTER TABLE sales RENAME COLUMN shop TO tmp; ALTER TABLE sales RENAME COLUMN price TO shop; ALTER TABLE sales RENAME COLUMN tmp TO price; ALTER TABLE sales ADD COLUMN gross INT AS (shop + 100) STORED;", int32(120)},
+		{"new default at end", "ALTER TABLE sales ADD COLUMN tax INT NOT NULL DEFAULT 5; ALTER TABLE sales ADD COLUMN gross INT AS (tax + 100) STORED;", int32(105)},
+		{"new default in middle", "ALTER TABLE sales ADD COLUMN tax INT DEFAULT 5 AFTER id; ALTER TABLE sales ADD COLUMN gross INT AS (tax + 100) STORED;", int32(105)},
+		{"new virtual source", "ALTER TABLE sales ADD COLUMN tax INT AS (price + 5) VIRTUAL; ALTER TABLE sales ADD COLUMN gross INT AS (tax + 100) STORED;", int32(125)},
+		{"chained virtual sources", "ALTER TABLE sales ADD COLUMN tax INT DEFAULT 5; ALTER TABLE sales ADD COLUMN subtotal INT AS (price + tax) VIRTUAL; ALTER TABLE sales ADD COLUMN taxed INT AS (subtotal + tax) VIRTUAL; ALTER TABLE sales ADD COLUMN gross INT AS (taxed + 100) STORED;", int32(130)},
+		{"null source", "ALTER TABLE sales ADD COLUMN tax INT; ALTER TABLE sales ADD COLUMN gross INT AS (tax + 100) STORED;", nil},
+		{"unchanged source position", "ALTER TABLE sales RENAME COLUMN price TO net; ALTER TABLE sales ADD COLUMN gross INT AS (net + 100) STORED;", int32(120)},
+	}
+	for _, test := range tests {
+		for _, operation := range []string{"merge", "reverse merge", "cherry-pick", "rebase"} {
+			t.Run(test.name+"/"+operation, func(t *testing.T) {
+				ctx := context.Background()
+				dEnv := dtu.CreateTestEnv()
+				defer dEnv.Close()
+				dbName, eng := engineFromEnvironment(ctx, dEnv)
+				defer eng.Close()
+				sqlCtx, err := eng.NewLocalContext(ctx)
+				require.NoError(t, err)
+				sqlCtx.SetCurrentDatabase(dbName)
+				readRows := func(query string) []sql.Row {
+					_, iter, _, err := eng.Query(sqlCtx, query)
+					require.NoError(t, err)
+					rows, err := sql.RowIterToRows(sqlCtx, iter)
+					require.NoError(t, err)
+					return rows
+				}
+				statements := []string{
+					"CREATE TABLE sales (id INT PRIMARY KEY, shop INT, price INT);",
+					"CALL DOLT_COMMIT('-Am', 'base');",
+					"CALL DOLT_CHECKOUT('-b', 'feature');",
+					"INSERT INTO sales VALUES (2, 7, 20);",
+					"CALL DOLT_COMMIT('-am', 'sale');",
+					"CALL DOLT_CHECKOUT('" + env.DefaultInitBranch + "');",
+					test.alter,
+				}
+				if operation != "merge" {
+					statements = append(statements, "CREATE INDEX gross_idx ON sales (gross);")
+				}
+				statements = append(statements, "CALL DOLT_COMMIT('-am', 'schema');")
+				switch operation {
+				case "merge":
+					statements = append(statements, "CALL DOLT_MERGE('feature');")
+				case "reverse merge":
+					statements = append(statements, "CALL DOLT_CHECKOUT('feature');", "CALL DOLT_MERGE('"+env.DefaultInitBranch+"');")
+				case "cherry-pick":
+					statements = append(statements, "CALL DOLT_CHERRY_PICK('feature');")
+				case "rebase":
+					statements = append(statements, "CALL DOLT_CHECKOUT('feature');", "CALL DOLT_REBASE('"+env.DefaultInitBranch+"');")
+				}
+				for _, statement := range statements {
+					for _, query := range strings.Split(statement, ";") {
+						if strings.TrimSpace(query) != "" {
+							require.NoError(t, executeQuery(sqlCtx, eng, query), query)
+						}
+					}
+				}
+				rows := readRows("SELECT id, gross FROM sales")
+				require.Equal(t, []sql.Row{{int32(2), test.expected}}, rows)
+				require.Empty(t, readRows("SELECT * FROM dolt_conflicts"))
+				if operation == "merge" {
+					return
+				}
+				value := "NULL"
+				if test.expected != nil {
+					value = strconv.Itoa(int(test.expected.(int32)))
+				}
+				rows = readRows("SELECT id FROM sales FORCE INDEX (gross_idx) WHERE gross <=> " + value)
+				require.Equal(t, []sql.Row{{int32(2)}}, rows)
+			})
+		}
+	}
+}
