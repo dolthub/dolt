@@ -15,6 +15,7 @@
 package dprocedures
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -49,6 +50,11 @@ func doDoltRemote(ctx *sql.Context, args []string) (int, error) {
 	}
 	if err := branch_control.CheckAccess(ctx, branch_control.Permissions_Write); err != nil {
 		return 1, err
+	}
+	if readOnly, err := isReadOnlyDatabase(ctx, dbName); err != nil {
+		return 1, err
+	} else if readOnly {
+		return 1, fmt.Errorf("unable to modify remotes in a read-only database")
 	}
 	dSess := dsess.DSessFromSess(ctx.Session)
 	dbData, ok := dSess.GetDbData(ctx, dbName)
@@ -129,14 +135,11 @@ func removeRemote(ctx *sql.Context, dbd env.DbData[*sql.Context], apr *argparser
 
 	old := strings.TrimSpace(apr.Arg(1))
 
-	remotes, err := dbd.Rsr.GetRemotes()
-	if err != nil {
+	if err := dbd.Rsw.RemoveRemote(ctx, old); err != nil {
+		if errors.Is(err, env.ErrRemoteNotFound) {
+			return fmt.Errorf("error: unknown remote: '%s'", old)
+		}
 		return err
-	}
-
-	remote, ok := remotes.Get(old)
-	if !ok {
-		return fmt.Errorf("error: unknown remote: '%s'", old)
 	}
 
 	ddb := dbd.Ddb
@@ -148,7 +151,7 @@ func removeRemote(ctx *sql.Context, dbd env.DbData[*sql.Context], apr *argparser
 	for _, r := range refs {
 		rr := r.(ref.RemoteRef)
 
-		if rr.GetRemote() == remote.Name {
+		if rr.GetRemote() == old {
 			err = ddb.DeleteBranch(ctx, rr, rsc)
 
 			if err != nil {
@@ -157,5 +160,5 @@ func removeRemote(ctx *sql.Context, dbd env.DbData[*sql.Context], apr *argparser
 		}
 	}
 
-	return dbd.Rsw.RemoveRemote(ctx, remote.Name)
+	return nil
 }

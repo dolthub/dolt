@@ -616,3 +616,48 @@ func TestGitRemoteSpoolsReleasedAfterRemoteOps(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []sql.Row{{int32(1), "first"}, {int32(2), "second"}, {int32(3), "third"}}, rows)
 }
+
+func TestDropDatabaseClosesRepoStateAndCleansLocation(t *testing.T) {
+	ctx := context.Background()
+	dEnv := dtestutils.CreateTestEnvForLocalFilesystem()
+	root, err := dEnv.FS.Abs(".")
+	require.NoError(t, err)
+	db, err := NewDatabase(ctx, "dolt", dEnv.DbData(ctx), editor.Options{})
+	require.NoError(t, err)
+	_, sqlCtx, err := NewTestEngine(dEnv, ctx, db)
+	require.NoError(t, err)
+	pro := dsess.DSessFromSess(sqlCtx.Session).Provider().(*DoltDatabaseProvider)
+	t.Cleanup(func() {
+		pro.Close()
+		_ = dEnv.Close()
+		_ = os.RemoveAll(filepath.Dir(root))
+	})
+
+	require.NoError(t, pro.CreateDatabase(sqlCtx, "testdb"))
+
+	baseDb, ok := pro.BaseDatabase(sqlCtx, "testdb")
+	require.True(t, ok)
+	oldRsw := baseDb.DbData().Rsw
+
+	_, err = pro.FileSystemForDatabase("testdb")
+	require.NoError(t, err)
+
+	require.NoError(t, pro.DropDatabase(sqlCtx, "testdb"))
+
+	// FileSystemForDatabase must no longer resolve the dropped database.
+	_, err = pro.FileSystemForDatabase("testdb")
+	require.True(t, sql.ErrDatabaseNotFound.Is(err), "expected ErrDatabaseNotFound, got: %v", err)
+
+	// Recreate a new database at the same name/path.
+	require.NoError(t, pro.CreateDatabase(sqlCtx, "testdb"))
+
+	// A stale RepoStateWriter from the dropped database must fail instead of writing into the new database.
+	err = oldRsw.AddRemote(env.NewRemote("stale", "http://localhost/stale", nil))
+	require.ErrorIs(t, err, env.ErrRepoStateClosed)
+
+	newBaseDb, ok := pro.BaseDatabase(sqlCtx, "testdb")
+	require.True(t, ok)
+	newRemotes, err := newBaseDb.DbData().Rsr.GetRemotes()
+	require.NoError(t, err)
+	require.Equal(t, 0, newRemotes.Len())
+}

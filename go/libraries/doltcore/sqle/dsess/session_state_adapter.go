@@ -17,7 +17,6 @@ package dsess
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/dolthub/go-mysql-server/sql"
 
@@ -27,14 +26,15 @@ import (
 	"github.com/dolthub/dolt/go/libraries/utils/concurrentmap"
 )
 
-// SessionStateAdapter is an adapter for env.RepoStateReader in SQL contexts, getting information about the repo state
-// from the session.
+// SessionStateAdapter adapts a base database's RepoStateReadWriter for SQL sessions.
+// Session-scoped methods (HEAD ref, roots, temp table dir) read from the session, while
+// database-scoped repo_state.json reads and writes delegate directly to the base database's
+// authoritative RepoState reader and writer.
 type SessionStateAdapter struct {
-	session  *DoltSession
-	remotes  *concurrentmap.Map[string, env.Remote]
-	backups  *concurrentmap.Map[string, env.Remote]
-	branches *concurrentmap.Map[string, env.BranchConfig]
-	dbName   string
+	session *DoltSession
+	rsr     env.RepoStateReader[*sql.Context]
+	rsw     env.RepoStateWriter
+	dbName  string
 }
 
 func (s SessionStateAdapter) SetCWBHeadRef(ctx context.Context, newRef ref.MarshalableRef) error {
@@ -45,11 +45,8 @@ var _ env.RepoStateReader[*sql.Context] = SessionStateAdapter{}
 var _ env.RepoStateWriter = SessionStateAdapter{}
 var _ env.RootsProvider[*sql.Context] = SessionStateAdapter{}
 
-func NewSessionStateAdapter(session *DoltSession, dbName string, remotes *concurrentmap.Map[string, env.Remote], branches *concurrentmap.Map[string, env.BranchConfig], backups *concurrentmap.Map[string, env.Remote]) SessionStateAdapter {
-	if branches == nil {
-		branches = concurrentmap.New[string, env.BranchConfig]()
-	}
-	return SessionStateAdapter{session: session, dbName: dbName, remotes: remotes, branches: branches, backups: backups}
+func NewSessionStateAdapter(session *DoltSession, dbName string, rsr env.RepoStateReader[*sql.Context], rsw env.RepoStateWriter) SessionStateAdapter {
+	return SessionStateAdapter{session: session, dbName: dbName, rsr: rsr, rsw: rsw}
 }
 
 func (s SessionStateAdapter) GetRoots(ctx *sql.Context) (doltdb.Roots, error) {
@@ -88,145 +85,73 @@ func (s SessionStateAdapter) CWBHeadSpec(ctx *sql.Context) (*doltdb.CommitSpec, 
 }
 
 func (s SessionStateAdapter) GetRemotes() (*concurrentmap.Map[string, env.Remote], error) {
-	return s.remotes, nil
+	if s.rsr == nil {
+		return concurrentmap.New[string, env.Remote](), nil
+	}
+	return s.rsr.GetRemotes()
 }
 
 func (s SessionStateAdapter) GetBackups() (*concurrentmap.Map[string, env.Remote], error) {
-	return s.backups, nil
+	if s.rsr == nil {
+		return concurrentmap.New[string, env.Remote](), nil
+	}
+	return s.rsr.GetBackups()
 }
 
 func (s SessionStateAdapter) GetBranches() (*concurrentmap.Map[string, env.BranchConfig], error) {
-	return s.branches, nil
+	if s.rsr == nil {
+		return concurrentmap.New[string, env.BranchConfig](), nil
+	}
+	return s.rsr.GetBranches()
 }
 
 func (s SessionStateAdapter) UpdateBranch(name string, new env.BranchConfig) error {
-	s.branches.Set(name, new)
-
-	fs, err := s.session.Provider().FileSystemForDatabase(s.dbName)
-	if err != nil {
-		return err
+	if s.rsw == nil {
+		return env.ErrStateUpdate
 	}
+	return s.rsw.UpdateBranch(name, new)
+}
 
-	repoState, err := env.LoadRepoState(fs)
-	if err != nil {
-		return err
+func (s SessionStateAdapter) RenameBranch(ctx context.Context, oldName, newName string, force bool) error {
+	if s.rsw == nil {
+		return env.ErrStateUpdate
 	}
-	repoState.Branches.Set(name, new)
+	return s.rsw.RenameBranch(ctx, oldName, newName, force)
+}
 
-	return repoState.Save(fs)
+func (s SessionStateAdapter) DeleteBranch(ctx context.Context, branchName string) error {
+	if s.rsw == nil {
+		return env.ErrStateUpdate
+	}
+	return s.rsw.DeleteBranch(ctx, branchName)
 }
 
 func (s SessionStateAdapter) AddRemote(remote env.Remote) error {
-	if _, ok := s.remotes.Get(remote.Name); ok {
-		return env.ErrRemoteAlreadyExists
+	if s.rsw == nil {
+		return env.ErrStateUpdate
 	}
-
-	if strings.IndexAny(remote.Name, env.InvalidRemoteNameCharacters) != -1 {
-		return env.ErrInvalidRemoteName
-	}
-
-	fs, err := s.session.Provider().FileSystemForDatabase(s.dbName)
-	if err != nil {
-		return err
-	}
-
-	repoState, err := env.LoadRepoState(fs)
-	if err != nil {
-		return err
-	}
-
-	// can have multiple remotes with the same address, but no conflicting backups
-	if rem, found := env.CheckRemoteAddressConflict(remote.Url, nil, repoState.Backups); found {
-		return env.ErrRemoteAddressConflict.New(rem.Name, rem.Url)
-	}
-
-	s.remotes.Set(remote.Name, remote)
-	repoState.AddRemote(remote)
-	return repoState.Save(fs)
+	return s.rsw.AddRemote(remote)
 }
 
-func (s SessionStateAdapter) AddBackup(remote env.Remote) error {
-	if remote.Name == "" || strings.IndexAny(remote.Name, env.InvalidRemoteNameCharacters) != -1 {
-		return env.ErrBackupInvalidName.New(remote.Name)
+func (s SessionStateAdapter) AddBackup(backup env.Remote) error {
+	if s.rsw == nil {
+		return env.ErrStateUpdate
 	}
-
-	if _, ok := s.backups.Get(remote.Name); ok {
-		return env.ErrBackupAlreadyExists.New(remote.Name)
-	}
-
-	if conflict, found := env.CheckRemoteAddressConflict(remote.Url, s.remotes, s.backups); found {
-		return env.ErrRemoteAddressConflict.New(conflict.Name, conflict.Url)
-	}
-
-	s.backups.Set(remote.Name, remote)
-
-	fileSys, err := s.session.Provider().FileSystemForDatabase(s.dbName)
-	if err != nil {
-		return err
-	}
-	parsedRepoState, err := env.LoadRepoState(fileSys)
-	if err != nil {
-		return err
-	}
-
-	// TODO(elianddb): This is a known limitation of repo_state.json; may lose concurrent modifications.
-	//  See: https://www.dolthub.com/blog/2021-08-06-long-dark-rewrite-of-the-soul/
-	parsedRepoState.Backups = s.backups
-	return parsedRepoState.Save(fileSys)
+	return s.rsw.AddBackup(backup)
 }
 
-func (s SessionStateAdapter) RemoveRemote(_ context.Context, name string) error {
-	remote, ok := s.remotes.Get(name)
-	if !ok {
-		return env.ErrRemoteNotFound
+func (s SessionStateAdapter) RemoveRemote(ctx context.Context, name string) error {
+	if s.rsw == nil {
+		return env.ErrStateUpdate
 	}
-
-	fs, err := s.session.Provider().FileSystemForDatabase(s.dbName)
-	if err != nil {
-		return err
-	}
-
-	repoState, err := env.LoadRepoState(fs)
-	if err != nil {
-		return err
-	}
-
-	remote, ok = repoState.Remotes.Get(name)
-	if !ok {
-		// sanity check
-		return env.ErrRemoteNotFound
-	}
-	repoState.RemoveRemote(remote)
-	if err := repoState.Save(fs); err != nil {
-		return err
-	}
-
-	s.remotes.Delete(remote.Name)
-	env.UnsetRemoteUpstream(s.branches, remote.Name)
-	return nil
+	return s.rsw.RemoveRemote(ctx, name)
 }
 
-func (s SessionStateAdapter) RemoveBackup(_ context.Context, name string) error {
-	_, ok := s.backups.Get(name)
-	if !ok {
-		return env.ErrBackupNotFound.New(name)
+func (s SessionStateAdapter) RemoveBackup(ctx context.Context, name string) error {
+	if s.rsw == nil {
+		return env.ErrStateUpdate
 	}
-	s.backups.Delete(name)
-
-	fs, err := s.session.Provider().FileSystemForDatabase(s.dbName)
-	if err != nil {
-		return err
-	}
-
-	parsedRepoState, err := env.LoadRepoState(fs)
-	if err != nil {
-		return err
-	}
-
-	// TODO(elianddb): This is a known limitation of repo_state.json; may lose concurrent modifications.
-	//  See: https://www.dolthub.com/blog/2021-08-06-long-dark-rewrite-of-the-soul/
-	parsedRepoState.Backups = s.backups
-	return parsedRepoState.Save(fs)
+	return s.rsw.RemoveBackup(ctx, name)
 }
 
 func (s SessionStateAdapter) TempTableFilesDir() (string, error) {

@@ -242,15 +242,15 @@ func willModifyDb(ctx *sql.Context, dSess *dsess.DoltSession, data env.DbData[*s
 	// If the operation won't modify either the active session or the default session, return early.
 	isModification := headRef.GetPath() != branchName
 	if updateHead {
-		fs, err := dSess.Provider().FileSystemForDatabase(dbName)
+		baseDb, ok := dSess.Provider().BaseDatabase(ctx, dbName)
+		if !ok {
+			return false, sql.ErrDatabaseNotFound.New(dbName)
+		}
+		defaultHeadRef, err := baseDb.DbData().Rsr.CWBHeadRef(ctx)
 		if err != nil {
 			return false, err
 		}
-		repoState, err := env.LoadRepoState(fs)
-		if err != nil {
-			return false, err
-		}
-		defaultBranch := repoState.CWBHeadRef().GetPath()
+		defaultBranch := defaultHeadRef.GetPath()
 		isModification = isModification || (defaultBranch != branchName)
 	}
 	return isModification, nil

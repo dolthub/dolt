@@ -31,7 +31,6 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/env/actions"
 	"github.com/dolthub/dolt/go/libraries/doltcore/ref"
 	"github.com/dolthub/dolt/go/libraries/utils/argparser"
-	"github.com/dolthub/dolt/go/libraries/utils/filesys"
 	eventsapi "github.com/dolthub/eventsapi_schema/dolt/services/eventsapi/v1alpha1"
 )
 
@@ -153,7 +152,7 @@ func (cmd CheckoutCmd) Exec(ctx context.Context, commandStr string, args []strin
 		if dEnv != nil {
 			// TODO - This error handling is not great.
 			if !branchOrTrack && strings.Contains(err.Error(), "cannot resolve default branch head for database") {
-				err := saveHeadBranch(dEnv.FS, branchName)
+				err := dEnv.RepoStateWriter().SetCWBHeadRef(ctx, ref.MarshalableRef{Ref: ref.NewBranchRef(branchName)})
 				if err != nil {
 					cli.PrintErr(err)
 					return 1
@@ -186,15 +185,9 @@ func (cmd CheckoutCmd) Exec(ctx context.Context, commandStr string, args []strin
 
 	if dEnv != nil {
 		if strings.Contains(message, "Switched to branch") {
-			err := saveHeadBranch(dEnv.FS, branchName)
+			err := dEnv.RepoStateWriter().SetCWBHeadRef(ctx, ref.MarshalableRef{Ref: ref.NewBranchRef(branchName)})
 			if err != nil {
 				cli.PrintErr(err)
-				return 1
-			}
-			// This command doesn't modify `dEnv` which could break tests that call multiple commands in sequence.
-			// We must reload it so that it includes changes to the repo state.
-			err = dEnv.ReloadRepoState()
-			if err != nil {
 				return 1
 			}
 		}
@@ -250,13 +243,4 @@ func handleErrors(branchName string, err error) errhand.VerboseError {
 		bdr.AddCause(err)
 		return bdr.Build()
 	}
-}
-
-func saveHeadBranch(fs filesys.ReadWriteFS, headBranch string) error {
-	repoState, err := env.LoadRepoState(fs)
-	if err != nil {
-		return err
-	}
-	repoState.Head.Ref = ref.NewBranchRef(headBranch)
-	return repoState.Save(fs)
 }

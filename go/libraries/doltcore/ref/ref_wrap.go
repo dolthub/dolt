@@ -19,23 +19,26 @@ type MarshalableRef struct {
 	Ref DoltRef
 }
 
-// MarshalJSON marshal the ref as a string
+// MarshalJSON marshals the ref as a JSON string, or null if nil.
 func (mr MarshalableRef) MarshalJSON() ([]byte, error) {
 	if mr.Ref == nil {
-		return []byte{}, nil
+		return []byte("null"), nil
 	}
 
 	return MarshalJSON(mr.Ref)
 }
 
-// UnmarshalJSON unmarshals the ref from a string
+// UnmarshalJSON unmarshals the ref from a JSON string.
 func (mr *MarshalableRef) UnmarshalJSON(data []byte) error {
-	if len(data) == 0 {
+	if len(data) == 0 || string(data) == "null" {
+		mr.Ref = nil
 		return nil
+	}
+	if len(data) < 2 || data[0] != '"' || data[len(data)-1] != '"' {
+		return ErrUnknownRefType
 	}
 
 	dref, err := Parse(string(data[1 : len(data)-1]))
-
 	if err != nil {
 		return err
 	}

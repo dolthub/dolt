@@ -121,8 +121,16 @@ func commitTransaction(ctx *sql.Context, dSess *dsess.DoltSession, rsc *doltdb.R
 	return nil
 }
 
-// renameBranch takes DoltSession and database name to try accessing file system for dolt database.
-// If the oldBranch being renamed is the current branch on CLI, then RepoState head will be updated with the newBranch ref.
+func defaultHeadOnBaseDB(ctx *sql.Context, sess *dsess.DoltSession, dbName string) string {
+	if baseDb, ok := sess.Provider().BaseDatabase(ctx, dbName); ok && baseDb.DbData().Rsr != nil {
+		if headRef, err := baseDb.DbData().Rsr.CWBHeadRef(ctx); err == nil && headRef != nil {
+			return headRef.GetPath()
+		}
+	}
+	return ""
+}
+
+// renameBranch renames a branch and updates RepoState head and upstream tracking if applicable.
 func renameBranch(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *argparser.ArgParseResults, sess *dsess.DoltSession, dbName string, rsc *doltdb.ReplicationStatusController) error {
 	if apr.NArg() != 2 {
 		return InvalidArgErr
@@ -147,14 +155,8 @@ func renameBranch(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *argpar
 		if err != nil {
 			return err
 		}
-		var headOnCLI string
-		fs, err := sess.Provider().FileSystemForDatabase(dbName)
-		if err == nil {
-			if repoState, err := env.LoadRepoState(fs); err == nil {
-				headOnCLI = repoState.Head.Ref.GetPath()
-			}
-		}
-		if headOnCLI == oldBranchName && sqlserver.RunningInServerMode() && !shouldAllowDefaultBranchDeletion(ctx) {
+		headOnCLI := defaultHeadOnBaseDB(ctx, sess, dbName)
+		if strings.EqualFold(headOnCLI, oldBranchName) && sqlserver.RunningInServerMode() && !shouldAllowDefaultBranchDeletion(ctx) {
 			return fmt.Errorf("unable to rename branch '%s', because it is the default branch for "+
 				"database '%s'; this can by changed on the command line, by stopping the sql-server, "+
 				"running `dolt checkout <another_branch> and restarting the sql-server", oldBranchName, dbName)
@@ -180,15 +182,8 @@ func renameBranch(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *argpar
 		return err
 	}
 
-	// The current branch on CLI can be deleted as user can be on different branch on SQL and delete it from SQL session.
-	// To update current head info on RepoState, we need DoltEnv to load CLI environment.
-	if fs, err := sess.Provider().FileSystemForDatabase(dbName); err == nil {
-		if repoState, err := env.LoadRepoState(fs); err == nil {
-			if repoState.Head.Ref.GetPath() == oldBranchName {
-				repoState.Head.Ref = ref.NewBranchRef(newBranchName)
-				repoState.Save(fs)
-			}
-		}
+	if err = dbData.Rsw.RenameBranch(ctx, oldBranchName, newBranchName, force); err != nil {
+		return err
 	}
 
 	err = sess.RenameBranchState(ctx, dbName, oldBranchName, newBranchName)
@@ -235,17 +230,10 @@ func deleteBranches(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *argp
 
 	currBase, currBranch := doltdb.SplitRevisionDbName(ctx.GetCurrentDatabase())
 
-	// The current branch on CLI can be deleted as user can be on different branch on SQL and delete it from SQL session.
-	// To update current head info on RepoState, we need DoltEnv to load CLI environment.
-	var headOnCLI string
-	fs, err := sess.Provider().FileSystemForDatabase(dbName)
-	if err == nil {
-		if repoState, err := env.LoadRepoState(fs); err == nil {
-			headOnCLI = repoState.Head.Ref.GetPath()
-		}
-	}
+	headOnCLI := defaultHeadOnBaseDB(ctx, sess, dbName)
 
 	// Verify that we can delete all branches before continuing
+	var err error
 	for _, branchName := range apr.Args {
 		if err = branch_control.CanDeleteBranch(ctx, branchName); err != nil {
 			return err
@@ -275,18 +263,25 @@ func deleteBranches(ctx *sql.Context, dbData env.DbData[*sql.Context], apr *argp
 			ctx.SetCurrentDatabase(currBase)
 		}
 
-		if headOnCLI == branchName && sqlserver.RunningInServerMode() && !shouldAllowDefaultBranchDeletion(ctx) {
+		if strings.EqualFold(headOnCLI, branchName) && sqlserver.RunningInServerMode() && !shouldAllowDefaultBranchDeletion(ctx) {
 			return fmt.Errorf("unable to delete branch '%s', because it is the default branch for "+
 				"database '%s'; this can by changed on the command line, by stopping the sql-server, "+
 				"running `dolt checkout <another_branch> and restarting the sql-server", branchName, dbName)
 		}
 
+		isRemote := apr.Contains(cli.RemoteParam)
 		err = dSess.BranchOps().DeleteBranch(ctx, dbName, dbData, branchName, actions.DeleteOptions{
 			Force:  force,
-			Remote: apr.Contains(cli.RemoteParam),
+			Remote: isRemote,
 		}, rsc)
 		if err != nil {
 			return err
+		}
+
+		if !isRemote {
+			if err = dbData.Rsw.DeleteBranch(ctx, branchName); err != nil {
+				return err
+			}
 		}
 
 		// Drop this session's state for the branch, so that it doesn't try to commit changes to it. If the session has
@@ -363,6 +358,12 @@ func loadConfig(ctx *sql.Context) *env.DoltCliConfig {
 }
 
 func setBranchUpstream(ctx *sql.Context, dbName string, dbData env.DbData[*sql.Context], apr *argparser.ArgParseResults, rsc *doltdb.ReplicationStatusController) error {
+	if readOnly, err := isReadOnlyDatabase(ctx, dbName); err != nil {
+		return err
+	} else if readOnly {
+		return fmt.Errorf("unable to update branch upstream in a read-only database")
+	}
+
 	var branchName, fullRemote string
 	var err error
 

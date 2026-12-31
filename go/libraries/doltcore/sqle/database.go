@@ -55,7 +55,6 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/sqlfmt"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/sqlutil"
 	"github.com/dolthub/dolt/go/libraries/doltcore/table/editor"
-	"github.com/dolthub/dolt/go/libraries/utils/concurrentmap"
 	"github.com/dolthub/dolt/go/store/hash"
 	"github.com/dolthub/dolt/go/store/val"
 )
@@ -1382,10 +1381,7 @@ func getStatusTableRootsProvider(
 	sess := dsess.DSessFromSess(ctx.Session)
 	var rootsProvider env.RootsProvider[*sql.Context]
 	rootsProvider = dsess.NewSessionStateAdapter(
-		sess, db.RevisionQualifiedName(),
-		concurrentmap.New[string, env.Remote](),
-		concurrentmap.New[string, env.BranchConfig](),
-		concurrentmap.New[string, env.Remote]())
+		sess, db.RevisionQualifiedName(), db.DbData().Rsr, db.DbData().Rsw)
 	ws, err := sess.WorkingSet(ctx, db.RevisionQualifiedName())
 	if err != nil {
 		// Detached HEAD databases are read-only references and do not have a working set.
@@ -3450,5 +3446,13 @@ func (n noopRepoStateWriter) TempTableFilesDir() (string, error) {
 }
 
 func (n noopRepoStateWriter) UpdateBranch(name string, new env.BranchConfig) error {
+	return nil
+}
+
+func (n noopRepoStateWriter) RenameBranch(ctx context.Context, oldName, newName string, force bool) error {
+	return nil
+}
+
+func (n noopRepoStateWriter) DeleteBranch(ctx context.Context, branchName string) error {
 	return nil
 }

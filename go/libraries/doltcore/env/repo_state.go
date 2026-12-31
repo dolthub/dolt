@@ -17,7 +17,10 @@ package env
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"strings"
+	"sync"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/ref"
@@ -26,6 +29,8 @@ import (
 	"github.com/dolthub/dolt/go/store/hash"
 	"github.com/dolthub/dolt/go/store/types"
 )
+
+var ErrRepoStateClosed = errors.New("repo state is closed")
 
 // TODO: change name to ClientStateReader, move out of env package
 type RepoStateReader[C doltdb.Context] interface {
@@ -45,6 +50,8 @@ type RepoStateWriter interface {
 	RemoveBackup(ctx context.Context, name string) error
 	TempTableFilesDir() (string, error)
 	UpdateBranch(name string, new BranchConfig) error
+	RenameBranch(ctx context.Context, oldName, newName string, force bool) error
+	DeleteBranch(ctx context.Context, branchName string) error
 }
 
 type RepoStateReadWriter[C doltdb.Context] interface {
@@ -68,6 +75,8 @@ type BranchConfig struct {
 }
 
 type RepoState struct {
+	mu       sync.RWMutex
+	closed   bool
 	Head     ref.MarshalableRef                       `json:"head"`
 	Remotes  *concurrentmap.Map[string, Remote]       `json:"remotes"`
 	Backups  *concurrentmap.Map[string, Remote]       `json:"backups"`
@@ -78,6 +87,13 @@ type RepoState struct {
 	staged  string
 	working string
 	merge   *mergeState
+}
+
+type repoStateDisk struct {
+	Head     ref.MarshalableRef      `json:"head"`
+	Remotes  map[string]Remote       `json:"remotes"`
+	Backups  map[string]Remote       `json:"backups"`
+	Branches map[string]BranchConfig `json:"branches"`
 }
 
 // repoStateLegacy only exists to unmarshall legacy repo state files, since the JSON marshaller can't work with
@@ -207,17 +223,70 @@ func CreateRepoState(fs filesys.ReadWriteFS, br string) (*RepoState, error) {
 	return rs, nil
 }
 
-// Save writes this repo state file to disk on the filesystem given
-func (rs RepoState) Save(fs filesys.ReadWriteFS) error {
-	data, err := json.MarshalIndent(rs, "", "  ")
+func (rs *RepoState) ensureMapsLocked() {
+	if rs.Remotes == nil {
+		rs.Remotes = concurrentmap.New[string, Remote]()
+	}
+	if rs.Backups == nil {
+		rs.Backups = concurrentmap.New[string, Remote]()
+	}
+	if rs.Branches == nil {
+		rs.Branches = concurrentmap.New[string, BranchConfig]()
+	}
+}
+
+func (rs *RepoState) snapshotLocked() repoStateDisk {
+	remotes := map[string]Remote{}
+	if rs.Remotes != nil {
+		remotes = rs.Remotes.Snapshot()
+	}
+	backups := map[string]Remote{}
+	if rs.Backups != nil {
+		backups = rs.Backups.Snapshot()
+	}
+	branches := map[string]BranchConfig{}
+	if rs.Branches != nil {
+		branches = rs.Branches.Snapshot()
+	}
+	return repoStateDisk{
+		Head:     rs.Head,
+		Remotes:  remotes,
+		Backups:  backups,
+		Branches: branches,
+	}
+}
+
+func writeRepoStateDisk(fs filesys.ReadWriteFS, disk repoStateDisk) error {
+	data, err := json.MarshalIndent(disk, "", "  ")
 	if err != nil {
 		return err
 	}
-
 	return fs.WriteFile(getRepoStateFile(), data, os.ModePerm)
 }
 
+// Close marks this repo state closed so subsequent mutations fail instead of writing to disk.
+func (rs *RepoState) Close() {
+	if rs == nil {
+		return
+	}
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	rs.closed = true
+}
+
+// Save writes this repo state file to disk on the filesystem given.
+func (rs *RepoState) Save(fs filesys.ReadWriteFS) error {
+	rs.mu.RLock()
+	defer rs.mu.RUnlock()
+	if rs.closed {
+		return ErrRepoStateClosed
+	}
+	return writeRepoStateDisk(fs, rs.snapshotLocked())
+}
+
 func (rs *RepoState) CWBHeadRef() ref.DoltRef {
+	rs.mu.RLock()
+	defer rs.mu.RUnlock()
 	return rs.Head.Ref
 }
 
@@ -226,11 +295,258 @@ func (rs *RepoState) CWBHeadSpec() *doltdb.CommitSpec {
 	return spec
 }
 
+func (rs *RepoState) SetHeadAndSave(fs filesys.ReadWriteFS, head ref.MarshalableRef) error {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.closed {
+		return ErrRepoStateClosed
+	}
+	disk := rs.snapshotLocked()
+	disk.Head = head
+	if err := writeRepoStateDisk(fs, disk); err != nil {
+		return err
+	}
+	rs.Head = head
+	return nil
+}
+
+func (rs *RepoState) AddRemoteAndSave(fs filesys.ReadWriteFS, r Remote) error {
+	if strings.IndexAny(r.Name, InvalidRemoteNameCharacters) != -1 {
+		return ErrInvalidRemoteName
+	}
+
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.closed {
+		return ErrRepoStateClosed
+	}
+	rs.ensureMapsLocked()
+
+	if _, ok := rs.Remotes.Get(r.Name); ok {
+		return ErrRemoteAlreadyExists
+	}
+	// Can have multiple remotes with the same address, but no conflicting backups.
+	if rem, found := CheckRemoteAddressConflict(r.Url, nil, rs.Backups); found {
+		return ErrRemoteAddressConflict.New(rem.Name, rem.Url)
+	}
+
+	disk := rs.snapshotLocked()
+	disk.Remotes[r.Name] = r
+	if err := writeRepoStateDisk(fs, disk); err != nil {
+		return err
+	}
+	rs.Remotes.Set(r.Name, r)
+	return nil
+}
+
+func (rs *RepoState) RemoveRemoteAndSave(fs filesys.ReadWriteFS, name string) (Remote, error) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.closed {
+		return NoRemote, ErrRepoStateClosed
+	}
+	rs.ensureMapsLocked()
+
+	remote, ok := rs.Remotes.Get(name)
+	if !ok {
+		return NoRemote, ErrRemoteNotFound
+	}
+
+	disk := rs.snapshotLocked()
+	delete(disk.Remotes, name)
+	for brName, cfg := range disk.Branches {
+		if cfg.Remote == name {
+			delete(disk.Branches, brName)
+		}
+	}
+	if err := writeRepoStateDisk(fs, disk); err != nil {
+		return NoRemote, err
+	}
+
+	rs.Remotes.Delete(name)
+	UnsetRemoteUpstream(rs.Branches, name)
+	return remote, nil
+}
+
+func (rs *RepoState) AddBackupAndSave(fs filesys.ReadWriteFS, b Remote) error {
+	if b.Name == "" || strings.IndexAny(b.Name, InvalidRemoteNameCharacters) != -1 {
+		return ErrBackupInvalidName.New(b.Name)
+	}
+
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.closed {
+		return ErrRepoStateClosed
+	}
+	rs.ensureMapsLocked()
+
+	if _, ok := rs.Backups.Get(b.Name); ok {
+		return ErrBackupAlreadyExists.New(b.Name)
+	}
+	if conflict, found := CheckRemoteAddressConflict(b.Url, rs.Remotes, rs.Backups); found {
+		return ErrRemoteAddressConflict.New(conflict.Name, conflict.Url)
+	}
+
+	disk := rs.snapshotLocked()
+	disk.Backups[b.Name] = b
+	if err := writeRepoStateDisk(fs, disk); err != nil {
+		return err
+	}
+	rs.Backups.Set(b.Name, b)
+	return nil
+}
+
+func (rs *RepoState) RemoveBackupAndSave(fs filesys.ReadWriteFS, name string) error {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.closed {
+		return ErrRepoStateClosed
+	}
+	rs.ensureMapsLocked()
+
+	if _, ok := rs.Backups.Get(name); !ok {
+		return ErrBackupNotFound.New(name)
+	}
+
+	disk := rs.snapshotLocked()
+	delete(disk.Backups, name)
+	if err := writeRepoStateDisk(fs, disk); err != nil {
+		return err
+	}
+	rs.Backups.Delete(name)
+	return nil
+}
+
+func (rs *RepoState) UpdateBranchAndSave(fs filesys.ReadWriteFS, name string, cfg BranchConfig) error {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.closed {
+		return ErrRepoStateClosed
+	}
+	rs.ensureMapsLocked()
+
+	disk := rs.snapshotLocked()
+	disk.Branches[name] = cfg
+	if err := writeRepoStateDisk(fs, disk); err != nil {
+		return err
+	}
+	rs.Branches.Set(name, cfg)
+	return nil
+}
+
+func findBranchConfigKey(branches map[string]BranchConfig, name string) (string, BranchConfig, bool) {
+	if cfg, ok := branches[name]; ok {
+		return name, cfg, true
+	}
+	for k, cfg := range branches {
+		if strings.EqualFold(k, name) {
+			return k, cfg, true
+		}
+	}
+	return "", BranchConfig{}, false
+}
+
+// RenameBranchAndSave updates Head (if it points to |oldName|, case-insensitively) and moves any upstream
+// branch config from |oldName| to |newName|. When |force| is true and |oldName| has no upstream, any stale
+// upstream config on an overwritten |newName| is cleared.
+func (rs *RepoState) RenameBranchAndSave(fs filesys.ReadWriteFS, oldName, newName string, force bool) error {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.closed {
+		return ErrRepoStateClosed
+	}
+	rs.ensureMapsLocked()
+
+	disk := rs.snapshotLocked()
+	changed := false
+
+	headUpdated := false
+	var newHead ref.MarshalableRef
+	if rs.Head.Ref != nil && strings.EqualFold(rs.Head.Ref.GetPath(), oldName) {
+		newHead = ref.MarshalableRef{Ref: ref.NewBranchRef(newName)}
+		disk.Head = newHead
+		headUpdated = true
+		changed = true
+	}
+
+	oldKey, oldCfg, hasOld := findBranchConfigKey(disk.Branches, oldName)
+	var keysToDelete []string
+	setNewCfg := false
+
+	if hasOld {
+		if oldKey != newName {
+			delete(disk.Branches, oldKey)
+			keysToDelete = append(keysToDelete, oldKey)
+		}
+		if existingNewKey, _, hasExistingNew := findBranchConfigKey(disk.Branches, newName); hasExistingNew && existingNewKey != newName {
+			delete(disk.Branches, existingNewKey)
+			keysToDelete = append(keysToDelete, existingNewKey)
+		}
+		disk.Branches[newName] = oldCfg
+		setNewCfg = true
+		changed = true
+	} else if force {
+		if existingNewKey, _, hasExistingNew := findBranchConfigKey(disk.Branches, newName); hasExistingNew {
+			delete(disk.Branches, existingNewKey)
+			keysToDelete = append(keysToDelete, existingNewKey)
+			changed = true
+		}
+	}
+
+	if !changed {
+		return nil
+	}
+
+	if err := writeRepoStateDisk(fs, disk); err != nil {
+		return err
+	}
+
+	if headUpdated {
+		rs.Head = newHead
+	}
+	for _, k := range keysToDelete {
+		rs.Branches.Delete(k)
+	}
+	if setNewCfg {
+		rs.Branches.Set(newName, oldCfg)
+	}
+	return nil
+}
+
+// DeleteBranchAndSave removes any upstream branch config for |branchName| (matched case-insensitively).
+func (rs *RepoState) DeleteBranchAndSave(fs filesys.ReadWriteFS, branchName string) error {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.closed {
+		return ErrRepoStateClosed
+	}
+	rs.ensureMapsLocked()
+
+	disk := rs.snapshotLocked()
+	matchKey, _, ok := findBranchConfigKey(disk.Branches, branchName)
+	if !ok {
+		return nil
+	}
+
+	delete(disk.Branches, matchKey)
+	if err := writeRepoStateDisk(fs, disk); err != nil {
+		return err
+	}
+	rs.Branches.Delete(matchKey)
+	return nil
+}
+
 func (rs *RepoState) AddRemote(r Remote) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	rs.ensureMapsLocked()
 	rs.Remotes.Set(r.Name, r)
 }
 
 func (rs *RepoState) RemoveRemote(r Remote) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	rs.ensureMapsLocked()
 	rs.Remotes.Delete(r.Name)
 	UnsetRemoteUpstream(rs.Branches, r.Name)
 }
@@ -251,9 +567,15 @@ func UnsetRemoteUpstream(branches *concurrentmap.Map[string, BranchConfig], remo
 }
 
 func (rs *RepoState) AddBackup(r Remote) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	rs.ensureMapsLocked()
 	rs.Backups.Set(r.Name, r)
 }
 
 func (rs *RepoState) RemoveBackup(r Remote) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	rs.ensureMapsLocked()
 	rs.Backups.Delete(r.Name)
 }

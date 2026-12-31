@@ -1952,7 +1952,7 @@ func (d *DoltSession) addDB(ctx *sql.Context, db SqlDatabase) (*branchState, err
 	//  the writer with one that errors out
 	// TODO: this no longer gets called at session creation time, so the error handling below never occurs when a
 	//  database is deleted out from under a running server
-	adapter := NewSessionStateAdapter(d, db.Name(), dbState.Remotes, dbState.Branches, dbState.Backups)
+	adapter := NewSessionStateAdapter(d, db.Name(), dbState.DbData.Rsr, dbState.DbData.Rsw)
 	if existing, ok := d.currentBranches().get(name); ok {
 		if err := existing.checkNoOpenWriters(); err != nil {
 			return nil, err
