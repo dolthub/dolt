@@ -427,9 +427,6 @@ allow_traverse_only() {
     fi
 }
 
-# Windows reports "Access is denied." where other platforms say "permission denied".
-permission_denied='permission denied|Access is denied'
-
 @test "no-repo: the global dolt directory is not accessible due to permissions" {
     noPermissionsDir=$(mktemp -d -t noPermissions-XXXX)
     deny_all_access "$noPermissionsDir"

@@ -638,3 +638,63 @@ EOF
     [ "$status" -ne 0 ]
     [[ "$output" =~ "only supported with" ]] || false
 }
+
+@test "backup: restore, clone and fetch only need read access to a file remote" {
+    if [ "$(id -u)" -eq 0 ]; then
+        skip "root ignores directory permissions"
+    fi
+
+    cd repo1
+    dolt backup sync-url file://../bac1
+    cd ..
+    dolt clone file://./bac1 fetcher
+    cd repo1
+    dolt commit --allow-empty -m "second commit"
+    dolt backup sync-url file://../bac1
+    dolt commit --allow-empty -m "never backed up"
+    cd ..
+    deny_write_access bac1
+
+    dolt backup restore file://./bac1 restored
+    cd restored
+    run dolt log --oneline
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "second commit" ]] || false
+    cd ..
+
+    dolt clone file://./bac1 cloned
+
+    cd fetcher
+    dolt fetch
+    run dolt log --oneline origin/main
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ "second commit" ]] || false
+    cd ../repo1
+
+    run dolt backup sync-url file://../bac1
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ $permission_denied ]] || false
+
+    allow_write_access ../bac1
+    dolt backup sync-url file://../bac1
+}
+
+@test "backup: sync-url leaves nothing behind when only the LOCK files are unwritable" {
+    if [ "$(id -u)" -eq 0 ]; then
+        skip "root ignores file permissions"
+    fi
+
+    cd repo1
+    dolt backup sync-url file://../bac1
+    dolt commit --allow-empty -m "second commit"
+    chmod a-w ../bac1/LOCK ../bac1/oldgen/LOCK
+    files_before=$(ls -R ../bac1)
+
+    run dolt backup sync-url file://../bac1
+    [ "$status" -ne 0 ]
+    [[ "$output" =~ $permission_denied ]] || false
+    [ "$(ls -R ../bac1)" = "$files_before" ]
+
+    chmod u+w ../bac1/LOCK ../bac1/oldgen/LOCK
+    dolt backup sync-url file://../bac1
+}

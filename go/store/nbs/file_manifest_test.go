@@ -35,6 +35,7 @@ import (
 
 	dherrors "github.com/dolthub/dolt/go/libraries/utils/errors"
 	"github.com/dolthub/dolt/go/libraries/utils/file"
+	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/constants"
 	"github.com/dolthub/dolt/go/store/hash"
 )
@@ -374,4 +375,108 @@ func TestFileManifestUpdateGCGenRejectsMissingTableFile(t *testing.T) {
 	after, err := fm.UpdateGCGen(ctx, dherrors.FatalBehaviorError, upstream.lock, gcContents, stats, nil)
 	require.NoError(t, err)
 	require.Equal(t, gcContents.lock, after.lock)
+}
+
+func TestFileManifestUnwritableDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod does not make a directory unwritable on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+
+	for _, test := range []struct {
+		name       string
+		removeLock bool
+	}{
+		{name: "lock file is read-only"},
+		{name: "lock file is missing", removeLock: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			stats := &Stats{}
+			dir := t.TempDir()
+			lockPath := filepath.Join(dir, lockFileName)
+
+			writable, err := getFileManifest(ctx, dir)
+			require.NoError(t, err)
+			first := manifestContents{nbfVers: constants.FormatDoltString, lock: computeAddr([]byte("first"))}
+			_, err = writable.Update(ctx, dherrors.FatalBehaviorError, hash.Hash{}, first, stats, nil)
+			require.NoError(t, err)
+			require.NoError(t, writable.Close())
+
+			if test.removeLock {
+				require.NoError(t, os.Remove(lockPath))
+			} else {
+				require.NoError(t, os.Chmod(lockPath, 0444))
+			}
+			require.NoError(t, os.Chmod(dir, 0555))
+			t.Cleanup(func() { _ = os.Chmod(dir, 0755) })
+
+			fm, err := getFileManifest(ctx, dir)
+			require.NoError(t, err)
+
+			exists, contents, err := fm.ParseIfExists(ctx, stats, nil)
+			require.NoError(t, err)
+			require.True(t, exists)
+			require.Equal(t, first.lock, contents.lock)
+
+			second := manifestContents{nbfVers: constants.FormatDoltString, lock: computeAddr([]byte("second"))}
+			_, err = fm.Update(ctx, dherrors.FatalBehaviorError, first.lock, second, stats, nil)
+			require.ErrorIs(t, err, os.ErrPermission)
+			_, err = fm.(manifestLocker).LockManifest(ctx)
+			require.ErrorIs(t, err, os.ErrPermission)
+
+			require.NoError(t, os.Chmod(dir, 0755))
+			if !test.removeLock {
+				require.NoError(t, os.Chmod(lockPath, 0644))
+			}
+
+			// Each update must release the lock for the next one.
+			contents, err = fm.Update(ctx, dherrors.FatalBehaviorError, first.lock, second, stats, nil)
+			require.NoError(t, err)
+			require.Equal(t, second.lock, contents.lock)
+			third := manifestContents{nbfVers: constants.FormatDoltString, lock: computeAddr([]byte("third"))}
+			contents, err = fm.Update(ctx, dherrors.FatalBehaviorError, second.lock, third, stats, nil)
+			require.NoError(t, err)
+			require.Equal(t, third.lock, contents.lock)
+			require.NoError(t, fm.Close())
+		})
+	}
+}
+
+func TestLocalStoreUnwritableLockFile(t *testing.T) {
+	if runtime.GOOS != "windows" && os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+
+	ctx := context.Background()
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, lockFileName)
+	require.NoError(t, os.WriteFile(lockPath, nil, 0644))
+	require.NoError(t, os.Chmod(lockPath, 0444))
+	t.Cleanup(func() { _ = os.Chmod(lockPath, 0644) })
+
+	store, err := NewLocalStore(ctx, constants.FormatDoltString, dir, testMemTableSize, NewUnlimitedMemQuotaProvider(), false)
+	require.NoError(t, err)
+	defer store.Close()
+
+	chunk := chunks.NewChunk([]byte("only lands if the manifest can be updated"))
+	require.NoError(t, store.Put(ctx, chunk, noopGetAddrs))
+	_, err = store.Commit(ctx, chunk.Hash(), hash.Hash{})
+	require.ErrorIs(t, err, os.ErrPermission)
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "a write that cannot succeed must not leave files behind")
+
+	require.NoError(t, os.Chmod(lockPath, 0644))
+	committed, err := store.Commit(ctx, chunk.Hash(), hash.Hash{})
+	require.NoError(t, err)
+	require.True(t, committed)
+}
+
+func TestIsWriteDeniedOnWriteProtectedVolume(t *testing.T) {
+	err := &os.PathError{Op: "open", Path: lockFileName, Err: windowsErrorWriteProtect}
+	require.Equal(t, runtime.GOOS == "windows", isWriteDenied(err))
 }

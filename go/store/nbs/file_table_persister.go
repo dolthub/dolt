@@ -85,8 +85,20 @@ type fsTablePersister struct {
 	// PruneTableFiles takes the write lock.
 	pruneMu sync.RWMutex
 
+	// checkWritable, if set, is called before landing a file. Its error fails
+	// the write, so that no file is left behind which the manifest can never
+	// reference.
+	checkWritable func() error
+
 	// test hook: called in ConjoinAll after Rename but before Open.
 	_testFtpConjoinAfterRenameHook func()
+}
+
+func (ftp *fsTablePersister) ensureWritable() error {
+	if ftp.checkWritable == nil {
+		return nil
+	}
+	return ftp.checkWritable()
 }
 
 func (ftp *fsTablePersister) addProtected(h hash.Hash) {
@@ -244,6 +256,10 @@ func (ftp *fsTablePersister) TryMoveCmpChunkTableWriter(ctx context.Context, fil
 		return nil, fmt.Errorf("invalid filename for TryMoveCmpChunkTableWriter: %s", filename)
 	}
 
+	if err := ftp.ensureWritable(); err != nil {
+		return nil, err
+	}
+
 	ftp.pruneMu.RLock()
 	defer ftp.pruneMu.RUnlock()
 	if err := w.FlushToFile(filepath.Join(ftp.dir, filename)); err != nil {
@@ -271,6 +287,9 @@ func (ftp *fsTablePersister) writeAndProtect(finalName string, writeFn func(temp
 	addr, ok := fileNameToAddr(finalName)
 	if !ok {
 		return nil, fmt.Errorf("invalid filename: %s", finalName)
+	}
+	if err := ftp.ensureWritable(); err != nil {
+		return nil, err
 	}
 
 	ftp.pruneMu.RLock()

@@ -29,7 +29,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	filelocks "github.com/dolthub/file-locks"
@@ -104,15 +106,20 @@ func MaybeMigrateFileManifest(ctx context.Context, dir string) (bool, error) {
 func getFileManifest(ctx context.Context, dir string) (m manifest, err error) {
 	lock, err := filelocks.New(filepath.Join(dir, lockFileName))
 	if err != nil {
-		return nil, err
+		if !isWriteDenied(err) {
+			return nil, err
+		}
+		// Reading does not need the lock, so a dir we cannot write to can still be read.
+		lock = nil
 	}
+	fm := fileManifest{dir: dir, lock: lock}
 	// If we don't return the manifest, which owns the lock, release it here.
 	defer func() {
 		if err != nil {
-			_ = lock.Close()
+			_ = fm.Close()
 		}
 	}()
-	m = fileManifest{dir: dir, lock: lock}
+	m = fm
 
 	f, err := openIfExists(filepath.Join(dir, manifestFileName))
 	if err != nil {
@@ -138,13 +145,68 @@ func getFileManifest(ctx context.Context, dir string) (m manifest, err error) {
 
 type fileManifest struct {
 	// lock is the dir/LOCK flock. It is a writer-exclusion lock.
-	// Update, UpdateGCGen and LockManifest take it.
+	// Update, UpdateGCGen and LockManifest take it, through acquireLock.
+	//
+	// It is nil if dir/LOCK could not be opened for writing when the manifest
+	// was opened.
 	lock *filelocks.Lock
 	dir  string
 }
 
 func (fm fileManifest) Close() error {
+	if fm.lock == nil {
+		return nil
+	}
 	return fm.lock.Close()
+}
+
+// acquireLock takes the dir/LOCK flock and returns the function which releases it.
+//
+// If the lock file could not be opened earlier, this tries again. Stores can be
+// cached for the life of the process, and dir may have since become writable.
+func (fm fileManifest) acquireLock() (release func() error, err error) {
+	if fm.lock != nil {
+		if err := tryFileLock(fm.lock); err != nil {
+			return nil, err
+		}
+		return fm.lock.Unlock, nil
+	}
+
+	lock, err := filelocks.New(filepath.Join(fm.dir, lockFileName))
+	if err != nil {
+		return nil, err
+	}
+	if err := tryFileLock(lock); err != nil {
+		_ = lock.Close()
+		return nil, err
+	}
+	return lock.Close, nil
+}
+
+// checkLockFile returns an error if dir/LOCK cannot be opened for writing, in
+// which case no manifest update can succeed.
+func (fm fileManifest) checkLockFile() error {
+	if fm.lock != nil {
+		return nil
+	}
+	lock, err := filelocks.New(filepath.Join(fm.dir, lockFileName))
+	if err != nil {
+		return err
+	}
+	return lock.Close()
+}
+
+// windowsErrorWriteProtect is ERROR_WRITE_PROTECT, which Windows returns for a
+// read-only volume. The same number is an unrelated error on other platforms.
+const windowsErrorWriteProtect = syscall.Errno(19)
+
+// isWriteDenied returns true if |err| is from opening a file for writing
+// without write permission, or on a read-only file system.
+func isWriteDenied(err error) bool {
+	if runtime.GOOS == "windows" && errors.Is(err, windowsErrorWriteProtect) {
+		return true
+	}
+	return errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EROFS)
 }
 
 // Returns nil if path does not exist
@@ -189,11 +251,12 @@ func (fm fileManifest) Update(ctx context.Context, behavior dherrors.FatalBehavi
 	defer func() { stats.WriteManifestLatency.SampleTimeSince(t1) }()
 
 	// hold the file lock while we update
-	if err = tryFileLock(fm.lock); err != nil {
+	release, err := fm.acquireLock()
+	if err != nil {
 		return manifestContents{}, err
 	}
 	defer func() {
-		if cerr := fm.lock.Unlock(); err == nil {
+		if cerr := release(); err == nil {
 			err = cerr // keep first error
 		}
 	}()
@@ -213,11 +276,12 @@ func (fm fileManifest) UpdateGCGen(ctx context.Context, behavior dherrors.FatalB
 	defer func() { stats.WriteManifestLatency.SampleTimeSince(t1) }()
 
 	// hold the file lock while we update
-	if err = tryFileLock(fm.lock); err != nil {
+	release, err := fm.acquireLock()
+	if err != nil {
 		return manifestContents{}, err
 	}
 	defer func() {
-		if cerr := fm.lock.Unlock(); err == nil {
+		if cerr := release(); err == nil {
 			err = cerr // keep first error
 		}
 	}()
@@ -238,18 +302,19 @@ var _ manifestLocker = fileManifest{}
 // takes, so a manifest update by any process that respects the lock cannot be
 // published until the caller releases.
 func (fm fileManifest) LockManifest(ctx context.Context) (lockedManifest, error) {
-	if err := tryFileLock(fm.lock); err != nil {
+	release, err := fm.acquireLock()
+	if err != nil {
 		return lockedManifest{}, err
 	}
 
 	exists, contents, err := parseIfExists(ctx, fm.dir, nil)
 	if err != nil {
-		if uerr := fm.lock.Unlock(); uerr != nil {
+		if uerr := release(); uerr != nil {
 			err = errors.Join(err, uerr)
 		}
 		return lockedManifest{}, err
 	}
-	return lockedManifest{exists: exists, contents: contents, unlock: fm.lock.Unlock}, nil
+	return lockedManifest{exists: exists, contents: contents, unlock: release}, nil
 }
 
 // ErrManifestSpecMissingTableFile is returned by a manifest update that would
