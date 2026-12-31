@@ -26,6 +26,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -569,6 +570,53 @@ func (u updatePreemptManifest) Update(ctx context.Context, behavior dherrors.Fat
 		u.preUpdate()
 	}
 	return u.manifest.Update(ctx, behavior, lastLock, newContents, stats, writeHook)
+}
+
+func TestSmallestTablesConjoiner(t *testing.T) {
+	t.Parallel()
+
+	repeat := func(count uint32, n int) []uint32 {
+		return slices.Repeat([]uint32{count}, n)
+	}
+
+	for _, c := range []struct {
+		name      string
+		maxTables int
+		counts    []uint32
+		expected  []uint32
+	}{
+		// The shape left by many small pushes to a Git remote: each adds a table of data and a
+		// table for the ref update. inlineConjoiner chooses nearly all of these.
+		{"small pushes", 256, append(repeat(65, 129), repeat(1, 128)...), append(repeat(1, 128), 65, 65)},
+		{"uniform", 4, repeat(5, 5), repeat(5, 4)},
+		{"unsorted", 4, []uint32{64, 1, 32, 2, 16}, []uint32{1, 2, 16, 32}},
+		{"large table is left alone", 6, []uint32{1 << 20, 1, 1, 1, 1, 1, 1}, repeat(1, 5)},
+		{"far over the limit", 4, repeat(1, 100), repeat(1, 99)},
+		{"at least two", 256, []uint32{3, 2, 1}, []uint32{1, 2}},
+		{"smallest limit", 2, []uint32{1, 2, 3}, []uint32{1, 2, 3}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			specs := make([]tableSpec, len(c.counts))
+			for i, count := range c.counts {
+				specs[i] = tableSpec{computeAddr(binary.BigEndian.AppendUint32(nil, uint32(i))), count}
+			}
+			before := slices.Clone(specs)
+
+			conjoinees, err := smallestTablesConjoiner{inlineConjoiner{c.maxTables}}.chooseConjoinees(specs)
+			require.NoError(t, err)
+			require.Equal(t, before, specs)
+
+			var actual []uint32
+			for _, spec := range conjoinees {
+				actual = append(actual, spec.chunkCount)
+			}
+			require.Equal(t, c.expected, actual)
+			require.Len(t, toSpecSet(conjoinees), len(conjoinees))
+		})
+	}
+
+	_, err := smallestTablesConjoiner{inlineConjoiner{1}}.chooseConjoinees(make([]tableSpec, 3))
+	require.Error(t, err)
 }
 
 type failingConjoinPersister struct {
