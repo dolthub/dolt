@@ -3,27 +3,28 @@ name: Test Integration with DoltgreSQL
 on:
   pull_request:
     types: [ opened, synchronize, reopened ]
-  issue_comment:
-    types: [ created, edited, deleted ]
+
+concurrency:
+  group: doltgres-dependency-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  test-integration:
-    if: ${{ github.event_name == 'issue_comment' && github.event.issue.pull_request != '' || github.event_name == 'pull_request' }}
+  setup:
     runs-on: ubuntu-latest
-
+    outputs:
+      skip: ${{ steps.merge_main.outputs.skip }}
+      doltgresql_pr_linked: ${{ steps.check_pr.outputs.doltgresql_pr_linked == 'true' }}
     steps:
       - name: Check deferred CI
         uses: $/.github/actions/check-deferred-ci
         with:
           timezone: ${{ vars.CI_TIMEZONE || 'America/Los_Angeles' }}
-      - name: Set timezone for Unix
-        uses: szenius/set-timezone@v2.0
-        with:
-          timezoneLinux: "America/Los_Angeles"
+
       - name: Checkout Dolt
         uses: actions/checkout@v6
         with:
           ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
 
       - name: Setup Git User
         uses: fregante/setup-git-user@v2
@@ -31,7 +32,6 @@ jobs:
       - name: Merge main into PR
         id: merge_main
         run: |
-          git fetch --all --unshallow
           git merge origin/main --no-commit --no-ff
           if [ $? -ne 0 ]; then
             echo "Skipping the remainder of the workflow due to a merge conflict."
@@ -42,55 +42,107 @@ jobs:
           fi
 
       - name: Check for a DoltgreSQL PR link
-        id: check_doltgresql_pr
+        id: check_pr
         if: steps.merge_main.outputs.skip == 'false'
         run: |
           PR_DESCRIPTION=$(curl -s -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
-            https://api.github.com/repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number != '' && github.event.pull_request.number || github.event.issue.number }})
+            https://api.github.com/repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }})
           COMMENTS=$(curl -s -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
-            https://api.github.com/repos/${{ github.repository }}/issues/${{ github.event.pull_request.number != '' && github.event.pull_request.number || github.event.issue.number }}/comments)
-          echo "$PR_DESCRIPTION$COMMENTS"
-          if echo "$PR_DESCRIPTION$COMMENTS" | grep -q "github.com/dolthub/doltgresql/pull/"; then
-            echo "comment_exists=true" >> $GITHUB_OUTPUT
-            echo "DoltgreSQL PR link exists"
+            https://api.github.com/repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments)
+          BODY="$PR_DESCRIPTION$COMMENTS"
+          if echo "$BODY" | grep -Eq "github.com/dolthub/doltgresql/pull/|dolthub/doltgresql#[0-9]"; then
+            echo "doltgresql_pr_linked=true" >> $GITHUB_OUTPUT
           else
-            echo "comment_exists=false" >> $GITHUB_OUTPUT
-            echo "DoltgreSQL PR link does not exist"
+            echo "doltgresql_pr_linked=false" >> $GITHUB_OUTPUT
           fi
+
+  test-integration:
+    needs: setup
+    if: needs.setup.outputs.skip == 'false'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set timezone for Unix
+        uses: szenius/set-timezone@v2.0
+        with:
+          timezoneLinux: "America/Los_Angeles"
+
+      - name: Checkout Dolt
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: Setup Git User
+        uses: fregante/setup-git-user@v2
+
+      - name: Merge main into PR
+        run: git merge origin/main --no-commit --no-ff
 
       - name: Install Go
         uses: actions/setup-go@v5
-        if: steps.merge_main.outputs.skip == 'false'
         with:
           go-version-file: go/go.mod
 
-      - name: Clone DoltgreSQL repository
-        if: steps.merge_main.outputs.skip == 'false' && steps.check_doltgresql_pr.outputs.comment_exists == 'false'
-        run: git clone https://github.com/dolthub/doltgresql.git
+      - name: Checkout DoltgreSQL repository
+        uses: actions/checkout@v6
+        with:
+          repository: dolthub/doltgresql
+          path: doltgresql
 
       - name: Build DoltgreSQL's parser
-        if: steps.merge_main.outputs.skip == 'false' && steps.check_doltgresql_pr.outputs.comment_exists == 'false'
         run: |
           cd doltgresql
           ./postgres/parser/build.sh
 
-      - name: Test DoltgreSQL against main
-        id: test_doltgresql_main
-        if: steps.merge_main.outputs.skip == 'false' && steps.check_doltgresql_pr.outputs.comment_exists == 'false'
+      - name: Test DoltgreSQL against PR
+        id: test_pr
         continue-on-error: true
         run: |
           cd doltgresql
-          go get github.com/dolthub/dolt/go@main
-          go mod tidy
-          cd testing/go
-          go test ./... --count=1 -skip Replication
-
-      - name: Test DoltgreSQL against PR
-        if: steps.merge_main.outputs.skip == 'false' && steps.check_doltgresql_pr.outputs.comment_exists == 'false' && steps.test_doltgresql_main.outcome == 'success'
-        run: |
-          cd doltgresql
-          git reset --hard
           go mod edit -replace github.com/dolthub/dolt/go=../go
           go mod tidy
           cd testing/go
           go test ./... --count=1 -skip Replication
+
+      - name: Test DoltgreSQL against main
+        if: steps.test_pr.outcome == 'failure'
+        run: |
+          cd doltgresql
+          git reset --hard
+          go get github.com/dolthub/dolt/go@main
+          go mod tidy
+          cd testing/go
+          if go test ./... --count=1 -skip Replication; then
+            echo "Tests passed against main but failed against PR"
+            exit 1
+          fi
+          echo "::error title=DoltgreSQL tests fail against main::DoltgreSQL tests failed against both this PR and Dolt main. Check that the PR's failures are the same as main's and aren't caused by this PR."
+          echo "### :x: DoltgreSQL tests failed against both this PR and Dolt main. Check that the PR's failures are the same as main's and aren't caused by this PR." >> $GITHUB_STEP_SUMMARY
+          exit 1
+
+  # Required check for merging. test-integration fails whenever the DoltgreSQL tests fail, so the failure is
+  # visible, but this passes anyway if the PR links a DoltgreSQL PR that is expected to fix it.
+  doltgresql-gate:
+    needs: [ setup, test-integration ]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check DoltgreSQL integration test result
+        env:
+          SETUP_RESULT: ${{ needs.setup.result }}
+          TEST_RESULT: ${{ needs.test-integration.result }}
+          PR_LINKED: ${{ needs.setup.outputs.doltgresql_pr_linked }}
+        run: |
+          if [ "$SETUP_RESULT" != "success" ]; then
+            echo "::error title=Setup failed::The setup job did not succeed: $SETUP_RESULT"
+            exit 1
+          fi
+          if [ "$TEST_RESULT" = "success" ] || [ "$TEST_RESULT" = "skipped" ]; then
+            exit 0
+          fi
+          if [ "$PR_LINKED" = "true" ]; then
+            echo "::warning title=DoltgreSQL tests failed::test-integration failed ($TEST_RESULT), but this PR links a DoltgreSQL PR, so it doesn't block merging."
+            exit 0
+          fi
+          echo "::error title=DoltgreSQL tests failed::test-integration failed ($TEST_RESULT). Link the DoltgreSQL PR that fixes it (dolthub/doltgresql#N) to unblock merging."
+          exit 1
