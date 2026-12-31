@@ -68,8 +68,10 @@ const (
 	// StorageVersion is the version of the on-disk Noms Chunks Store data format.
 	StorageVersion = "5"
 
-	defaultMemTableSize uint64 = (1 << 20) * 128 // 128MB
-	defaultMaxTables           = 256
+	defaultMemTableSize        uint64 = (1 << 20) * 128 // 128MB
+	defaultMaxTables                  = 256
+	conjoinRetryInitialBackoff        = 5 * time.Second
+	conjoinRetryMaxBackoff            = 5 * time.Minute
 
 	// defaultGitBlobstoreMaxPartSize is the default maximum size (in bytes) for a single part blob written to a
 	// git-backed blobstore. Large values may be rejected by some Git remotes.
@@ -103,9 +105,12 @@ type NomsBlockStore struct {
 	manifest  manifest
 	persister tablePersister
 
-	conjoiner     conjoinStrategy
-	conjoinOp     *conjoinOperation
-	conjoinOpCond *sync.Cond
+	conjoiner          conjoinStrategy
+	conjoinOp          *conjoinOperation
+	conjoinOpCond      *sync.Cond
+	conjoinFailures    int
+	nextConjoinAttempt time.Time
+	conjoinNow         func() time.Time // optional clock hook for tests; nil uses time.Now
 
 	// Incremented by DisableConjoin, decremented by
 	// RestoreDefaultConjoinBeahvior. The conjoiner
@@ -395,8 +400,36 @@ func (nbs *NomsBlockStore) retireTables(old *tableSet, then func(error)) {
 	})
 }
 
+func (nbs *NomsBlockStore) now() time.Time {
+	if nbs.conjoinNow != nil {
+		return nbs.conjoinNow()
+	}
+	return time.Now()
+}
+
+func (nbs *NomsBlockStore) recordConjoinFailure() time.Duration {
+	delay := conjoinRetryInitialBackoff
+	for i := 0; i < nbs.conjoinFailures && delay < conjoinRetryMaxBackoff; i++ {
+		delay *= 2
+	}
+	if delay > conjoinRetryMaxBackoff {
+		delay = conjoinRetryMaxBackoff
+	}
+	nbs.conjoinFailures++
+	nbs.nextConjoinAttempt = nbs.now().Add(delay)
+	return delay
+}
+
+func (nbs *NomsBlockStore) resetConjoinBackoff() {
+	nbs.conjoinFailures = 0
+	nbs.nextConjoinAttempt = time.Time{}
+}
+
 func (nbs *NomsBlockStore) startConjoinIfRequired(ctx context.Context) error {
 	if nbs.conjoinOp != nil {
+		return nil
+	}
+	if !nbs.nextConjoinAttempt.IsZero() && nbs.now().Before(nbs.nextConjoinAttempt) {
 		return nil
 	}
 	if nbs.conjoiner.conjoinRequired(nbs.tables) {
@@ -436,7 +469,11 @@ func (nbs *NomsBlockStore) finalizeConjoin(ctx context.Context, err error) {
 	}()
 
 	if err != nil {
-		nbs.logger.WithError(err).WithField("deferred", true).Warn("background conjoin (compaction) deferred")
+		delay := nbs.recordConjoinFailure()
+		nbs.logger.WithError(err).WithFields(logrus.Fields{
+			"deferred": true,
+			"backoff":  delay,
+		}).Warn("background conjoin (compaction) deferred")
 		return
 	}
 
@@ -447,19 +484,22 @@ func (nbs *NomsBlockStore) finalizeConjoin(ctx context.Context, err error) {
 
 	newUpstream, cleanup, err := nbs.conjoinOp.updateManifest(ctx, nbs.fatalBehavior, nbs.upstream, nbs.manifest, nbs.stats)
 	if err != nil {
-		nbs.logger.WithError(err).Warn("during conjoin, updating database manifest with new table files failed")
+		delay := nbs.recordConjoinFailure()
+		nbs.logger.WithError(err).WithField("backoff", delay).Warn("during conjoin, updating database manifest with new table files failed")
 		return
 	}
 
 	newTables, err := nbs.tables.rebase(ctx, newUpstream.specs, srcs, nbs.stats)
 	if err != nil {
-		nbs.logger.WithError(err).Warn("during conjoin, updating database with new table files failed")
+		delay := nbs.recordConjoinFailure()
+		nbs.logger.WithError(err).WithField("backoff", delay).Warn("during conjoin, updating database with new table files failed")
 		return
 	}
 
 	nbs.upstream = newUpstream
 	oldTables := nbs.tables
 	nbs.tables = newTables
+	nbs.resetConjoinBackoff()
 	nbs.logger.WithField("new_upstream_len", len(nbs.tables.upstream)).Info("conjoin completed successfully")
 	// The conjoined files can be deleted once nothing reads them.
 	nbs.retireTables(oldTables, func(err error) {
