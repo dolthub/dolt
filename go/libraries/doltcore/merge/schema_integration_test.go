@@ -722,3 +722,153 @@ func testMergeForeignKeys(t *testing.T, test mergeForeignKeyTest) {
 	})
 	assert.NoError(t, err)
 }
+
+// TestMergeDeletedConstraints exercises both merge directions: a constraint added or
+// modified on one branch must not disappear when the other branch drops an older
+// constraint covering the same columns.
+func TestMergeDeletedConstraints(t *testing.T) {
+	const indexSetup = "create table t(id int primary key, email int, key k(email));"
+	const fkSetup = "create table p(id int primary key); insert into p values (5); " +
+		"create table t(id int primary key, email int, key k(email), constraint f foreign key (email) references p(id));"
+	for _, test := range []struct {
+		name       string
+		setup      string
+		ours       string
+		theirs     string
+		index      string
+		unique     bool
+		foreignKey string
+		violations uint64
+		conflict   string
+		rejected   string
+	}{
+		{
+			name: "new unique index", setup: indexSetup,
+			ours:   "drop index k on t; insert into t values (1,5);",
+			theirs: "create unique index u on t(email);", index: "u", unique: true,
+			rejected: "insert into t values (2,5);",
+		},
+		{
+			name: "new plain index", setup: indexSetup,
+			ours: "drop index k on t;", theirs: "create index u on t(email);", index: "u",
+		},
+		{
+			name: "replacement unique index", setup: indexSetup,
+			ours: "drop index k on t;", theirs: "drop index k on t; create unique index u on t(email);",
+			index: "u", unique: true,
+		},
+		{
+			name: "existing duplicates violate new unique index", setup: indexSetup,
+			ours:   "drop index k on t; insert into t values (1,5),(2,5);",
+			theirs: "create unique index u on t(email);", index: "u", unique: true, violations: 2,
+		},
+		{
+			name: "modified index versus deletion", setup: indexSetup,
+			ours: "drop index k on t;", theirs: "drop index k on t; create unique index k on t(email);",
+			conflict: "index 'k' was deleted",
+		},
+		{
+			name: "unchanged index is deleted", setup: indexSetup,
+			ours: "drop index k on t;", theirs: "insert into t values (1,5);",
+		},
+		{
+			name: "index on deleted column is pruned", setup: indexSetup,
+			ours: "alter table t drop column email;", theirs: "create unique index u on t(email);",
+		},
+		{
+			name: "replacement foreign key", setup: fkSetup,
+			ours:   "alter table t drop foreign key f; insert into t values (1,5);",
+			theirs: "alter table t drop foreign key f; alter table t add constraint f2 foreign key (email) references p(id) on delete cascade;",
+			index:  "k", foreignKey: "f2", rejected: "insert into t values (2,99);",
+		},
+		{
+			name: "new foreign key alongside ancestor", setup: fkSetup,
+			ours:   "alter table t drop foreign key f;",
+			theirs: "alter table t add constraint f2 foreign key (email) references p(id) on delete cascade;",
+			index:  "k", foreignKey: "f2",
+		},
+		{
+			name: "existing orphan violates new foreign key", setup: fkSetup,
+			ours:   "alter table t drop foreign key f; insert into t values (1,99);",
+			theirs: "alter table t drop foreign key f; alter table t add constraint f2 foreign key (email) references p(id) on delete cascade;",
+			index:  "k", foreignKey: "f2", violations: 1,
+		},
+		{
+			name: "modified foreign key versus deletion", setup: fkSetup,
+			ours:     "alter table t drop foreign key f;",
+			theirs:   "alter table t drop foreign key f; alter table t add constraint f foreign key (email) references p(id) on delete cascade;",
+			conflict: "foreign key conflicts",
+		},
+		{
+			name: "unchanged foreign key is deleted", setup: fkSetup,
+			ours: "alter table t drop foreign key f;", theirs: "insert into t values (1,5);", index: "k",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			for _, reverse := range []bool{false, true} {
+				name := "forward"
+				if reverse {
+					name = "reverse"
+				}
+				t.Run(name, func(t *testing.T) {
+					ctx := sql.NewEmptyContext()
+					dEnv := dtestutils.CreateTestEnv()
+					defer dEnv.Close()
+					execSQL := func(query string) int {
+						return (testCommand{commands.SqlCmd{}, args{"-q", query}}).exec(t, ctx, dEnv)
+					}
+					require.Zero(t, execSQL(test.setup))
+					ancestor, err := dEnv.WorkingRoot(ctx)
+					require.NoError(t, err)
+					require.Zero(t, execSQL(test.ours))
+					ours, err := dEnv.WorkingSet(ctx)
+					require.NoError(t, err)
+					require.NoError(t, dEnv.UpdateWorkingRoot(ctx, ancestor))
+					require.Zero(t, execSQL(test.theirs))
+					theirs, err := dEnv.WorkingSet(ctx)
+					require.NoError(t, err)
+					if reverse {
+						ours, theirs = theirs, ours
+					}
+					opts := editor.TestEditorOptions(dEnv.DoltDB(ctx).ValueReadWriter())
+					result, err := merge.MergeRoots(ctx, doltdb.SimpleTableResolver{}, ours.WorkingRoot(), theirs.WorkingRoot(), ancestor, ours, theirs, opts, merge.MergeOpts{})
+					if test.conflict != "" {
+						require.ErrorContains(t, err, test.conflict)
+						return
+					}
+					require.NoError(t, err)
+					tbl, ok, err := result.Root.GetTable(ctx, doltdb.TableName{Name: "t"})
+					require.NoError(t, err)
+					require.True(t, ok)
+					sch, err := tbl.GetSchema(ctx)
+					require.NoError(t, err)
+					if test.index == "" {
+						require.Empty(t, sch.Indexes().AllIndexes())
+					} else {
+						require.Len(t, sch.Indexes().AllIndexes(), 1)
+						idx, ok := sch.Indexes().GetByNameCaseInsensitive(test.index)
+						require.True(t, ok)
+						require.Equal(t, test.unique, idx.IsUnique())
+					}
+					fks, err := result.Root.GetForeignKeyCollection(ctx)
+					require.NoError(t, err)
+					if test.foreignKey == "" {
+						require.Zero(t, fks.Count())
+					} else {
+						require.Equal(t, 1, fks.Count())
+						fk, ok := fks.GetByNameCaseInsensitive(test.foreignKey, doltdb.TableName{Name: "t"})
+						require.True(t, ok)
+						require.Equal(t, doltdb.ForeignKeyReferentialAction_Cascade, fk.OnDelete)
+					}
+					violations, err := tbl.NumConstraintViolations(ctx)
+					require.NoError(t, err)
+					require.Equal(t, test.violations, violations)
+					if test.rejected != "" {
+						require.NoError(t, dEnv.UpdateWorkingRoot(ctx, result.Root))
+						require.NotZero(t, execSQL(test.rejected))
+					}
+				})
+			}
+		})
+	}
+}
