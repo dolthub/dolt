@@ -2986,6 +2986,97 @@ var MergeScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		Dialect: "mysql",
+		Name:    "unique keys during merge retain violations on another index after a delete",
+		SetUpScript: twoBranchSetup(
+			[]string{
+				"SET dolt_force_transaction_commit = on;",
+				"CREATE TABLE t (pk INT PRIMARY KEY, a INT, b INT, UNIQUE KEY ua (a), UNIQUE KEY ub (b));",
+				"INSERT INTO t VALUES (10, 100, 1000);",
+			},
+			[]string{"INSERT INTO t VALUES (2, 200, 2000);"},
+			[]string{"DELETE FROM t WHERE pk = 10;", "INSERT INTO t VALUES (5, 100, 2000);"},
+		),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('other');",
+				Expected: []sql.Row{{"", 0, 1, "conflicts found"}},
+			},
+			{
+				Query:    "SELECT pk, JSON_UNQUOTE(JSON_EXTRACT(violation_info, '$.Name')) FROM dolt_constraint_violations_t ORDER BY pk;",
+				Expected: []sql.Row{{2, "ub"}, {5, "ub"}},
+			},
+		},
+	},
+	{
+		Name: "unique keys during merge clear temporary violations after an update",
+		SetUpScript: twoBranchSetup(
+			[]string{
+				"CREATE TABLE t (pk INT PRIMARY KEY, code INT UNIQUE);",
+				"INSERT INTO t VALUES (10, 100);",
+			},
+			[]string{"INSERT INTO t VALUES (30, 300);"},
+			[]string{"UPDATE t SET code = 200 WHERE pk = 10;", "INSERT INTO t VALUES (5, 100);"},
+		),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('other');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "SELECT * FROM dolt_constraint_violations;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "SELECT * FROM t ORDER BY pk;",
+				Expected: []sql.Row{{5, 100}, {10, 200}, {30, 300}},
+			},
+		},
+	},
+	{
+		Name: "unique keys during merge retain both duplicates after deleting a third",
+		SetUpScript: twoBranchSetup(
+			[]string{
+				"SET dolt_force_transaction_commit = on;",
+				"CREATE TABLE t (pk INT PRIMARY KEY, code INT);",
+				"INSERT INTO t VALUES (10, 100);",
+			},
+			[]string{"ALTER TABLE t ADD UNIQUE KEY uq (code);"},
+			[]string{"DELETE FROM t WHERE pk = 10;", "INSERT INTO t VALUES (2, 100), (5, 100);"},
+		),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('other');",
+				Expected: []sql.Row{{"", 0, 1, "conflicts found"}},
+			},
+			{
+				Query:    "SELECT pk, code FROM dolt_constraint_violations_t ORDER BY pk;",
+				Expected: []sql.Row{{2, 100}, {5, 100}},
+			},
+		},
+	},
+	{
+		Name: "unique keys during merge clear a temporary violation when a dropped column shifts the key",
+		SetUpScript: twoBranchSetup(
+			[]string{
+				"CREATE TABLE t (pk INT PRIMARY KEY, a INT, code INT UNIQUE);",
+				"INSERT INTO t VALUES (10, 1000, 100);",
+			},
+			[]string{"INSERT INTO t VALUES (20, 2000, 200);"},
+			[]string{"ALTER TABLE t DROP COLUMN a;", "DELETE FROM t WHERE pk = 10;", "INSERT INTO t VALUES (5, 100);"},
+		),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('other');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "SELECT * FROM t ORDER BY pk;",
+				Expected: []sql.Row{{5, 100}, {20, 200}},
+			},
+		},
+	},
+	{
 		Name: "cell-wise merges can result in a unique key violation",
 		SetUpScript: []string{
 			"SET dolt_force_transaction_commit = on;",
@@ -6402,6 +6493,43 @@ var MergeArtifactsScripts = []queries.ScriptTest{
 					{"unique index", 2, 1},
 					{"unique index", 3, 1},
 					{"unique index", 4, 1}},
+			},
+		},
+	},
+	{
+		Name: "deleting a duplicate resolves inherited unique violations across a column rename",
+		SetUpScript: []string{
+			"SET dolt_force_transaction_commit = on;",
+			"CREATE TABLE t (pk INT PRIMARY KEY, code INT, UNIQUE KEY uq (code));",
+			"CALL DOLT_COMMIT('-Am', 'empty table');",
+			"CALL DOLT_CHECKOUT('-b', 'duplicate');",
+			"INSERT INTO t VALUES (5, 100);",
+			"CALL DOLT_COMMIT('-am', 'first row');",
+			"CALL DOLT_CHECKOUT('main');",
+			"INSERT INTO t VALUES (10, 100);",
+			"CALL DOLT_COMMIT('-am', 'second row');",
+			"CALL DOLT_MERGE('duplicate');",
+			"CALL DOLT_COMMIT('-afm', 'persist violations');",
+			"CALL DOLT_CHECKOUT('-b', 'other');",
+			"DELETE FROM t WHERE pk = 10;",
+			"ALTER TABLE t RENAME COLUMN code TO new_code;",
+			"CALL DOLT_COMMIT('-afm', 'delete and rename');",
+			"CALL DOLT_CHECKOUT('main');",
+			"INSERT INTO t VALUES (20, 200);",
+			"CALL DOLT_COMMIT('-afm', 'unrelated insert');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT pk FROM dolt_constraint_violations_t ORDER BY pk;",
+				Expected: []sql.Row{{5}, {10}},
+			},
+			{
+				Query:    "CALL DOLT_MERGE('other');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "SELECT pk FROM dolt_constraint_violations_t;",
+				Expected: []sql.Row{},
 			},
 		},
 	},

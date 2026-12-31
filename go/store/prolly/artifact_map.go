@@ -594,6 +594,17 @@ func ConstraintViolationInfoHash(violationInfo []byte) []byte {
 // DeleteConstraintViolationsForRow deletes every constraint-violation artifact for the row |srcKey| with type
 // |artType|. It returns the number of artifacts deleted. Used when resolving all violations for a row.
 func (wr *ArtifactsEditor) DeleteConstraintViolationsForRow(ctx context.Context, srcKey val.Tuple, artType ArtifactType) (int, error) {
+	return wr.DeleteConstraintViolationsMatching(ctx, srcKey, artType, nil)
+}
+
+// DeleteConstraintViolationsMatching deletes violations of |artType| for |srcKey| whose violation info
+// satisfies |match| across all source revisions. A nil predicate matches every violation of that type.
+func (wr *ArtifactsEditor) DeleteConstraintViolationsMatching(ctx context.Context, srcKey val.Tuple, artType ArtifactType, match func([]byte) (bool, error)) (int, error) {
+	// Most merges have no artifacts. Avoid a prefix scan for every modified row in that case.
+	if wr.mut.tuples.Static.Root.Count() == 0 && wr.mut.tuples.Edits.Count() == 0 {
+		return 0, nil
+	}
+
 	rng, err := PrefixRange(ctx, srcKey, wr.srcKeyDesc)
 	if err != nil {
 		return 0, err
@@ -619,8 +630,21 @@ func (wr *ArtifactsEditor) DeleteConstraintViolationsForRow(ctx context.Context,
 		if err != nil {
 			return n, err
 		}
-		if art.ArtType != artType {
+		if art.ArtType != artType || !bytes.Equal(art.SourceKey, srcKey) {
 			continue
+		}
+		if match != nil {
+			var meta ConstraintViolationMeta
+			if err := json.Unmarshal(art.Metadata, &meta); err != nil {
+				return n, err
+			}
+			ok, err := match(meta.VInfo)
+			if err != nil {
+				return n, err
+			}
+			if !ok {
+				continue
+			}
 		}
 		if err := wr.mut.Delete(ctx, art.ArtKey); err != nil {
 			return n, err
