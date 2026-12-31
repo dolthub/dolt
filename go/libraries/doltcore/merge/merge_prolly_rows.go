@@ -432,7 +432,7 @@ func computeProllyTreePatches(
 				if err != nil {
 					return nil, nil, err
 				}
-				err = sec.merge(ctx, diff, tm.leftSch, tm.rightSch, tm, finalSch)
+				err = sec.merge(ctx, diff)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -442,7 +442,7 @@ func computeProllyTreePatches(
 				if err != nil {
 					return nil, nil, err
 				}
-				err = sec.merge(ctx, diff, tm.leftSch, tm.rightSch, tm, finalSch)
+				err = sec.merge(ctx, diff)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -452,7 +452,7 @@ func computeProllyTreePatches(
 				if err != nil {
 					return nil, nil, err
 				}
-				err = sec.merge(ctx, diff, tm.leftSch, tm.rightSch, tm, finalSch)
+				err = sec.merge(ctx, diff)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -464,7 +464,7 @@ func computeProllyTreePatches(
 				if err != nil {
 					return nil, nil, err
 				}
-				err = sec.merge(ctx, diff, tm.leftSch, tm.rightSch, tm, finalSch)
+				err = sec.merge(ctx, diff)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -1947,7 +1947,7 @@ func newSecondaryMerger(ctx *sql.Context, tm *TableMerger, valueMerger *valueMer
 	}, nil
 }
 
-func (m *secondaryMerger) merge(ctx *sql.Context, diff tree.ThreeWayDiff, leftSchema, rightSchema schema.Schema, tm *TableMerger, finalSchema schema.Schema) error {
+func (m *secondaryMerger) merge(ctx *sql.Context, diff tree.ThreeWayDiff) error {
 	var err error
 	if m.mergeInfo.InvalidateSecondaryIndexes {
 		return nil
@@ -1959,14 +1959,13 @@ func (m *secondaryMerger) merge(ctx *sql.Context, diff tree.ThreeWayDiff, leftSc
 			err = applyEdit(ctx, idx, diff.Key, diff.Left, diff.Merged)
 		case tree.DiffOpRightAdd, tree.DiffOpRightModify:
 			// Just as with the primary index, we need to map right-side changes to the final, merged schema.
-			if rightSchema == nil {
+			if m.tableMerger.rightSch == nil {
 				return fmt.Errorf("no source schema specified to map right-side changes to merged schema")
 			}
 
 			newTupleValue := diff.Right
-			baseTupleValue := diff.Base
 			if m.mergeInfo.RightNeedsRewrite {
-				if schema.IsKeyless(rightSchema) {
+				if schema.IsKeyless(m.tableMerger.rightSch) {
 					if m.valueMerger.rightMapping.IsIdentityMapping() == false {
 						return fmt.Errorf("cannot merge keyless tables with reordered columns")
 					}
@@ -1994,34 +1993,12 @@ func (m *secondaryMerger) merge(ctx *sql.Context, diff tree.ThreeWayDiff, leftSc
 						return err
 					}
 					newTupleValue = tempTupleValue
-					if diff.Base != nil {
-						defaults, err := resolveDefaults(ctx, m.tableMerger.name.Name, m.mergedSchema, m.tableMerger.ancSch)
-						if err != nil {
-							return err
-						}
-
-						// Convert base value to result schema
-						baseTupleValue, err = remapTupleWithColumnDefaults(
-							ctx,
-							diff.Key,
-							diff.Base,
-							// Only the right side was modified, so the base schema must be the same as the left schema
-							leftSchema.GetValueDescriptor(m.valueMerger.ns),
-							m.valueMerger.baseMapping,
-							tm,
-							m.tableMerger.ancSch,
-							finalSchema,
-							defaults,
-							m.valueMerger.syncPool,
-							false)
-						if err != nil {
-							return err
-						}
-					}
 				}
 			}
 
-			err = applyEdit(ctx, idx, diff.Key, baseTupleValue, newTupleValue)
+			// For a right-only modification, the base row is the unchanged left row.
+			// The old index key uses the left schema, and only the new key uses the merged schema.
+			err = applyEdit(ctx, idx, diff.Key, diff.Base, newTupleValue)
 		case tree.DiffOpRightDelete:
 			err = applyEdit(ctx, idx, diff.Key, diff.Base, diff.Right)
 		case tree.DiffOpDivergentDeleteResolved:
