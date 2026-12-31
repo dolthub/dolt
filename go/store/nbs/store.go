@@ -810,7 +810,7 @@ func NewGitStore(ctx context.Context, nbfVerStr string, gitDir string, ref strin
 
 	mm := manifest(blobstoreManifest{bs})
 	p := &singleBlobBSPersister{bs: bs, q: q, blockSize: s3BlockSize}
-	return newNomsBlockStore(ctx, nbfVerStr, mm, p, q, inlineConjoiner{defaultMaxTables}, memTableSize, storeOpts...)
+	return newNomsBlockStore(ctx, nbfVerStr, mm, p, q, smallestTablesConjoiner{inlineConjoiner{defaultMaxTables}}, memTableSize, storeOpts...)
 }
 
 // NewNoConjoinGitStore returns an nbs implementation backed by a GitBlobstore, but disables conjoin.

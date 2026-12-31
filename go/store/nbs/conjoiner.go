@@ -22,9 +22,11 @@
 package nbs
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -79,6 +81,29 @@ func (c inlineConjoiner) chooseConjoinees(upstream []tableSpec) (conjoinees []ta
 		i++
 	}
 	return sorted[:i], nil
+}
+
+// smallestTablesConjoiner conjoins only as many of the smallest tables as it takes to get down to half of
+// maxTables. It is for stores which must upload the whole conjoined file, where |inlineConjoiner| can end up
+// rewriting most of the store at once. Stopping at half of maxTables, instead of just below it, keeps the
+// next few writes from needing another conjoin.
+type smallestTablesConjoiner struct {
+	inlineConjoiner
+}
+
+var _ conjoinStrategy = smallestTablesConjoiner{}
+
+func (c smallestTablesConjoiner) chooseConjoinees(upstream []tableSpec) (conjoinees []tableSpec, err error) {
+	if c.maxTables < 2 {
+		return nil, fmt.Errorf("runtime error: cannot conjoin with maxTables set to %d", c.maxTables)
+	}
+	sorted := slices.Clone(upstream)
+	slices.SortFunc(sorted, func(a, b tableSpec) int {
+		return cmp.Compare(a.chunkCount, b.chunkCount)
+	})
+	// Conjoining n tables removes n-1 of them from the store.
+	n := len(sorted) - c.maxTables/2 + 1
+	return sorted[:min(max(n, 2), len(sorted))], nil
 }
 
 type noopConjoiner struct{}
