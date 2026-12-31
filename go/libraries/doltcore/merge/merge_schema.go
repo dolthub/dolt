@@ -43,6 +43,7 @@ const (
 	// DuplicateIndexColumnSet represent a schema conflict where multiple indexes cover the same set of columns, and
 	// we're unable to accurately match them up on each side of the merge, so the user has to manually resolve.
 	DuplicateIndexColumnSet
+	DeletedConstraintCollision
 )
 
 var ErrUnmergeableNewColumn = errorkinds.NewKind("Unable to merge new column `%s` in table `%s` because it is not-nullable and has no default value, so existing rows can't be updated automatically. To complete this merge, either manually add this new column to the target branch of the merge and update any existing rows, or change the column's definition on the other branch of the merge so that it is nullable or has a default value.")
@@ -129,6 +130,11 @@ type IdxConflict struct {
 
 func (c IdxConflict) String() string {
 	switch c.Kind {
+	case DeletedConstraintCollision:
+		if c.Ours == nil {
+			return fmt.Sprintf("index '%s' was deleted in ours but modified in theirs", c.Theirs.Name())
+		}
+		return fmt.Sprintf("index '%s' was deleted in theirs but modified in ours", c.Ours.Name())
 	case DuplicateIndexColumnSet:
 		return fmt.Sprintf("multiple indexes covering the same column set cannot be merged: '%s' and '%s'", c.Ours.Name(), c.Theirs.Name())
 	default:
@@ -331,14 +337,20 @@ func ForeignKeysMerge(ctx *sql.Context, tableResolver doltdb.TableResolver, merg
 		return nil, nil, err
 	}
 
-	ourNewFKs, err := fkCollSetDifference(ours, anc, ancSchs)
+	ourNewFKs, ourConflicts, err := fkCollSetDifference(ours, anc, theirs, ancSchs)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	theirNewFKs, err := fkCollSetDifference(theirs, anc, ancSchs)
+	theirNewFKs, theirConflicts, err := fkCollSetDifference(theirs, anc, ours, ancSchs)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	conflicts = append(conflicts, ourConflicts...)
+	for _, conflict := range theirConflicts {
+		conflict.Ours, conflict.Theirs = conflict.Theirs, conflict.Ours
+		conflicts = append(conflicts, conflict)
 	}
 
 	// check for conflicts between foreign keys added on each branch since the ancestor
@@ -802,8 +814,13 @@ func mapColumns(ourCC, theirCC, ancCC *schema.ColCollection) (columnMappings, er
 func mergeIndexes(mergedCC *schema.ColCollection, ourSch, theirSch, ancSch schema.Schema) (merged schema.IndexCollection, conflicts []IdxConflict) {
 	merged, conflicts = indexesInCommon(mergedCC, ourSch.Indexes(), theirSch.Indexes(), ancSch.Indexes())
 
-	ourNewIdxs := indexCollSetDifference(ourSch.Indexes(), ancSch.Indexes(), mergedCC)
-	theirNewIdxs := indexCollSetDifference(theirSch.Indexes(), ancSch.Indexes(), mergedCC)
+	ourNewIdxs, ourConflicts := indexCollSetDifference(ourSch.Indexes(), ancSch.Indexes(), theirSch.Indexes(), mergedCC)
+	theirNewIdxs, theirConflicts := indexCollSetDifference(theirSch.Indexes(), ancSch.Indexes(), ourSch.Indexes(), mergedCC)
+	conflicts = append(conflicts, ourConflicts...)
+	for _, conflict := range theirConflicts {
+		conflict.Ours, conflict.Theirs = conflict.Theirs, conflict.Ours
+		conflicts = append(conflicts, conflict)
+	}
 
 	// check for conflicts between indexes added on each branch since the ancestor
 	_ = ourNewIdxs.Iter(func(ourIdx schema.Index) (stop bool, err error) {
@@ -941,7 +958,9 @@ func findIndexInCollectionByTags(idx schema.Index, idxColl schema.IndexCollectio
 	}
 }
 
-func indexCollSetDifference(left, right schema.IndexCollection, cc *schema.ColCollection) (d schema.IndexCollection) {
+// indexCollSetDifference finds new indexes, checking the opposite branch before
+// distinguishing a replacement from a modification of a deleted index.
+func indexCollSetDifference(left, right, other schema.IndexCollection, cc *schema.ColCollection) (d schema.IndexCollection, conflicts []IdxConflict) {
 	d = schema.NewIndexCollection(cc, nil)
 	_ = left.Iter(func(idx schema.Index) (stop bool, err error) {
 		idxTags := idx.IndexedColumnTags()
@@ -955,10 +974,18 @@ func indexCollSetDifference(left, right schema.IndexCollection, cc *schema.ColCo
 		_, ok := right.GetIndexByTags(idxTags...)
 		if !ok {
 			d.AddIndex(idx)
+		} else if _, ok := other.GetIndexByTags(idxTags...); !ok {
+			// Matching columns do not make a newly named index the deleted ancestor index.
+			ancIdx, sameName := right.GetByNameCaseInsensitive(idx.Name())
+			if !sameName {
+				d.AddIndex(idx)
+			} else if !idx.Equals(ancIdx) {
+				conflicts = append(conflicts, IdxConflict{Kind: DeletedConstraintCollision, Ours: idx})
+			}
 		}
 		return false, nil
 	})
-	return d
+	return d, conflicts
 }
 
 func foreignKeysInCommon(
@@ -1039,28 +1066,36 @@ func foreignKeysInCommon(
 	return builder.Build(), conflicts, nil
 }
 
-// fkCollSetDifference returns a collection of all foreign keys that are in the given collection but not the ancestor
-// collection. This is specifically for finding differences between a descendant and an ancestor, and therefore should
-// not be used in the general case.
+// fkCollSetDifference finds new foreign keys relative to the ancestor. If the
+// opposite branch deleted a matching key, names distinguish additions from
+// modifications, which conflict with deletion.
 func fkCollSetDifference(
-	fkColl, ancestorFkColl *doltdb.ForeignKeyCollection,
+	fkColl, ancestorFkColl, otherFkColl *doltdb.ForeignKeyCollection,
 	ancSchs map[doltdb.TableName]schema.Schema,
-) (d *doltdb.ForeignKeyCollection, err error) {
+) (d *doltdb.ForeignKeyCollection, conflicts []FKConflict, err error) {
 	empty, _ := doltdb.NewForeignKeyCollection()
 	builder := empty.Builder()
 	err = fkColl.Iter(func(fk doltdb.ForeignKey) (stop bool, err error) {
 		_, ok := ancestorFkColl.GetMatchingKey(fk, ancSchs, false)
 		if !ok {
 			err = builder.AddKeys(fk)
+		} else if _, ok := otherFkColl.GetMatchingKey(fk, ancSchs, true); !ok {
+			// A differently named constraint survives deletion of the ancestor on the same columns.
+			ancFK, sameName := ancestorFkColl.GetByNameCaseInsensitive(fk.Name, fk.TableName)
+			if !sameName {
+				err = builder.AddKeys(fk)
+			} else if !fk.EqualDefs(ancFK) {
+				conflicts = append(conflicts, FKConflict{Kind: DeletedConstraintCollision, Ours: fk})
+			}
 		}
 		return false, err
 	})
 
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	return builder.Build(), nil
+	return builder.Build(), conflicts, nil
 }
 
 // pruneInvalidForeignKeys returns a copy of a ForeignKeyCollection without any ForeignKey whose parent/child
