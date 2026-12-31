@@ -521,6 +521,33 @@ var DoltVerifyConstraintsTestScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "verifying another table preserves unique violations from merged updates",
+		SetUpScript: twoBranchSetup(
+			[]string{
+				"SET dolt_force_transaction_commit = on;",
+				"CREATE TABLE otherTable (pk INT PRIMARY KEY);",
+				"CREATE TABLE t (pk INT PRIMARY KEY, code INT UNIQUE);",
+				"INSERT INTO t VALUES (1, 100), (2, 200);",
+			},
+			[]string{"UPDATE t SET code = 300 WHERE pk = 1;"},
+			[]string{"UPDATE t SET code = 300 WHERE pk = 2;"},
+		),
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "CALL DOLT_MERGE('other', '--squash');",
+				Expected: []sql.Row{{"", 0, 1, "conflicts found"}},
+			},
+			{
+				Query:    "CALL DOLT_VERIFY_CONSTRAINTS('otherTable');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:    "SELECT pk, code FROM dolt_constraint_violations_t ORDER BY pk;",
+				Expected: []sql.Row{{1, 300}, {2, 300}},
+			},
+		},
+	},
+	{
 		Name:        "verify-constraints: unique violations: --all --output-only",
 		SetUpScript: verifyConstraintsUniqueViolationsSetupScript,
 		Assertions: []queries.ScriptTestAssertion{
