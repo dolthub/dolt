@@ -546,6 +546,7 @@ func (asw *ArchiveStreamWriter) Reader() (io.ReadCloser, error) {
 	return asw.writer.output.Reader()
 }
 
+// Finish flushes any remaining snappyQueue entries and finalizes writer.
 func (asw *ArchiveStreamWriter) Finish() (uint32, string, error) {
 	alreadyWritten := asw.writer.bytesWritten
 
@@ -563,6 +564,7 @@ func (asw *ArchiveStreamWriter) Finish() (uint32, string, error) {
 				return 0, "", err
 			}
 		}
+		asw.snappyQueue = nil
 	}
 
 	// This will perform all the steps to construct an archive file.
@@ -619,6 +621,7 @@ func (asw *ArchiveStreamWriter) GetMD5() []byte {
 // every subsequent call, so bailing out early here would leak the temp file
 // forever once any write had failed --- exactly when we can least afford it.
 func (asw *ArchiveStreamWriter) Cancel() error {
+	asw.snappyQueue = nil
 	return errors.Join(asw.writer.output.finish(), asw.Remove())
 }
 
@@ -679,8 +682,8 @@ func (asw *ArchiveStreamWriter) writeArchiveToChunker(chunker *ArchiveToChunker)
 func (asw *ArchiveStreamWriter) writeCompressedChunk(chunker CompressedChunk) (bytesWritten uint32, err error) {
 	if asw.snappyQueue != nil {
 		// We have a queue of compressed chunks that we are waiting to flush.
-		// Add this chunk to the queue.
-		*asw.snappyQueue = append(*asw.snappyQueue, chunker)
+		// Add a cloned copy of this chunk to the queue.
+		*asw.snappyQueue = append(*asw.snappyQueue, chunker.clone())
 		if len(*asw.snappyQueue) < maxSamples {
 			// Not enough to build a dictionary yet, so we return the snappy compressed size.
 			return uint32(len(chunker.FullCompressedChunk)), nil
@@ -750,7 +753,12 @@ func (asw *ArchiveStreamWriter) convertSnappyAndStage(cc CompressedChunk) (uint3
 		return 0, err
 	}
 
-	compressedData := gozstd.CompressDict(nil, chk.Data(), asw.snappyDict.cDict)
+	cDict, err := asw.snappyDict.compressionDict()
+	if err != nil {
+		return 0, err
+	}
+
+	compressedData := gozstd.CompressDict(nil, chk.Data(), cDict)
 
 	dataId, err := asw.writer.writeByteSpan(compressedData)
 	if err != nil {

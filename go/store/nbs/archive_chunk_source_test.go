@@ -516,3 +516,81 @@ func TestArchiveChunkSourcePlanReadsSplitsOnGap(t *testing.T) {
 	}
 	require.Equal(t, len(resolved), covered, "every resolved chunk belongs to exactly one batch")
 }
+
+func TestArchiveChunkSourceManyDictionariesLoadedOnce(t *testing.T) {
+	// https://github.com/dolthub/dolt/issues/11240
+	const numDicts = 270
+
+	ctx := context.Background()
+	sink := NewFixedBufferByteSink(make([]byte, 4<<20))
+	aw := newArchiveWriterWithSink(sink)
+
+	sampleChunks, _, _ := generateSimilarChunks(123, 8)
+	samples := make([][]byte, len(sampleChunks))
+	for i, c := range sampleChunks {
+		samples[i] = c.Data()
+	}
+	rawDict := gozstd.BuildDict(samples, 2048)
+	cmpDict := gozstd.Compress(nil, rawDict)
+	cDict, err := gozstd.NewCDict(rawDict)
+	require.NoError(t, err)
+
+	chks := make([]*chunks.Chunk, 0, numDicts)
+	for i := 0; i < numDicts; i++ {
+		dictId, err := aw.writeByteSpan(cmpDict)
+		require.NoError(t, err)
+
+		payload := append([]byte(nil), sampleChunks[i%len(sampleChunks)].Data()...)
+		payload[0] ^= byte(i)
+		payload[1] ^= byte(i >> 8)
+		chk := chunks.NewChunk(payload)
+
+		dataId, err := aw.writeByteSpan(gozstd.CompressDict(nil, chk.Data(), cDict))
+		require.NoError(t, err)
+		require.NoError(t, aw.stageZStdChunk(chk.Hash(), dictId, dataId))
+		chks = append(chks, &chk)
+	}
+
+	require.NoError(t, aw.finalizeByteSpans())
+	require.NoError(t, aw.writeIndex())
+	require.NoError(t, aw.writeMetadata([]byte("")))
+	require.NoError(t, aw.writeFooter())
+
+	arc := mixedArchive{data: sink.buff[:sink.pos], chunks: chks, name: defaultId}
+	rd := newCountingReaderAt(arc.data)
+	acs := openMixedChunkSource(t, ctx, arc, rd)
+
+	rd.reset()
+	var mu sync.Mutex
+	var bundles []*DecompBundle
+	got := newCollector()
+	remaining, _, err := runGetMany(t, 4, func(ctx context.Context, eg *errgroup.Group) (bool, gcBehavior, error) {
+		return acs.getManyCompressed(ctx, eg, recordsFor(arc.chunks), func(ctx context.Context, tc ToChunker) {
+			if atc, ok := tc.(*ArchiveToChunker); ok {
+				mu.Lock()
+				bundles = append(bundles, atc.dict)
+				mu.Unlock()
+			}
+			got.addToChunker(ctx, tc)
+		}, nil, &Stats{})
+	})
+	require.NoError(t, err)
+	require.False(t, remaining)
+	require.Equal(t, numDicts, got.count())
+	require.Len(t, bundles, numDicts)
+
+	for _, chk := range arc.chunks {
+		require.Equal(t, chk.Data(), got.seen[chk.Hash()])
+	}
+
+	// Each dictionary should be read once during loadDicts (no second read after
+	// LRU eviction), plus the coalesced chunk data read(s).
+	require.Equal(t, 1+numDicts, rd.readCount())
+
+	for _, b := range bundles {
+		require.Nil(t, b.cDict, "read-path DecompBundle must not eagerly allocate CDict")
+	}
+	lazyCDict, err := bundles[0].compressionDict()
+	require.NoError(t, err)
+	require.NotNil(t, lazyCDict)
+}

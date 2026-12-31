@@ -16,10 +16,13 @@ package nbs
 
 import (
 	"crypto/rand"
+	"encoding/binary"
 	"io"
 	"io/fs"
 	"os"
+	"runtime"
 	"testing"
+	"weak"
 
 	"github.com/stretchr/testify/require"
 
@@ -73,5 +76,48 @@ func TestArchiveStreamWriterRemove(t *testing.T) {
 		err = asw.Cancel()
 		require.NoError(t, err)
 		require.Equal(t, 1, CountFilesInDir(t, dir))
+	})
+}
+
+func TestArchiveStreamWriter(t *testing.T) {
+	// https://github.com/dolthub/dolt/issues/11240
+	t.Run("queued snappy chunks do not retain read batch buffers", func(t *testing.T) {
+		dir := t.TempDir()
+		asw, err := NewArchiveStreamWriter(dir)
+		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, asw.Cancel())
+		}()
+
+		const numChunks = 16
+		const readBatchSize = 1 << 20
+		ptrs := make([]weak.Pointer[byte], numChunks)
+
+		for i := range numChunks {
+			raw := make([]byte, 256)
+			binary.LittleEndian.PutUint64(raw, uint64(i))
+			cc := ChunkToCompressedChunk(chunks.NewChunk(raw))
+
+			backing := make([]byte, readBatchSize)
+			copy(backing, cc.FullCompressedChunk)
+			ptrs[i] = weak.Make(&backing[0])
+
+			subsliceChunk, err := NewCompressedChunk(cc.Hash(), backing[:len(cc.FullCompressedChunk)])
+			require.NoError(t, err)
+
+			_, err = asw.AddChunk(subsliceChunk)
+			require.NoError(t, err)
+		}
+
+		runtime.GC()
+		runtime.GC()
+
+		retained := 0
+		for _, p := range ptrs {
+			if p.Value() != nil {
+				retained++
+			}
+		}
+		require.Zero(t, retained, "queued snappy chunks must not retain backing read batch buffers")
 	})
 }

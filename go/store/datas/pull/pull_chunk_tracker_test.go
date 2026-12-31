@@ -16,10 +16,13 @@ package pull
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/dolthub/dolt/go/store/hash"
@@ -326,6 +329,75 @@ func TestPullChunkTracker(t *testing.T) {
 			return nil
 		})
 		assert.NoError(t, eg.Wait())
+	})
+
+	t.Run("BoundedFrontierOnTree", func(t *testing.T) {
+		// https://github.com/dolthub/dolt/issues/11240
+		const (
+			branching = 16
+			maxDepth  = 4
+			batchSize = 64
+		)
+		makeNodeHash := func(depth uint8, id uint64) hash.Hash {
+			var h hash.Hash
+			h[0] = depth
+			binary.LittleEndian.PutUint64(h[1:9], id)
+			return h
+		}
+
+		root := makeNodeHash(0, 0)
+		tracker := NewPullChunkTracker(TrackerConfig{
+			BatchSize: batchSize,
+			HasManyer: hasNoneHaser{},
+		})
+
+		eg, ctx := errgroup.WithContext(context.Background())
+		eg.Go(func() error {
+			return tracker.Run(ctx, hash.NewHashSet(root))
+		})
+
+		var queued atomic.Int64
+		var peakQueued int64
+		queued.Store(1)
+		fetched := make(hash.HashSet)
+
+		eg.Go(func() error {
+			defer tracker.Close()
+			for {
+				hs, ok, err := tracker.GetChunksToFetch(ctx)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return nil
+				}
+				queued.Add(-int64(len(hs)))
+				for h := range hs {
+					if fetched.Has(h) {
+						return errors.New("duplicate hash returned")
+					}
+					fetched.Insert(h)
+					depth := h[0]
+					if depth < maxDepth {
+						id := binary.LittleEndian.Uint64(h[1:9])
+						base := id * branching
+						for c := range uint64(branching) {
+							tracker.Seen(ctx, makeNodeHash(depth+1, base+c))
+							if cur := queued.Add(1); cur > peakQueued {
+								peakQueued = cur
+							}
+						}
+					}
+					tracker.TickProcessed(ctx)
+				}
+			}
+		})
+
+		require.NoError(t, eg.Wait())
+		// 1 + 16 + 256 + 4096 + 65536 = 69905 nodes.
+		require.Equal(t, 69905, len(fetched))
+		// Depth-first scheduling keeps the pending frontier far below the 65536 leaves.
+		require.Less(t, peakQueued, int64(8192))
 	})
 }
 
