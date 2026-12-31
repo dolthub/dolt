@@ -1344,6 +1344,144 @@ var SchemaChangeTestsConstraints = []MergeScriptTest{
 		},
 	},
 	{
+		Name: "deleting a foreign key preserves its differently named replacement",
+		AncSetUpScript: []string{
+			"create table p (id int primary key);",
+			"create table t (id int primary key, c int, key k(c), constraint f foreign key (c) references p(id));",
+			"insert into p values (1);",
+			"insert into t values (1, 1);",
+		},
+		LeftSetUpScript: []string{"alter table t drop foreign key f;"},
+		RightSetUpScript: []string{
+			"alter table t drop foreign key f;",
+			"alter table t add constraint f2 foreign key (c) references p(id) on delete cascade;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('right');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:       "insert into t values (2, 99);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:    "delete from p where id = 1;",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:    "select * from t;",
+				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
+		Name: "deleting a foreign key still checks orphan rows against a new foreign key on the same columns",
+		AncSetUpScript: []string{
+			"set autocommit = 0;",
+			"create table p (id int primary key);",
+			"create table t (id int primary key, c int, key k(c), constraint f foreign key (c) references p(id));",
+		},
+		LeftSetUpScript: []string{
+			"alter table t drop foreign key f;",
+			"insert into t values (1, 99);",
+		},
+		RightSetUpScript: []string{
+			"alter table t add constraint f2 foreign key (c) references p(id) on delete cascade;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('right');",
+				Expected: []sql.Row{{"", 0, 1, "conflicts found"}},
+			},
+			{
+				Query:    "select violation_type, id from dolt_constraint_violations_t;",
+				Expected: []sql.Row{{"foreign key", 1}},
+			},
+		},
+	},
+	{
+		Name: "deleting a foreign key preserves another key moved to its columns",
+		AncSetUpScript: []string{
+			"create table p (id int primary key);",
+			"create table t (id int primary key, c int, key k(c), constraint f foreign key (c) references p(id), constraint f2 foreign key (id) references p(id));",
+		},
+		LeftSetUpScript: []string{"alter table t drop foreign key f;"},
+		RightSetUpScript: []string{
+			"alter table t drop foreign key f;",
+			"alter table t drop foreign key f2;",
+			"alter table t add constraint f2 foreign key (c) references p(id) on delete cascade;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('right');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "select constraint_name, column_name from information_schema.key_column_usage where table_schema = database() and table_name = 't' and referenced_table_name = 'p';",
+				Expected: []sql.Row{{"f2", "c"}},
+			},
+		},
+	},
+	{
+		Name: "deleting different foreign keys on the same columns removes both",
+		AncSetUpScript: []string{
+			"create table p (id int primary key);",
+			"create table t (id int primary key, c int, key k(c), constraint f foreign key (c) references p(id), constraint f2 foreign key (c) references p(id) on delete cascade);",
+		},
+		LeftSetUpScript:  []string{"alter table t drop foreign key f;"},
+		RightSetUpScript: []string{"alter table t drop foreign key f2;"},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('right');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "insert into t values (1, 99);",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+		},
+	},
+	{
+		Name: "deleting an unresolved foreign key conflicts with changing its columns",
+		AncSetUpScript: []string{
+			"set foreign_key_checks = 0;",
+			"create table p (id int primary key);",
+			"create table t (id int primary key, a int, b int, key k(a), key l(b), " +
+				"constraint f foreign key (a) references p(id), constraint g foreign key (b) references p(id));",
+		},
+		LeftSetUpScript: []string{"alter table t drop foreign key f;"},
+		RightSetUpScript: []string{
+			"alter table t drop foreign key f;",
+			"alter table t drop foreign key g;",
+			"alter table t add constraint f foreign key (b) references p(id);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "call dolt_merge('right');",
+				ExpectedErrStr: "foreign key conflicts",
+			},
+		},
+	},
+	{
+		Name: "deleting a foreign key conflicts with changing its delete action",
+		AncSetUpScript: []string{
+			"create table p (id int primary key);",
+			"create table t (id int primary key, c int, key k(c), constraint f foreign key (c) references p(id));",
+		},
+		LeftSetUpScript: []string{"alter table t drop foreign key f;"},
+		RightSetUpScript: []string{
+			"alter table t drop foreign key f;",
+			"alter table t add constraint f foreign key (c) references p(id) on delete cascade;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "call dolt_merge('right');",
+				ExpectedErrStr: "foreign key conflicts",
+			},
+		},
+	},
+	{
 		// https://github.com/dolthub/dolt/issues/9014
 		Name: "foreign keys – drop tables with FK reference between them",
 		AncSetUpScript: []string{
@@ -1509,6 +1647,118 @@ var SchemaChangeTestsConstraints = []MergeScriptTest{
 			{
 				Query:    "show create table child;",
 				Expected: []sql.Row{{"child", "CREATE TABLE `child` (\n  `pk` int NOT NULL,\n  `a` int,\n  `b` int,\n  PRIMARY KEY (`pk`),\n  KEY `fk_b` (`b`),\n  KEY `fk_missing` (`a`),\n  CONSTRAINT `fk_b` FOREIGN KEY (`b`) REFERENCES `parent` (`pk`),\n  CONSTRAINT `fk_missing` FOREIGN KEY (`a`) REFERENCES `missing` (`pk`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"}},
+			},
+		},
+	},
+	{
+		Name: "deleting an index preserves a new unique index on the same columns",
+		AncSetUpScript: []string{
+			"create table t (id int primary key, email int, key k(email));",
+		},
+		LeftSetUpScript: []string{
+			"drop index k on t;",
+			"insert into t values (1, 5);",
+		},
+		RightSetUpScript: []string{"create unique index u on t(email);"},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('right');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "select index_name from information_schema.statistics where table_schema = database() and table_name = 't' and index_name <> 'PRIMARY';",
+				Expected: []sql.Row{{"u"}},
+			},
+			{
+				Query:       "insert into t values (2, 5);",
+				ExpectedErr: sql.ErrUniqueKeyViolation,
+			},
+		},
+	},
+	{
+		Name: "deleting an index still checks duplicates against a replacement unique index",
+		AncSetUpScript: []string{
+			"set autocommit = 0;",
+			"create table t (id int primary key, email int, key k(email));",
+		},
+		LeftSetUpScript: []string{
+			"drop index k on t;",
+			"insert into t values (1, 5), (2, 5);",
+		},
+		RightSetUpScript: []string{
+			"drop index k on t;",
+			"create unique index u on t(email);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('right');",
+				Expected: []sql.Row{{"", 0, 1, "conflicts found"}},
+			},
+			{
+				Query:    "select violation_type, id from dolt_constraint_violations_t order by id;",
+				Expected: []sql.Row{{"unique index", 1}, {"unique index", 2}},
+			},
+		},
+	},
+	{
+		Name: "deleting an index preserves another index moved to its columns",
+		AncSetUpScript: []string{
+			"create table t (id int primary key, email int, key k(email), key u(id));",
+		},
+		LeftSetUpScript: []string{"drop index k on t;"},
+		RightSetUpScript: []string{
+			"drop index k on t;",
+			"drop index u on t;",
+			"create unique index u on t(email);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('right');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "select index_name, column_name from information_schema.statistics where table_schema = database() and table_name = 't' and index_name <> 'PRIMARY';",
+				Expected: []sql.Row{{"u", "email"}},
+			},
+		},
+	},
+	{
+		Name: "deleting different indexes on the same columns removes both",
+		AncSetUpScript: []string{
+			"create table t (id int primary key, email int, key k(email), unique key u(email));",
+		},
+		LeftSetUpScript:  []string{"drop index k on t;"},
+		RightSetUpScript: []string{"drop index u on t;"},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('right');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "select index_name from information_schema.statistics where table_schema = database() and table_name = 't' and index_name <> 'PRIMARY';",
+				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
+		Name: "deleting an index conflicts with changing its uniqueness",
+		AncSetUpScript: []string{
+			"set autocommit = 0;",
+			"create table t (id int primary key, email int, key k(email));",
+		},
+		LeftSetUpScript: []string{"drop index k on t;"},
+		RightSetUpScript: []string{
+			"drop index k on t;",
+			"create unique index k on t(email);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('right');",
+				Expected: []sql.Row{{"", 0, 1, "conflicts found"}},
+			},
+			{
+				Query:    "select table_name, description from dolt_schema_conflicts;",
+				Expected: []sql.Row{{"t", "index 'k' was modified in one branch and deleted in the other"}},
 			},
 		},
 	},
