@@ -239,6 +239,62 @@ var SchemaChangeTestsBasicCases = []MergeScriptTest{
 		},
 	},
 	{
+		Name: "dropping a column before an indexed integer at the end of the row",
+		AncSetUpScript: []string{
+			"create table t (id int primary key, old int, a varchar(9), q int, key k(q));",
+			"insert into t values (1, 1, 'x', 10), (2, 2, 'y', 20);",
+		},
+		LeftSetUpScript: []string{
+			"alter table t rename column a to b;",
+		},
+		RightSetUpScript: []string{
+			"alter table t drop column old;",
+			"update t set q = 99 where id = 1;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('right');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "select id, q from t force index (k) where q > 0 order by q;",
+				Expected: []sql.Row{{2, 20}, {1, 99}},
+			},
+			{
+				Query:    "delete from t where q = 10;",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:    "select id, b, q from t order by id;",
+				Expected: []sql.Row{{1, "x", 99}, {2, "y", 20}},
+			},
+		},
+	},
+	{
+		Name: "dropping a column before an indexed integer followed by a string",
+		AncSetUpScript: []string{
+			"create table t (id int primary key, old int, q int, a varchar(9), key k(q));",
+			"insert into t values (1, 1, 10, 'x');",
+		},
+		LeftSetUpScript: []string{
+			"alter table t rename column a to b;",
+		},
+		RightSetUpScript: []string{
+			"alter table t drop column old;",
+			"update t set q = 99 where id = 1;",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "call dolt_merge('right');",
+				Expected: []sql.Row{{doltCommit, 0, 0, "merge successful"}},
+			},
+			{
+				Query:    "select id, q from t force index (k) where q > 0;",
+				Expected: []sql.Row{{1, 99}},
+			},
+		},
+	},
+	{
 		Name: "renaming a column",
 		AncSetUpScript: []string{
 			"CREATE table t (pk int primary key, col1 int, col2 varchar(100));",
