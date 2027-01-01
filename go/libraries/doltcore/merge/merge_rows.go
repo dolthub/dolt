@@ -208,13 +208,11 @@ func NewMerger(
 	vrw types.ValueReadWriter,
 	ns tree.NodeStore,
 ) (*RootMerger, error) {
-	tblNames, err := doltdb.UnionTableNames(ctx, left, right)
-	if err != nil {
+	var err error
+	if anc, ancestorSrc, err = rekeyAncestor(ctx, left, right, anc, ancestorSrc); err != nil {
 		return nil, err
 	}
-	if anc, ancestorSrc, err = rekeyAncestor(ctx, left, right, anc, ancestorSrc, tblNames); err != nil {
-		return nil, err
-	}
+
 	return &RootMerger{
 		left:     left,
 		right:    right,

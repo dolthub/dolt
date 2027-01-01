@@ -23,6 +23,7 @@ import (
 	"github.com/dolthub/go-mysql-server/sql"
 	errorkinds "gopkg.in/src-d/go-errors.v1"
 
+	"github.com/dolthub/dolt/go/libraries/doltcore/diff"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/durable"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
@@ -42,27 +43,92 @@ func init() {
 	doltdb.RebuildRekeyedMergeBase = rebuildRekeyedMergeBase
 }
 
-// rekeyAncestor returns |ancRoot| with each table of |tblNames| whose primary key was changed the same way on both
+// rekeyAncestor returns |ancRoot| with each table whose primary key was changed the same way on both
 // sides of the merge rewritten to that new primary key. The merge diffs each side against the ancestor by primary
 // key, so an ancestor keyed differently from both sides cannot otherwise be merged against. Tables that cannot be
 // rewritten are left alone, and SchemaMerge rejects them as before.
 //
 // When it rewrites a table, it also returns a rekeyedMergeBase for |ancestor|, so that conflicts reference a base
 // keyed like their rows.
-func rekeyAncestor(ctx *sql.Context, ourRoot, theirRoot, ancRoot doltdb.RootValue, ancestor doltdb.Rootish, tblNames []doltdb.TableName) (doltdb.RootValue, doltdb.Rootish, error) {
+func rekeyAncestor(ctx *sql.Context, ourRoot, theirRoot, ancRoot doltdb.RootValue, ancestor doltdb.Rootish) (doltdb.RootValue, doltdb.Rootish, error) {
+	tblNames, err := rekeyCandidateTables(ctx, ourRoot, theirRoot, ancRoot)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if len(tblNames) == 0 {
+		return ancRoot, ancestor, nil
+	}
+
 	var conflicted conflictedCells
 	if virtualBase, ok := ancestor.(virtualMergeBase); ok {
 		conflicted = virtualBase.conflicted
 	}
+
 	rekeyedRoot, rekeyedAny, err := rekeyAncestorTables(ctx, ourRoot, theirRoot, ancRoot, conflicted, tblNames, false)
 	if err != nil || !rekeyedAny {
 		return rekeyedRoot, ancestor, err
 	}
+
 	rekeyedBase, err := newRekeyedMergeBase(ctx, rekeyedRoot, ancestor, conflicted)
 	if err != nil {
 		return nil, nil, err
 	}
+
 	return rekeyedRoot, rekeyedBase, nil
+}
+
+// rekeyCandidateTables returns all regular tables that exist in |ancRoot|, |ourRoot|, and |theirRoot|
+// and whose address changed relative to |ancRoot| on BOTH sides. Only such tables can satisfy
+// needsRekeyedAncestor, since if either side matches |ancRoot| its primary key matches |ancRoot|'s.
+func rekeyCandidateTables(ctx context.Context, ourRoot, theirRoot, ancRoot doltdb.RootValue) ([]doltdb.TableName, error) {
+	ancAM, err := ancRoot.TableAddressMap(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	theirAM, err := theirRoot.TableAddressMap(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	ourAM, err := ourRoot.TableAddressMap(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	if ancAM.HashOf() == theirAM.HashOf() || ancAM.HashOf() == ourAM.HashOf() {
+		return nil, nil
+	}
+
+	var candidates []doltdb.TableName
+	for d, err := range diff.DiffAddressMaps(ctx, ancAM, theirAM) {
+		if err != nil {
+			return nil, err
+		}
+
+		if d.Type != tree.ModifiedDiff {
+			continue
+		}
+
+		name, ok := doltdb.DecodeTableNameFromSerialization(d.Key)
+		if !ok {
+			continue
+		}
+
+		ourHash, err := ourAM.Get(ctx, d.Key)
+		if err != nil {
+			return nil, err
+		}
+
+		if ourHash.IsEmpty() || ourHash == d.From {
+			continue
+		}
+
+		candidates = append(candidates, name)
+	}
+
+	return candidates, nil
 }
 
 // rebuildRekeyedMergeBase rebuilds the rekeyed merge base of a conflict with |meta| from |theirRootIsh| by rekeying
@@ -74,18 +140,26 @@ func rebuildRekeyedMergeBase(ctx context.Context, vrw types.ValueReadWriter, ns 
 	if err != nil {
 		return nil, err
 	}
+
 	theirRoot, err := doltdb.LoadRootValueFromRootIshAddr(ctx, vrw, ns, theirRootIsh)
 	if err != nil {
 		return nil, err
 	}
+
 	sqlCtx, ok := ctx.(*sql.Context)
 	if !ok {
 		sqlCtx = sql.NewContext(ctx)
 	}
-	tblNames, err := doltdb.UnionTableNames(sqlCtx, theirRoot)
+
+	tblNames, err := rekeyCandidateTables(sqlCtx, theirRoot, theirRoot, ancRoot)
 	if err != nil {
 		return nil, err
 	}
+
+	if len(tblNames) == 0 {
+		return ancRoot, nil
+	}
+
 	rekeyed, _, err := rekeyAncestorTables(sqlCtx, theirRoot, theirRoot, ancRoot, nil, tblNames, true)
 	return rekeyed, err
 }
@@ -101,60 +175,95 @@ func rekeyAncestorTables(ctx *sql.Context, ourRoot, theirRoot, ancRoot doltdb.Ro
 		if len(conflicted[name]) > 0 {
 			continue
 		}
+
 		ancTbl, ok, err := ancRoot.GetTable(ctx, name)
-		if err != nil || !ok {
-			if err != nil {
-				return nil, false, err
-			}
+		if err != nil {
+			return nil, false, err
+		}
+
+		if !ok {
 			continue
 		}
+
 		ourTbl, ok, err := ourRoot.GetTable(ctx, name)
-		if err != nil || !ok {
-			if err != nil {
-				return nil, false, err
-			}
+		if err != nil {
+			return nil, false, err
+		}
+
+		if !ok {
 			continue
 		}
+
 		theirTbl, ok, err := theirRoot.GetTable(ctx, name)
-		if err != nil || !ok {
-			if err != nil {
-				return nil, false, err
-			}
+		if err != nil {
+			return nil, false, err
+		}
+
+		if !ok {
 			continue
 		}
+
+		ancSchHash, err := ancTbl.GetSchemaHash(ctx)
+		if err != nil {
+			return nil, false, err
+		}
+
+		ourSchHash, err := ourTbl.GetSchemaHash(ctx)
+		if err != nil {
+			return nil, false, err
+		}
+
+		theirSchHash, err := theirTbl.GetSchemaHash(ctx)
+		if err != nil {
+			return nil, false, err
+		}
+
+		if ourSchHash == ancSchHash || theirSchHash == ancSchHash {
+			continue
+		}
+
 		ancSch, err := ancTbl.GetSchema(ctx)
 		if err != nil {
 			return nil, false, err
 		}
+
 		ourSch, err := ourTbl.GetSchema(ctx)
 		if err != nil {
 			return nil, false, err
 		}
+
 		theirSch, err := theirTbl.GetSchema(ctx)
 		if err != nil {
 			return nil, false, err
 		}
+
 		if !needsRekeyedAncestor(ourSch, theirSch, ancSch) {
 			continue
 		}
+
 		sameOnBothSides, err := sameTable(ourTbl, theirTbl)
 		if err != nil {
 			return nil, false, err
 		}
+
 		rekeyed, ok, err := rekeyTable(ctx, name, ancTbl, ancSch, ourSch)
 		if (skipUnrekeyable || sameOnBothSides) && (ErrRekeyedAncestorCollision.Is(err) || ErrRekeyedAncestorNullKey.Is(err)) {
 			continue
 		} else if err != nil {
 			return nil, false, err
 		}
+
 		if !ok {
 			continue
 		}
+
 		if ancRoot, err = ancRoot.PutTable(ctx, name, rekeyed); err != nil {
 			return nil, false, err
 		}
+
 		rekeyedAny = true
 	}
+
 	return ancRoot, rekeyedAny, nil
 }
 
@@ -163,63 +272,127 @@ func rekeyAncestorTables(ctx *sql.Context, ourRoot, theirRoot, ancRoot doltdb.Ro
 // made is a change both tips share, so the base that predates it is rekeyed rather than failing the merge. Tables
 // whose rows collide or have a NULL under the new primary key are left alone.
 func rekeyToOtherSide(ctx *sql.Context, root, otherRoot, ancRoot doltdb.RootValue) (doltdb.RootValue, error) {
-	tblNames, err := doltdb.UnionTableNames(ctx, root)
+	ancAM, err := ancRoot.TableAddressMap(ctx)
 	if err != nil {
 		return nil, err
 	}
-	for _, name := range tblNames {
-		tbl, sch, ok, err := tableAndSchema(ctx, root, name)
-		if err != nil || !ok {
-			if err != nil {
-				return nil, err
-			}
+
+	otherAM, err := otherRoot.TableAddressMap(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	if ancAM.HashOf() == otherAM.HashOf() {
+		return root, nil
+	}
+
+	rootAM, err := root.TableAddressMap(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	for d, err := range diff.DiffAddressMaps(ctx, ancAM, otherAM) {
+		if err != nil {
+			return nil, err
+		}
+
+		if d.Type != tree.ModifiedDiff {
 			continue
 		}
-		_, otherSch, ok, err := tableAndSchema(ctx, otherRoot, name)
-		if err != nil || !ok {
-			if err != nil {
-				return nil, err
-			}
+
+		name, ok := doltdb.DecodeTableNameFromSerialization(d.Key)
+		if !ok {
 			continue
 		}
-		_, ancSch, ok, err := tableAndSchema(ctx, ancRoot, name)
-		if err != nil || !ok {
-			if err != nil {
-				return nil, err
-			}
+
+		rootHash, err := rootAM.Get(ctx, d.Key)
+		if err != nil {
+			return nil, err
+		}
+
+		if rootHash.IsEmpty() {
 			continue
 		}
+
+		tbl, ok, err := root.GetTable(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+
+		if !ok {
+			continue
+		}
+
+		otherTbl, ok, err := otherRoot.GetTable(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+
+		if !ok {
+			continue
+		}
+
+		ancTbl, ok, err := ancRoot.GetTable(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+
+		if !ok {
+			continue
+		}
+
+		ancSchHash, err := ancTbl.GetSchemaHash(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		otherSchHash, err := otherTbl.GetSchemaHash(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		if otherSchHash == ancSchHash {
+			continue
+		}
+
+		sch, err := tbl.GetSchema(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		otherSch, err := otherTbl.GetSchema(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		ancSch, err := ancTbl.GetSchema(ctx)
+		if err != nil {
+			return nil, err
+		}
+
 		if schema.IsKeyless(sch) || schema.IsKeyless(otherSch) ||
 			schema.ComparePrimaryKeys(sch, ancSch) != schema.PrimaryKeysSameTags ||
 			schema.ComparePrimaryKeys(sch, otherSch) == schema.PrimaryKeysSameTags {
 			continue
 		}
+
 		rekeyed, ok, err := rekeyTable(ctx, name, tbl, sch, otherSch)
 		if ErrRekeyedAncestorCollision.Is(err) || ErrRekeyedAncestorNullKey.Is(err) {
 			continue
 		} else if err != nil {
 			return nil, err
 		}
+
 		if !ok {
 			continue
 		}
+
 		if root, err = root.PutTable(ctx, name, rekeyed); err != nil {
 			return nil, err
 		}
 	}
-	return root, nil
-}
 
-func tableAndSchema(ctx *sql.Context, root doltdb.RootValue, name doltdb.TableName) (*doltdb.Table, schema.Schema, bool, error) {
-	tbl, ok, err := root.GetTable(ctx, name)
-	if err != nil || !ok {
-		return nil, nil, false, err
-	}
-	sch, err := tbl.GetSchema(ctx)
-	if err != nil {
-		return nil, nil, false, err
-	}
-	return tbl, sch, true, nil
+	return root, nil
 }
 
 const rekeyedMergeBaseDescription = "rekeyed merge base"

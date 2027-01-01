@@ -17,6 +17,7 @@ package merge
 import (
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 
 	"github.com/dolthub/go-mysql-server/sql"
@@ -26,6 +27,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb/durable"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/index"
+	"github.com/dolthub/dolt/go/store/hash"
 )
 
 // rebuildableFulltextTable contains a table and schema that should have its Full-Text indexes rebuilt.
@@ -35,66 +37,103 @@ type rebuildableFulltextTable struct {
 	Schema schema.Schema
 }
 
+// fulltextTablesInRoot returns all Full-Text pseudo-index table names in |root|'s default schema
+// by scanning only the "dolt_" prefix range of the table AddressMap in O(log T + #dolt_tables).
+func fulltextTablesInRoot(ctx *sql.Context, root doltdb.RootValue) ([]string, error) {
+	am, err := root.TableAddressMap(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var ftTables []string
+	err = am.IterKeyRange(ctx, "dolt_", "dolt`", func(name string, _ hash.Hash) (bool, error) {
+		if doltdb.IsFullTextTable(name) {
+			ftTables = append(ftTables, name)
+		}
+		return false, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return ftTables, nil
+}
+
 // rebuildFullTextIndexes scans the mergedRoot and, with |rebuild|, rebuilds all of the pseudo-index tables that were
 // modified by both roots (ours and theirs), or had parents that were modified by both roots. Without |rebuild|, it
 // returns the parent tables it would have rebuilt. It removes orphaned pseudo-index tables either way.
 func rebuildFullTextIndexes(ctx *sql.Context, mergedRoot, ourRoot, theirRoot doltdb.RootValue, visitedTables map[string]struct{}, rebuild bool) (doltdb.RootValue, []doltdb.TableName, error) {
-	var skipped []doltdb.TableName
-	// Grab a list of all tables on the root
-	allTableNames, err := mergedRoot.GetTableNames(ctx, doltdb.DefaultSchemaName, false)
+	if len(visitedTables) == 0 {
+		return mergedRoot, nil, nil
+	}
+
+	ftTables, err := fulltextTablesInRoot(ctx, mergedRoot)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	// Contains all of the tables for which we need to rebuild full-text indexes.
+	if len(ftTables) == 0 {
+		return mergedRoot, nil, nil
+	}
+
+	sortedVisited := make([]string, 0, len(visitedTables))
+	for tblName := range visitedTables {
+		sortedVisited = append(sortedVisited, tblName)
+	}
+	sort.Strings(sortedVisited)
+
+	var skipped []doltdb.TableName
 	var tablesToRebuild []rebuildableFulltextTable
-
-	// This loop will create a set of tables and psuedo-index tables which
-	// will not be deleted at the end of this loop. Orphaned psuedo-index
-	// tables, which no longer have a parent table, will be deleted, for
-	// example, because they will not appear in this set.
 	doNotDeleteTables := make(map[string]struct{})
+	checkedParents := make(map[string]struct{}, len(sortedVisited))
+	visitedFT := false
+	needOrphanCheck := false
 
-	// The following loop will populate |doNotDeleteTables| and
-	// |tablesToRebuild|.
-	//
-	// For |doNotDeleteTables|, its logic is as follows:
-	// 1) Every existing real table in |mergedRoot| should be in it.
-	// 2) The psuedo-table for every existing full-text index in every
-	// existing table in |mergedRoot| should be in it.
-	//
-	// For |tablesToRebuild|, its logic is as follows:
-	//
-	// 1) If the table or any of its full-text index pseudo-tables were
-	// visited by the merge--i.e., merger.MergeTable() reported an
-	// operation result other than |TableUnmodified|.
-	// 2) *And* if the table or any of its full-text index pseudo-tables
-	// are different between the merge base and ours.
-	// 3) *And* if the table or any of its full-text index pseudo-tables
-	// are different between the merge base and theirs.
-	//
-	// Then the table or its full-text index pseudo-tables were potentially
-	// involved in an actual three-way merge and the full-text index
-	// pseudo-tables could be out of date.
-	for _, tblName := range allTableNames {
+	// Only tables in |visitedTables| can differ from |ourRoot| in |mergedRoot|, so only they can satisfy
+	// |oursChanged| in tableNeedsFullTextIndexRebuild.
+	for _, tblName := range sortedVisited {
 		if doltdb.IsFullTextTable(tblName) {
+			visitedFT = true
 			continue
 		}
-		// Add this table to the non-deletion set tables, since it's not a pseudo-index table.
-		doNotDeleteTables[tblName] = struct{}{}
+
+		checkedParents[tblName] = struct{}{}
 
 		tbl, ok, err := mergedRoot.GetTable(ctx, doltdb.TableName{Name: tblName})
 		if err != nil {
 			return nil, nil, err
 		}
+
 		if !ok {
-			return nil, nil, fmt.Errorf("attempted to load `%s` during Full-Text merge but it could not be found", tblName)
+			if !needOrphanCheck {
+				hadFT, err := tableHasFullTextIndexInRoot(ctx, ourRoot, tblName)
+				if err != nil {
+					return nil, nil, err
+				}
+
+				if hadFT {
+					needOrphanCheck = true
+				}
+			}
+			continue
 		}
+
 		sch, err := tbl.GetSchema(ctx)
 		if err != nil {
 			return nil, nil, err
 		}
+
 		if !sch.Indexes().ContainsFullTextIndex() {
+			if !needOrphanCheck && !visitedFT {
+				hadFT, err := tableHasFullTextIndexInRoot(ctx, ourRoot, tblName)
+				if err != nil {
+					return nil, nil, err
+				}
+
+				if hadFT {
+					needOrphanCheck = true
+				}
+			}
 			continue
 		}
 
@@ -103,6 +142,7 @@ func rebuildFullTextIndexes(ctx *sql.Context, mergedRoot, ourRoot, theirRoot dol
 		if err != nil {
 			return nil, nil, err
 		}
+
 		if needsRebuild && !rebuild {
 			skipped = append(skipped, doltdb.TableName{Name: tblName})
 		} else if needsRebuild {
@@ -112,10 +152,9 @@ func rebuildFullTextIndexes(ctx *sql.Context, mergedRoot, ourRoot, theirRoot dol
 				Schema: sch,
 			})
 		}
-
 	}
 
-	// Now loop over the tables that we were visited and rebuild only if they were modified in both roots
+	// Now loop over the tables that were visited and rebuild only if they were modified in both roots
 	for _, tableToRebuild := range tablesToRebuild {
 		mergedRoot, err = rebuildFullTextIndexesForTable(ctx, tableToRebuild, mergedRoot)
 		if err != nil {
@@ -123,19 +162,97 @@ func rebuildFullTextIndexes(ctx *sql.Context, mergedRoot, ourRoot, theirRoot dol
 		}
 	}
 
-	// Our last loop removes any orphaned pseudo-index tables
-	for _, tblName := range allTableNames {
-		if _, doNotDelete := doNotDeleteTables[tblName]; doNotDelete || !doltdb.IsFullTextTable(tblName) {
-			continue
+	// Check whether any visited Full-Text pseudo-index table in |mergedRoot| is not claimed by a visited parent.
+	if !needOrphanCheck && visitedFT {
+		for _, ftName := range ftTables {
+			if _, wasVisited := visitedTables[ftName]; !wasVisited {
+				continue
+			}
+
+			if _, claimed := doNotDeleteTables[ftName]; !claimed {
+				needOrphanCheck = true
+				break
+			}
 		}
-		// TODO: schema name
-		mergedRoot, err = mergedRoot.RemoveTables(ctx, true, true, doltdb.TableName{Name: tblName})
+	}
+
+	// Only scan all tables for orphaned pseudo-index tables when a Full-Text index or parent table may have been dropped.
+	if needOrphanCheck {
+		allTableNames, err := mergedRoot.GetTableNames(ctx, doltdb.DefaultSchemaName, false)
 		if err != nil {
 			return nil, nil, err
+		}
+
+		for _, tblName := range allTableNames {
+			if doltdb.IsFullTextTable(tblName) {
+				continue
+			}
+
+			if _, alreadyChecked := checkedParents[tblName]; alreadyChecked {
+				continue
+			}
+
+			tbl, ok, err := mergedRoot.GetTable(ctx, doltdb.TableName{Name: tblName})
+			if err != nil {
+				return nil, nil, err
+			}
+
+			if !ok {
+				continue
+			}
+
+			sch, err := tbl.GetSchema(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+
+			if !sch.Indexes().ContainsFullTextIndex() {
+				continue
+			}
+
+			for _, idx := range sch.Indexes().AllIndexes() {
+				if !idx.IsFullText() {
+					continue
+				}
+
+				for _, ftTable := range idx.FullTextProperties().TableNameSlice() {
+					doNotDeleteTables[ftTable] = struct{}{}
+				}
+			}
+		}
+
+		for _, ftName := range ftTables {
+			if _, doNotDelete := doNotDeleteTables[ftName]; doNotDelete {
+				continue
+			}
+
+			// TODO: schema name
+			mergedRoot, err = mergedRoot.RemoveTables(ctx, true, true, doltdb.TableName{Name: ftName})
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 
 	return mergedRoot, skipped, nil
+}
+
+func tableHasFullTextIndexInRoot(ctx *sql.Context, root doltdb.RootValue, tblName string) (bool, error) {
+	tbl, ok, err := root.GetTable(ctx, doltdb.TableName{Name: tblName})
+	if err != nil {
+		return false, err
+	}
+
+	if !ok {
+		return false, nil
+	}
+
+	sch, err := tbl.GetSchema(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	return sch.Indexes().ContainsFullTextIndex(), nil
 }
 
 func tableNeedsFullTextIndexRebuild(ctx *sql.Context, tblName string, tbl *doltdb.Table, sch schema.Schema,

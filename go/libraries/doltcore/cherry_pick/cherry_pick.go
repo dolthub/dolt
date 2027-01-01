@@ -518,10 +518,10 @@ func cherryPick(ctx *sql.Context, dSess *dsess.DoltSession, roots doltdb.Roots, 
 		}
 	}
 
-	// Also check if there are any constraint violations in the result root
-	// This handles the case where violations weren't tracked in stats
+	// Also check if any newly modified tables introduced constraint violations
+	// that weren't tracked in stats, without scanning untouched tables.
 	if !hasArtifacts && result.Root != nil {
-		violationTables, err := doltdb.TablesWithConstraintViolations(ctx, result.Root)
+		_, violationTables, err := diff.TablesWithIntroducedConflictsAndViolations(ctx, roots.Working, result.Root)
 		if err == nil && len(violationTables) > 0 {
 			hasArtifacts = true
 		}
@@ -564,17 +564,25 @@ func rootsEqual(root1, root2 doltdb.RootValue) (bool, error) {
 // tables that don't have any data or schema conflicts and don't have any constraint violations.
 func stageCherryPickedTables(ctx *sql.Context, mergeStats map[doltdb.TableName]*merge.MergeStats) (err error) {
 	tablesToAdd := make([]doltdb.TableName, 0, len(mergeStats))
-	for tableName, mergeStats := range mergeStats {
-		if mergeStats.HasArtifacts() {
+	for tableName, stats := range mergeStats {
+		if stats.HasArtifacts() {
+			continue
+		}
+
+		if stats.Operation == merge.TableUnmodified {
 			continue
 		}
 
 		// Find any tables being deleted and make sure we stage those tables first
-		if mergeStats.Operation == merge.TableRemoved {
+		if stats.Operation == merge.TableRemoved {
 			tablesToAdd = append([]doltdb.TableName{tableName}, tablesToAdd...)
 		} else {
 			tablesToAdd = append(tablesToAdd, tableName)
 		}
+	}
+
+	if len(tablesToAdd) == 0 {
+		return nil
 	}
 
 	doltSession := dsess.DSessFromSess(ctx.Session)
