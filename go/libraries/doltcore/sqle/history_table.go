@@ -416,9 +416,11 @@ func (ht *HistoryTable) newRowItrForTableAtCommit(ctx *sql.Context, table *DoltT
 		}
 		for _, idx := range indexes {
 			if idx.ID() == lookup.Index.ID() {
-				histTable = lockedTable.IndexedAccess(ctx, lookup)
+				// |lookup| was planned against the current schema, so its index describes the current column layout.
+				// Read this commit's rows through this commit's own index.
+				newLookup := sql.IndexLookup{Index: idx, Ranges: lookup.Ranges}
+				histTable = lockedTable.IndexedAccess(ctx, newLookup)
 				if histTable != nil {
-					newLookup := sql.IndexLookup{Index: idx, Ranges: lookup.Ranges}
 					partIter, err = histTable.(sql.IndexedTable).LookupPartitions(ctx, newLookup)
 					if err != nil {
 						return nil, err

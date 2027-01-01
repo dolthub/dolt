@@ -101,6 +101,55 @@ var DoltStatusTableScripts = []queries.ScriptTest{
 // the engine and the server engine.
 var HistorySystemTableScriptTests = []queries.ScriptTest{
 	{
+		Name: "primary key lookup on commits before a dropped column",
+		SetUpScript: []string{
+			`create table t (id int primary key, a varchar(20), b varchar(20), c varchar(20));`,
+			`insert into t values (1, 'value-a', 'value-b', 'value-c');`,
+			`call dolt_commit('-Am', 'insert');`,
+			`alter table t drop column a;`,
+			`call dolt_commit('-am', 'drop a');`,
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select id, b, c from dolt_history_t where id = 1;",
+				Expected: []sql.Row{{1, "value-b", "value-c"}, {1, "value-b", "value-c"}},
+			},
+		},
+	},
+	{
+		Name: "primary key lookup on commits before a column added in the middle",
+		SetUpScript: []string{
+			`create table t (id int primary key, a varchar(20), b varchar(20));`,
+			`insert into t values (1, 'value-a', 'value-b');`,
+			`call dolt_commit('-Am', 'insert');`,
+			`alter table t add column x varchar(20) after id;`,
+			`call dolt_commit('-am', 'add x');`,
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select id, a, b from dolt_history_t where id = 1;",
+				Expected: []sql.Row{{1, "value-a", "value-b"}, {1, "value-a", "value-b"}},
+			},
+		},
+	},
+	{
+		Name: "primary key lookup on commits before an added column, table with a virtual column",
+		SetUpScript: []string{
+			`create table t (id int primary key, a int, g int generated always as (a + 1) virtual);`,
+			`insert into t (id, a) values (1, 10);`,
+			`call dolt_commit('-Am', 'insert');`,
+			`alter table t add column x varchar(20);`,
+			`update t set x = 'value-x';`,
+			`call dolt_commit('-am', 'add x');`,
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "select id, a, x from dolt_history_t where id = 1;",
+				Expected: []sql.Row{{1, 10, "value-x"}, {1, 10, nil}},
+			},
+		},
+	},
+	{
 		Name: "empty table",
 		SetUpScript: []string{
 			"create table t (n int, c varchar(20));",
