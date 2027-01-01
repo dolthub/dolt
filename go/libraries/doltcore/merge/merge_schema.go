@@ -425,7 +425,7 @@ func checkUnmergeableNewColumns(ctx *sql.Context, tblName string, columnMappings
 			// If the new column is not nullable and has no default value, then we can't auto merge it
 			// (if there is any existing row data), so we need to error out and report the schema conflict.
 			if newCol.IsNullable() == false && newCol.Default == "" {
-				return ErrUnmergeableNewColumn.New(newCol, tblName)
+				return ErrUnmergeableNewColumn.New(newCol.Name, tblName)
 			}
 		}
 	}

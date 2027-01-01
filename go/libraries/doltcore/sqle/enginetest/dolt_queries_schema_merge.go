@@ -3134,12 +3134,12 @@ var SchemaChangeTestsSchemaConflicts = []MergeScriptTest{
 		},
 		Assertions: []queries.ScriptTestAssertion{
 			{
-				Query:       "select * from dolt_preview_merge_conflicts_summary('main', 'right');",
-				ExpectedErr: merge.ErrUnmergeableNewColumn,
+				Query:          "select * from dolt_preview_merge_conflicts_summary('main', 'right');",
+				ExpectedErrStr: merge.ErrUnmergeableNewColumn.New("col3", "t").Error(),
 			},
 			{
-				Query:       "call dolt_merge('right');",
-				ExpectedErr: merge.ErrUnmergeableNewColumn,
+				Query:          "call dolt_merge('right');",
+				ExpectedErrStr: merge.ErrUnmergeableNewColumn.New("col3", "t").Error(),
 			},
 		},
 	},

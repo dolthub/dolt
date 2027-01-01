@@ -20,6 +20,7 @@ import (
 	"github.com/dolthub/go-mysql-server/sql/plan"
 	"github.com/dolthub/go-mysql-server/sql/types"
 
+	"github.com/dolthub/dolt/go/libraries/doltcore/merge"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
 )
 
@@ -3678,6 +3679,112 @@ var DoltConstraintViolationTransactionTests = []queries.TransactionTest{
 			{
 				Query:    "/* client a */ SELECT * FROM t ORDER BY pk;",
 				Expected: []sql.Row{{1, 5, 10}},
+			},
+		},
+	},
+	{
+		Name: "failed concurrent ALTER TABLE rolls back session working root and formats column name",
+		SetUpScript: []string{
+			"CREATE TABLE t (id INT, name VARCHAR(20));",
+			"INSERT INTO t VALUES (1, 'a');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "/* client a */ BEGIN;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client a */ SELECT * FROM t;",
+				Expected: []sql.Row{{1, "a"}},
+			},
+			{
+				Query:    "/* client b */ BEGIN;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client b */ SELECT * FROM t;",
+				Expected: []sql.Row{{1, "a"}},
+			},
+			{
+				Query:    "/* client a */ ALTER TABLE t ADD COLUMN c2 INT NOT NULL;",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:    "/* client a */ COMMIT;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:          "/* client b */ ALTER TABLE t ADD COLUMN c3 INT;",
+				ExpectedErrStr: merge.ErrUnmergeableNewColumn.New("c2", "t").Error(),
+			},
+			{
+				Query:    "/* client b */ SHOW CREATE TABLE t;",
+				Expected: []sql.Row{{"t", "CREATE TABLE `t` (\n  `id` int,\n  `name` varchar(20),\n  `c2` int NOT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin"}},
+			},
+			{
+				Query:       "/* client b */ SELECT id, name, c3 FROM t;",
+				ExpectedErr: sql.ErrColumnNotFound,
+			},
+			{
+				Query:       "/* client b */ INSERT INTO t (id, name, c3) VALUES (2, 'b', 42);",
+				ExpectedErr: sql.ErrUnknownColumn,
+			},
+			{
+				Query:    "/* client b */ COMMIT;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client b */ SELECT id, name, c2 FROM t ORDER BY id;",
+				Expected: []sql.Row{{1, "a", 0}},
+			},
+		},
+	},
+	{
+		Name: "failed concurrent COMMIT on unmergeable new column rolls back session working root",
+		SetUpScript: []string{
+			"CREATE TABLE t (id INT, name VARCHAR(20));",
+			"INSERT INTO t VALUES (1, 'a');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "/* client a */ BEGIN;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client a */ SELECT * FROM t;",
+				Expected: []sql.Row{{1, "a"}},
+			},
+			{
+				Query:    "/* client b */ BEGIN;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client b */ SELECT * FROM t;",
+				Expected: []sql.Row{{1, "a"}},
+			},
+			{
+				Query:    "/* client a */ ALTER TABLE t ADD COLUMN c2 INT NOT NULL;",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query:    "/* client a */ COMMIT;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client b */ INSERT INTO t VALUES (2, 'b');",
+				Expected: []sql.Row{{types.NewOkResult(1)}},
+			},
+			{
+				Query:          "/* client b */ COMMIT;",
+				ExpectedErrStr: merge.ErrUnmergeableNewColumn.New("c2", "t").Error(),
+			},
+			{
+				Query:    "/* client b */ COMMIT;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "/* client b */ SELECT id, name, c2 FROM t ORDER BY id;",
+				Expected: []sql.Row{{1, "a", 0}},
 			},
 		},
 	},
