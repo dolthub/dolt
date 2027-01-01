@@ -179,11 +179,26 @@ func (dt *UnscopedDiffTable) LookupPartitions(ctx *sql.Context, lookup sql.Index
 		if err != nil {
 			return nil, err
 		}
+		ancestry, err := dt.head.GetAncestry(ctx)
+		if err != nil {
+			return nil, err
+		}
 		var partitions []sql.Partition
 		for i, h := range hashes {
 			if h == headHash && commits[i] == nil {
 				partitions = append(partitions, newDoltDiffPartition(workingSetPartitionKey))
-			} else {
+				continue
+			}
+
+			height, err := commits[i].Height()
+			if err != nil {
+				return nil, err
+			}
+			inHistory, err := ancestry.Contains(ctx, h, height)
+			if err != nil {
+				return nil, err
+			}
+			if inHistory {
 				partitions = append(partitions, doltdb.NewCommitPart(h, commits[i], metas[i]))
 			}
 		}
