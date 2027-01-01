@@ -423,7 +423,7 @@ func (tx *DoltTransaction) commitHeads(
 				ff = notFfMerge
 				ws, err = tx.mergeRoots(ctx, change.dbName, workingSetsAtTxStart[i], existing, ws, states[i].EditOpts())
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, tx.rollbackAndErr(ctx, err)
 				}
 			}
 
