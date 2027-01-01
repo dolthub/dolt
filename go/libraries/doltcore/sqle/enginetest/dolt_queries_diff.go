@@ -4993,6 +4993,49 @@ var PatchTableFunctionScriptTests = []queries.ScriptTest{
 
 var UnscopedDiffSystemTableScriptTests = []queries.ScriptTest{
 	{
+		Name: "commit_hash filters only return commits in HEAD's history",
+		SetUpScript: []string{
+			"create table t (i int primary key);",
+			"set @Base = '';",
+			"CALL DOLT_COMMIT_HASH_OUT(@Base, '-Am', 'base');",
+			"call dolt_checkout('-b', 'other');",
+			"insert into t values (1);",
+			"set @Other = '';",
+			"CALL DOLT_COMMIT_HASH_OUT(@Other, '-am', 'on other');",
+			"call dolt_checkout('main');",
+			"insert into t values (2);",
+			"set @Head = '';",
+			"CALL DOLT_COMMIT_HASH_OUT(@Head, '-am', 'on main');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "SELECT table_name FROM dolt_diff WHERE commit_hash = @Other;",
+				Expected: []sql.Row{},
+			},
+			{
+				Query:    "SELECT commit_hash = @Base, commit_hash = @Head FROM dolt_diff WHERE commit_hash IN (@Base, @Other, @Head) ORDER BY message;",
+				Expected: []sql.Row{{true, false}, {false, true}},
+			},
+			{
+				// same height as HEAD, but on another branch
+				Query:    "SELECT COUNT(*) FROM dolt_diff WHERE commit_hash = HASHOF('other');",
+				Expected: []sql.Row{{0}},
+			},
+			{
+				Query:            "call dolt_checkout('other');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "SELECT table_name FROM dolt_diff WHERE commit_hash = @Other;",
+				Expected: []sql.Row{{"t"}},
+			},
+			{
+				Query:    "SELECT table_name FROM dolt_diff WHERE commit_hash = @Head;",
+				Expected: []sql.Row{},
+			},
+		},
+	},
+	{
 		Name: "working set changes",
 		SetUpScript: []string{
 			"create table regularTable (a int primary key, b int, c int);",
