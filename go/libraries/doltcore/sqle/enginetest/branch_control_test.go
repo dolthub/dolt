@@ -428,6 +428,16 @@ var BranchControlBlockTests = []BranchControlBlockTest{
 		ExpectedErr: branch_control.ErrCannotDeleteBranch,
 	},
 	{
+		Name:        "DOLT_BRANCH Set Upstream",
+		Query:       "CALL DOLT_BRANCH('other', '--set-upstream-to', 'main');",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
+		Name:        "DOLT_BRANCH Set Upstream of current branch",
+		Query:       "CALL DOLT_BRANCH('--set-upstream-to', 'other');",
+		ExpectedErr: branch_control.ErrIncorrectPermissions,
+	},
+	{
 		Name:        "DOLT_CHECKOUT Force Create",
 		Query:       "CALL DOLT_CHECKOUT('-B', 'other', 'HEAD');",
 		ExpectedErr: branch_control.ErrCannotDeleteBranch,
@@ -3349,7 +3359,7 @@ var BranchControlTests = []BranchControlTest{
 }
 
 // workingSetWriteProcedureCalls are calls of procedures that require branch_control write and a SQL write privilege:
-// they change the current branch's working set, or delete or overwrite a branch. They expect a committed table named
+// they change the current branch's working set, delete or overwrite a branch, or set a branch's upstream. They expect a committed table named
 // "test" and branches named "other" and "feature".
 var workingSetWriteProcedureCalls = []string{
 	"CALL DOLT_RESET('--hard');",
@@ -3372,6 +3382,7 @@ var workingSetWriteProcedureCalls = []string{
 	"CALL DOLT_BRANCH('-f', 'other', 'feature');",
 	"CALL DOLT_BRANCH('-c', '-f', 'feature', 'other');",
 	"CALL DOLT_CHECKOUT('-B', 'other');",
+	"CALL DOLT_BRANCH('other', '--set-upstream-to', 'main');",
 }
 
 // mergeProcedureCalls are calls gated on branch_control merge, which need a SQL write privilege unless the caller is
