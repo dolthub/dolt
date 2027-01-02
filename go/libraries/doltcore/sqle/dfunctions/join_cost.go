@@ -20,22 +20,23 @@ import (
 
 	gms "github.com/dolthub/go-mysql-server"
 	"github.com/dolthub/go-mysql-server/sql"
-	"github.com/dolthub/go-mysql-server/sql/analyzer"
 	"github.com/dolthub/go-mysql-server/sql/plan"
 	"github.com/dolthub/go-mysql-server/sql/planbuilder"
+	"github.com/dolthub/go-mysql-server/sql/procedures"
 	"github.com/dolthub/go-mysql-server/sql/types"
-
-	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/dsess"
 )
 
 const JoinCostFuncName = "dolt_join_cost"
 
 type JoinCost struct {
 	q sql.Expression
+	// runner is the engine running the calling query. The analyzer sets it.
+	runner sql.StatementRunner
 }
 
 var _ sql.FunctionExpression = (*JoinCost)(nil)
 var _ sql.CollationCoercible = (*JoinCost)(nil)
+var _ procedures.InterpreterExpr = (*JoinCost)(nil)
 
 // NewJoinCost returns a new JoinCost expression.
 func NewJoinCost(ctx *sql.Context, e sql.Expression) sql.Expression {
@@ -69,21 +70,25 @@ func (c *JoinCost) String() string {
 	return fmt.Sprintf("%s(%s)", c.FunctionName(), c.q)
 }
 
-// Eval implements the Expression interface.
+// SetStatementRunner implements procedures.InterpreterExpr.
+func (c *JoinCost) SetStatementRunner(ctx *sql.Context, runner sql.StatementRunner) sql.Expression {
+	nc := *c
+	nc.runner = runner
+	return &nc
+}
+
+// Eval implements the Expression interface. It analyzes the query with the calling engine, so that the current user's
+// privileges are enforced.
 func (c *JoinCost) Eval(ctx *sql.Context, row sql.Row) (interface{}, error) {
 	q, err := exprToStringLit(ctx, c.q)
 	if err != nil {
 		return "", err
 	}
 
-	dSess := dsess.DSessFromSess(ctx.Session)
-	pro := dSess.Provider()
-	vars := ctx.EngineVariables()
-	if vars == nil {
-		return nil, fmt.Errorf("dolt_join_cost requires an engine variable owner")
+	eng, ok := c.runner.(*gms.Engine)
+	if !ok {
+		return nil, fmt.Errorf("dolt_join_cost requires a *gms.Engine, not %T", c.runner)
 	}
-	eng := gms.New(analyzer.NewDefault(pro), &gms.Config{EngineVariables: vars})
-	defer eng.Close()
 
 	binder := planbuilder.New(ctx, eng.Analyzer.Catalog, eng.EventScheduler)
 	parsed, _, _, qFlags, err := binder.Parse(q, nil, false)

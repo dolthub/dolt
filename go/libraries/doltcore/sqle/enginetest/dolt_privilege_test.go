@@ -148,6 +148,63 @@ func runRevisionDBPrivilegeTests(t *testing.T, scripts []queries.UserPrivilegeTe
 // performed with current db = mydb/b1, write scripts accordingly
 var DoltOnlyRevisionDbPrivilegeTests = []queries.UserPrivilegeTest{
 	{
+		Name: "dolt_join_cost privilege checking",
+		SetUpScript: []string{
+			"CREATE TABLE test (pk BIGINT PRIMARY KEY);",
+			"CREATE TABLE test2 (pk BIGINT PRIMARY KEY);",
+			"call dolt_commit('-Am', 'first commit');",
+			"call dolt_branch('b1');",
+			"CREATE DATABASE otherdb;",
+			"CREATE TABLE otherdb.other_table (pk BIGINT PRIMARY KEY);",
+			"CREATE USER tester@localhost;",
+			"GRANT SELECT ON mydb.test TO tester@localhost;",
+		},
+		Assertions: []queries.UserPrivilegeTestAssertion{
+			{
+				User:     "tester",
+				Host:     "localhost",
+				Query:    "SELECT dolt_join_cost('SELECT * FROM test a JOIN test b ON a.pk = b.pk') LIKE 'memo:%tablealias%';",
+				Expected: []sql.Row{{true}},
+			},
+			{
+				User:        "tester",
+				Host:        "localhost",
+				Query:       "SELECT dolt_join_cost('SELECT * FROM test JOIN test2 ON test.pk = test2.pk');",
+				ExpectedErr: sql.ErrTableAccessDeniedForUser,
+			},
+			{
+				User:        "tester",
+				Host:        "localhost",
+				Query:       "SELECT dolt_join_cost('SELECT * FROM test JOIN no_such_table t ON test.pk = t.pk');",
+				ExpectedErr: sql.ErrTableAccessDeniedForUser,
+			},
+			{
+				User:        "tester",
+				Host:        "localhost",
+				Query:       "SELECT dolt_join_cost('SELECT * FROM otherdb.other_table a JOIN otherdb.other_table b ON a.pk = b.pk');",
+				ExpectedErr: sql.ErrDatabaseAccessDeniedForUser,
+			},
+			{
+				User:        "tester",
+				Host:        "localhost",
+				Query:       "SELECT dolt_join_cost('SELECT * FROM mysql.user a JOIN mysql.user b ON a.user = b.user');",
+				ExpectedErr: sql.ErrDatabaseAccessDeniedForUser,
+			},
+			{
+				User:     "root",
+				Host:     "localhost",
+				Query:    "GRANT SELECT ON mydb.test2 TO tester@localhost;",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				User:     "tester",
+				Host:     "localhost",
+				Query:    "SELECT dolt_join_cost('SELECT * FROM test JOIN test2 ON test.pk = test2.pk') LIKE 'memo:%tablescan%';",
+				Expected: []sql.Row{{true}},
+			},
+		},
+	},
+	{
 		Name: "Procedures check write privileges on the base database of a revision database",
 		SetUpScript: []string{
 			"use mydb",
