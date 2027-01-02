@@ -55,15 +55,15 @@ var DoltProcedures = []sql.ExternalStoredProcedureDetails{
 	{Name: "dolt_tag", Schema: int64Schema("status"), Function: doltTag, AdminOnly: true},
 	{Name: "dolt_verify_constraints", Schema: int64Schema("violations"), Function: doltVerifyConstraints},
 
-	{Name: "dolt_stats_restart", Schema: statsFuncSchema, Function: statsFunc(statsRestart)},
-	{Name: "dolt_stats_stop", Schema: statsFuncSchema, Function: statsFunc(statsStop)},
+	{Name: "dolt_stats_restart", Schema: statsFuncSchema, Function: statsFunc(statsRestart), AdminOnly: true},
+	{Name: "dolt_stats_stop", Schema: statsFuncSchema, Function: statsFunc(statsStop), AdminOnly: true},
 	{Name: "dolt_stats_info", Schema: statsFuncSchema, Function: statsFunc(statsInfo)},
-	{Name: "dolt_stats_purge", Schema: statsFuncSchema, Function: statsFunc(statsPurge)},
+	{Name: "dolt_stats_purge", Schema: statsFuncSchema, Function: statsFunc(statsPurge), AdminOnly: true},
 	{Name: "dolt_stats_wait", Schema: statsFuncSchema, Function: statsFunc(statsWait)},
-	{Name: "dolt_stats_flush", Schema: statsFuncSchema, Function: statsFunc(statsFlush)},
-	{Name: "dolt_stats_once", Schema: statsFuncSchema, Function: statsFunc(statsOnce)},
-	{Name: "dolt_stats_gc", Schema: statsFuncSchema, Function: statsFunc(statsGc)},
-	{Name: "dolt_stats_timers", Schema: statsFuncSchema, Function: statsFunc(statsTimers)},
+	{Name: "dolt_stats_flush", Schema: statsFuncSchema, Function: statsFunc(statsFlush), AdminOnly: true},
+	{Name: "dolt_stats_once", Schema: statsFuncSchema, Function: statsFunc(statsOnce), AdminOnly: true},
+	{Name: "dolt_stats_gc", Schema: statsFuncSchema, Function: statsFunc(statsGc), AdminOnly: true},
+	{Name: "dolt_stats_timers", Schema: statsFuncSchema, Function: statsFunc(statsTimers), AdminOnly: true},
 }
 
 // stringSchema returns a non-nullable schema with all columns as LONGTEXT.
