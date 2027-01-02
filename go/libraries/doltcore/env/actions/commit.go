@@ -158,6 +158,10 @@ func GetCommitStaged(
 			return nil, NewTblHasConstraintViolations(violatesConstraints)
 		}
 
+		if err := checkNoStagedArtifacts(ctx, roots); err != nil {
+			return nil, err
+		}
+
 		if ws.MergeActive() {
 			schConflicts := ws.MergeState().TablesWithSchemaConflicts()
 			if len(schConflicts) > 0 {
@@ -206,6 +210,35 @@ func GetCommitStaged(
 
 	pending.Force = props.Force
 	return pending, nil
+}
+
+// checkNoStagedArtifacts returns an error if the staged root has conflicts or constraint violations that HEAD does not.
+// The staged root can still have them after they are resolved in the working root, if the table was staged before then.
+// The caller must have checked the working root already.
+func checkNoStagedArtifacts(ctx *sql.Context, roots doltdb.Roots) error {
+	stagedHash, err := roots.Staged.HashOf()
+	if err != nil {
+		return err
+	}
+	workingHash, err := roots.Working.HashOf()
+	if err != nil {
+		return err
+	}
+	if stagedHash == workingHash {
+		return nil
+	}
+
+	inConflict, violatesConstraints, err := diff.TablesWithIntroducedConflictsAndViolations(ctx, roots.Head, roots.Staged)
+	if err != nil {
+		return err
+	}
+	if len(inConflict) > 0 {
+		return NewTblStagedConflictsError(inConflict)
+	}
+	if len(violatesConstraints) > 0 {
+		return NewTblStagedConstraintViolationsError(violatesConstraints)
+	}
+	return nil
 }
 
 // checkNoUnstagedChanges returns ErrCommitVerificationUnstagedChanges if |roots| has unstaged changes other than new
