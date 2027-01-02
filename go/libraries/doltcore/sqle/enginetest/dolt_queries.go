@@ -4080,6 +4080,104 @@ var DoltCheckoutScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		Name: "dolt_checkout --move rebinds a staged foreign key to a renamed index",
+		SetUpScript: []string{
+			"create table parent (pk int primary key, v int, key v_idx (v));",
+			"insert into parent values (1, 1);",
+			"call dolt_commit('-Am', 'create parent');",
+			"call dolt_checkout('-b', 'other');",
+			"alter table parent rename index v_idx to n_idx;",
+			"call dolt_commit('-Am', 'rename parent index');",
+			"call dolt_checkout('main');",
+			"create table child (id int primary key, v int, constraint cfk foreign key (v) references parent (v));",
+			"call dolt_add('child');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:            "call dolt_checkout('--move', 'other');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "select active_branch();",
+				Expected: []sql.Row{{"other"}},
+			},
+			{
+				// Commit the transferred staged root without re-staging the working root.
+				Query:            "call dolt_commit('-m', 'commit staged child');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:            "insert into child values (1, 1);",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:       "insert into child values (2, 2);",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+		},
+	},
+	{
+		Name: "dolt_checkout --move refuses a foreign key when the parent was dropped",
+		SetUpScript: []string{
+			"create table parent (pk int primary key, v int, key v_idx (v));",
+			"insert into parent values (1, 1);",
+			"call dolt_commit('-Am', 'create parent');",
+			"call dolt_checkout('-b', 'other');",
+			"drop table parent;",
+			"call dolt_commit('-Am', 'drop parent');",
+			"call dolt_checkout('main');",
+			"create table child (id int primary key, v int, constraint cfk foreign key (v) references parent (v));",
+			"insert into child values (1, 1);",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "call dolt_checkout('--move', 'other');",
+				ExpectedErrStr: "Your local changes to the following tables would be overwritten by checkout:\n\tchild\nPlease commit your changes or stash them before you switch branches.\nAborting",
+			},
+			{
+				Query:    "select active_branch();",
+				Expected: []sql.Row{{"main"}},
+			},
+			{
+				Query:    "select * from child;",
+				Expected: []sql.Row{{1, 1}},
+			},
+		},
+	},
+	{
+		Name: "dolt_checkout --move refuses a staged foreign key when the parent column type changed",
+		SetUpScript: []string{
+			"create table parent (pk int primary key, v int, key v_idx (v));",
+			"insert into parent values (1, 1);",
+			"call dolt_commit('-Am', 'create parent');",
+			"call dolt_checkout('-b', 'other');",
+			"alter table parent modify column v varchar(10);",
+			"call dolt_commit('-Am', 'change parent column type');",
+			"call dolt_checkout('main');",
+			"create table child (id int primary key, v int, constraint cfk foreign key (v) references parent (v));",
+			"insert into child values (1, 1);",
+			"call dolt_add('child');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:          "call dolt_checkout('--move', 'other');",
+				ExpectedErrStr: "Your local changes to the following tables would be overwritten by checkout:\n\tchild\nPlease commit your changes or stash them before you switch branches.\nAborting",
+			},
+			{
+				Query:    "select active_branch();",
+				Expected: []sql.Row{{"main"}},
+			},
+			{
+				Query:            "call dolt_commit('-m', 'commit unchanged staged child');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "select * from child;",
+				Expected: []sql.Row{{1, 1}},
+			},
+		},
+	},
+	{
 		Name: "dolt_checkout --move refuses to leave unresolved conflicts, even when they could be committed",
 		SetUpScript: []string{
 			"create table inventory (sku int primary key, amount int);",

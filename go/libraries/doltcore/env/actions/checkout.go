@@ -156,22 +156,23 @@ func RootsForBranch(ctx context.Context, roots doltdb.Roots, branchRoot doltdb.R
 		return doltdb.Roots{}, err
 	}
 
-	roots.Working, err = writeTableHashes(ctx, branchRoot, wrkTblHashes)
+	working, err := writeTableHashes(ctx, branchRoot, wrkTblHashes)
 	if err != nil {
 		return doltdb.Roots{}, err
 	}
 
-	roots.Staged, err = writeTableHashes(ctx, branchRoot, stgTblHashes)
+	staged, err := writeTableHashes(ctx, branchRoot, stgTblHashes)
 	if err != nil {
 		return doltdb.Roots{}, err
 	}
 
-	roots.Working, err = roots.Working.PutForeignKeyCollection(ctx, workingForeignKeys)
+	// Validate moved keys after transferring the tables, since the resulting roots may contain local parent changes.
+	roots.Working, err = putMovedForeignKeys(ctx, roots.Working, working, workingForeignKeys, force)
 	if err != nil {
 		return doltdb.Roots{}, err
 	}
 
-	roots.Staged, err = roots.Staged.PutForeignKeyCollection(ctx, stagedForeignKeys)
+	roots.Staged, err = putMovedForeignKeys(ctx, roots.Staged, staged, stagedForeignKeys, force)
 	if err != nil {
 		return doltdb.Roots{}, err
 	}
@@ -660,9 +661,9 @@ func reconcileForeignKey(ctx context.Context, oldRoot, target doltdb.RootValue, 
 	return true, true, moved.AddKeys(fk)
 }
 
-// putMovedForeignKeys returns |target| with the foreign keys in |fkc|, some of which come from |source|. Moved keys
-// whose referenced table is in |source| but can no longer be referenced in |target| are left out.
-func putMovedForeignKeys(ctx context.Context, source, target doltdb.RootValue, fkc *doltdb.ForeignKeyCollection) (doltdb.RootValue, error) {
+// putMovedForeignKeys returns |target| with the foreign keys in |fkc|, some of which come from |source|. If a moved
+// key can no longer reference its parent, it is omitted when |allowDropping| is true and reports a checkout conflict otherwise.
+func putMovedForeignKeys(ctx context.Context, source, target doltdb.RootValue, fkc *doltdb.ForeignKeyCollection, allowDropping bool) (doltdb.RootValue, error) {
 	targetFks, err := target.GetForeignKeyCollection(ctx)
 	if err != nil {
 		return nil, err
@@ -672,8 +673,12 @@ func putMovedForeignKeys(ctx context.Context, source, target doltdb.RootValue, f
 		if existing, ok := targetFks.GetByNameCaseInsensitive(fk.Name, fk.TableName); !fk.IsResolved() || (ok && existing.DeepEquals(fk)) {
 			continue
 		}
-		if _, _, err = reconcileForeignKey(ctx, source, target, moved, fk); err != nil {
+		ok, _, err := reconcileForeignKey(ctx, source, target, moved, fk)
+		if err != nil {
 			return nil, err
+		}
+		if !ok && !allowDropping {
+			return nil, ErrCheckoutWouldOverwrite{[]string{fk.TableName.String()}}
 		}
 	}
 	return target.PutForeignKeyCollection(ctx, moved.Build())
