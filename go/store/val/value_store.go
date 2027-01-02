@@ -128,7 +128,7 @@ func (t *TextStorage) WithMaxByteLength(maxByteLength int64) *TextStorage {
 
 // Compare implements sql.AnyWrapper. Two TextStorage values with the same out-of-band address are equal.
 func (t *TextStorage) Compare(ctx context.Context, other interface{}) (cmp int, comparable bool, err error) {
-	otherTextStorage, ok := other.(TextStorage)
+	otherTextStorage, ok := other.(*TextStorage)
 	if !ok {
 		return 0, false, nil
 	}
@@ -186,7 +186,7 @@ func (b *ByteArray) MaxByteLength() int64 {
 
 // Compare implements sql.AnyWrapper. Two ByteArray values with the same out-of-band address are equal.
 func (b *ByteArray) Compare(ctx context.Context, other interface{}) (cmp int, comparable bool, err error) {
-	otherByteArray, ok := other.(ByteArray)
+	otherByteArray, ok := other.(*ByteArray)
 	if !ok {
 		return 0, false, nil
 	}
