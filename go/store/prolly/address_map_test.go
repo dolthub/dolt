@@ -248,6 +248,223 @@ func TestAddressMapIterKeyRange(t *testing.T) {
 	})
 }
 
+func TestAddressMapIterPrefix(t *testing.T) {
+	ctx := context.Background()
+	ns := tree.NewTestNodeStore()
+	addr, err := ns.Write(ctx, tree.NewEmptyTestNode())
+	require.NoError(t, err)
+
+	t.Run("empty map", func(t *testing.T) {
+		am, err := NewEmptyAddressMap(ns)
+		require.NoError(t, err)
+
+		var got []string
+		err = am.IterPrefix(ctx, "refs/heads/", func(name string, _ hash.Hash) (bool, error) {
+			got = append(got, name)
+			return false, nil
+		})
+		require.NoError(t, err)
+		assert.Empty(t, got)
+	})
+
+	t.Run("prefix boundaries, early stop, and errors", func(t *testing.T) {
+		empty, err := NewEmptyAddressMap(ns)
+		require.NoError(t, err)
+
+		keys := []string{
+			"a\xffa",
+			"a\xffz",
+			"b",
+			"refs/heads/alpha",
+			"refs/heads/main",
+			"refs/heads0/not-a-head",
+			"refs/remotes/origin/main",
+			"refs/tags/v1",
+			"workingSets/heads/main",
+			"\xff\x00",
+			"\xff\xff",
+		}
+		sort.Strings(keys)
+
+		editor := empty.Editor()
+		for _, k := range keys {
+			require.NoError(t, editor.Add(ctx, k, addr))
+		}
+
+		am, err := editor.Flush(ctx)
+		require.NoError(t, err)
+
+		collect := func(prefix string) []string {
+			var res []string
+			err := am.IterPrefix(ctx, prefix, func(name string, h hash.Hash) (bool, error) {
+				require.Equal(t, addr, h)
+				res = append(res, name)
+				return false, nil
+			})
+			require.NoError(t, err)
+			return res
+		}
+
+		assert.Equal(t, keys, collect(""))
+		assert.Equal(t, []string{"refs/heads/alpha", "refs/heads/main"}, collect("refs/heads/"))
+		assert.Equal(t, []string{"refs/heads/alpha", "refs/heads/main", "refs/heads0/not-a-head"}, collect("refs/heads"))
+		assert.Equal(t, []string{"refs/tags/v1"}, collect("refs/tags/"))
+		assert.Equal(t, []string{
+			"refs/heads/alpha",
+			"refs/heads/main",
+			"refs/heads0/not-a-head",
+			"refs/remotes/origin/main",
+			"refs/tags/v1",
+		}, collect("refs/"))
+		assert.Equal(t, []string{"a\xffa", "a\xffz"}, collect("a\xff"))
+		assert.Equal(t, []string{"\xff\x00", "\xff\xff"}, collect("\xff"))
+		assert.Equal(t, []string{"\xff\xff"}, collect("\xff\xff"))
+		assert.Empty(t, collect("refs/workspaces/"))
+
+		// Early stop must not visit subsequent entries.
+		var stopped []string
+		err = am.IterPrefix(ctx, "refs/heads/", func(name string, _ hash.Hash) (bool, error) {
+			stopped = append(stopped, name)
+			return true, nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"refs/heads/alpha"}, stopped)
+
+		// Callback errors stop iteration and propagate.
+		sentinel := errors.New("prefix boom")
+		var visited int
+		err = am.IterPrefix(ctx, "refs/", func(_ string, _ hash.Hash) (bool, error) {
+			visited++
+			if visited == 2 {
+				return false, sentinel
+			}
+
+			return false, nil
+		})
+		assert.ErrorIs(t, err, sentinel)
+		assert.Equal(t, 2, visited)
+	})
+
+	t.Run("multi-level tree prefix scan", func(t *testing.T) {
+		empty, err := NewEmptyAddressMap(ns)
+		require.NoError(t, err)
+
+		editor := empty.Editor()
+		for i := 0; i < 600; i++ {
+			require.NoError(t, editor.Add(ctx, fmt.Sprintf("refs/heads/b%04d", i), addr))
+			require.NoError(t, editor.Add(ctx, fmt.Sprintf("workingSets/heads/b%04d", i), addr))
+		}
+
+		require.NoError(t, editor.Add(ctx, "refs/tags/t1", addr))
+		require.NoError(t, editor.Add(ctx, "refs/tags/t2", addr))
+
+		am, err := editor.Flush(ctx)
+		require.NoError(t, err)
+		require.Greater(t, am.Height(), 1)
+
+		var tags []string
+		err = am.IterPrefixBytes(ctx, []byte("refs/tags/"), func(name []byte, h hash.Hash) (bool, error) {
+			require.Equal(t, addr, h)
+			tags = append(tags, string(name))
+			return false, nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"refs/tags/t1", "refs/tags/t2"}, tags)
+
+		headCount := 0
+		err = am.IterPrefix(ctx, "refs/heads/", func(_ string, _ hash.Hash) (bool, error) {
+			headCount++
+			return headCount >= 2, nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 2, headCount)
+	})
+}
+
+func TestDiffAddressMapsPrefix(t *testing.T) {
+	ctx := context.Background()
+	ns := tree.NewTestNodeStore()
+	addr1, err := ns.Write(ctx, tree.NewEmptyTestNode())
+	require.NoError(t, err)
+	addr2 := hash.Of([]byte("addr2"))
+
+	buildMap := func(entries map[string]hash.Hash) AddressMap {
+		empty, err := NewEmptyAddressMap(ns)
+		require.NoError(t, err)
+
+		ed := empty.Editor()
+		for k, v := range entries {
+			require.NoError(t, ed.Add(ctx, k, v))
+		}
+
+		am, err := ed.Flush(ctx)
+		require.NoError(t, err)
+		return am
+	}
+
+	t.Run("identical maps produce no diffs", func(t *testing.T) {
+		am := buildMap(map[string]hash.Hash{
+			"refs/heads/main":        addr1,
+			"workingSets/heads/main": addr1,
+		})
+
+		var count int
+		err := DiffAddressMapsPrefix(ctx, am, am, []byte("refs/"), func(_ context.Context, _ tree.Diff) error {
+			count++
+			return nil
+		})
+		require.NoError(t, err)
+		assert.Zero(t, count)
+	})
+
+	t.Run("multi-level diff ignores out-of-prefix changes", func(t *testing.T) {
+		fromEntries := make(map[string]hash.Hash)
+		toEntries := make(map[string]hash.Hash)
+		for i := 0; i < 600; i++ {
+			b := fmt.Sprintf("refs/heads/b%04d", i)
+			ws := fmt.Sprintf("workingSets/heads/b%04d", i)
+			fromEntries[b] = addr1
+			toEntries[b] = addr1
+			fromEntries[ws] = addr1
+			// Modify many working sets outside "refs/".
+			if i%2 == 0 {
+				toEntries[ws] = addr2
+			} else {
+				toEntries[ws] = addr1
+			}
+		}
+
+		// Apply targeted changes inside "refs/".
+		delete(toEntries, "refs/heads/b0010")
+		toEntries["refs/heads/b0020"] = addr2
+		toEntries["refs/heads/new_branch"] = addr2
+		toEntries["refs/tags/v1"] = addr1
+		toEntries["workingSets/heads/new_branch"] = addr2
+
+		fromMap := buildMap(fromEntries)
+		toMap := buildMap(toEntries)
+		require.Greater(t, fromMap.Height(), 1)
+		require.Greater(t, toMap.Height(), 1)
+
+		type gotDiff struct {
+			key string
+			typ tree.DiffType
+		}
+		var got []gotDiff
+		err := DiffAddressMapsPrefix(ctx, fromMap, toMap, []byte("refs/"), func(_ context.Context, d tree.Diff) error {
+			got = append(got, gotDiff{key: string(d.Key), typ: d.Type})
+			return nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []gotDiff{
+			{key: "refs/heads/b0010", typ: tree.RemovedDiff},
+			{key: "refs/heads/b0020", typ: tree.ModifiedDiff},
+			{key: "refs/heads/new_branch", typ: tree.AddedDiff},
+			{key: "refs/tags/v1", typ: tree.AddedDiff},
+		}, got)
+	})
+}
+
 type addrPair struct {
 	n []byte
 	h hash.Hash

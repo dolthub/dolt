@@ -37,6 +37,11 @@ type DatasetsMap interface {
 	Len() (uint64, error)
 
 	IterAll(ctx context.Context, cb func(id string, addr hash.Hash) error) error
+
+	// IterPrefix calls |cb| with the id and address of every dataset whose id
+	// starts with |prefix|, in key order. Iteration stops early if |cb| returns
+	// true or a non-nil error.
+	IterPrefix(ctx context.Context, prefix string, cb func(id string, addr hash.Hash) (bool, error)) error
 }
 
 // Database provides versioned storage for noms values. While Values can be
