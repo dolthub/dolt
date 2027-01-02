@@ -29,6 +29,9 @@ type GlobalState interface {
 	AddSequenceTracker(ctx context.Context, key interface{}, value SequenceTrackerBase) error
 	// MergeRoots merges |roots| into all of the state's SequenceTrackers.
 	MergeRoots(ctx context.Context, roots ...doltdb.Rootish) error
+	// MergeRootDiff merges relations added or modified between |from| and |to| into all of the
+	// state's SequenceTrackers.
+	MergeRootDiff(ctx context.Context, from, to doltdb.RootValue) error
 }
 
 // GlobalStateProvider is an optional interface for databases that provide global state tracking

@@ -142,12 +142,13 @@ type RootValue interface {
 
 // rootValue is Dolt's implementation of RootValue.
 type rootValue struct {
-	vrw      types.ValueReadWriter
-	ns       tree.NodeStore
-	st       rootValueStorage
-	fkc      *ForeignKeyCollection // cache the first load
-	fkcLock  sync.Mutex            // guards fkc, which may be loaded from multiple sessions sharing this root
-	rootHash hash.Hash             // cache the first load
+	vrw          types.ValueReadWriter
+	ns           tree.NodeStore
+	st           rootValueStorage
+	fkc          *ForeignKeyCollection // cache the first load
+	fkcLock      sync.Mutex            // guards fkc, which may be loaded from multiple sessions sharing this root
+	rootHash     hash.Hash             // cache the first load
+	rootHashOnce sync.Once
 	// tablesHash is a digest of the table names
 	tablesHash uint64
 	// schemaHashes keeps a list of table schema hashes
@@ -529,15 +530,19 @@ func (root *rootValue) ResolveTableName(ctx context.Context, tName TableName) (s
 
 	found := false
 	resolvedName := tName.Name
-	err = tmIterAll(ctx, tableMap, func(name string, addr hash.Hash) {
-		if found == false && strings.EqualFold(tName.Name, name) {
+	err = tableMap.Iter(ctx, func(name string, addr hash.Hash) (bool, error) {
+		if strings.EqualFold(tName.Name, name) {
 			resolvedName = name
 			found = true
+			return true, nil
 		}
+
+		return false, nil
 	})
 	if err != nil {
-		return "", false, nil
+		return "", false, err
 	}
+
 	return resolvedName, found, nil
 }
 
@@ -1120,13 +1125,12 @@ func (root *rootValue) DropDatabaseSchema(ctx context.Context, dbSchema schema.D
 
 // HashOf gets the hash of the root value
 func (root *rootValue) HashOf() (hash.Hash, error) {
-	if root.rootHash.IsEmpty() {
-		var err error
-		root.rootHash, err = root.st.nomsValue().Hash(root.vrw.Format())
-		if err != nil {
-			return hash.Hash{}, nil
+	root.rootHashOnce.Do(func() {
+		h, err := root.st.nomsValue().Hash(root.vrw.Format())
+		if err == nil {
+			root.rootHash = h
 		}
-	}
+	})
 	return root.rootHash, nil
 }
 
@@ -1536,12 +1540,26 @@ type RelationSource[RelationType any] interface {
 	IterRelations(ctx context.Context, root RootValue) iter.Seq2[TableName, RelationType]
 }
 
+// AddressableRelationSource is an optional extension to RelationSource for relations stored in
+// RootValue.TableAddressMap. It lets callers inspect (TableName, hash.Hash) entries and diff roots
+// without loading duplicate or unchanged relation chunks.
+type AddressableRelationSource[RelationType any] interface {
+	RelationSource[RelationType]
+	// GetRelationByAddr gets a relation at |addr| in |root|.
+	GetRelationByAddr(ctx context.Context, root RootValue, addr hash.Hash) (relation RelationType, found bool, err error)
+}
+
 // TableSource maps names to tables at a supplied RootValue
 type TableSource struct{}
 
 // GetRelation implements RelationSource
 func (s TableSource) GetRelation(ctx context.Context, root RootValue, tName TableName) (relation *Table, foundName string, found bool, err error) {
 	return GetTableInsensitive(ctx, root, tName)
+}
+
+// GetRelationByAddr implements AddressableRelationSource
+func (s TableSource) GetRelationByAddr(ctx context.Context, root RootValue, addr hash.Hash) (*Table, bool, error) {
+	return GetTable(ctx, root, addr)
 }
 
 // IterRelations implements RelationSource
@@ -1557,3 +1575,4 @@ func (s TableSource) IterRelations(ctx context.Context, root RootValue) iter.Seq
 }
 
 var _ RelationSource[*Table] = (*TableSource)(nil)
+var _ AddressableRelationSource[*Table] = (*TableSource)(nil)

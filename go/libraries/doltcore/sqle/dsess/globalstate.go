@@ -17,10 +17,7 @@ package dsess
 import (
 	"context"
 
-	"golang.org/x/sync/errgroup"
-
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
-	"github.com/dolthub/dolt/go/libraries/doltcore/ref"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/globalstate"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/globalstate/sequences"
 )
@@ -33,68 +30,12 @@ func NewSequenceTracker[
 	StateType sequences.SequenceState[StateType, ValueType],
 	ValueType comparable,
 ](ctx context.Context, dbName string, db *doltdb.DoltDB, relationSource doltdb.RelationSource[RelationType]) (*SequenceTracker[RelationType, StateType, ValueType], error) {
-	branches, err := db.GetBranches(ctx)
-	if err != nil {
-		return nil, err
-	}
+	ait := newSequenceTracker[RelationType, StateType, ValueType](ctx, dbName, relationSource)
+	ait.startAsyncInit(ctx, func(initCtx context.Context) {
+		ait.initFromDB(initCtx, ait.init, db)
+	})
 
-	remotes, err := db.GetRemoteRefs(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	rootRefs := make([]ref.DoltRef, 0, len(branches)+len(remotes))
-	rootRefs = append(rootRefs, branches...)
-	rootRefs = append(rootRefs, remotes...)
-
-	roots := make([]doltdb.Rootish, len(rootRefs))
-	eg, egCtx := errgroup.WithContext(ctx)
-	eg.SetLimit(128)
-
-	for idx, b := range rootRefs {
-		idx, b := idx, b
-		eg.Go(func() error {
-			if egCtx.Err() != nil {
-				return egCtx.Err()
-			}
-
-			switch b.GetType() {
-			case ref.BranchRefType:
-				wsRef, err := ref.WorkingSetRefForHead(b)
-				if err != nil {
-					return err
-				}
-
-				ws, err := db.ResolveWorkingSet(egCtx, wsRef)
-				if err == doltdb.ErrWorkingSetNotFound {
-					// use the branch head if there isn't a working set for it
-					cm, err := db.ResolveCommitRef(egCtx, b)
-					if err != nil {
-						return err
-					}
-					roots[idx] = cm
-				} else if err != nil {
-					return err
-				} else {
-					roots[idx] = ws
-				}
-			case ref.RemoteRefType:
-				cm, err := db.ResolveCommitRef(egCtx, b)
-				if err != nil {
-					return err
-				}
-				roots[idx] = cm
-			}
-			return nil
-		})
-	}
-
-	err = eg.Wait()
-	if err != nil {
-		return nil, err
-	}
-
-	return NewSequenceTrackerFromRoots(ctx, dbName, relationSource, roots...)
+	return ait, nil
 }
 
 func NewGlobalStateStoreForDb(ctx context.Context, dbName string, db *doltdb.DoltDB) (GlobalStateImpl, error) {
@@ -135,6 +76,17 @@ func (g GlobalStateImpl) MergeRoots(ctx context.Context, roots ...doltdb.Rootish
 			return err
 		}
 	}
+	return nil
+}
+
+func (g GlobalStateImpl) MergeRootDiff(ctx context.Context, from, to doltdb.RootValue) error {
+	for _, tracker := range g.sequenceTrackers {
+		err := tracker.MergeRootDiff(ctx, from, to)
+		if err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
