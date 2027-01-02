@@ -400,12 +400,7 @@ func deleteScratchBranch(ctx context.Context, ddb *doltdb.DoltDB) error {
 		return err
 	}
 
-	err = ddb.DeleteWorkingSet(ctx, filterScratchWorkingSetRef())
-	if err != nil {
-		return err
-	}
-
-	return ddb.DeleteBranch(ctx, branchRef, nil)
+	return ddb.DeleteBranchAndWorkingSet(ctx, branchRef, nil)
 }
 
 // rebaseSqlEngine returns an engine and context whose session runs queries against the scratch branch.

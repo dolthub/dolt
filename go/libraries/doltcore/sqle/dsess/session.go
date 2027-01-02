@@ -42,6 +42,7 @@ import (
 	"github.com/dolthub/dolt/go/libraries/utils/dynassert"
 	"github.com/dolthub/dolt/go/libraries/utils/filesys"
 	"github.com/dolthub/dolt/go/store/chunks"
+	"github.com/dolthub/dolt/go/store/datas"
 	"github.com/dolthub/dolt/go/store/hash"
 	"github.com/dolthub/dolt/go/store/types"
 )
@@ -371,7 +372,7 @@ func (d *DoltSession) lookupDbState(ctx *sql.Context, dbName string) (*branchSta
 		// Add the initial state to the session for future reuse
 		branchState, err = d.addDB(ctx, database)
 	}
-	if err != nil && checkedOut != "" && (sql.ErrDatabaseNotFound.Is(err) || errors.Is(err, doltdb.ErrBranchNotFound)) {
+	if err != nil && checkedOut != "" && (sql.ErrDatabaseNotFound.Is(err) || errors.Is(err, doltdb.ErrBranchNotFound) || errors.Is(err, datas.ErrHeadNotFound)) {
 		return nil, false, HeadBranchNotFoundError{DbName: baseName, Branch: checkedOut}
 	}
 	if err != nil {
@@ -1958,6 +1959,47 @@ func (d *DoltSession) addDB(ctx *sql.Context, db SqlDatabase) (*branchState, err
 			return nil, err
 		}
 	}
+
+	// Everything that can fail comes before the branch state is added to the session. Some callers ignore errors from
+	// here, and lookups would then find a branch state without roots.
+	var headRoot doltdb.RootValue
+	var tracker *AutoIncrementTracker
+	if dbState.Err == nil {
+		// If the dbState doesn't have a working set yet, try to
+		// initialize one – this will only initialize a working set
+		// if the database is a branch revision database.
+		if dbState.WorkingSet == nil {
+			if err := initializeBranchWorkingSet(ctx, db, &dbState); err != nil {
+				return nil, err
+			}
+		}
+		if dbState.WorkingSet != nil {
+			// TODO: this is pretty clunky, there is a silly dependency between InitialDbState and globalstate.StateProvider
+			//  that's hard to express with the current types
+			stateProvider, ok := db.(globalstate.GlobalStateProvider)
+			if !ok {
+				return nil, fmt.Errorf("database does not contain global state store")
+			}
+			sessionState.globalState = stateProvider.GetGlobalState()
+
+			var err error
+			tracker, err = GetAutoIncrementTracker(ctx, sessionState.globalState)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	// WorkingSet is nil in the case of a read-only, detached head DB
+	if dbState.HeadCommit != nil {
+		var err error
+		headRoot, err = dbState.HeadCommit.GetRootValue(ctx)
+		if err != nil {
+			return nil, err
+		}
+	} else if dbState.HeadRoot != nil {
+		headRoot = dbState.HeadRoot
+	}
+
 	branchState := d.currentBranches().add(sessionState, db.Revision(), db.RevisionType())
 	branchState.readOnly = dbState.ReadOnly
 	branchState.dbData = dbState.DbData
@@ -1970,47 +2012,13 @@ func (d *DoltSession) addDB(ctx *sql.Context, db SqlDatabase) (*branchState, err
 
 	if dbState.Err != nil {
 		sessionState.Err = dbState.Err
-	} else {
-		// If the dbState doesn't have a working set yet, try to
-		// initialize one – this will only initialize a working set
-		// if the database is a branch revision database.
-		if dbState.WorkingSet == nil {
-			if err := initializeBranchWorkingSet(ctx, db, &dbState); err != nil {
-				return nil, err
-			}
-		}
-
-		if dbState.WorkingSet != nil {
-			branchState.workingSet = dbState.WorkingSet
-
-			// TODO: this is pretty clunky, there is a silly dependency between InitialDbState and globalstate.StateProvider
-			//  that's hard to express with the current types
-			stateProvider, ok := db.(globalstate.GlobalStateProvider)
-			if !ok {
-				return nil, fmt.Errorf("database does not contain global state store")
-			}
-			sessionState.globalState = stateProvider.GetGlobalState()
-
-			tracker, err := GetAutoIncrementTracker(ctx, sessionState.globalState)
-			if err != nil {
-				return nil, err
-			}
-			branchState.writeSession = d.writeSessProv(key.String(), branchWorkingSetOwner{d, branchState}, tracker, editOpts)
-			branchState.writeSession.SetDeferMaterialization(true)
-		}
+	} else if dbState.WorkingSet != nil {
+		branchState.workingSet = dbState.WorkingSet
+		branchState.writeSession = d.writeSessProv(key.String(), branchWorkingSetOwner{d, branchState}, tracker, editOpts)
+		branchState.writeSession.SetDeferMaterialization(true)
 	}
 
-	// WorkingSet is nil in the case of a read-only, detached head DB
-	if dbState.HeadCommit != nil {
-		headRoot, err := dbState.HeadCommit.GetRootValue(ctx)
-		if err != nil {
-			return nil, err
-		}
-		branchState.headRoot = headRoot
-	} else if dbState.HeadRoot != nil {
-		branchState.headRoot = dbState.HeadRoot
-	}
-
+	branchState.headRoot = headRoot
 	branchState.headCommit = dbState.HeadCommit
 	return branchState, nil
 }

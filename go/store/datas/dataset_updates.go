@@ -40,8 +40,12 @@ type DatasetUpdate interface {
 // writtenDatasetUpdate contains a written value and its publication preconditions.
 // Preconditions are checked against the original dataset map on every root update attempt.
 type writtenDatasetUpdate struct {
-	NewHead       hash.Hash
+	NewHead hash.Hash
+	// Delete removes the dataset instead of setting it to NewHead.
+	Delete        bool
 	Preconditions []datasetCommitPrecondition
+	// Checks run after every update's Preconditions, against the same dataset map.
+	Checks []Precondition
 }
 
 // datasetCommitPrecondition compares a dataset's current head with ExpectedHead.
@@ -99,6 +103,41 @@ func (w WorkingSetUpdate) build(ctx context.Context, db valueBuilder) (writtenDa
 		NewHead:       head,
 		Preconditions: preconditions,
 	}, nil
+}
+
+// DeleteUpdate is a DatasetUpdate that removes a dataset.
+type DeleteUpdate struct {
+	// DS is the ID of the dataset to remove.
+	DS string
+	// ExpectedHead, when nonzero, must be the dataset's head at write time. The update fails with ErrHeadNotFound if the
+	// dataset is already gone, and with ErrMergeNeeded if it has another head. When zero, the dataset is removed whatever
+	// its head is, and a dataset which doesn't exist is not an error.
+	ExpectedHead hash.Hash
+	// Preconditions see the datasets as they are before any update of the batch.
+	Preconditions []Precondition
+}
+
+var _ DatasetUpdate = DeleteUpdate{}
+
+func (d DeleteUpdate) DatasetID() string { return d.DS }
+
+func (d DeleteUpdate) build(context.Context, valueBuilder) (writtenDatasetUpdate, error) {
+	written := writtenDatasetUpdate{Delete: true, Checks: d.Preconditions}
+	if !d.ExpectedHead.IsEmpty() {
+		written.Preconditions = []datasetCommitPrecondition{
+			{
+				DatasetID: d.DS,
+				NotEqual:  true,
+				OnFailure: ErrHeadNotFound,
+			},
+			{
+				DatasetID:    d.DS,
+				ExpectedHead: d.ExpectedHead,
+				OnFailure:    ErrMergeNeeded,
+			},
+		}
+	}
+	return written, nil
 }
 
 // CommitUpdate updates a branch head. It uses two locks: the branch head value that was used to prepare the

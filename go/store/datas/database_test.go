@@ -34,6 +34,7 @@ import (
 
 	"github.com/dolthub/dolt/go/store/chunks"
 	"github.com/dolthub/dolt/go/store/hash"
+	"github.com/dolthub/dolt/go/store/prolly"
 	"github.com/dolthub/dolt/go/store/types"
 )
 
@@ -427,6 +428,56 @@ func (suite *DatabaseSuite) TestCommitDatasetsStandaloneBranchWorkingSetPrecondi
 	suite.Equal(wsHash, actual, "checking a working set must not update it")
 }
 
+func (suite *DatabaseSuite) TestCommitDatasetsDelete() {
+	ctx := context.Background()
+	const headID, wsID = "refs/heads/main", "workingSets/heads/main"
+	head, err := suite.db.GetDataset(ctx, headID)
+	suite.Require().NoError(err)
+	head, err = CommitValue(ctx, suite.db, head, types.String("initial"))
+	suite.Require().NoError(err)
+	stale, _ := head.MaybeHeadAddr()
+	head, err = CommitValue(ctx, suite.db, head, types.String("second"))
+	suite.Require().NoError(err)
+	current, _ := head.MaybeHeadAddr()
+	root, err := suite.db.WriteValue(ctx, types.String("working root"))
+	suite.Require().NoError(err)
+	ws, err := suite.db.GetDataset(ctx, wsID)
+	suite.Require().NoError(err)
+	_, err = suite.db.UpdateWorkingSet(ctx, ws, WorkingSetSpec{
+		Meta:        &WorkingSetMeta{},
+		WorkingRoot: root,
+		StagedRoot:  root,
+	}, hash.Hash{})
+	suite.Require().NoError(err)
+
+	exists := func(id string) bool {
+		ds, err := suite.db.GetDataset(ctx, id)
+		suite.Require().NoError(err)
+		return ds.HasHead()
+	}
+
+	// A head that moved leaves both datasets in place
+	_, err = suite.db.CommitDatasets(ctx, []DatasetUpdate{DeleteUpdate{DS: wsID}, DeleteUpdate{DS: headID, ExpectedHead: stale}})
+	suite.ErrorIs(err, ErrMergeNeeded)
+	suite.True(exists(headID))
+	suite.True(exists(wsID))
+
+	deletes := []DatasetUpdate{DeleteUpdate{DS: wsID}, DeleteUpdate{DS: headID, ExpectedHead: current}}
+	datasets, err := suite.db.CommitDatasets(ctx, deletes)
+	suite.Require().NoError(err)
+	suite.Require().Len(datasets, 2)
+	for i, id := range []string{wsID, headID} {
+		suite.Equal(id, datasets[i].ID())
+		suite.False(datasets[i].HasHead())
+		suite.False(exists(id))
+	}
+
+	_, err = suite.db.CommitDatasets(ctx, deletes)
+	suite.ErrorIs(err, ErrHeadNotFound)
+	_, err = suite.db.CommitDatasets(ctx, []DatasetUpdate{DeleteUpdate{DS: wsID}})
+	suite.NoError(err)
+}
+
 // interleavedDatasetUpdate changes the database after building an update, but
 // before CommitDatasets attempts to publish its batch.
 type interleavedDatasetUpdate struct {
@@ -594,6 +645,54 @@ func (suite *DatabaseSuite) TestCommitDatasetsRechecksPreconditionsOnRetry() {
 			}
 			suite.Equal(1, builds, "root retries must reuse the built value")
 			suite.Nil(store.beforeCommit, "the concurrent write must have run")
+		})
+	}
+}
+
+func (suite *DatabaseSuite) TestDeleteRechecksPreconditionsOnRetry() {
+	const target, other = "refs/heads/main", "refs/heads/other"
+	errOtherGone := errors.New("other is gone")
+	requireOther := func(ctx context.Context, datasets prolly.AddressMap, targetID string) error {
+		suite.Equal(target, targetID)
+		if ok, err := datasets.Has(ctx, other); err != nil || ok {
+			return err
+		}
+		return errOtherGone
+	}
+	for name, del := range map[string]func(context.Context, *database, Dataset) error{
+		"Delete": func(ctx context.Context, db *database, ds Dataset) error {
+			_, err := db.Delete(ctx, ds, "", requireOther)
+			return err
+		},
+		"CommitDatasets": func(ctx context.Context, db *database, ds Dataset) error {
+			_, err := db.CommitDatasets(ctx, []DatasetUpdate{DeleteUpdate{DS: ds.ID(), Preconditions: []Precondition{requireOther}}})
+			return err
+		},
+	} {
+		suite.Run(name, func() {
+			ctx := context.Background()
+			storage := &chunks.TestStorage{}
+			writer := NewDatabase(storage.NewViewWithDefaultFormat()).(*database)
+			defer writer.Close()
+			heads := make(map[string]Dataset)
+			for _, id := range []string{target, other} {
+				ds, err := writer.GetDataset(ctx, id)
+				suite.Require().NoError(err)
+				heads[id], err = CommitValue(ctx, writer, ds, types.String(id))
+				suite.Require().NoError(err)
+			}
+			store := &commitInterleavingStore{ChunkStore: storage.NewViewWithDefaultFormat()}
+			deleter := NewDatabase(store).(*database)
+			defer deleter.Close()
+			store.beforeCommit = func() {
+				_, err := writer.Delete(ctx, heads[other], "")
+				suite.Require().NoError(err)
+			}
+			suite.ErrorIs(del(ctx, deleter, heads[target]), errOtherGone)
+			suite.Nil(store.beforeCommit, "the concurrent delete must have run")
+			ds, err := deleter.GetDataset(ctx, target)
+			suite.Require().NoError(err)
+			suite.True(ds.HasHead())
 		})
 	}
 }

@@ -1807,14 +1807,39 @@ func (ddb *DoltDB) DeleteBranchWithWorkspaceCheck(ctx context.Context, branch re
 	return ddb.deleteRef(ctx, branch, replicationStatus, wsPath)
 }
 
-// DeleteBranch deletes the branch given, returning an error if it doesn't exist.
+// DeleteBranchAndWorkingSet deletes the branch given together with its working set, so that no reader sees one without
+// the other. Uncommitted changes in the working set are lost. Returns ErrBranchNotFound if the branch doesn't exist.
+func (ddb *DoltDB) DeleteBranchAndWorkingSet(ctx context.Context, branch ref.BranchRef, replicationStatus *ReplicationStatusController) error {
+	wsRef, err := ref.WorkingSetRefForHead(branch)
+	if err != nil {
+		return err
+	}
+	ds, err := ddb.db.GetDataset(ctx, branch.String())
+	if err != nil {
+		return err
+	}
+	head, ok := ds.MaybeHeadAddr()
+	if !ok {
+		return ErrBranchNotFound
+	}
+	_, err = ddb.CommitHeadUpdates(ctx, []HeadUpdate{
+		HeadDeletion{Ref: wsRef},
+		HeadDeletion{Ref: branch, ExpectedHead: head, Preconditions: []datas.Precondition{failOnLastBranch}},
+	}, replicationStatus)
+	if errors.Is(err, datas.ErrHeadNotFound) {
+		return ErrBranchNotFound
+	}
+	return err
+}
+
+// DeleteBranch deletes the branch given, returning an error if it doesn't exist. It leaves a local branch's working set
+// behind, see DeleteBranchAndWorkingSet.
 func (ddb *DoltDB) DeleteBranch(ctx context.Context, branch ref.DoltRef, replicationStatus *ReplicationStatusController) error {
 	return ddb.deleteRef(ctx, branch, replicationStatus, "")
 }
 
 func (ddb *DoltDB) deleteRef(ctx context.Context, dref ref.DoltRef, replicationStatus *ReplicationStatusController, wsPath string) error {
 	ds, err := ddb.db.GetDataset(ctx, dref.String())
-
 	if err != nil {
 		return err
 	}
@@ -1823,18 +1848,31 @@ func (ddb *DoltDB) deleteRef(ctx context.Context, dref ref.DoltRef, replicationS
 		return ErrBranchNotFound
 	}
 
+	var preconditions []datas.Precondition
 	if dref.GetType() == ref.BranchRefType {
-		branches, err := ddb.GetBranches(ctx)
-		if err != nil {
-			return err
-		}
-		if len(branches) == 1 {
-			return ErrCannotDeleteLastBranch
-		}
+		preconditions = append(preconditions, failOnLastBranch)
 	}
-
-	_, err = ddb.db.withReplicationStatusController(replicationStatus).Delete(ctx, ds, wsPath)
+	_, err = ddb.db.withReplicationStatusController(replicationStatus).Delete(ctx, ds, wsPath, preconditions...)
 	return err
+}
+
+// failOnLastBranch is a datas.Precondition that rejects deleting a branch when there is no other, with
+// ErrCannotDeleteLastBranch.
+func failOnLastBranch(ctx context.Context, datasets prolly.AddressMap, targetID string) error {
+	prefix, target := []byte(ref.PrefixForType(ref.BranchRefType)), []byte(targetID)
+	hasOther := false
+	// Names are sorted, so the first one that isn't |target| is another branch unless there are none.
+	err := datasets.IterKeyRangeBytes(ctx, prefix, nil, func(name []byte, _ hash.Hash) (bool, error) {
+		hasOther = bytes.HasPrefix(name, prefix) && !bytes.Equal(name, target)
+		return !bytes.Equal(name, target), nil
+	})
+	if err != nil {
+		return err
+	}
+	if !hasOther {
+		return ErrCannotDeleteLastBranch
+	}
+	return nil
 }
 
 // DeleteAllRefs Very destructive, use with caution. Not only does this drop all data, Dolt assume there is always

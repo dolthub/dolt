@@ -750,7 +750,22 @@ func (db *database) CommitDatasets(
 		}
 
 		for i, built := range pending {
-			if err := ae.Update(ctx, atomicCommit[i].DatasetID(), built.NewHead); err != nil {
+			for _, check := range built.Checks {
+				if err := check(ctx, am, atomicCommit[i].DatasetID()); err != nil {
+					return prolly.AddressMap{}, err
+				}
+			}
+		}
+
+		for i, built := range pending {
+			id := atomicCommit[i].DatasetID()
+			var err error
+			if built.Delete {
+				err = ae.Delete(ctx, id)
+			} else {
+				err = ae.Update(ctx, id, built.NewHead)
+			}
+			if err != nil {
 				return prolly.AddressMap{}, err
 			}
 		}
@@ -775,8 +790,8 @@ func (db *database) CommitDatasets(
 	return updatedDatasets, nil
 }
 
-func (db *database) Delete(ctx context.Context, ds Dataset, wsIDStr string) (Dataset, error) {
-	return db.doHeadUpdate(ctx, ds, func(ds Dataset) error { return db.doDelete(ctx, ds.ID(), wsIDStr) })
+func (db *database) Delete(ctx context.Context, ds Dataset, wsIDStr string, preconditions ...Precondition) (Dataset, error) {
+	return db.doHeadUpdate(ctx, ds, func(ds Dataset) error { return db.doDelete(ctx, ds.ID(), wsIDStr, preconditions) })
 }
 
 func (db *database) update(
@@ -823,7 +838,7 @@ func (db *database) update(
 	}
 }
 
-func (db *database) doDelete(ctx context.Context, datasetIDstr string, workingsetIDstr string) error {
+func (db *database) doDelete(ctx context.Context, datasetIDstr string, workingsetIDstr string, preconditions []Precondition) error {
 	var firstHash hash.Hash
 
 	_, err := db.update(ctx, func(ctx context.Context, am prolly.AddressMap) (prolly.AddressMap, error) {
@@ -836,6 +851,11 @@ func (db *database) doDelete(ctx context.Context, datasetIDstr string, workingse
 		}
 		if curr != firstHash {
 			return prolly.AddressMap{}, ErrMergeNeeded
+		}
+		for _, check := range preconditions {
+			if err := check(ctx, am, datasetIDstr); err != nil {
+				return prolly.AddressMap{}, err
+			}
 		}
 
 		if workingsetIDstr != "" {

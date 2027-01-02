@@ -89,3 +89,20 @@ func (u BranchHeadUpdate) BuildDatasetUpdate(ctx context.Context, ddb *DoltDB) (
 		RootVal:      u.Root.NomsValue(),
 	}, nil
 }
+
+// HeadDeletion deletes a branch head or a working set.
+type HeadDeletion struct {
+	// Ref is the ref to delete, a ref.DoltRef or a ref.WorkingSetRef.
+	Ref interface{ String() string }
+	// ExpectedHead, when nonzero, must be the head's current hash. When zero, the head is deleted whatever it is, and a
+	// head which doesn't exist is not an error.
+	ExpectedHead hash.Hash
+	// Preconditions see the heads as they are before any update of the batch.
+	Preconditions []datas.Precondition
+}
+
+var _ HeadUpdate = HeadDeletion{}
+
+func (d HeadDeletion) BuildDatasetUpdate(context.Context, *DoltDB) (datas.DatasetUpdate, error) {
+	return datas.DeleteUpdate{DS: d.Ref.String(), ExpectedHead: d.ExpectedHead, Preconditions: d.Preconditions}, nil
+}
