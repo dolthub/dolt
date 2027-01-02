@@ -4117,6 +4117,78 @@ var DoltCheckoutScripts = []queries.ScriptTest{
 		},
 	},
 	{
+		Dialect: "mysql",
+		Name:    "dolt_checkout --move preserves a staged foreign key when the parent VARCHAR is widened",
+		SetUpScript: []string{
+			"create table parent (pk int primary key, v varchar(10) collate utf8mb4_0900_ai_ci, key v_idx (v));",
+			"insert into parent values (1, 'present');",
+			"call dolt_commit('-Am', 'create parent');",
+			"call dolt_checkout('-b', 'other');",
+			"alter table parent modify column v varchar(20) collate utf8mb4_0900_ai_ci;",
+			"call dolt_commit('-Am', 'widen parent column');",
+			"call dolt_checkout('main');",
+			"create table child (id int primary key, v varchar(10) collate utf8mb4_0900_ai_ci, constraint cfk foreign key (v) references parent (v));",
+			"insert into child values (1, 'present');",
+			"call dolt_add('child');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:            "call dolt_checkout('--move', 'other');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "select active_branch();",
+				Expected: []sql.Row{{"other"}},
+			},
+			{
+				Query:       "insert into child values (2, 'missing');",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+			{
+				Query:            "call dolt_commit('-m', 'commit staged child');",
+				SkipResultsCheck: true,
+			},
+			{
+				// A new branch starts with the root committed from staging.
+				Query:            "call dolt_checkout('-b', 'verify_staged');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:       "insert into child values (2, 'missing');",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+		},
+	},
+	{
+		Dialect: "mysql",
+		Name:    "dolt_checkout --move --force preserves a foreign key when the parent VARCHAR is widened",
+		SetUpScript: []string{
+			"create table parent (pk int primary key, v varchar(10) collate utf8mb4_0900_ai_ci, key v_idx (v));",
+			"insert into parent values (1, 'present');",
+			"call dolt_commit('-Am', 'create parent');",
+			"call dolt_checkout('-b', 'other');",
+			"alter table parent modify column v varchar(20) collate utf8mb4_0900_ai_ci;",
+			"call dolt_commit('-Am', 'widen parent column');",
+			"call dolt_checkout('main');",
+			"create table child (id int primary key, v varchar(10) collate utf8mb4_0900_ai_ci, constraint cfk foreign key (v) references parent (v));",
+			"insert into child values (1, 'present');",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:            "call dolt_checkout('--move', '--force', 'other');",
+				SkipResultsCheck: true,
+			},
+			{
+				Query:    "select active_branch();",
+				Expected: []sql.Row{{"other"}},
+			},
+			{
+				Query:       "insert into child values (2, 'missing');",
+				ExpectedErr: sql.ErrForeignKeyChildViolation,
+			},
+		},
+	},
+	{
 		Name: "dolt_checkout --move refuses a foreign key when the parent was dropped",
 		SetUpScript: []string{
 			"create table parent (pk int primary key, v int, key v_idx (v));",
