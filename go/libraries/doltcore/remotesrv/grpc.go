@@ -936,3 +936,30 @@ func (rs ReadOnlyChunkStore) AddTableFiles(ctx context.Context, req *remotesapi.
 func (rs ReadOnlyChunkStore) Commit(ctx context.Context, req *remotesapi.CommitRequest) (*remotesapi.CommitResponse, error) {
 	return nil, status.Error(codes.PermissionDenied, "this server only provides read-only access")
 }
+
+// writeCheckingChunkStore rejects each write with the error from |check|, if it returns one.
+type writeCheckingChunkStore struct {
+	remotesapi.ChunkStoreServiceServer
+	check func() error
+}
+
+func (rs writeCheckingChunkStore) GetUploadLocations(ctx context.Context, req *remotesapi.GetUploadLocsRequest) (*remotesapi.GetUploadLocsResponse, error) {
+	if err := rs.check(); err != nil {
+		return nil, err
+	}
+	return rs.ChunkStoreServiceServer.GetUploadLocations(ctx, req)
+}
+
+func (rs writeCheckingChunkStore) AddTableFiles(ctx context.Context, req *remotesapi.AddTableFilesRequest) (*remotesapi.AddTableFilesResponse, error) {
+	if err := rs.check(); err != nil {
+		return nil, err
+	}
+	return rs.ChunkStoreServiceServer.AddTableFiles(ctx, req)
+}
+
+func (rs writeCheckingChunkStore) Commit(ctx context.Context, req *remotesapi.CommitRequest) (*remotesapi.CommitResponse, error) {
+	if err := rs.check(); err != nil {
+		return nil, err
+	}
+	return rs.ChunkStoreServiceServer.Commit(ctx, req)
+}

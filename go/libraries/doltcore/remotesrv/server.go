@@ -85,7 +85,11 @@ type ServerArgs struct {
 	FS       filesys.Filesys
 	DBCache  DBCache
 	ReadOnly bool
-	Options  []grpc.ServerOption
+	// WriteCheck, if set, is called on every write request, and a non-nil
+	// error rejects the write. Unlike ReadOnly, its answer can change while
+	// the server runs.
+	WriteCheck func() error
+	Options    []grpc.ServerOption
 
 	ConcurrencyControl remotesapi.PushConcurrencyControl
 
@@ -146,10 +150,14 @@ func NewServer(args ServerArgs) (*Server, error) {
 
 	if args.ReadOnly {
 		chnkSt = ReadOnlyChunkStore{chnkSt}
+	} else if args.WriteCheck != nil {
+		chnkSt = writeCheckingChunkStore{chnkSt, args.WriteCheck}
 	}
 	remotesapi.RegisterChunkStoreServiceServer(s.grpcSrv, chnkSt)
 
-	var handler http.Handler = newFileHandler(args.Logger, args.DBCache, args.FS, args.ReadOnly, sealer)
+	fh := newFileHandler(args.Logger, args.DBCache, args.FS, args.ReadOnly, sealer)
+	fh.writeCheck = args.WriteCheck
+	var handler http.Handler = fh
 	if args.HttpInterceptor != nil {
 		handler = args.HttpInterceptor(handler)
 	}
