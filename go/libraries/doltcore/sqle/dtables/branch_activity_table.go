@@ -168,16 +168,14 @@ func countActiveSessions(ctx *sql.Context) (map[string]int, error) {
 			return false, fmt.Errorf("expected DoltSession, got %T", session)
 		}
 
-		revision, ok, err := sess.ActiveHead(ctx, baseDbName)
+		// None if the session is on a different database
+		revisions, err := sess.ActiveHeads(ctx, baseDbName)
 		if err != nil {
 			return false, err
 		}
-		if !ok {
-			// Different database, skip
-			return false, nil
+		for _, revision := range revisions {
+			sessionCounts[revision]++
 		}
-
-		sessionCounts[revision]++
 
 		return false, nil
 	})

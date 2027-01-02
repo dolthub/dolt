@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -82,6 +83,9 @@ type DoltSession struct {
 	sql.Session
 	statsProv   sql.StatsProvider
 	globalsConf config.ReadWriteConfig
+
+	// callerDbs are the current databases of the callers of the running stored routines, outermost first. mu guards it.
+	callerDbs []string
 
 	mu                    *sync.Mutex
 	branchController      *branch_control.Controller
@@ -341,7 +345,7 @@ func GetTableResolver(ctx *sql.Context, dbName string) (doltdb.TableResolver, er
 // lookupDbState is the private version of LookupDbState, returning a struct that has more information available than
 // the interface returned by the public method. Only this session's own goroutine may call it: a miss loads the database
 // into this session's current transaction, and the returned branch state is unsynchronized. Other sessions use
-// ActiveHead.
+// ActiveHeads.
 func (d *DoltSession) lookupDbState(ctx *sql.Context, dbName string) (*branchState, bool, error) {
 	name := doltdb.ParseQualifiedDbName(dbName)
 	d.mu.Lock()
@@ -2085,7 +2089,7 @@ func (d *DoltSession) CurrentHead(ctx *sql.Context, dbName string) (string, bool
 	return "", false, nil
 }
 
-// SetCurrentDatabase implements sql.Session. It holds d.mu so that ActiveHead can read the current database from
+// SetCurrentDatabase implements sql.Session. It holds d.mu so that ActiveHeads can read the current database from
 // another session.
 func (d *DoltSession) SetCurrentDatabase(dbName string) {
 	d.mu.Lock()
@@ -2093,43 +2097,81 @@ func (d *DoltSession) SetCurrentDatabase(dbName string) {
 	d.Session.SetCurrentDatabase(dbName)
 }
 
-// ActiveHead returns the head this session is on in the database |baseName|, for callers in other sessions. That's the
-// revision of its current database if it's a revision of |baseName|, or the head it has checked out in |baseName| if
-// its current database is |baseName| itself. Returns false if its current database is some other one. Unlike the
-// lookups this session uses itself, it reads only state guarded by d.mu and never loads anything into this session.
-func (d *DoltSession) ActiveHead(ctx *sql.Context, baseName string) (string, bool, error) {
-	key := doltdb.NewDbKey(baseName)
+// EnterDatabase makes |dbName| the current database while a stored routine of that database runs, until |exit| is
+// called. The database it replaces is still in use by this session, so ActiveHeads includes its head. Calls nest, and
+// must exit in reverse order.
+func (d *DoltSession) EnterDatabase(dbName string) (exit func()) {
 	d.mu.Lock()
-	current := doltdb.ParseQualifiedDbName(d.Session.GetCurrentDatabase())
-	var head string
-	var checkedOut bool
-	if current.DbKey() == key {
-		head = current.Revision
-		if head == "" {
-			if dbState, ok := d.dbStates[key]; ok {
-				head, checkedOut = dbState.checkedOutRevSpec, true
-			}
+	defer d.mu.Unlock()
+	depth := len(d.callerDbs)
+	d.callerDbs = append(d.callerDbs, d.Session.GetCurrentDatabase())
+	d.Session.SetCurrentDatabase(dbName)
+	return func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		callerDb := d.callerDbs[depth]
+		d.callerDbs = d.callerDbs[:depth]
+		d.Session.SetCurrentDatabase(callerDb)
+	}
+}
+
+// ActiveHeads returns the distinct heads this session is using in the database |baseName|, for callers in other
+// sessions. While a stored routine runs, that includes the heads of its callers. For each database in use, it's the
+// revision if that's a revision of |baseName|, or the head this session has checked out in |baseName| if it's
+// |baseName| itself. Returns none if this session is only using other databases. Unlike the lookups this session uses
+// itself, it reads only state guarded by d.mu and never loads anything into this session.
+func (d *DoltSession) ActiveHeads(ctx *sql.Context, baseName string) ([]string, error) {
+	return d.headsInUse(ctx, baseName, true)
+}
+
+// CallerHeads is like ActiveHeads, but returns only the heads of the callers of the running stored routines, which this
+// session goes back to when the routines end.
+func (d *DoltSession) CallerHeads(ctx *sql.Context, baseName string) ([]string, error) {
+	return d.headsInUse(ctx, baseName, false)
+}
+
+func (d *DoltSession) headsInUse(ctx *sql.Context, baseName string, includeCurrent bool) ([]string, error) {
+	key := doltdb.NewDbKey(baseName)
+	var heads []string
+	add := func(head string) {
+		if !slices.ContainsFunc(heads, func(h string) bool { return strings.EqualFold(h, head) }) {
+			heads = append(heads, head)
+		}
+	}
+	needsDefault := false
+	d.mu.Lock()
+	dbNames := slices.Clone(d.callerDbs)
+	if includeCurrent {
+		dbNames = append(dbNames, d.Session.GetCurrentDatabase())
+	}
+	for _, dbName := range dbNames {
+		name := doltdb.ParseQualifiedDbName(dbName)
+		if name.DbKey() != key {
+			continue
+		}
+		if name.IsQualified() {
+			add(name.Revision)
+		} else if dbState, ok := d.dbStates[key]; ok {
+			add(dbState.checkedOutRevSpec)
+		} else {
+			needsDefault = true
 		}
 	}
 	d.mu.Unlock()
 
-	if current.DbKey() != key {
-		return "", false, nil
+	if needsDefault {
+		// This session hasn't loaded |baseName| yet, so it will start on the default head.
+		db, ok := d.provider.BaseDatabase(ctx, baseName)
+		if !ok {
+			return nil, sql.ErrDatabaseNotFound.New(baseName)
+		}
+		head, err := DefaultHead(ctx, baseName, db)
+		if err != nil {
+			return nil, err
+		}
+		add(head)
 	}
-	if current.IsQualified() || checkedOut {
-		return head, true, nil
-	}
-
-	// This session hasn't loaded |baseName| yet, so it will start on the default head.
-	db, ok := d.provider.BaseDatabase(ctx, baseName)
-	if !ok {
-		return "", false, sql.ErrDatabaseNotFound.New(baseName)
-	}
-	head, err := DefaultHead(ctx, baseName, db)
-	if err != nil {
-		return "", false, err
-	}
-	return head, true, nil
+	return heads, nil
 }
 
 func (d *DoltSession) Username() string {
