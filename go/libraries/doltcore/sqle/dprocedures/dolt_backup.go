@@ -96,6 +96,7 @@ func doltBackup(ctx *sql.Context, args ...string) (sql.RowIter, error) {
 		return nil, fmt.Errorf("--%s is only supported with '%s' and '%s'", cli.PruneWithGracePeriod, DoltBackupParamSync, DoltBackupParamSyncUrl)
 	}
 
+	var rsc doltdb.ReplicationStatusController
 	switch funcParam {
 	case DoltBackupParamAdd:
 		if apr.NArg() != 3 {
@@ -123,9 +124,12 @@ func doltBackup(ctx *sql.Context, args ...string) (sql.RowIter, error) {
 			forceParamUsage := []string{fmt.Sprintf("--%s", cli.ForceFlag)}
 			return nil, errDoltBackupUsage(funcParam, []string{"remote_url", "new_db_name"}, append(forceParamUsage, awsParamsUsage...))
 		}
-		err = doltBackupRestore(ctx, dbData, doltSess, apr)
+		err = doltBackupRestore(ctx, dbData, doltSess, apr, &rsc)
 	default:
 		return nil, fmt.Errorf("unrecognized %s parameter '%s'", DoltBackupProcedureName, funcParam)
+	}
+	if err == nil {
+		dsess.WaitForReplicationController(ctx, rsc)
 	}
 
 	return rowToIter(int64(0)), err
@@ -230,7 +234,7 @@ func doltBackupSyncUrl(ctx *sql.Context, dbData env.DbData[*sql.Context], dsess 
 //
 // If the target database already exists, the restore operation fails unless the --force flag is provided, in which case
 // the existing database is dropped before cloning.
-func doltBackupRestore(ctx *sql.Context, dbData env.DbData[*sql.Context], dsess *dsess.DoltSession, apr *argparser.ArgParseResults) error {
+func doltBackupRestore(ctx *sql.Context, dbData env.DbData[*sql.Context], dsess *dsess.DoltSession, apr *argparser.ArgParseResults, rsc *doltdb.ReplicationStatusController) error {
 	// The name is also a path that --force deletes, so reject a bad one before anything touches disk.
 	lookupDbName := apr.Arg(2)
 	if err := doltdb.ValidateDatabaseName(lookupDbName); err != nil {
@@ -316,7 +320,7 @@ func doltBackupRestore(ctx *sql.Context, dbData env.DbData[*sql.Context], dsess 
 
 	// Unlike CloneDatabaseFromRemote which clones tracking branches (remote refs), we need all local changes.
 	pull.WithDiscardingStatsCh(func(statsCh chan pull.Stats) {
-		err = actions.SyncRoots(ctx, remoteDb, newDb.DbData().Ddb, fileSys.TempDir(), actions.SyncRootsDBRelationshipUnrelated, statsCh)
+		err = actions.SyncRoots(ctx, remoteDb, newDb.DbData().Ddb, fileSys.TempDir(), actions.SyncRootsDBRelationshipUnrelated, statsCh, rsc)
 	})
 	if err == nil {
 		// XXX: Old SyncRoots ProgStarter behavior.
@@ -356,7 +360,7 @@ func syncRemote(ctx *sql.Context, dbData env.DbData[*sql.Context], dsess *dsess.
 	}
 
 	pull.WithDiscardingStatsCh(func(statsCh chan pull.Stats) {
-		err = actions.SyncRoots(ctx, dbData.Ddb, destDb, dsess.GetFileSystem().TempDir(), actions.SyncRootsDBRelationshipUnknown, statsCh)
+		err = actions.SyncRoots(ctx, dbData.Ddb, destDb, dsess.GetFileSystem().TempDir(), actions.SyncRootsDBRelationshipUnknown, statsCh, nil)
 	})
 	if err == nil {
 		// XXX: Old SyncRoots ProgStarter behavior.
