@@ -22,14 +22,18 @@ import (
 	"time"
 
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/vitess/go/sqltypes"
 
 	"github.com/dolthub/dolt/go/libraries/doltcore/doltdb"
 	"github.com/dolthub/dolt/go/libraries/doltcore/env"
 	"github.com/dolthub/dolt/go/libraries/doltcore/ref"
 	"github.com/dolthub/dolt/go/libraries/doltcore/schema"
+	"github.com/dolthub/dolt/go/libraries/doltcore/schema/typecompatibility"
+	"github.com/dolthub/dolt/go/libraries/doltcore/schema/typeinfo"
 	"github.com/dolthub/dolt/go/libraries/doltcore/sqle/resolve"
 	"github.com/dolthub/dolt/go/store/datas"
 	"github.com/dolthub/dolt/go/store/hash"
+	"github.com/dolthub/dolt/go/store/types"
 )
 
 // MoveTablesFromHeadToWorking replaces the tables named from the given head to the given working root, overwriting any
@@ -156,22 +160,23 @@ func RootsForBranch(ctx context.Context, roots doltdb.Roots, branchRoot doltdb.R
 		return doltdb.Roots{}, err
 	}
 
-	roots.Working, err = writeTableHashes(ctx, branchRoot, wrkTblHashes)
+	working, err := writeTableHashes(ctx, branchRoot, wrkTblHashes)
 	if err != nil {
 		return doltdb.Roots{}, err
 	}
 
-	roots.Staged, err = writeTableHashes(ctx, branchRoot, stgTblHashes)
+	staged, err := writeTableHashes(ctx, branchRoot, stgTblHashes)
 	if err != nil {
 		return doltdb.Roots{}, err
 	}
 
-	roots.Working, err = roots.Working.PutForeignKeyCollection(ctx, workingForeignKeys)
+	// Validate moved keys after transferring the tables, since the resulting roots may contain local parent changes.
+	roots.Working, err = putMovedForeignKeys(ctx, roots.Working, working, workingForeignKeys, force)
 	if err != nil {
 		return doltdb.Roots{}, err
 	}
 
-	roots.Staged, err = roots.Staged.PutForeignKeyCollection(ctx, stagedForeignKeys)
+	roots.Staged, err = putMovedForeignKeys(ctx, roots.Staged, staged, stagedForeignKeys, force)
 	if err != nil {
 		return doltdb.Roots{}, err
 	}
@@ -660,9 +665,9 @@ func reconcileForeignKey(ctx context.Context, oldRoot, target doltdb.RootValue, 
 	return true, true, moved.AddKeys(fk)
 }
 
-// putMovedForeignKeys returns |target| with the foreign keys in |fkc|, some of which come from |source|. Moved keys
-// whose referenced table is in |source| but can no longer be referenced in |target| are left out.
-func putMovedForeignKeys(ctx context.Context, source, target doltdb.RootValue, fkc *doltdb.ForeignKeyCollection) (doltdb.RootValue, error) {
+// putMovedForeignKeys returns |target| with the foreign keys in |fkc|, some of which come from |source|. If a moved
+// key can no longer reference its parent, it is omitted when |allowDropping| is true and reports a checkout conflict otherwise.
+func putMovedForeignKeys(ctx context.Context, source, target doltdb.RootValue, fkc *doltdb.ForeignKeyCollection, allowDropping bool) (doltdb.RootValue, error) {
 	targetFks, err := target.GetForeignKeyCollection(ctx)
 	if err != nil {
 		return nil, err
@@ -672,8 +677,12 @@ func putMovedForeignKeys(ctx context.Context, source, target doltdb.RootValue, f
 		if existing, ok := targetFks.GetByNameCaseInsensitive(fk.Name, fk.TableName); !fk.IsResolved() || (ok && existing.DeepEquals(fk)) {
 			continue
 		}
-		if _, _, err = reconcileForeignKey(ctx, source, target, moved, fk); err != nil {
+		ok, _, err := reconcileForeignKey(ctx, source, target, moved, fk)
+		if err != nil {
 			return nil, err
+		}
+		if !ok && !allowDropping {
+			return nil, ErrCheckoutWouldOverwrite{[]string{fk.TableName.String()}}
 		}
 	}
 	return target.PutForeignKeyCollection(ctx, moved.Build())
@@ -681,7 +690,7 @@ func putMovedForeignKeys(ctx context.Context, source, target doltdb.RootValue, f
 
 // supportingIndex returns the name of the index in |newParent| for |fk| to use, which is its current one if possible.
 // Like the engine, it accepts any index that leads with the referenced columns in order. It returns false if there is
-// none, or if the referenced columns don't have the same types as in |oldParent|.
+// none, or if the referenced columns have incompatible types in |newParent|.
 func supportingIndex(fk doltdb.ForeignKey, oldParent, newParent schema.Schema) (string, bool) {
 	if newParent == nil {
 		return "", false
@@ -689,7 +698,7 @@ func supportingIndex(fk doltdb.ForeignKey, oldParent, newParent schema.Schema) (
 	for _, tag := range fk.ReferencedTableColumns {
 		oldCol, oldOk := oldParent.GetAllCols().GetByTag(tag)
 		newCol, newOk := newParent.GetAllCols().GetByTag(tag)
-		if !oldOk || !newOk || !oldCol.TypeInfo.Equals(newCol.TypeInfo) {
+		if !oldOk || !newOk || !foreignKeyParentTypeCompatible(oldCol.TypeInfo, newCol.TypeInfo) {
 			return "", false
 		}
 	}
@@ -708,6 +717,20 @@ func supportingIndex(fk doltdb.ForeignKey, oldParent, newParent schema.Schema) (
 		}
 	}
 	return name, ok
+}
+
+func foreignKeyParentTypeCompatible(oldType, newType typeinfo.TypeInfo) bool {
+	if oldType.Equals(newType) {
+		return true
+	}
+	// Widening a VARCHAR preserves the foreign key if the encoding and index ordering are preserved.
+	if oldType.NomsKind() != types.StringKind || newType.NomsKind() != types.StringKind ||
+		oldType.ToSqlType().Type() != sqltypes.VarChar || newType.ToSqlType().Type() != sqltypes.VarChar ||
+		oldType.Encoding() != newType.Encoding() {
+		return false
+	}
+	compat := typecompatibility.NewTypeCompatabilityChecker().IsTypeChangeCompatible(oldType, newType)
+	return compat.Compatible && !compat.RewriteRows && !compat.InvalidateSecondaryIndexes
 }
 
 // moveForeignKeys returns the foreign key collection that should be used for the new working set.

@@ -156,7 +156,7 @@ func MoveUntrackedTables(ctx context.Context, sourceWorking, sourceStaged, targe
 	}
 
 	if movedAnyFk {
-		target, err = putMovedForeignKeys(ctx, sourceWorking, target, fks.Build())
+		target, err = putMovedForeignKeys(ctx, sourceWorking, target, fks.Build(), true)
 		if err != nil {
 			return nil, nil, err
 		}
