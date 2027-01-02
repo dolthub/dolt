@@ -41,14 +41,24 @@ type ForeignKeyCollection struct {
 	// foreignKeys holds every foreign key, keyed by the case-folded name of the table that declares it and then by the
 	// case-folded name of the foreign key.
 	foreignKeys map[TableName]map[string]ForeignKey
+	// byName maps each case-folded foreign key name to one case-folded declaring table name for O(1) name lookups.
+	byName map[string]TableName
+	// byNameMulti holds all case-folded declaring table names for any case-folded foreign key name declared on more
+	// than one table (possible when schemas are used, as in Doltgres). Nil when all foreign key names are unique.
+	byNameMulti map[string]map[TableName]struct{}
+	// count is the total number of foreign keys in this collection.
+	count int
+	// unresolvedCount is the number of unresolved foreign keys in this collection.
+	unresolvedCount int
 	// indexes is built on first use, since most collections are only read by name or by declaring table, which
-	// |foreignKeys| answers directly. It is never built for a copy that is still being changed.
+	// |foreignKeys| and |byName| answer directly. It is never built for a copy that is still being changed.
 	indexes *foreignKeyIndexes
-	// indexesLock guards building |indexes|, since a collection may be read by several sessions at once.
-	indexesLock sync.Mutex
+	// indexesOnce guards building |indexes|, since a collection may be read by several sessions at once.
+	indexesOnce sync.Once
 }
 
-// foreignKeyIndexes indexes the keys of a ForeignKeyCollection for KeysForTable and GetMatchingKey.
+// foreignKeyIndexes indexes the keys of a ForeignKeyCollection for KeysForTable, GetMatchingKey, GetByTags, and
+// ColumnHasFkRelationship.
 type foreignKeyIndexes struct {
 	// referencedBy indexes the foreign keys by the case-folded name of the table they reference.
 	referencedBy map[TableName]map[foreignKeyID]struct{}
@@ -56,13 +66,35 @@ type foreignKeyIndexes struct {
 	// unresolved foreign keys. GetMatchingKey matches keys by column rather than by table name, since a table may be
 	// renamed between the collections it compares.
 	byChildTag map[uint64]map[foreignKeyID]struct{}
-	unresolved map[foreignKeyID]struct{}
+	// byColumnTag maps each declared or referenced column tag of resolved foreign keys to the matching foreign key
+	// with the lexicographically smallest Name.
+	byColumnTag map[uint64]foreignKeyID
+	unresolved  map[foreignKeyID]struct{}
 }
 
-func (idx *foreignKeyIndexes) add(id foreignKeyID, key ForeignKey) {
+func (fkc *ForeignKeyCollection) addToIndexes(idx *foreignKeyIndexes, id foreignKeyID, key ForeignKey) {
 	addToIndex(idx.referencedBy, key.ReferencedTableName.FoldCase(), id)
 	if key.IsResolved() {
 		addToIndex(idx.byChildTag, key.TableColumns[0], id)
+
+		addColumnTag := func(tag uint64) {
+			if existingID, ok := idx.byColumnTag[tag]; ok {
+				existingFk, _ := fkc.get(existingID)
+				if key.Name >= existingFk.Name {
+					return
+				}
+			}
+
+			idx.byColumnTag[tag] = id
+		}
+
+		for _, tag := range key.TableColumns {
+			addColumnTag(tag)
+		}
+
+		for _, tag := range key.ReferencedTableColumns {
+			addColumnTag(tag)
+		}
 	} else {
 		idx.unresolved[id] = struct{}{}
 	}
@@ -346,35 +378,48 @@ func (fk ForeignKey) ValidateTableSchema(sch schema.Schema) error {
 	return nil
 }
 
+var emptyForeignKeyCollection = newForeignKeyCollection()
+
 // NewForeignKeyCollection returns a collection of the given foreign keys.
 func NewForeignKeyCollection(keys ...ForeignKey) (*ForeignKeyCollection, error) {
-	return newForeignKeyCollection().AddKeys(keys...)
+	return newForeignKeyCollectionWithCap(len(keys)).AddKeys(keys...)
 }
 
 func newForeignKeyCollection() *ForeignKeyCollection {
 	return &ForeignKeyCollection{
 		foreignKeys: make(map[TableName]map[string]ForeignKey),
+		byName:      make(map[string]TableName),
+	}
+}
+
+func newForeignKeyCollectionWithCap(n int) *ForeignKeyCollection {
+	if n == 0 {
+		return newForeignKeyCollection()
+	}
+
+	return &ForeignKeyCollection{
+		foreignKeys: make(map[TableName]map[string]ForeignKey),
+		byName:      make(map[string]TableName, n),
 	}
 }
 
 // getIndexes returns the indexes of this collection, building them if this is their first use.
 func (fkc *ForeignKeyCollection) getIndexes() *foreignKeyIndexes {
-	fkc.indexesLock.Lock()
-	defer fkc.indexesLock.Unlock()
-
-	if fkc.indexes == nil {
+	fkc.indexesOnce.Do(func() {
 		idx := &foreignKeyIndexes{
 			referencedBy: make(map[TableName]map[foreignKeyID]struct{}),
 			byChildTag:   make(map[uint64]map[foreignKeyID]struct{}),
+			byColumnTag:  make(map[uint64]foreignKeyID),
 			unresolved:   make(map[foreignKeyID]struct{}),
 		}
 		for table, byName := range fkc.foreignKeys {
 			for name, key := range byName {
-				idx.add(foreignKeyID{table: table, name: name}, key)
+				fkc.addToIndexes(idx, foreignKeyID{table: table, name: name}, key)
 			}
 		}
+
 		fkc.indexes = idx
-	}
+	})
 	return fkc.indexes
 }
 
@@ -382,12 +427,28 @@ func (fkc *ForeignKeyCollection) getIndexes() *foreignKeyIndexes {
 // shares its foreign keys' slices with this collection, so those must not be modified in place. Its indexes are left
 // to be built on first use.
 func (fkc *ForeignKeyCollection) clone() *ForeignKeyCollection {
+	byName := maps.Clone(fkc.byName)
+	if byName == nil {
+		byName = make(map[string]TableName)
+	}
+
 	cloned := &ForeignKeyCollection{
-		foreignKeys: make(map[TableName]map[string]ForeignKey, len(fkc.foreignKeys)),
+		foreignKeys:     make(map[TableName]map[string]ForeignKey, len(fkc.foreignKeys)),
+		byName:          byName,
+		count:           fkc.count,
+		unresolvedCount: fkc.unresolvedCount,
 	}
-	for table, byName := range fkc.foreignKeys {
-		cloned.foreignKeys[table] = maps.Clone(byName)
+	for table, keysByName := range fkc.foreignKeys {
+		cloned.foreignKeys[table] = maps.Clone(keysByName)
 	}
+
+	if fkc.byNameMulti != nil {
+		cloned.byNameMulti = make(map[string]map[TableName]struct{}, len(fkc.byNameMulti))
+		for name, tables := range fkc.byNameMulti {
+			cloned.byNameMulti[name] = maps.Clone(tables)
+		}
+	}
+
 	return cloned
 }
 
@@ -493,14 +554,67 @@ func (fkc *ForeignKeyCollection) put(id foreignKeyID, key ForeignKey) {
 		byName = make(map[string]ForeignKey)
 		fkc.foreignKeys[id.table] = byName
 	}
+
 	byName[id.name] = key
+	fkc.count++
+	if !key.IsResolved() {
+		fkc.unresolvedCount++
+	}
+
+	if existingTable, exists := fkc.byName[id.name]; !exists {
+		fkc.byName[id.name] = id.table
+	} else if existingTable != id.table {
+		if fkc.byNameMulti == nil {
+			fkc.byNameMulti = make(map[string]map[TableName]struct{})
+		}
+
+		tables, ok := fkc.byNameMulti[id.name]
+		if !ok {
+			tables = map[TableName]struct{}{existingTable: {}}
+			fkc.byNameMulti[id.name] = tables
+		}
+
+		tables[id.table] = struct{}{}
+	}
 }
 
 // remove deletes the foreign key with the given foreignKeyID, if there is one.
 func (fkc *ForeignKeyCollection) remove(id foreignKeyID) {
-	delete(fkc.foreignKeys[id.table], id.name)
-	if len(fkc.foreignKeys[id.table]) == 0 {
+	byName := fkc.foreignKeys[id.table]
+	existing, ok := byName[id.name]
+	if !ok {
+		return
+	}
+
+	delete(byName, id.name)
+	if len(byName) == 0 {
 		delete(fkc.foreignKeys, id.table)
+	}
+
+	fkc.count--
+	if !existing.IsResolved() {
+		fkc.unresolvedCount--
+	}
+
+	if tables, multi := fkc.byNameMulti[id.name]; multi {
+		delete(tables, id.table)
+		if len(tables) == 0 {
+			delete(fkc.byNameMulti, id.name)
+			delete(fkc.byName, id.name)
+		} else {
+			if fkc.byName[id.name] == id.table {
+				for remaining := range tables {
+					fkc.byName[id.name] = remaining
+					break
+				}
+			}
+
+			if len(tables) == 1 {
+				delete(fkc.byNameMulti, id.name)
+			}
+		}
+	} else if fkc.byName[id.name] == id.table {
+		delete(fkc.byName, id.name)
 	}
 }
 
@@ -563,13 +677,23 @@ func (fkc *ForeignKeyCollection) HashOf(ctx context.Context, vrw types.ValueRead
 	return serialized.Hash(vrw.Format())
 }
 
-// Count returns the number of indexes in this collection.
+// Count returns the number of foreign keys in this collection.
 func (fkc *ForeignKeyCollection) Count() int {
-	count := 0
-	for _, byName := range fkc.foreignKeys {
-		count += len(byName)
+	return fkc.count
+}
+
+// HasUnresolved reports whether this collection contains any unresolved foreign keys.
+func (fkc *ForeignKeyCollection) HasUnresolved() bool {
+	return fkc.unresolvedCount > 0
+}
+
+// UnresolvedKeys returns all unresolved foreign keys in this collection, in no particular order.
+func (fkc *ForeignKeyCollection) UnresolvedKeys() []ForeignKey {
+	if fkc.unresolvedCount == 0 {
+		return nil
 	}
-	return count
+
+	return fkc.keysFor(fkc.getIndexes().unresolved)
 }
 
 // GetByNameCaseInsensitive returns a ForeignKey with a matching case-insensitive name, and whether a match exists. If
@@ -579,19 +703,22 @@ func (fkc *ForeignKeyCollection) GetByNameCaseInsensitive(foreignKeyName string,
 	if foreignKeyName == "" {
 		return ForeignKey{}, false
 	}
+
 	name := foldString(foreignKeyName)
 	if tableName.Schema != "" {
 		// schema name is empty for Dolt but not in Doltgres. (schema name must be populated for Doltgres)
 		fk, ok := fkc.foreignKeys[tableName.FoldCase()][name]
 		return fk, ok
 	}
-	// Dolt foreign key names are unique across all tables, so look in every table.
-	for _, byName := range fkc.foreignKeys {
-		if fk, ok := byName[name]; ok {
-			return fk, true
-		}
+
+	// Dolt foreign key names are unique across all tables, so look up by folded name directly.
+	table, ok := fkc.byName[name]
+	if !ok {
+		return ForeignKey{}, false
 	}
-	return ForeignKey{}, false
+
+	fk, ok := fkc.foreignKeys[table][name]
+	return fk, ok
 }
 
 type FkIndexUpdate struct {
@@ -605,12 +732,17 @@ type FkIndexUpdate struct {
 // update structs given. All foreign keys updated in this manner must belong to the same table, whose schema is
 // provided.
 func (fkc *ForeignKeyCollection) UpdateIndexes(ctx context.Context, tableSchema schema.Schema, updates []FkIndexUpdate) (*ForeignKeyCollection, error) {
+	if len(updates) == 0 {
+		return fkc, nil
+	}
+
 	updated := fkc.clone()
 	for _, u := range updates {
 		fk, ok := updated.GetByNameCaseInsensitive(u.FkName, u.Table)
 		if !ok {
 			return nil, errors.New("foreign key not found")
 		}
+
 		updated.removeKeys(fk)
 		fk.ReferencedTableIndex = u.ToIdx
 
@@ -630,30 +762,18 @@ func (fkc *ForeignKeyCollection) UpdateIndexes(ctx context.Context, tableSchema 
 
 // GetByTags gets the ForeignKey defined over the parent and child columns corresponding to their tags.
 func (fkc *ForeignKeyCollection) GetByTags(childTags, parentTags []uint64) (ForeignKey, bool) {
-	if len(childTags) == 0 || len(parentTags) == 0 {
+	if len(childTags) == 0 || len(parentTags) == 0 || fkc.count == 0 {
 		return ForeignKey{}, false
 	}
-OuterLoop:
-	for _, fk := range fkc.unsortedKeys() {
-		if len(fk.ReferencedTableColumns) != len(parentTags) {
-			continue
-		}
-		for i, t := range fk.ReferencedTableColumns {
-			if t != parentTags[i] {
-				continue OuterLoop
-			}
-		}
 
-		if len(fk.TableColumns) != len(childTags) {
-			continue
+	ids := fkc.getIndexes().byChildTag[childTags[0]]
+	for id := range ids {
+		fk, _ := fkc.get(id)
+		if slices.Equal(fk.ReferencedTableColumns, parentTags) && slices.Equal(fk.TableColumns, childTags) {
+			return fk, true
 		}
-		for i, t := range fk.TableColumns {
-			if t != childTags[i] {
-				continue OuterLoop
-			}
-		}
-		return fk, true
 	}
+
 	return ForeignKey{}, false
 }
 
@@ -793,6 +913,10 @@ func (fkc *ForeignKeyCollection) KeysForTable(tableName TableName) (declaredFk, 
 
 // RemoveKeys returns a copy of this collection without any foreign keys with a matching column set.
 func (fkc *ForeignKeyCollection) RemoveKeys(fks ...ForeignKey) *ForeignKeyCollection {
+	if len(fks) == 0 || fkc.count == 0 {
+		return fkc
+	}
+
 	removed := fkc.clone()
 	removed.removeKeys(fks...)
 	return removed
@@ -800,12 +924,30 @@ func (fkc *ForeignKeyCollection) RemoveKeys(fks ...ForeignKey) *ForeignKeyCollec
 
 // removeKeys removes the given foreign keys from this collection in place, as RemoveKeys does from a copy.
 func (fkc *ForeignKeyCollection) removeKeys(fks ...ForeignKey) {
-	for _, existing := range fkc.unsortedKeys() {
-		for _, outgoing := range fks {
-			if outgoing.EqualDefs(existing) {
-				fkc.remove(idOf(existing))
-				break
+	for _, outgoing := range fks {
+		name := foldString(outgoing.Name)
+		if tables, multi := fkc.byNameMulti[name]; multi {
+			var toRemove []foreignKeyID
+			for table := range tables {
+				if existing, ok := fkc.foreignKeys[table][name]; ok && outgoing.EqualDefs(existing) {
+					toRemove = append(toRemove, foreignKeyID{table: table, name: name})
+				}
 			}
+
+			for _, id := range toRemove {
+				fkc.remove(id)
+			}
+
+			continue
+		}
+
+		table, ok := fkc.byName[name]
+		if !ok {
+			continue
+		}
+
+		if existing, ok := fkc.foreignKeys[table][name]; ok && outgoing.EqualDefs(existing) {
+			fkc.remove(foreignKeyID{table: table, name: name})
 		}
 	}
 }
@@ -825,114 +967,181 @@ func (fkc *ForeignKeyCollection) RemoveKeyByName(foreignKeyName string, tableNam
 }
 
 // RemoveTables returns a copy of this collection without the foreign keys associated with the given tables, if
-// permitted. The operation assumes that ALL tables to be removed are in a single call, as splitting tables into
+// permitted. If none of the given tables declare or are referenced by any foreign keys, this collection is returned
+// unchanged. The operation assumes that ALL tables to be removed are in a single call, as splitting tables into
 // different calls may result in unintended errors.
 func (fkc *ForeignKeyCollection) RemoveTables(ctx context.Context, tables ...TableName) (*ForeignKeyCollection, error) {
-	removed := fkc.clone()
-	if err := removed.removeTables(tables...); err != nil {
-		return nil, err
+	if len(tables) == 0 || fkc.count == 0 {
+		return fkc, nil
 	}
-	return removed, nil
-}
 
-// removeTables removes the foreign keys of the given tables from this collection in place, as RemoveTables does from
-// a copy.
-func (fkc *ForeignKeyCollection) removeTables(tables ...TableName) error {
 	outgoing := NewTableNameSet(tables)
-	for _, fk := range fkc.unsortedKeys() {
-		dropChild := outgoing.Contains(fk.TableName)
-		dropParent := outgoing.Contains(fk.ReferencedTableName)
-		if dropParent && !dropChild {
-			return fmt.Errorf("unable to remove `%s` since it is referenced from table `%s`", fk.ReferencedTableName, fk.TableName)
+	idx := fkc.getIndexes()
+	var toRemove []foreignKeyID
+	var seenTables map[TableName]struct{}
+	if len(tables) > 1 {
+		seenTables = make(map[TableName]struct{}, len(tables))
+	}
+
+	for _, table := range tables {
+		folded := table.FoldCase()
+		if seenTables != nil {
+			if _, ok := seenTables[folded]; ok {
+				continue
+			}
+			seenTables[folded] = struct{}{}
 		}
-		if dropChild {
-			fkc.remove(idOf(fk))
+
+		for id := range idx.referencedBy[folded] {
+			fk, _ := fkc.get(id)
+			if outgoing.Contains(fk.ReferencedTableName) && !outgoing.Contains(fk.TableName) {
+				return nil, fmt.Errorf("unable to remove `%s` since it is referenced from table `%s`", fk.ReferencedTableName, fk.TableName)
+			}
+		}
+
+		for name, fk := range fkc.foreignKeys[folded] {
+			if outgoing.Contains(fk.TableName) {
+				toRemove = append(toRemove, foreignKeyID{table: folded, name: name})
+			}
 		}
 	}
-	return nil
+
+	if len(toRemove) == 0 {
+		return fkc, nil
+	}
+
+	removed := fkc.clone()
+	for _, id := range toRemove {
+		removed.remove(id)
+	}
+
+	return removed, nil
 }
 
 // RemoveAndUnresolveTables returns a copy of this collection without the foreign keys associated with the given tables.
-// If a parent is dropped without its child, then the foreign key goes to an unresolved state. The operation assumes
+// If a parent is dropped without its child, then the foreign key goes to an unresolved state. If none of the given
+// tables require removing or unresolving any foreign keys, this collection is returned unchanged. The operation assumes
 // that ALL tables to be removed are in a single call, as splitting tables into different calls may result in
 // unintended errors.
 func (fkc *ForeignKeyCollection) RemoveAndUnresolveTables(ctx context.Context, root RootValue, tables ...TableName) (*ForeignKeyCollection, error) {
-	removed := fkc.clone()
-	if err := removed.removeAndUnresolveTables(ctx, root, tables...); err != nil {
-		return nil, err
+	if len(tables) == 0 || fkc.count == 0 {
+		return fkc, nil
 	}
+
+	outgoing := NewTableNameSet(tables)
+	idx := fkc.getIndexes()
+	var toRemove []foreignKeyID
+	var toUnresolve []foreignKeyID
+	var seenTables map[TableName]struct{}
+	if len(tables) > 1 {
+		seenTables = make(map[TableName]struct{}, len(tables))
+	}
+
+	for _, table := range tables {
+		folded := table.FoldCase()
+		if seenTables != nil {
+			if _, ok := seenTables[folded]; ok {
+				continue
+			}
+			seenTables[folded] = struct{}{}
+		}
+
+		for id := range idx.referencedBy[folded] {
+			fk, _ := fkc.get(id)
+			if outgoing.Contains(fk.ReferencedTableName) && !outgoing.Contains(fk.TableName) && fk.IsResolved() {
+				toUnresolve = append(toUnresolve, id)
+			}
+		}
+
+		for name, fk := range fkc.foreignKeys[folded] {
+			if outgoing.Contains(fk.TableName) {
+				toRemove = append(toRemove, foreignKeyID{table: folded, name: name})
+			}
+		}
+	}
+
+	if len(toRemove) == 0 && len(toUnresolve) == 0 {
+		return fkc, nil
+	}
+
+	removed := fkc.clone()
+	for _, id := range toUnresolve {
+		fk, _ := removed.get(id)
+		fk, err := unresolveForeignKey(ctx, root, fk)
+		if err != nil {
+			return nil, err
+		}
+
+		removed.put(id, fk)
+	}
+
+	for _, id := range toRemove {
+		removed.remove(id)
+	}
+
 	return removed, nil
 }
 
-// removeAndUnresolveTables removes the foreign keys of the given tables from this collection in place, and unresolves
-// the keys referencing them, as RemoveAndUnresolveTables does to a copy.
-func (fkc *ForeignKeyCollection) removeAndUnresolveTables(ctx context.Context, root RootValue, tables ...TableName) error {
-	outgoing := NewTableNameSet(tables)
-	for _, fk := range fkc.unsortedKeys() {
-		dropChild := outgoing.Contains(fk.TableName)
-		dropParent := outgoing.Contains(fk.ReferencedTableName)
-		if dropParent && !dropChild {
-			if !fk.IsResolved() {
-				continue
-			}
+func unresolveForeignKey(ctx context.Context, root RootValue, fk ForeignKey) (ForeignKey, error) {
+	fk.UnresolvedFKDetails.TableColumns = make([]string, len(fk.TableColumns))
+	fk.UnresolvedFKDetails.ReferencedTableColumns = make([]string, len(fk.ReferencedTableColumns))
 
-			fk.UnresolvedFKDetails.TableColumns = make([]string, len(fk.TableColumns))
-			fk.UnresolvedFKDetails.ReferencedTableColumns = make([]string, len(fk.ReferencedTableColumns))
-
-			tbl, ok, err := root.GetTable(ctx, fk.TableName)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return fmt.Errorf("table `%s` declares the resolved foreign key `%s` but the table cannot be found",
-					fk.TableName, fk.Name)
-			}
-			sch, err := tbl.GetSchema(ctx)
-			if err != nil {
-				return err
-			}
-			for i, tag := range fk.TableColumns {
-				col, ok := sch.GetAllCols().GetByTag(tag)
-				if !ok {
-					return fmt.Errorf("table `%s` uses tag `%d` in foreign key `%s` but no matching column was found",
-						fk.TableName, tag, fk.Name)
-				}
-				fk.UnresolvedFKDetails.TableColumns[i] = col.Name
-			}
-
-			refTbl, ok, err := root.GetTable(ctx, fk.ReferencedTableName)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return fmt.Errorf("table `%s` is referenced by the resolved foreign key `%s` but cannot be found",
-					fk.ReferencedTableName, fk.Name)
-			}
-			refSch, err := refTbl.GetSchema(ctx)
-			if err != nil {
-				return err
-			}
-			for i, tag := range fk.ReferencedTableColumns {
-				col, ok := refSch.GetAllCols().GetByTag(tag)
-				if !ok {
-					return fmt.Errorf("table `%s` uses tag `%d` in foreign key `%s` but no matching column was found",
-						fk.ReferencedTableName, tag, fk.Name)
-				}
-				fk.UnresolvedFKDetails.ReferencedTableColumns[i] = col.Name
-			}
-
-			fk.TableColumns = nil
-			fk.ReferencedTableColumns = nil
-			fk.TableIndex = ""
-			fk.ReferencedTableIndex = ""
-
-			fkc.put(idOf(fk), fk)
-		}
-		if dropChild {
-			fkc.remove(idOf(fk))
-		}
+	tbl, ok, err := root.GetTable(ctx, fk.TableName)
+	if err != nil {
+		return ForeignKey{}, err
 	}
-	return nil
+
+	if !ok {
+		return ForeignKey{}, fmt.Errorf("table `%s` declares the resolved foreign key `%s` but the table cannot be found",
+			fk.TableName, fk.Name)
+	}
+
+	sch, err := tbl.GetSchema(ctx)
+	if err != nil {
+		return ForeignKey{}, err
+	}
+
+	for i, tag := range fk.TableColumns {
+		col, ok := sch.GetAllCols().GetByTag(tag)
+		if !ok {
+			return ForeignKey{}, fmt.Errorf("table `%s` uses tag `%d` in foreign key `%s` but no matching column was found",
+				fk.TableName, tag, fk.Name)
+		}
+
+		fk.UnresolvedFKDetails.TableColumns[i] = col.Name
+	}
+
+	refTbl, ok, err := root.GetTable(ctx, fk.ReferencedTableName)
+	if err != nil {
+		return ForeignKey{}, err
+	}
+
+	if !ok {
+		return ForeignKey{}, fmt.Errorf("table `%s` is referenced by the resolved foreign key `%s` but cannot be found",
+			fk.ReferencedTableName, fk.Name)
+	}
+
+	refSch, err := refTbl.GetSchema(ctx)
+	if err != nil {
+		return ForeignKey{}, err
+	}
+
+	for i, tag := range fk.ReferencedTableColumns {
+		col, ok := refSch.GetAllCols().GetByTag(tag)
+		if !ok {
+			return ForeignKey{}, fmt.Errorf("table `%s` uses tag `%d` in foreign key `%s` but no matching column was found",
+				fk.ReferencedTableName, tag, fk.Name)
+		}
+
+		fk.UnresolvedFKDetails.ReferencedTableColumns[i] = col.Name
+	}
+
+	fk.TableColumns = nil
+	fk.ReferencedTableColumns = nil
+	fk.TableIndex = ""
+	fk.ReferencedTableIndex = ""
+
+	return fk, nil
 }
 
 // Tables returns the set of all tables that either declare a foreign key or are referenced by a foreign key.
@@ -982,15 +1191,18 @@ func (refOp ForeignKeyReferentialAction) ReducedString() string {
 	}
 }
 
-// ColumnHasFkRelationship returns a foreign key that uses this tag. Returns n
+// ColumnHasFkRelationship returns a foreign key that uses this tag.
 func (fkc *ForeignKeyCollection) ColumnHasFkRelationship(tag uint64) (ForeignKey, bool) {
-	for _, key := range fkc.AllKeys() {
-		if slices.Contains(key.TableColumns, tag) || slices.Contains(key.ReferencedTableColumns, tag) {
-			return key, true
-		}
+	if fkc.count == 0 {
+		return ForeignKey{}, false
 	}
 
-	return ForeignKey{}, false
+	id, ok := fkc.getIndexes().byColumnTag[tag]
+	if !ok {
+		return ForeignKey{}, false
+	}
+
+	return fkc.get(id)
 }
 
 // ReplaceColumnTags returns a copy of this collection with foreign key column
