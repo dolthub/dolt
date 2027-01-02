@@ -178,14 +178,7 @@ func (c Column) IsGenerated() bool {
 
 // Equals tests equality between two columns.
 func (c Column) Equals(other Column) bool {
-	return c.Name == other.Name &&
-		c.Tag == other.Tag &&
-		c.IsPartOfPK == other.IsPartOfPK &&
-		c.TypeInfo.Equals(other.TypeInfo) &&
-		c.Default == other.Default &&
-		c.Generated == other.Generated &&
-		c.Virtual == other.Virtual &&
-		ColConstraintsAreEqual(c.Constraints, other.Constraints)
+	return c.Tag == other.Tag && c.EqualsWithoutTag(other)
 }
 
 // EqualsWithoutTag tests equality between two columns, but does not check the columns' tags.
@@ -196,5 +189,7 @@ func (c Column) EqualsWithoutTag(other Column) bool {
 		c.Default == other.Default &&
 		c.Generated == other.Generated &&
 		c.Virtual == other.Virtual &&
+		c.AutoIncrement == other.AutoIncrement &&
+		c.Comment == other.Comment &&
 		ColConstraintsAreEqual(c.Constraints, other.Constraints)
 }

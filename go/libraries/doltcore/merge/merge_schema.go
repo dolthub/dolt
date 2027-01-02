@@ -43,6 +43,7 @@ const (
 	// DuplicateIndexColumnSet represent a schema conflict where multiple indexes cover the same set of columns, and
 	// we're unable to accurately match them up on each side of the merge, so the user has to manually resolve.
 	DuplicateIndexColumnSet
+	MultipleAutoIncrementCollision
 )
 
 var ErrUnmergeableNewColumn = errorkinds.NewKind("Unable to merge new column `%s` in table `%s` because it is not-nullable and has no default value, so existing rows can't be updated automatically. To complete this merge, either manually add this new column to the target branch of the merge and update any existing rows, or change the column's definition on the other branch of the merge so that it is nullable or has a default value.")
@@ -115,9 +116,20 @@ type ColConflict struct {
 func (c ColConflict) String() string {
 	switch c.Kind {
 	case NameCollision:
+		if c.Theirs.TypeInfo == nil {
+			return fmt.Sprintf("column '%s' was deleted in theirs but modified in ours", c.Ours.Name)
+		}
+		if c.Ours.TypeInfo == nil {
+			return fmt.Sprintf("column '%s' was deleted in ours but modified in theirs", c.Theirs.Name)
+		}
+		if c.Ours.TypeInfo.Equals(c.Theirs.TypeInfo) {
+			return fmt.Sprintf("different column definitions for our column %s and their column %s", c.Ours.Name, c.Theirs.Name)
+		}
 		return fmt.Sprintf("incompatible column types for column '%s': %s and %s", c.Ours.Name, c.Ours.TypeInfo, c.Theirs.TypeInfo)
 	case TagCollision:
 		return fmt.Sprintf("different column definitions for our column %s and their column %s", c.Ours.Name, c.Theirs.Name)
+	case MultipleAutoIncrementCollision:
+		return fmt.Sprintf("multiple auto_increment columns cannot be merged: '%s' and '%s'", c.Ours.Name, c.Theirs.Name)
 	}
 	return ""
 }
@@ -586,11 +598,12 @@ func mergeColumns(ctx *sql.Context, tblName string, ourSch, theirSch, ancSch sch
 	return schema.NewColCollection(mergedColumns...), nil, mergeInfo, diffInfo, nil
 }
 
-// checkForColumnConflicts iterates over |mergedColumns|, checks for duplicate column names or column tags, and returns
-// a slice of ColConflicts for any conflicts found.
+// checkForColumnConflicts iterates over |mergedColumns|, checks for duplicate column names, duplicate column tags,
+// or multiple AUTO_INCREMENT columns, and returns a slice of ColConflicts for any conflicts found.
 func checkForColumnConflicts(mergedColumns []schema.Column) []ColConflict {
 	columnNameSet := map[string]schema.Column{}
 	columnTagSet := map[uint64]schema.Column{}
+	var autoIncCol *schema.Column
 	var conflicts []ColConflict
 
 	for _, col := range mergedColumns {
@@ -612,6 +625,19 @@ func checkForColumnConflicts(mergedColumns []schema.Column) []ColConflict {
 			})
 		}
 		columnTagSet[col.Tag] = col
+
+		if col.AutoIncrement {
+			if autoIncCol != nil {
+				conflicts = append(conflicts, ColConflict{
+					Kind:   MultipleAutoIncrementCollision,
+					Ours:   *autoIncCol,
+					Theirs: col,
+				})
+			} else {
+				c := col
+				autoIncCol = &c
+			}
+		}
 	}
 
 	return conflicts

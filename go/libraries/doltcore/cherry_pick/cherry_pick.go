@@ -114,6 +114,9 @@ func CherryPick(ctx *sql.Context, commitString string, options CherryPickOptions
 	if err != nil {
 		return "", nil, err
 	}
+	if err = doltSession.MergeGlobals(ctx, dbName, newWorkingRoot); err != nil {
+		return "", nil, err
+	}
 
 	err = stageCherryPickedTables(ctx, mergeResult.Stats)
 	if err != nil {

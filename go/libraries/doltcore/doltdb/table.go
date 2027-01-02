@@ -465,6 +465,23 @@ func (t *Table) SetAutoIncrementValue(ctx context.Context, val AutoIncrementStat
 	return &Table{table: table}, nil
 }
 
+// ResetAutoIncrementValue computes a new AutoIncrementState based on the data
+// currently in the table. This is necessary after merges, since the rows inserted
+// on one branch may conflict with an AUTO INCREMENT set on the other branch.
+func (t *Table) ResetAutoIncrementValue(ctx *sql.Context) (*Table, error) {
+	maxRowVal, err := getMaxAutoIncrementValue(ctx, t)
+	if err != nil {
+		return nil, err
+	}
+	var nextVal AutoIncrementState
+	if maxRowVal < math.MaxUint64 {
+		nextVal = nextVal.Merge(AutoIncrementState(maxRowVal + 1))
+	} else {
+		nextVal = AutoIncrementState(math.MaxUint64)
+	}
+	return t.SetAutoIncrementValue(ctx, nextVal)
+}
+
 // SetSequenceState implements sequences.SequencedRelation
 func (t *Table) SetSequenceState(ctx context.Context, val AutoIncrementState) (*Table, error) {
 	return t.SetAutoIncrementValue(ctx, val)
@@ -562,27 +579,47 @@ func getMaxAutoIncrementValue(ctx *sql.Context, table *Table) (uint64, error) {
 	}
 
 	var indexData durable.Index
-	aiIndex, ok := sch.Indexes().GetIndexByColumnNames(aiCol.Name)
-	if ok {
-		indexes, err := table.GetIndexSet(ctx)
-		if err != nil {
-			return 0, err
-		}
-
-		indexData, err = indexes.GetIndex(ctx, sch, nil, aiIndex.Name())
+	if pkCols := sch.GetPKCols(); pkCols.Size() > 0 && pkCols.GetByIndex(0).Tag == aiCol.Tag {
+		indexData, err = table.GetRowData(ctx)
 		if err != nil {
 			return 0, err
 		}
 	} else {
-		indexData, err = table.GetRowData(ctx)
-		if err != nil {
-			return 0, err
+		var aiIndex schema.Index
+		_ = sch.Indexes().Iter(func(index schema.Index) (stop bool, err error) {
+			if tags := index.IndexedColumnTags(); len(tags) > 0 && tags[0] == aiCol.Tag {
+				aiIndex = index
+				return true, nil
+			}
+			return false, nil
+		})
+		if aiIndex != nil {
+			indexes, err := table.GetIndexSet(ctx)
+			if err != nil {
+				return 0, err
+			}
+
+			indexData, err = indexes.GetIndex(ctx, sch, nil, aiIndex.Name())
+			if err != nil {
+				return 0, err
+			}
+		} else {
+			indexData, err = table.GetRowData(ctx)
+			if err != nil {
+				return 0, err
+			}
 		}
 	}
 
 	maxValue, err := getMaxIndexValue(ctx, indexData)
 	if err != nil {
 		return 0, err
+	}
+	if maxValue == nil {
+		return 0, nil
+	}
+	if cmp, err := aiCol.TypeInfo.ToSqlType().Compare(ctx, maxValue, aiCol.TypeInfo.ToSqlType().Zero()); err == nil && cmp < 0 {
+		return 0, nil
 	}
 	return CoerceAutoIncrementValue(ctx, maxValue)
 }

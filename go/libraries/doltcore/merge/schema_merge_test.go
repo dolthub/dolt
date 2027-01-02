@@ -119,6 +119,9 @@ func TestSchemaMerge(t *testing.T) {
 	t.Run("generated column tests", func(t *testing.T) {
 		testSchemaMerge(t, generatedColumnTests)
 	})
+	t.Run("column attribute tests", func(t *testing.T) {
+		testSchemaMerge(t, columnAttributeTests)
+	})
 }
 
 var columnAddDropTests = []schemaMergeTest{
@@ -1214,6 +1217,86 @@ var generatedColumnTests = []schemaMergeTest{
 		left:     tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int, computed int AS (c1 * 2) VIRTUAL)")),
 		right:    tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int, computed int AS (c1 * 2) VIRTUAL)")),
 		merged:   *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int, computed int AS (c1 * 2) VIRTUAL)")),
+	},
+}
+
+var columnAttributeTests = []schemaMergeTest{
+	{
+		name:     "add column comment on one branch",
+		ancestor: *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int)")),
+		left:     tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int)")),
+		right:    tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int COMMENT 'note')")),
+		merged:   *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int COMMENT 'note')")),
+	},
+	{
+		name:     "clear column comment on one branch",
+		ancestor: *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int COMMENT 'old')")),
+		left:     tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int COMMENT 'old')")),
+		right:    tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int)")),
+		merged:   *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int)")),
+	},
+	{
+		name:     "add auto_increment on one branch",
+		ancestor: *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int)")),
+		left:     tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int)")),
+		right:    tbl(sch("CREATE TABLE t (id int PRIMARY KEY AUTO_INCREMENT, c1 int)")),
+		merged:   *tbl(sch("CREATE TABLE t (id int PRIMARY KEY AUTO_INCREMENT, c1 int)")),
+	},
+	{
+		name:     "remove auto_increment on one branch",
+		ancestor: *tbl(sch("CREATE TABLE t (id int PRIMARY KEY AUTO_INCREMENT, c1 int)")),
+		left:     tbl(sch("CREATE TABLE t (id int PRIMARY KEY AUTO_INCREMENT, c1 int)")),
+		right:    tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int)")),
+		merged:   *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int)")),
+	},
+	{
+		name:     "convergent column comment and auto_increment changes",
+		ancestor: *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int)")),
+		left:     tbl(sch("CREATE TABLE t (id int PRIMARY KEY AUTO_INCREMENT, c1 int COMMENT 'same')")),
+		right:    tbl(sch("CREATE TABLE t (id int PRIMARY KEY AUTO_INCREMENT, c1 int COMMENT 'same')")),
+		merged:   *tbl(sch("CREATE TABLE t (id int PRIMARY KEY AUTO_INCREMENT, c1 int COMMENT 'same')")),
+	},
+	{
+		name:     "divergent column comment changes conflict",
+		ancestor: *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int)")),
+		left:     tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int COMMENT 'left')")),
+		right:    tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int COMMENT 'right')")),
+		conflict: true,
+	},
+	{
+		name:     "column comment change vs column drop conflict",
+		ancestor: *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int)")),
+		left:     tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int COMMENT 'kept')")),
+		right:    tbl(sch("CREATE TABLE t (id int PRIMARY KEY)")),
+		conflict: true,
+	},
+	{
+		name:     "auto_increment change vs column drop conflict",
+		ancestor: *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int NOT NULL, KEY idx_c1 (c1))")),
+		left:     tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int NOT NULL AUTO_INCREMENT, KEY idx_c1 (c1))")),
+		right:    tbl(sch("CREATE TABLE t (id int PRIMARY KEY)")),
+		conflict: true,
+	},
+	{
+		name:     "auto_increment change vs comment change on same column conflict",
+		ancestor: *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int)")),
+		left:     tbl(sch("CREATE TABLE t (id int PRIMARY KEY AUTO_INCREMENT, c1 int)")),
+		right:    tbl(sch("CREATE TABLE t (id int PRIMARY KEY COMMENT 'pk', c1 int)")),
+		conflict: true,
+	},
+	{
+		name:     "conflicting column adds with different comments",
+		ancestor: *tbl(sch("CREATE TABLE t (id int PRIMARY KEY)")),
+		left:     tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int COMMENT 'a')")),
+		right:    tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int COMMENT 'b')")),
+		conflict: true,
+	},
+	{
+		name:     "auto_increment added to two different columns conflicts",
+		ancestor: *tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int NOT NULL, KEY idx_c1 (c1))")),
+		left:     tbl(sch("CREATE TABLE t (id int PRIMARY KEY AUTO_INCREMENT, c1 int NOT NULL, KEY idx_c1 (c1))")),
+		right:    tbl(sch("CREATE TABLE t (id int PRIMARY KEY, c1 int NOT NULL AUTO_INCREMENT, KEY idx_c1 (c1))")),
+		conflict: true,
 	},
 }
 

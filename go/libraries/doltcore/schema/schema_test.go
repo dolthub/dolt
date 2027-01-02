@@ -101,6 +101,51 @@ func TestSchema(t *testing.T) {
 	assert.True(t, eq, "schemas should be equal")
 }
 
+func TestColumnAndSchemaEqualityAttributes(t *testing.T) {
+	baseCol := Column{
+		Name:       "pk",
+		Tag:        1,
+		Kind:       types.IntKind,
+		IsPartOfPK: true,
+		TypeInfo:   typeinfo.Int32Type,
+	}
+	sameOtherTag := baseCol
+	sameOtherTag.Tag = 2
+
+	withAutoInc := baseCol
+	withAutoInc.AutoIncrement = true
+
+	withComment := baseCol
+	withComment.Comment = "primary key"
+
+	withOtherComment := baseCol
+	withOtherComment.Comment = "different"
+
+	assert.True(t, baseCol.Equals(baseCol))
+	assert.False(t, baseCol.Equals(sameOtherTag))
+	assert.True(t, baseCol.EqualsWithoutTag(sameOtherTag))
+
+	assert.False(t, baseCol.Equals(withAutoInc))
+	assert.False(t, baseCol.EqualsWithoutTag(withAutoInc))
+	assert.False(t, baseCol.Equals(withComment))
+	assert.False(t, baseCol.EqualsWithoutTag(withComment))
+	assert.False(t, withComment.Equals(withOtherComment))
+	assert.False(t, withComment.EqualsWithoutTag(withOtherComment))
+
+	baseSch := MustSchemaFromCols(NewColCollection(baseCol))
+	sameOtherTagSch := MustSchemaFromCols(NewColCollection(sameOtherTag))
+	autoIncSch := MustSchemaFromCols(NewColCollection(withAutoInc))
+	commentSch := MustSchemaFromCols(NewColCollection(withComment))
+	otherCommentSch := MustSchemaFromCols(NewColCollection(withOtherComment))
+
+	assert.True(t, SchemasAreEqual(baseSch, sameOtherTagSch))
+	assert.False(t, SchemasAreEqual(baseSch, autoIncSch))
+	assert.False(t, SchemasAreEqual(baseSch, commentSch))
+	assert.False(t, SchemasAreEqual(commentSch, otherCommentSch))
+	assert.False(t, ColCollsAreEqual(baseSch.GetAllCols(), autoIncSch.GetAllCols()))
+	assert.False(t, ColCollsAreEqual(baseSch.GetAllCols(), commentSch.GetAllCols()))
+}
+
 func TestSchemaWithNoPKs(t *testing.T) {
 	colColl := NewColCollection(nonPkCols...)
 	_, _ = SchemaFromCols(colColl)
